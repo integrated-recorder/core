@@ -18,6 +18,7 @@ import (
 	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
@@ -30,9 +31,9 @@ import (
 // newPeerSessionSlot wires the distributed read/replication transport only
 // when its durable identity prerequisites exist. All state is private under
 // /data, and a failure here remains isolated from local recording startup.
-func newPeerSessionSlot(dataDir string, identity *globalidentity.Store, registry *globalidentity.HistoryRegistry, federation *discovery.FederationClient, authorityStore *authority.Store, catalog *archivecatalog.Store, nodeStore *nodeidentity.Store, leases *lease.Store, ciphertexts *replication.Store, turnAuth *peertransport.TURNAuthConfig) *peerapi.SessionManagerSlot {
+func newPeerSessionSlot(dataDir string, identity *globalidentity.Store, registry *globalidentity.HistoryRegistry, federation *discovery.FederationClient, witness identitywitness.FreshnessVerifier, authorityStore *authority.Store, catalog *archivecatalog.Store, nodeStore *nodeidentity.Store, leases *lease.Store, ciphertexts *replication.Store, turnAuth *peertransport.TURNAuthConfig) *peerapi.SessionManagerSlot {
 	slot, err := peerapi.NewSessionManagerSlot(func(ctx context.Context) (*peerapi.SessionManager, error) {
-		if ctx == nil || identity == nil || registry == nil || federation == nil || authorityStore == nil || catalog == nil || nodeStore == nil || leases == nil {
+		if ctx == nil || identity == nil || registry == nil || federation == nil || witness == nil || authorityStore == nil || catalog == nil || nodeStore == nil || leases == nil {
 			return nil, peerapi.ErrSessionNetworkingUnavailable
 		}
 		local, initialized, err := identity.Snapshot()
@@ -52,7 +53,7 @@ func newPeerSessionSlot(dataDir string, identity *globalidentity.Store, registry
 			return nil, peerapi.ErrSessionNetworkingUnavailable
 		}
 
-		remoteResolver := authority.NewFederatedIdentityResolver(registry, federation)
+		remoteResolver := authority.NewFederatedIdentityResolver(registry, federation, witness)
 		resolveAuthority := authority.IdentityStateResolverFromFederated(identity, remoteResolver)
 		now := time.Now().UTC()
 		localState, err := resolveAuthority(local.IdentityID, "", now)
@@ -79,7 +80,7 @@ func newPeerSessionSlot(dataDir string, identity *globalidentity.Store, registry
 		if turnAuth != nil {
 			iceAuth = *turnAuth
 		}
-		authorizer := lease.FederatedAuthority{Store: authorityStore, Federation: federation, Resolve: resolveAuthority}
+		authorizer := lease.FederatedAuthority{Store: authorityStore, Federation: federation, Witness: witness, Resolve: resolveAuthority}
 		service := &peerapi.Service{
 			Catalog: catalog, ReplicaSnapshots: ciphertexts, Ciphertexts: ciphertexts, Leases: leases, Authorizer: authorizer,
 			SessionKeys: controlPlaneSessionDEKProvider{store: ciphertexts, protector: nodeStore, nodeID: info.NodeID},
@@ -215,20 +216,20 @@ func readPrivatePeerTURNSecret(path string) ([]byte, error) {
 	return append([]byte(nil), secret...), nil
 }
 
-func openReplicaLeaseStore(dataDir string, identity *globalidentity.Store, registry *globalidentity.HistoryRegistry, federation *discovery.FederationClient, authorities *authority.Store, providerCapacity, localProviderNodeID string) (*lease.Store, error) {
-	if dataDir == "" || identity == nil || authorities == nil {
+func openReplicaLeaseStore(dataDir string, identity *globalidentity.Store, registry *globalidentity.HistoryRegistry, federation *discovery.FederationClient, witness identitywitness.FreshnessVerifier, authorities *authority.Store, providerCapacity, localProviderNodeID string) (*lease.Store, error) {
+	if dataDir == "" || identity == nil || authorities == nil || federation == nil || witness == nil {
 		return nil, errors.New("replica lease prerequisites are unavailable")
 	}
 	capacityBytes, err := strconv.ParseUint(providerCapacity, 10, 64)
 	if err != nil || strconv.FormatUint(capacityBytes, 10) != providerCapacity || capacityBytes > lease.MaxReservedBytes {
 		return nil, errors.New("replica provider capacity configuration is invalid")
 	}
-	remote := authority.NewFederatedIdentityResolver(registry, federation)
+	remote := authority.NewFederatedIdentityResolver(registry, federation, witness)
 	resolve := authority.IdentityStateResolverFromFederated(identity, remote)
 	return lease.Open(lease.Options{
 		Root:                  filepath.Join(dataDir, "replication", "leases"),
-		Authorizer:            lease.FederatedAuthority{Store: authorities, Federation: federation, Resolve: resolve},
-		Keys:                  localLeaseKeyResolver{identity: identity, registry: registry},
+		Authorizer:            lease.FederatedAuthority{Store: authorities, Federation: federation, Witness: witness, Resolve: resolve},
+		Keys:                  localLeaseKeyResolver{Identity: identity, Registry: registry},
 		ProviderCapacityBytes: capacityBytes,
 		LocalProviderNodeID:   localProviderNodeID,
 	})

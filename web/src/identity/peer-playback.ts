@@ -57,6 +57,16 @@ export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], ma
     || !/^[1-9][0-9]{0,19}$/u.test(manifest.key_epoch)) {
     throw new TypeError('remote archive snapshot and encrypted manifest do not match')
   }
+  // Match the local restore contract: do not expose an apparently complete
+  // VOD playlist when the immutable snapshot records missing, failed, or
+  // conflicting coverage. The peer playlist cannot represent these ranges
+  // safely without inventing timeline semantics.
+  if (!Array.isArray(snapshot.content.coverage) || snapshot.content.coverage.some(item => {
+    if (!item || typeof item !== 'object' || !('state' in item) || typeof item.state !== 'string') return true
+    return item.state !== 'present'
+  })) {
+    throw new TypeError('remote archive snapshot has incomplete or invalid coverage')
+  }
   const manifestObjects = new Map<string, PeerPlaybackObject>()
   for (const item of manifest.objects) {
     if (!canonicalObjectID(item.object_id) || !/^sha256:[0-9a-f]{64}$/u.test(item.ciphertext_sha256)) {

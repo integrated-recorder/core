@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -117,6 +117,7 @@ const args = process.argv.slice(2)
 if (args[0] === 'env') { process.stdout.write(''); process.exit(0) }
 if (process.env.IR_FAKE_BUILD_FAIL === '1') process.exit(7)
 const output = args[args.indexOf('-o') + 1]
+if (process.env.IR_FAKE_CACHE_REPORT) fs.writeFileSync(process.env.IR_FAKE_CACHE_REPORT, JSON.stringify({ GOCACHE: process.env.GOCACHE, GOMODCACHE: process.env.GOMODCACHE }))
 if (process.env.IR_FAKE_BUILD_BYTES) fs.writeFileSync(output + '.scratch', Buffer.alloc(Number(process.env.IR_FAKE_BUILD_BYTES)))
 fs.writeFileSync(output, '#!/usr/bin/env node\\nconst fs = require("node:fs"); if (process.env.IR_FAKE_READY) fs.writeFileSync(process.env.IR_FAKE_READY, "ready"); if (process.env.IR_FAKE_WAIT === "1") setInterval(() => {}, 1000)\\n', { mode: 0o700 })
 fs.chmodSync(output, 0o700)
@@ -124,10 +125,20 @@ if (process.env.IR_FAKE_BUILD_DELAY_MS) setTimeout(() => process.exit(0), Number
 `)
     chmodSync(fakeGo, 0o700)
     const runner = resolve(dirname(new URL(import.meta.url).pathname), '../../e2e/run-backend.mjs')
-    const env = { ...process.env, TMPDIR: root, PATH: `${fakeBin}:${process.env.PATH}`, IR_E2E_DATA_DIR: root }
+    const cacheReport = join(root, 'go-cache-env.json')
+    const env = {
+      ...process.env,
+      TMPDIR: root,
+      PATH: `${fakeBin}:${process.env.PATH}`,
+      IR_E2E_DATA_DIR: root,
+      IR_FAKE_CACHE_REPORT: cacheReport,
+      GOCACHE: join(root, 'shared-go-cache'),
+      GOMODCACHE: join(root, 'shared-go-modules'),
+    }
     const stale = createBuildDir(root, 2_000_000_000, Date.now() - 10 * 60 * 1000, { isAlive: () => false })
     const success = spawnSync(process.execPath, [runner], { env, encoding: 'utf8' })
     expect(success.status).toBe(0)
+    expect(JSON.parse(readFileSync(cacheReport, 'utf8'))).toEqual({ GOCACHE: env.GOCACHE, GOMODCACHE: env.GOMODCACHE })
     expect(() => lstatSync(stale)).toThrow()
     expect(readdirSync(root).filter(name => name.startsWith(prefix))).toEqual([])
 

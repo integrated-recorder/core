@@ -1118,6 +1118,10 @@ func validateSuccessorInHistory(identityID string, prefix []signedEvent, event i
 		if _, err := parseForkResolution(event); err != nil {
 			return ErrInvalidEvent
 		}
+	case "fork_resolution_resolve":
+		if _, err := parseForkResolutionConflict(event); err != nil {
+			return ErrInvalidEvent
+		}
 	default:
 		return ErrInvalidEvent
 	}

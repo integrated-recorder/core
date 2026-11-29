@@ -404,7 +404,7 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := NewWithOptions(nil, nil, nil, Options{Auth: users, Management: products, GlobalIdentity: localIdentity, GlobalIdentityRegistry: registry, IdentityFederation: federation,
+	handler := NewWithOptions(nil, nil, nil, Options{Auth: users, Management: products, GlobalIdentity: localIdentity, GlobalIdentityRegistry: registry, IdentityFederation: federation, IdentityWitness: allowServerIdentityWitness{},
 		NodeIdentity: localNodeStore, OwnerAuthority: targetOwnerStore, PeerSessions: manager, ReplicaLeases: targetLeases, ReplicaCiphertexts: targetCiphertexts})
 	query := "/api/peer-archives/" + sourceNode.NodeID + "/replica-offers?owner_subject_id=" + subject.ID + "&archive_id=" + archiveID
 	inbox := httptest.NewRecorder()

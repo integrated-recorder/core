@@ -160,6 +160,64 @@ func TestDiscoveryProviderConfigurationReachesOnlyControlProcess(t *testing.T) {
 	}
 }
 
+func TestIdentityWitnessConfigurationReachesOnlyControlAndFailsClosedWhenUnsafe(t *testing.T) {
+	const raw = "{\n  \"threshold\": 2, \"witnesses\": []\n}"
+	config, err := ConfigFromEnv(func(key string) string {
+		if key == "IR_IDENTITY_WITNESS_CONFIG" {
+			return raw
+		}
+		return ""
+	})
+	if err != nil || config.IdentityWitnessConfig != raw || config.IdentityWitnessConfigInvalid {
+		t.Fatalf("witness config capture=%q invalid=%t err=%v", config.IdentityWitnessConfig, config.IdentityWitnessConfigInvalid, err)
+	}
+	controlEnv := controlNetworkingChildEnv(config)
+	if got := childEnvValue(controlEnv, "IR_IDENTITY_WITNESS_CONFIG"); got != raw {
+		t.Fatalf("Control witness config=%q, want exact operator value", got)
+	}
+	if childEnvValue(controlEnv, "IR_IDENTITY_WITNESS_CONFIG_INVALID") != "" {
+		t.Fatal("valid witness config was marked invalid")
+	}
+	engineEnv := commonChildEnv(config, config.AdapterDirs)
+	if childEnvValue(engineEnv, "IR_IDENTITY_WITNESS_CONFIG") != "" || childEnvValue(engineEnv, "IR_IDENTITY_WITNESS_CONFIG_INVALID") != "" {
+		t.Fatal("witness trust configuration was exposed to Recorder Engine")
+	}
+
+	unset, err := ConfigFromEnv(func(string) string { return "" })
+	if err != nil || len(identityWitnessChildEnv(unset)) != 0 {
+		t.Fatalf("unset witness config was not omitted: env=%v err=%v", identityWitnessChildEnv(unset), err)
+	}
+
+	for name, invalid := range map[string]string{
+		"oversized": strings.Repeat("x", maxIdentityWitnessBytes+1),
+		"nul":       "{\"threshold\":2}\x00tail",
+	} {
+		t.Run(name, func(t *testing.T) {
+			config, err := ConfigFromEnv(func(key string) string {
+				if key == "IR_IDENTITY_WITNESS_CONFIG" {
+					return invalid
+				}
+				return ""
+			})
+			if err != nil {
+				t.Fatalf("unsafe optional witness input stopped Runtime Host: %v", err)
+			}
+			if !config.IdentityWitnessConfigInvalid || config.IdentityWitnessConfig != "" {
+				t.Fatalf("unsafe witness input was retained: invalid=%t config length=%d", config.IdentityWitnessConfigInvalid, len(config.IdentityWitnessConfig))
+			}
+			env := identityWitnessChildEnv(config)
+			if len(env) != 1 || env[0] != "IR_IDENTITY_WITNESS_CONFIG_INVALID=1" {
+				t.Fatalf("unsafe witness input did not fail closed without forwarding it: %v", env)
+			}
+			for _, value := range env {
+				if strings.Contains(value, invalid) {
+					t.Fatal("unsafe witness input was copied to Control Plane")
+				}
+			}
+		})
+	}
+}
+
 func TestPeerICEConfigurationReachesControlAndOptionalInputFailureIsIsolated(t *testing.T) {
 	values := map[string]string{
 		"IR_PEER_TURN_URLS":               "turn:turn.example.test:3478?transport=udp",

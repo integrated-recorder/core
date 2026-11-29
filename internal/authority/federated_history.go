@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/integrated-recorder/core/internal/discovery"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 )
 
 // ExportFederatedHistory returns only public signed OwnerSubject evidence. It
@@ -52,8 +53,8 @@ func (s *Store) ExportFederatedHistory(subjectID string, resolve AuthorityIdenti
 // Store.Apply, persists valid fork evidence, and requires the local durable
 // head to match one of the fully agreed current mirror histories. Provider
 // agreement is an operational freshness signal, not cryptographic consensus.
-func (s *Store) SynchronizeFederatedHistory(ctx context.Context, subjectID string, federation *discovery.FederationClient, resolve AuthorityIdentityResolver, now time.Time) error {
-	if s == nil || ctx == nil || federation == nil || resolve == nil || now.IsZero() {
+func (s *Store) SynchronizeFederatedHistory(ctx context.Context, subjectID string, federation *discovery.FederationClient, witness identitywitness.FreshnessVerifier, resolve AuthorityIdentityResolver, now time.Time) error {
+	if s == nil || ctx == nil || federation == nil || witness == nil || resolve == nil || now.IsZero() {
 		return ErrAuthorityStale
 	}
 	lookup, lookupErr := federation.LookupOwnerAuthorityHistories(ctx, subjectID)
@@ -100,6 +101,9 @@ func (s *Store) SynchronizeFederatedHistory(ctx context.Context, subjectID strin
 			continue
 		}
 		if sameSignedEventSequence(local.Events, candidate.Events) {
+			if err := witness.VerifyFreshness(ctx, identitywitness.OwnerSubject, subjectID, localSnapshot.Sequence, localSnapshot.HeadHash, now); err != nil {
+				return ErrAuthorityStale
+			}
 			return nil
 		}
 	}

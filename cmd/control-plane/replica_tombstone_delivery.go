@@ -14,6 +14,7 @@ import (
 	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
@@ -30,9 +31,11 @@ type replicaTombstoneDeliveryReconciler struct {
 	identity  *globalidentity.Store
 	registry  *globalidentity.HistoryRegistry
 	federated *discovery.FederationClient
+	witness   identitywitness.FreshnessVerifier
 	authority *authority.Store
 	node      *nodeidentity.Store
 	peers     replicaTombstonePeerSessions
+	resolve   authority.AuthorityIdentityResolver
 
 	mu sync.Mutex
 }
@@ -90,8 +93,14 @@ func (r *replicaTombstoneDeliveryReconciler) Reconcile(ctx context.Context, now 
 	if err != nil || !initialized || local.IdentityID == "" || local.Frozen {
 		return errors.New("replica tombstone identity is unavailable")
 	}
-	remote := authority.NewFederatedIdentityResolver(r.registry, r.federated)
-	resolve := authority.IdentityStateResolverFromFederated(r.identity, remote)
+	resolve := r.resolve
+	if resolve == nil {
+		if r.federated == nil || r.witness == nil {
+			return errors.New("replica tombstone authority freshness is unavailable")
+		}
+		remote := authority.NewFederatedIdentityResolver(r.registry, r.federated, r.witness)
+		resolve = authority.IdentityStateResolverFromFederated(r.identity, remote)
+	}
 	identityState, err := resolve(local.IdentityID, "", now)
 	if err != nil || identityState.Frozen || identityState.IdentityID != local.IdentityID || identityState.HeadHash == "" || !identityState.FreshUntil.After(now) {
 		return errors.New("replica tombstone identity is stale or frozen")

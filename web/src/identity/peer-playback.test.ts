@@ -110,6 +110,14 @@ describe('encrypted peer HLS playback', () => {
     expect(() => createPeerPlaybackPlan(snapshot, manifest)).toThrow('manifest does not exactly match')
   })
 
+  it.each(['known_missing', 'acquisition_failed', 'conflict', undefined])(
+    'does not build a complete-looking VOD playlist for %s snapshot coverage', state => {
+      const { snapshot, manifest } = fixture()
+      snapshot.content.coverage = state === undefined ? [{}] : [{ state }]
+      expect(() => createPeerPlaybackPlan(snapshot, manifest)).toThrow('incomplete or invalid coverage')
+    },
+  )
+
   it('fetches bounded ciphertext ranges and verifies/decrypts the original object bytes', async () => {
     const plain = new TextEncoder().encode('canonical encrypted segment payload')
     const descriptor: CryptoObjectDescriptor = {

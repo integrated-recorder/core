@@ -38,7 +38,9 @@ IR/node-enrollment/v1/pop\0
 
 저장소는 현재 알려진 head에서 연속 successor만 정상 적용한다. 이미 수락된 이력의 parent에 대해 다른 cryptographically valid successor가 들어오면 수락된 event와 경쟁 event의 canonical bytes 및 signature를 함께 영속 보존하고 `frozen=true`로 설정한다. `HistoryBundle`은 fork를 관찰했을 때 각 직접 successor 뒤에서 함께 관찰한 서명 이벤트 suffix도 선택 없이 보존한다. 동결 후 동일한 직접 fork의 더 긴 suffix를 다시 받으면 기존 transcript의 prefix 확장인 경우에만 증거를 추가한다. 잘못된 서명이나 서로 다른 continuation은 권한 상태를 변경하지 않는다. 저장된 head는 수신 순서상 먼저 있던 branch를 가리킬 수 있지만 동결 중에는 어느 branch도 권한 근거로 사용할 수 없다. 시간, 순번, arrival order로 승자를 고르지 않는다.
 
-동결 상태에서는 credential 및 Node Key 권한 변경을 거부한다. 관리 UI는 두 검증된 branch head를 보여 주며, 선택 전에 운영자가 서명된 공개 이력 bundle을 내보내 transcript를 검토할 수 있다. 복구 root가 서명하는 `fork_resolve`는 `fork_id`, 공통 parent, 양측 관찰 head, 선택한 head를 모두 결합하고 선택된 branch 끝에 append된다. 선택되지 않은 branch 및 중첩 fork transcript는 증거로 계속 보존한다. 중첩 fork의 parent가 명시적으로 폐기된 ancestor branch에 속하면 그 fork는 unresolved authority 충돌에서만 제외되며 증거 자체는 제거되지 않는다. 불완전하거나 선택 이력을 재구성할 수 없는 증거는 자동 정리하지 않고 frozen 상태를 유지한다. Resolution은 RBAC·CSRF 보호 API로 제출되고 재시작 후 및 다른 노드/registry로 history sync 시 서명과 branch 관계를 다시 검증한다.
+동결 상태에서는 credential 및 Node Key 권한 변경을 거부한다. 관리 UI는 두 검증된 branch head를 보여 주며, 선택 전에 운영자가 서명된 공개 이력 bundle을 내보내 transcript를 검토할 수 있다. 복구 root가 서명하는 `fork_resolve`는 `fork_id`, 공통 parent, 양측 관찰 head, 선택한 head를 모두 결합하고 선택된 branch 끝에 append된다. 선택되지 않은 branch 및 중첩 fork transcript는 증거로 계속 보존한다. 중첩 fork의 parent가 명시적으로 폐기된 ancestor branch에 속하면 그 fork는 unresolved authority 충돌에서만 제외되며 증거 자체는 제거되지 않는다.
+
+서로 다른 branch를 선택한 두 유효한 recovery-root `fork_resolve`가 동기화되면 어느 결정도 우선하지 않는다. identity는 frozen 상태로 유지되고 UI는 두 decision event hash를 표시한다. 복구 root는 두 event hash와 원래 decision fork, 충돌 evidence fork, 양쪽 branch head를 결합하는 `fork_resolution_resolve`를 서명해 명시적으로 선택해야 한다. 새 event는 선택된 resolution branch 끝에 append되며 두 결정과 fork transcript는 계속 보존된다. replay, import, restart 때 서명과 정확한 evidence hash, branch membership 및 선택 관계를 다시 검사한다. 불완전하거나 모호한 증거, 다른 identity/포크에서 재사용된 서명은 거부된다. 이 절차는 로컬 회귀시험으로 확인됐으나 독립 노드 간 resolution 수렴 acceptance는 아직 없다.
 
 ## 현재 구현된 Node Key 저장
 

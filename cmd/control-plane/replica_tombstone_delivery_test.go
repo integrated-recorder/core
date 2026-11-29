@@ -397,6 +397,7 @@ func TestReplicaTombstoneDeliveryRetriesAfterAckPersistenceFailure(t *testing.T)
 	reconciler := &replicaTombstoneDeliveryReconciler{
 		leases: failingAcks, identity: identity, registry: registry, authority: ownerStore,
 		node: localNode.Store, peers: peers,
+		resolve: authority.IdentityStateResolverFromStores(map[string]*globalidentity.Store{identityID: identity}),
 	}
 	if err := reconciler.Reconcile(ctx, now.Add(3*time.Second)); err == nil {
 		t.Fatal("first pass succeeded despite injected durable ACK write failure")

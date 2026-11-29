@@ -42,6 +42,64 @@ async function makeForkFixture(keys: Awaited<ReturnType<typeof deriveRecoveryKey
 describe('global identity account panel', () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
+  it('updates the visible global identity session immediately after passkey authentication', async () => {
+    Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true })
+    const bytes = (...values: number[]) => Uint8Array.from(values).buffer
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: {
+        get: vi.fn().mockResolvedValue({
+          id: 'AQID',
+          rawId: bytes(1, 2, 3),
+          type: 'public-key',
+          authenticatorAttachment: 'platform',
+          getClientExtensionResults: () => ({}),
+          response: { authenticatorData: bytes(4), clientDataJSON: bytes(5), signature: bytes(6), userHandle: null },
+        }),
+      },
+    })
+
+    const identityID = `gi_${'I'.repeat(22)}`
+    const identity = {
+      identity_id: identityID, sequence: '0', head_hash: `sha256:${'a'.repeat(64)}`, created_at: new Date().toISOString(),
+      credential_count: 1, credential_ids: ['credential'], node_ids: [], frozen: false, fork_count: 0,
+    }
+    let authenticated = false
+    let loginFinished = false
+    let sessionReadAfterLogin = false
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      let payload: unknown = {}
+      if (path === '/api/global-identity/status') payload = { initialized: true, identity }
+      else if (path === '/api/global-identity/session') {
+        if (loginFinished) sessionReadAfterLogin = true
+        payload = authenticated ? { authenticated: true, identity_id: identityID, global_csrf_token: 'session-csrf' } : { authenticated: false }
+      }
+      else if (path === '/api/global-identity/login/options') payload = { publicKey: { challenge: 'AQ', allowCredentials: [] } }
+      else if (path === '/api/global-identity/login/finish') {
+        authenticated = true
+        loginFinished = true
+        payload = { authenticated: true, identity_id: identityID }
+      }
+      else if (path === '/api/global-identity/registry') payload = { identities: [] }
+      else if (path === '/api/node-identity/status') payload = { created: false, node: null }
+      else if (path === '/api/owner-authority/subjects') payload = { subjects: [] }
+      else throw new Error(`unexpected API request: ${init?.method ?? 'GET'} ${path}`)
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    queryClient.setQueryData(['user', 'authorization'], { user_id: 'usr_owner', login: 'local-owner', roles: ['owner'], permissions: ['system.settings.manage'] })
+    render(<QueryClientProvider client={queryClient}><GlobalIdentityPanel /></QueryClientProvider>)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Passkey로 글로벌 신원 인증' }))
+
+    expect(await screen.findByText(`현재 글로벌 신원 세션: ${identityID}`)).toBeInTheDocument()
+    expect(sessionReadAfterLogin).toBe(true)
+    expect(queryClient.getQueryData(['global-identity', 'session'])).toMatchObject({ authenticated: true, identity_id: identityID })
+  })
+
   it('resolves a frozen identity only after a recovery-root-signed branch choice', async () => {
     vi.stubGlobal('crypto', webcrypto as unknown as Crypto)
     const entropy = Uint8Array.from({ length: 32 }, (_, index) => index + 1)
@@ -129,6 +187,76 @@ describe('global identity account panel', () => {
     expect(await screen.findByText('복구 루트 서명 분기 해결을 저장했습니다.')).toBeInTheDocument()
     await waitFor(() => expect(screen.queryByRole('button', { name: '선택한 분기를 서명하고 해결' })).not.toBeInTheDocument())
     expect(screen.queryByText(/신원 이력이 동결되었습니다/u)).not.toBeInTheDocument()
+  })
+
+  it('preserves an empty original parent when signing a second-stage root resolution', async () => {
+    vi.stubGlobal('crypto', webcrypto as unknown as Crypto)
+    const entropy = Uint8Array.from({ length: 32 }, (_, index) => index + 1)
+    const recoveryPhrase = recoveryMnemonic(entropy)
+    const recoveryKeys = await deriveRecoveryKeys(entropy.slice())
+    const fixture = await makeForkFixture(recoveryKeys)
+    const identityID = recoveryKeys.identityId
+    recoveryKeys.destroy()
+    const choice = {
+      ...fixture.choice,
+      resolution_conflict: true,
+      resolution_fork_id: `sha256:${'9'.repeat(64)}`,
+      resolution_parent_hash: '',
+      first_resolution_event_hash: fixture.choice.first_head_hash,
+      second_resolution_event_hash: fixture.choice.second_head_hash,
+    }
+    let frozen = true
+    let resolutionRequest: { canonical_event: string; signature: string } | undefined
+    const identity = {
+      identity_id: identityID, sequence: '0', head_hash: fixture.choice.first_head_hash,
+      created_at: new Date().toISOString(), credential_count: 1, credential_ids: ['credential'],
+      node_ids: [], frozen: true, fork_count: 1,
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      let payload: unknown = {}
+      if (path === '/api/global-identity/status') payload = { initialized: true, identity: { ...identity, frozen } }
+      else if (path === '/api/global-identity/forks') payload = { forks: frozen ? [choice] : [] }
+      else if (path === '/api/global-identity/history') payload = fixture.bundle
+      else if (path === '/api/global-identity/session') payload = { authenticated: false }
+      else if (path === '/api/global-identity/registry') payload = { identities: [] }
+      else if (path === '/api/node-identity/status') payload = { created: false, node: null }
+      else if (path === '/api/owner-authority/subjects') payload = { subjects: [] }
+      else if (path === '/api/global-identity/forks/resolve') {
+        resolutionRequest = JSON.parse(String(init?.body)) as { canonical_event: string; signature: string }
+        frozen = false
+        payload = { ...identity, sequence: '1', frozen: false }
+      } else throw new Error(`unexpected API path: ${path}`)
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    queryClient.setQueryData(['user', 'authorization'], { user_id: 'usr_owner', login: 'local-owner', roles: ['owner'], permissions: ['system.settings.manage'] })
+    render(<QueryClientProvider client={queryClient}><GlobalIdentityPanel /></QueryClientProvider>)
+
+    const resolveButton = await screen.findByRole('button', { name: '선택한 분기를 서명하고 해결' })
+    await screen.findByText('관찰된 분기 1 서명 기록 · 이벤트 1개')
+    await screen.findByText('관찰된 분기 2 서명 기록 · 이벤트 1개')
+    fireEvent.click(screen.getByRole('button', { name: /결정 1이 포함된 관찰 분기 1 · seq 0/u }))
+    fireEvent.change(screen.getByLabelText('24개 복구 단어'), { target: { value: recoveryPhrase } })
+    expect(resolveButton).toBeEnabled()
+    fireEvent.click(resolveButton)
+    await waitFor(() => expect(resolutionRequest).toBeDefined())
+    const signedEvent = JSON.parse(Buffer.from(resolutionRequest!.canonical_event, 'base64url').toString('utf8')) as {
+      operation: string
+      previous_event_hash: string
+      payload: Record<string, string>
+    }
+    expect(signedEvent.operation).toBe('fork_resolution_resolve')
+    expect(signedEvent.previous_event_hash).toBe(choice.first_head_hash)
+    expect(signedEvent.payload).toMatchObject({
+      fork_id: choice.resolution_fork_id,
+      previous_event_hash: '',
+      conflict_fork_id: choice.fork_id,
+      conflict_previous_event_hash: choice.previous_event_hash,
+      selected_head_hash: choice.first_head_hash,
+      selected_resolution_event_hash: choice.first_resolution_event_hash,
+    })
   })
 
   it('lets an operator export fork transcripts and review both heads without a local Node Key', async () => {

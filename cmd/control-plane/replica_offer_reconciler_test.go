@@ -157,10 +157,19 @@ func TestReplicaOfferDiagnosticExposesOnlyBoundedStage(t *testing.T) {
 	}
 }
 
-func TestReplicaOfferReconcilerCreatesBoundedOwnerAuthorizedOffersAndIsIdempotent(t *testing.T) {
-	ctx := context.Background()
+func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetryContinues(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	now := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
 	identityID, rootPrivate, localNodeID, localNodePrivate, providerNodeID, providerNodePublic := replicaOfferTestIdentity(t)
+	secondProviderPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondProviderNodeID, err := identityprotocol.NodeID(secondProviderPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
 	archiveID, err := domain.NewArchiveID()
 	if err != nil {
 		t.Fatal(err)
@@ -208,6 +217,17 @@ func TestReplicaOfferReconcilerCreatesBoundedOwnerAuthorizedOffersAndIsIdempoten
 	if err != nil {
 		t.Fatal(err)
 	}
+	secondProviderGrant, err := authority.SignGrant(authority.Grant{
+		Version: authority.ProfileVersion, SubjectID: ownerID,
+		Issuer:    authority.Principal{Kind: authority.PrincipalIdentity, ID: identityID},
+		Audience:  authority.Principal{Kind: authority.PrincipalNode, ID: secondProviderNodeID},
+		ArchiveID: archiveID, Actions: []string{"archive.replicate"},
+		NotBefore: now.Add(-time.Hour).Format(time.RFC3339), ExpiresAt: now.Add(24 * time.Hour).Format(time.RFC3339),
+		DelegationDepth: "0", Nonce: base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("\x02", 32))), PolicyEpoch: "1", IssuerKeyID: rootKeyID,
+	}, rootPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
 	unauthorizedProviderPublic, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -218,8 +238,8 @@ func TestReplicaOfferReconcilerCreatesBoundedOwnerAuthorizedOffersAndIsIdempoten
 	}
 	owner := authority.AuthoritySnapshot{
 		Subject:           authority.OwnerSubject{ID: ownerID, Controller: authority.Principal{Kind: authority.PrincipalIdentity, ID: identityID}},
-		ReplicationPolicy: authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "0", CapacityLimitBytes: "0", RelocateAfterGrace: true},
-		ArchiveIDs:        []string{archiveID}, Grants: map[string][]authority.SignedGrant{"source-grant": {grant}, "provider-grant": {providerGrant}},
+		ReplicationPolicy: authority.ReplicationPolicy{MinimumReplicas: "2", GracePeriodSeconds: "0", CapacityLimitBytes: "0", RelocateAfterGrace: true},
+		ArchiveIDs:        []string{archiveID}, Grants: map[string][]authority.SignedGrant{"source-grant": {grant}, "provider-grant": {providerGrant}, "second-provider-grant": {secondProviderGrant}},
 	}
 	state := authority.IdentityState{
 		IdentityID: identityID, HeadHash: "sha256:" + strings.Repeat("1", 64),
@@ -228,6 +248,7 @@ func TestReplicaOfferReconcilerCreatesBoundedOwnerAuthorizedOffersAndIsIdempoten
 			authority.PrincipalIdentity + ":" + identityID:         rootPublic,
 			authority.PrincipalNode + ":" + localNodeID:            localNodePrivate.Public().(ed25519.PublicKey),
 			authority.PrincipalNode + ":" + providerNodeID:         providerNodePublic,
+			authority.PrincipalNode + ":" + secondProviderNodeID:   secondProviderPublic,
 			authority.PrincipalNode + ":" + unauthorizedProviderID: unauthorizedProviderPublic,
 		},
 	}
@@ -241,7 +262,7 @@ func TestReplicaOfferReconcilerCreatesBoundedOwnerAuthorizedOffersAndIsIdempoten
 			CiphertextSize: strconv.Itoa(len(manifestCiphertext)), CiphertextSHA256: "sha256:" + hex.EncodeToString(cipherHash[:]),
 		}},
 	}
-	leases := &replicaOfferTestLeaseStore{}
+	leases := &replicaOfferTestLeaseStore{cancel: cancel}
 	manager := &replicaOfferTestManager{
 		recordings: []*domain.Recording{{ID: recordingID, ArchiveID: archiveID, ArchiveSealed: true, State: domain.StateStopped}},
 		manifest:   manifest,
@@ -262,17 +283,18 @@ func TestReplicaOfferReconcilerCreatesBoundedOwnerAuthorizedOffersAndIsIdempoten
 		node:      replicaOfferTestNode{info: nodeidentity.Info{NodeID: localNodeID, PublicKey: base64.RawURLEncoding.EncodeToString(localNodePrivate.Public().(ed25519.PublicKey))}, private: localNodePrivate},
 		peers: &fakePeerConnectionManager{sessions: []peerapi.SessionInfo{
 			{IdentityID: identityID, NodeID: providerNodeID},
+			{IdentityID: identityID, NodeID: secondProviderNodeID},
 			{IdentityID: identityID, NodeID: unauthorizedProviderID},
 		}, connectErr: map[string]error{}},
 		catalog:    replicaOfferTestCatalog{snapshot: snapshot},
 		ciphertext: replicaOfferTestCiphertext{envelope: envelope},
 		manager:    manager,
 	}
-	if err := reconciler.Reconcile(ctx, now); err != nil {
-		t.Fatalf("first offer pass: %v (encrypt calls=%d issued=%d)", err, manager.encryptCalls, len(leases.issued))
+	if err := reconciler.Reconcile(ctx, now); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled offer pass error=%v, want context.Canceled (encrypt calls=%d issued=%d)", err, manager.encryptCalls, len(leases.issued))
 	}
-	if len(leases.issued) != 1 || leases.issued[0].Offer.Offer.ProviderNodeID != providerNodeID || manager.encryptCalls != 1 {
-		t.Fatalf("first pass offers=%d manager encrypt calls=%d", len(leases.issued), manager.encryptCalls)
+	if len(leases.issued) != 1 || manager.encryptCalls != 1 {
+		t.Fatalf("canceled pass offers=%d manager encrypt calls=%d", len(leases.issued), manager.encryptCalls)
 	}
 	if manager.lastRequest.SubjectID != ownerID || manager.lastRequest.SnapshotID != snapshot.SnapshotID ||
 		manager.lastRequest.KeyEpoch != 1 || !manager.lastRequest.UseStoredKey || len(manager.lastRequest.DataKey) != 0 || manager.lastRequest.KeyEnvelope != envelope {
@@ -281,15 +303,27 @@ func TestReplicaOfferReconcilerCreatesBoundedOwnerAuthorizedOffersAndIsIdempoten
 	if got := leases.issued[0].Offer.Offer.ReservedBytes; got != strconv.Itoa(len(manifestCiphertext)) {
 		t.Fatalf("reserved bytes=%q, want exact ciphertext size %d", got, len(manifestCiphertext))
 	}
-	if err := reconciler.Reconcile(ctx, now.Add(time.Second)); err != nil {
-		t.Fatalf("idempotent second pass: %v", err)
+	if err := reconciler.Reconcile(context.Background(), now.Add(time.Second)); err != nil {
+		t.Fatalf("retry after canceled offer pass: %v", err)
 	}
-	if len(leases.issued) != 1 || manager.encryptCalls != 1 {
-		t.Fatalf("pending offer was duplicated: offers=%d encrypt calls=%d", len(leases.issued), manager.encryptCalls)
+	if len(leases.issued) != 2 || manager.encryptCalls != 2 {
+		t.Fatalf("retry did not continue to remaining provider: offers=%d encrypt calls=%d", len(leases.issued), manager.encryptCalls)
+	}
+	if leases.issued[0].Offer.Offer.ProviderNodeID == leases.issued[1].Offer.Offer.ProviderNodeID {
+		t.Fatalf("retry duplicated provider target: %q", leases.issued[0].Offer.Offer.ProviderNodeID)
+	}
+	if err := reconciler.Reconcile(context.Background(), now.Add(2*time.Second)); err != nil {
+		t.Fatalf("idempotent final pass: %v", err)
+	}
+	if len(leases.issued) != 2 || manager.encryptCalls != 2 {
+		t.Fatalf("pending offers were duplicated: offers=%d encrypt calls=%d", len(leases.issued), manager.encryptCalls)
 	}
 }
 
-type replicaOfferTestLeaseStore struct{ issued []lease.Lease }
+type replicaOfferTestLeaseStore struct {
+	issued []lease.Lease
+	cancel context.CancelFunc
+}
 
 func (s *replicaOfferTestLeaseStore) Snapshot(context.Context) ([]lease.Lease, []lease.TombstoneRecord, error) {
 	return append([]lease.Lease(nil), s.issued...), nil, nil
@@ -302,6 +336,9 @@ func (s *replicaOfferTestLeaseStore) IssueOffer(_ context.Context, signed lease.
 	}
 	item := lease.Lease{Offer: signed, OfferHash: hash, Status: lease.StatusOffered, Revision: "1", Progress: []lease.Progress{}}
 	s.issued = append(s.issued, item)
+	if s.cancel != nil && len(s.issued) == 1 {
+		s.cancel()
+	}
 	return item, nil
 }
 

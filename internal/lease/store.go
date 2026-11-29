@@ -39,6 +39,7 @@ type Store struct {
 	now                   func() time.Time
 	providerCapacityBytes uint64
 	localProviderNodeID   string
+	diagnostic            func(string)
 }
 
 func Open(options Options) (*Store, error) {
@@ -56,6 +57,7 @@ func Open(options Options) (*Store, error) {
 		root: options.Root, authorizer: options.Authorizer, keys: options.Keys, now: options.Now,
 		providerCapacityBytes: options.ProviderCapacityBytes,
 		localProviderNodeID:   options.LocalProviderNodeID,
+		diagnostic:            options.Diagnostic,
 	}
 	if err := store.withLocked(context.Background(), func(state *snapshot) (bool, error) { return false, nil }); err != nil {
 		return nil, err
@@ -1216,7 +1218,13 @@ func (s *Store) readState() (snapshot, error) {
 	return state, nil
 }
 
-func (s *Store) validateState(ctx context.Context, state snapshot) error {
+func (s *Store) validateState(ctx context.Context, state snapshot) (validationErr error) {
+	stage := "state_header"
+	defer func() {
+		if validationErr != nil && s.diagnostic != nil {
+			s.diagnostic(stage)
+		}
+	}()
 	if len(state.Leases) > 100000 || len(state.Tombstones) > 100000 {
 		return ErrInvalid
 	}
@@ -1225,6 +1233,7 @@ func (s *Store) validateState(ctx context.Context, state snapshot) error {
 	}
 	lastLease, lastArchive := "", ""
 	for _, lease := range state.Leases {
+		stage = "lease_shape"
 		if lease.Offer.Offer.LeaseID <= lastLease || !validStatus(lease.Status) || !decimal(lease.Revision) || lease.OfferHash == "" {
 			return ErrInvalid
 		}
@@ -1240,6 +1249,7 @@ func (s *Store) validateState(ctx context.Context, state snapshot) error {
 			return ErrInvalid
 		}
 		if s.verifyPrincipalSignature(ctx, lease.Offer.Actor, parseTime(lease.Offer.Offer.IssuedAt), lease.Offer.Signature, offerDomain, offerBytes) != nil {
+			stage = "offer_signature"
 			return ErrInvalid
 		}
 		hasAcceptance := lease.Acceptance.Acceptance.LeaseID != ""
@@ -1251,6 +1261,7 @@ func (s *Store) validateState(ctx context.Context, state snapshot) error {
 				return ErrInvalid
 			}
 		} else {
+			stage = "acceptance_signature"
 			a := lease.Acceptance.Acceptance
 			canonical, err := CanonicalAcceptance(a)
 			if err != nil || a.LeaseID != lease.Offer.Offer.LeaseID || a.OfferHash != lease.OfferHash || a.ProviderNodeID != lease.Offer.Offer.ProviderNodeID || a.ReservedBytes != lease.Offer.Offer.ReservedBytes || s.verifyNodeSignature(ctx, lease.Offer.Offer.ProviderNodeID, parseTime(a.AcceptedAt), lease.Acceptance.Signature, acceptDomain, canonical) != nil {
@@ -1258,15 +1269,18 @@ func (s *Store) validateState(ctx context.Context, state snapshot) error {
 			}
 		}
 		if !validateProgress(lease) {
+			stage = "progress_shape"
 			return ErrInvalid
 		}
 		if (lease.Status == StatusTransferring && allTransferred(lease)) || ((lease.Status == StatusVerifying || lease.Status == StatusActive || lease.Status == StatusRenewing) && !allTransferred(lease)) {
+			stage = "status_progress_consistency"
 			return ErrInvalid
 		}
 		if (lease.Status == StatusRenewing) != (lease.PendingRenewal != nil) {
 			return ErrInvalid
 		}
 		if lease.PendingRenewal != nil {
+			stage = "pending_renewal"
 			request := *lease.PendingRenewal
 			r := request.Renewal
 			canonical, err := CanonicalRenewal(r)
@@ -1295,6 +1309,7 @@ func (s *Store) validateState(ctx context.Context, state snapshot) error {
 			return ErrInvalid
 		}
 		if len(lease.Checkpoints) > len(lease.Offer.Offer.EncryptedObjectSet) {
+			stage = "checkpoint_count"
 			return ErrInvalid
 		}
 		expectedOffsets := make(map[string]uint64, len(lease.Progress))
@@ -1305,10 +1320,14 @@ func (s *Store) validateState(ctx context.Context, state snapshot) error {
 		}
 		lastCheckpointObject := ""
 		for _, checkpoint := range lease.Checkpoints {
+			stage = "checkpoint_shape"
 			c := checkpoint.Checkpoint
 			canonical, err := CanonicalCheckpoint(c)
 			progress, hasProgress := progressByObject[c.ObjectID]
 			if err != nil || c.ObjectID <= lastCheckpointObject || !hasProgress || c.LeaseID != lease.Offer.Offer.LeaseID || c.OfferHash != lease.OfferHash || c.ProviderNodeID != lease.Offer.Offer.ProviderNodeID || c.CommittedOffset != progress.CommittedOffset || c.RecordedAt != progress.UpdatedAt || parseTime(c.RecordedAt).Before(parseTime(lease.Acceptance.Acceptance.AcceptedAt)) || s.verifyNodeSignature(ctx, c.ProviderNodeID, parseTime(c.RecordedAt), checkpoint.Signature, checkpointDomain, canonical) != nil {
+				if err == nil && c.ObjectID > lastCheckpointObject && hasProgress && c.LeaseID == lease.Offer.Offer.LeaseID && c.OfferHash == lease.OfferHash && c.ProviderNodeID == lease.Offer.Offer.ProviderNodeID && c.CommittedOffset == progress.CommittedOffset && c.RecordedAt == progress.UpdatedAt && !parseTime(c.RecordedAt).Before(parseTime(lease.Acceptance.Acceptance.AcceptedAt)) {
+					stage = "checkpoint_signature"
+				}
 				return ErrInvalid
 			}
 			lastCheckpointObject = c.ObjectID
@@ -1326,11 +1345,13 @@ func (s *Store) validateState(ctx context.Context, state snapshot) error {
 		for _, progress := range lease.Progress {
 			offset, _ := strconv.ParseUint(progress.CommittedOffset, 10, 64)
 			if offset != expectedOffsets[progress.ObjectID] {
+				stage = "checkpoint_progress_consistency"
 				return ErrInvalid
 			}
 		}
 		lastRenewalIssue, lastRenewalExpiry := parseTime(lease.Acceptance.Acceptance.AcceptedAt), leaseExpiry(Lease{Offer: lease.Offer})
 		for _, renewal := range lease.Renewals {
+			stage = "renewal_signature"
 			canonical, err := CanonicalRenewal(renewal.Renewal)
 			r := renewal.Renewal
 			evidence, evidenceErr := grantEvidenceHash(renewal.GrantChain)
@@ -1341,6 +1362,7 @@ func (s *Store) validateState(ctx context.Context, state snapshot) error {
 			lastRenewalIssue, lastRenewalExpiry = issued, expires
 		}
 		if lease.DeletionReport != nil {
+			stage = "deletion_report_signature"
 			report := lease.DeletionReport.Report
 			canonical, err := CanonicalDeletionReport(report)
 			if err != nil || report.LeaseID != lease.Offer.Offer.LeaseID || report.OfferHash != lease.OfferHash || report.ProviderNodeID != lease.Offer.Offer.ProviderNodeID || Status(report.Status) != lease.Status || s.verifyNodeSignature(ctx, lease.Offer.Offer.ProviderNodeID, parseTime(report.ReportedAt), lease.DeletionReport.Signature, deletionReportDomain, canonical) != nil {
@@ -1349,6 +1371,7 @@ func (s *Store) validateState(ctx context.Context, state snapshot) error {
 		}
 	}
 	for _, tomb := range state.Tombstones {
+		stage = "tombstone_shape"
 		if tomb.Signed.Tombstone.ArchiveID <= lastArchive {
 			return ErrInvalid
 		}

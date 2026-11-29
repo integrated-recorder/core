@@ -643,6 +643,10 @@ func TestForkResolutionRetryRejectsCompetingResolutionEvidence(t *testing.T) {
 	if err != nil || !exists || !frozenBefore.Frozen {
 		t.Fatalf("competing resolutions did not leave a frozen store: snapshot=%+v exists=%v err=%v", frozenBefore, exists, err)
 	}
+	choices, err := stores[0].ForkChoices()
+	if err != nil || len(choices) != 1 || choices[0].ResolutionConflict {
+		t.Fatalf("same-decision duplicate approvals should remain on ordinary fork path: choices=%+v err=%v", choices, err)
+	}
 
 	// The selected event is authoritative and exact retries remain idempotent.
 	if err := stores[0].ApplyForkResolution(resolutions[0], signatures[0]); err != nil {

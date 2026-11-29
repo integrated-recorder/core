@@ -326,7 +326,7 @@ func TestArchiveReplicaRekeyHTTPRouteThroughEngineIPCAndDurableStore(t *testing.
 	}
 	httpHandler := NewWithOptions(managerClient, nil, nil, Options{
 		Auth: users, Management: products, GlobalIdentity: localIdentity,
-		GlobalIdentityRegistry: registry, IdentityFederation: federation,
+		GlobalIdentityRegistry: registry, IdentityFederation: federation, IdentityWitness: allowServerIdentityWitness{},
 		OwnerAuthority: ownerAuthority, ArchiveCatalog: catalog, NodeIdentity: nodeStore,
 	})
 	body, err := json.Marshal(archiveReplicaRekeyRequest{

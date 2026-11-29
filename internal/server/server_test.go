@@ -23,12 +23,25 @@ import (
 	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/domain"
 	"github.com/integrated-recorder/core/internal/globalidentity"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/pluginconfig"
 	"github.com/integrated-recorder/core/internal/preview"
 	"github.com/integrated-recorder/core/internal/storage"
 )
 
 type unavailableDiscoveryTransport struct{}
+
+// allowServerIdentityWitness is a test-only boundary double. It exercises the
+// product path without claiming independent witness acceptance.
+type allowServerIdentityWitness struct{}
+
+func (allowServerIdentityWitness) VerifyFreshness(context.Context, identitywitness.SubjectKind, string, string, string, time.Time) error {
+	return nil
+}
+
+func (allowServerIdentityWitness) PublishHistory(context.Context, identitywitness.SubjectKind, string, string, string, []byte, time.Time) ([]identitywitness.Status, error) {
+	return nil, nil
+}
 
 func (unavailableDiscoveryTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("fixture Discovery network unavailable")

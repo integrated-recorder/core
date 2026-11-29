@@ -18,12 +18,17 @@ var (
 // ForkChoice is a public, signature-verifiable summary of the two observed
 // branch heads. It contains no local credentials or recovery material.
 type ForkChoice struct {
-	ForkID         string `json:"fork_id"`
-	PreviousHash   string `json:"previous_event_hash"`
-	FirstHeadHash  string `json:"first_head_hash"`
-	SecondHeadHash string `json:"second_head_hash"`
-	FirstSequence  string `json:"first_sequence"`
-	SecondSequence string `json:"second_sequence"`
+	ForkID                    string `json:"fork_id"`
+	PreviousHash              string `json:"previous_event_hash"`
+	FirstHeadHash             string `json:"first_head_hash"`
+	SecondHeadHash            string `json:"second_head_hash"`
+	FirstSequence             string `json:"first_sequence"`
+	SecondSequence            string `json:"second_sequence"`
+	ResolutionConflict        bool   `json:"resolution_conflict,omitempty"`
+	ResolutionForkID          string `json:"resolution_fork_id,omitempty"`
+	ResolutionParentHash      string `json:"resolution_parent_hash"`
+	FirstResolutionEventHash  string `json:"first_resolution_event_hash,omitempty"`
+	SecondResolutionEventHash string `json:"second_resolution_event_hash,omitempty"`
 }
 
 type forkResolution struct {
@@ -32,6 +37,25 @@ type forkResolution struct {
 	FirstHeadHash  string
 	SecondHeadHash string
 	SelectedHead   string
+}
+
+type forkResolutionConflict struct {
+	SourceForkID                string
+	SourcePreviousHash          string
+	ConflictForkID              string
+	ConflictPreviousHash        string
+	FirstHeadHash               string
+	SecondHeadHash              string
+	SelectedHead                string
+	FirstResolutionEventHash    string
+	SecondResolutionEventHash   string
+	SelectedResolutionEventHash string
+}
+
+type forkResolutionConflictEvidence struct {
+	SourceForkID       string
+	SourcePreviousHash string
+	Events             [2]identityprotocol.Event
 }
 
 // ForkChoices returns only unresolved forks on the current linear history.
@@ -53,12 +77,26 @@ func (s *Store) ForkChoices() ([]ForkChoice, error) {
 	}
 	choices := make([]ForkChoice, 0, len(stored.ForkEvidence))
 	for _, fork := range stored.ForkEvidence {
-		if forkResolvedInHistory(stored.History, fork) || forkOrphanedByResolution(stored, fork) {
+		if forkOrphanedByResolution(stored, fork) {
+			continue
+		}
+		conflict, conflicting := conflictingResolutionEvents(stored, fork)
+		if forkResolvedInHistory(stored.History, fork) && !conflicting {
+			continue
+		}
+		if conflicting && resolutionConflictResolvedInHistory(stored.History, fork, conflict) {
 			continue
 		}
 		choice, err := forkChoice(stored, fork)
 		if err != nil {
 			return nil, ErrCorruptStore
+		}
+		if conflicting {
+			choice.ResolutionConflict = true
+			choice.ResolutionForkID = conflict.SourceForkID
+			choice.ResolutionParentHash = conflict.SourcePreviousHash
+			choice.FirstResolutionEventHash = conflict.Events[0].EventHash
+			choice.SecondResolutionEventHash = conflict.Events[1].EventHash
 		}
 		choices = append(choices, choice)
 	}
@@ -73,7 +111,13 @@ func (s *Store) ApplyForkResolution(canonicalEvent, signature []byte) error {
 		return ErrForkResolutionInvalid
 	}
 	event, err := identityprotocol.VerifyEvent(canonicalEvent, signature)
-	if err != nil || event.Operation != "fork_resolve" {
+	if err != nil {
+		return ErrForkResolutionInvalid
+	}
+	if event.Operation == "fork_resolution_resolve" {
+		return s.applyForkResolutionConflict(event)
+	}
+	if event.Operation != "fork_resolve" {
 		return ErrForkResolutionInvalid
 	}
 	s.mu.Lock()
@@ -160,6 +204,98 @@ func (s *Store) ApplyForkResolution(canonicalEvent, signature []byte) error {
 		}
 		return ErrForkResolutionUnavailable
 	}
+	stored.CredentialInventoryMode = "local"
+	active, err := activeCredentialIDs(stored.History)
+	if err != nil {
+		return ErrForkResolutionInvalid
+	}
+	credentials := stored.Credentials[:0]
+	for _, credential := range stored.Credentials {
+		if _, ok := active[base64CredentialID(credential.ID)]; ok {
+			credentials = append(credentials, credential)
+		}
+	}
+	stored.Credentials = credentials
+	stored.Frozen = hasUnresolvedForks(stored)
+	return s.writeLocked(stored)
+}
+
+// applyForkResolutionConflict resolves a conflict between two previously
+// valid recovery-root fork_resolve events. It selects one of the exact retained
+// decision branches and appends a second root-signed event to that branch.
+// Neither competing decision nor its branch evidence is deleted.
+func (s *Store) applyForkResolutionConflict(event identityprotocol.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := lockGlobalIdentity(s.root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	stored, err := s.readLocked()
+	if err != nil {
+		return err
+	}
+	if eventInHistory(stored.History, event.EventHash) {
+		return nil
+	}
+	if !stored.Frozen || event.IdentityID != stored.IdentityID {
+		return ErrForkResolutionUnavailable
+	}
+	resolution, err := parseForkResolutionConflict(event)
+	if err != nil {
+		return ErrForkResolutionInvalid
+	}
+	fork, found := findForkEvidence(stored, resolution.ConflictForkID, resolution.ConflictPreviousHash)
+	if !found {
+		return ErrForkResolutionInvalid
+	}
+	conflicts, ok := conflictingResolutionEvents(stored, fork)
+	if !ok || resolution.SourceForkID != conflicts.SourceForkID || resolution.SourcePreviousHash != conflicts.SourcePreviousHash || resolution.FirstResolutionEventHash != conflicts.Events[0].EventHash || resolution.SecondResolutionEventHash != conflicts.Events[1].EventHash {
+		return ErrForkResolutionInvalid
+	}
+	choice, err := forkChoice(stored, fork)
+	if err != nil || resolution.FirstHeadHash != choice.FirstHeadHash || resolution.SecondHeadHash != choice.SecondHeadHash || resolution.SelectedHead != choice.FirstHeadHash && resolution.SelectedHead != choice.SecondHeadHash {
+		return ErrForkResolutionInvalid
+	}
+	firstBranch, secondBranch := normalizedForkBranches(fork)
+	branch := firstBranch
+	if resolution.SelectedHead == choice.SecondHeadHash {
+		branch = secondBranch
+	}
+	var selectedResolution *identityprotocol.Event
+	for index := range conflicts.Events {
+		if conflicts.Events[index].EventHash == resolution.SelectedResolutionEventHash {
+			selectedResolution = &conflicts.Events[index]
+			break
+		}
+	}
+	if selectedResolution == nil || !branchContainsHash(branch, selectedResolution.EventHash) || !branchContainsHash(branch, resolution.SelectedHead) || (resolution.SelectedHead != choice.FirstHeadHash && resolution.SelectedHead != choice.SecondHeadHash) {
+		return ErrForkResolutionInvalid
+	}
+	prefix := []signedEvent(nil)
+	if fork.PreviousHash != "" {
+		var prefixOK bool
+		prefix, prefixOK = historyPrefixForHash(stored, fork.PreviousHash)
+		if !prefixOK {
+			return ErrForkResolutionUnavailable
+		}
+	}
+	selectedBranch, ok := branchThroughHash(branch, resolution.SelectedHead)
+	if !ok {
+		return ErrForkResolutionInvalid
+	}
+	candidate := cloneSignedEvents(prefix)
+	candidate = append(candidate, cloneSignedEvents(selectedBranch)...)
+	if len(candidate) == 0 || validateSuccessorInRecord(stored, candidate, event) != nil {
+		return ErrForkResolutionInvalid
+	}
+	root, err := identityprotocol.VerifyEvent(candidate[0].Canonical, candidate[0].Signature)
+	if err != nil || !bytes.Equal(event.SignerPublicKey, root.SignerPublicKey) {
+		return ErrForkResolutionInvalid
+	}
+	candidate = append(candidate, signedEvent{Canonical: append([]byte(nil), event.Canonical...), Signature: append([]byte(nil), event.Signature...)})
+	stored.History = candidate
 	stored.CredentialInventoryMode = "local"
 	active, err := activeCredentialIDs(stored.History)
 	if err != nil {
@@ -365,9 +501,39 @@ func parseForkResolution(event identityprotocol.Event) (forkResolution, error) {
 	return resolution, nil
 }
 
+func parseForkResolutionConflict(event identityprotocol.Event) (forkResolutionConflict, error) {
+	if event.Operation != "fork_resolution_resolve" || len(event.Payload) != 10 || event.PreviousHash == nil {
+		return forkResolutionConflict{}, ErrForkResolutionInvalid
+	}
+	resolution := forkResolutionConflict{
+		SourceForkID:                stringPayload(event.Payload, "fork_id"),
+		SourcePreviousHash:          stringPayload(event.Payload, "previous_event_hash"),
+		ConflictForkID:              stringPayload(event.Payload, "conflict_fork_id"),
+		ConflictPreviousHash:        stringPayload(event.Payload, "conflict_previous_event_hash"),
+		FirstHeadHash:               stringPayload(event.Payload, "first_head_hash"),
+		SecondHeadHash:              stringPayload(event.Payload, "second_head_hash"),
+		SelectedHead:                stringPayload(event.Payload, "selected_head_hash"),
+		FirstResolutionEventHash:    stringPayload(event.Payload, "first_resolution_event_hash"),
+		SecondResolutionEventHash:   stringPayload(event.Payload, "second_resolution_event_hash"),
+		SelectedResolutionEventHash: stringPayload(event.Payload, "selected_resolution_event_hash"),
+	}
+	for _, hash := range []string{resolution.SourceForkID, resolution.ConflictForkID, resolution.FirstHeadHash, resolution.SecondHeadHash, resolution.SelectedHead, resolution.FirstResolutionEventHash, resolution.SecondResolutionEventHash, resolution.SelectedResolutionEventHash} {
+		if !validHistoryHash(hash) {
+			return forkResolutionConflict{}, ErrForkResolutionInvalid
+		}
+	}
+	if (resolution.SourcePreviousHash != "" && !validHistoryHash(resolution.SourcePreviousHash)) || (resolution.ConflictPreviousHash != "" && !validHistoryHash(resolution.ConflictPreviousHash)) || resolution.SelectedHead != *event.PreviousHash || resolution.FirstResolutionEventHash == resolution.SecondResolutionEventHash || (resolution.SelectedResolutionEventHash != resolution.FirstResolutionEventHash && resolution.SelectedResolutionEventHash != resolution.SecondResolutionEventHash) {
+		return forkResolutionConflict{}, ErrForkResolutionInvalid
+	}
+	return resolution, nil
+}
+
 func validateSuccessorInRecord(stored record, prefix []signedEvent, event identityprotocol.Event) error {
 	if err := validateSuccessorInHistory(stored.IdentityID, prefix, event); err != nil {
 		return err
+	}
+	if event.Operation == "fork_resolution_resolve" {
+		return validateForkResolutionConflictSuccessor(stored, prefix, event)
 	}
 	if event.Operation != "fork_resolve" {
 		return nil
@@ -422,6 +588,50 @@ func validateSuccessorInRecord(stored record, prefix []signedEvent, event identi
 	return ErrForkResolutionInvalid
 }
 
+func validateForkResolutionConflictSuccessor(stored record, prefix []signedEvent, event identityprotocol.Event) error {
+	resolution, err := parseForkResolutionConflict(event)
+	if err != nil || event.IdentityID != stored.IdentityID {
+		return ErrForkResolutionInvalid
+	}
+	fork, found := findForkEvidence(stored, resolution.ConflictForkID, resolution.ConflictPreviousHash)
+	if !found {
+		return ErrForkResolutionInvalid
+	}
+	conflicts, ok := conflictingResolutionEvents(stored, fork)
+	if !ok || conflicts.SourceForkID != resolution.SourceForkID || conflicts.SourcePreviousHash != resolution.SourcePreviousHash || conflicts.Events[0].EventHash != resolution.FirstResolutionEventHash || conflicts.Events[1].EventHash != resolution.SecondResolutionEventHash {
+		return ErrForkResolutionInvalid
+	}
+	choice, err := forkChoice(stored, fork)
+	if err != nil || choice.FirstHeadHash != resolution.FirstHeadHash || choice.SecondHeadHash != resolution.SecondHeadHash || (resolution.SelectedHead != choice.FirstHeadHash && resolution.SelectedHead != choice.SecondHeadHash) {
+		return ErrForkResolutionInvalid
+	}
+	firstBranch, secondBranch := normalizedForkBranches(fork)
+	selectedBranch := firstBranch
+	if resolution.SelectedHead == choice.SecondHeadHash {
+		selectedBranch = secondBranch
+	}
+	if !branchContainsHash(selectedBranch, resolution.SelectedResolutionEventHash) || !branchContainsHash(selectedBranch, resolution.SelectedHead) || !branchPresent(prefix, mustBranchThrough(selectedBranch, resolution.SelectedHead), fork.PreviousHash == "") {
+		return ErrForkResolutionInvalid
+	}
+	if historyIndexByHash(prefix, resolution.SelectedHead) < 0 || (fork.PreviousHash != "" && historyIndexByHash(prefix, fork.PreviousHash) < 0) {
+		return ErrForkResolutionInvalid
+	}
+	for _, signed := range prefix {
+		prior, verifyErr := identityprotocol.VerifyEvent(signed.Canonical, signed.Signature)
+		if verifyErr != nil {
+			return ErrForkResolutionInvalid
+		}
+		if prior.Operation != "fork_resolution_resolve" {
+			continue
+		}
+		priorResolution, parseErr := parseForkResolutionConflict(prior)
+		if parseErr == nil && priorResolution.ConflictForkID == resolution.ConflictForkID && priorResolution.ConflictPreviousHash == resolution.ConflictPreviousHash {
+			return ErrForkResolutionInvalid
+		}
+	}
+	return nil
+}
+
 func mustBranchThrough(branch []signedEvent, hash string) []signedEvent {
 	selected, ok := branchThroughHash(branch, hash)
 	if !ok {
@@ -453,8 +663,13 @@ func hasUnresolvedForks(stored record) bool {
 		// A recovery-root resolution is itself authority-bearing. If two valid
 		// branches retain different decisions for the same observed fork, the
 		// presence of either decision in the selected history must not make the
-		// conflict appear resolved.
-		if forkHasConflictingResolutionEvidence(stored, fork) {
+		// conflict appear resolved. A second recovery-root event may resolve
+		// this only by naming both exact decision events and selecting one.
+		conflicts, conflicting := conflictingResolutionEvents(stored, fork)
+		if conflicting {
+			if resolutionConflictResolvedInHistory(stored.History, fork, conflicts) {
+				continue
+			}
 			return true
 		}
 		if forkResolvedInHistory(stored.History, fork) || forkOrphanedByResolution(stored, fork) {
@@ -469,48 +684,127 @@ func hasUnresolvedForks(stored record) bool {
 }
 
 func forkHasConflictingResolutionEvidence(stored record, fork forkEvidence) bool {
+	_, ok := conflictingResolutionEvents(stored, fork)
+	return ok
+}
+
+func conflictingResolutionEvents(stored record, fork forkEvidence) (forkResolutionConflictEvidence, bool) {
+	var none forkResolutionConflictEvidence
 	if len(stored.History) == 0 {
-		return false
+		return none, false
 	}
 	root, err := identityprotocol.VerifyEvent(stored.History[0].Canonical, stored.History[0].Signature)
 	if err != nil {
-		return false
+		return none, false
 	}
-	forkID, err := forkEvidenceID(fork)
-	if err != nil {
-		return false
+	if _, err := forkEvidenceID(fork); err != nil {
+		return none, false
 	}
 	firstBranch, secondBranch := normalizedForkBranches(fork)
-	var selectedHead string
-	for _, branch := range [][]signedEvent{firstBranch, secondBranch} {
+	var resolutions [2]identityprotocol.Event
+	var sourceForkID, sourceParent string
+	for index, branch := range [][]signedEvent{firstBranch, secondBranch} {
+		count := 0
+		branchForkID, branchParent := "", ""
 		for _, signed := range branch {
 			event, verifyErr := identityprotocol.VerifyEvent(signed.Canonical, signed.Signature)
 			if verifyErr != nil || event.Operation != "fork_resolve" || !bytes.Equal(event.SignerPublicKey, root.SignerPublicKey) {
 				continue
 			}
-			resolution, parseErr := parseForkResolution(event)
-			if parseErr != nil || resolution.ForkID != forkID || resolution.PreviousHash != fork.PreviousHash {
+			decision, parseErr := parseForkResolution(event)
+			if parseErr != nil {
 				continue
 			}
-			if resolution.SelectedHead != resolution.FirstHeadHash && resolution.SelectedHead != resolution.SecondHeadHash {
+			if count > 0 && (decision.ForkID != branchForkID || decision.PreviousHash != branchParent) {
+				return none, false
+			}
+			if count == 0 {
+				branchForkID, branchParent = decision.ForkID, decision.PreviousHash
+			}
+			if !validSourceResolution(stored, decision) {
 				continue
 			}
-			if _, ok := branchThroughHash(firstBranch, resolution.FirstHeadHash); !ok {
-				continue
-			}
-			if _, ok := branchThroughHash(secondBranch, resolution.SecondHeadHash); !ok {
-				continue
-			}
-			if selectedHead == "" {
-				selectedHead = resolution.SelectedHead
-				continue
-			}
-			if selectedHead != resolution.SelectedHead {
-				return true
-			}
+			count++
+			resolutions[index] = event
+		}
+		// Multiple root decisions on one evidence branch are ambiguous; do not
+		// offer a recovery path that would silently choose between them.
+		if count != 1 {
+			return none, false
+		}
+		decision, _ := parseForkResolution(resolutions[index])
+		if index == 0 {
+			sourceForkID, sourceParent = decision.ForkID, decision.PreviousHash
+		} else if decision.ForkID != sourceForkID || decision.PreviousHash != sourceParent {
+			return none, false
 		}
 	}
+	firstDecision, errFirst := parseForkResolution(resolutions[0])
+	secondDecision, errSecond := parseForkResolution(resolutions[1])
+	if errFirst != nil || errSecond != nil || resolutions[0].EventHash == resolutions[1].EventHash || firstDecision.SelectedHead == secondDecision.SelectedHead {
+		return none, false
+	}
+	return forkResolutionConflictEvidence{SourceForkID: sourceForkID, SourcePreviousHash: sourceParent, Events: resolutions}, true
+}
+
+func validSourceResolution(stored record, decision forkResolution) bool {
+	_, found := findForkEvidence(stored, decision.ForkID, decision.PreviousHash)
+	if !found {
+		return false
+	}
+	for _, source := range stored.ForkEvidence {
+		id, err := forkEvidenceID(source)
+		if err != nil || id != decision.ForkID || source.PreviousHash != decision.PreviousHash {
+			continue
+		}
+		first, second := normalizedForkBranches(source)
+		_, firstOK := branchThroughHash(first, decision.FirstHeadHash)
+		_, secondOK := branchThroughHash(second, decision.SecondHeadHash)
+		return firstOK && secondOK && (decision.SelectedHead == decision.FirstHeadHash || decision.SelectedHead == decision.SecondHeadHash)
+	}
 	return false
+}
+
+func findForkEvidence(stored record, id, parent string) (forkEvidence, bool) {
+	for _, fork := range stored.ForkEvidence {
+		forkID, err := forkEvidenceID(fork)
+		if err == nil && forkID == id && fork.PreviousHash == parent {
+			return fork, true
+		}
+	}
+	return forkEvidence{}, false
+}
+
+func resolutionConflictResolvedInHistory(history []signedEvent, fork forkEvidence, conflicts forkResolutionConflictEvidence) bool {
+	conflictID, err := forkEvidenceID(fork)
+	if err != nil {
+		return false
+	}
+	for _, signed := range history {
+		event, verifyErr := identityprotocol.VerifyEvent(signed.Canonical, signed.Signature)
+		if verifyErr != nil || event.Operation != "fork_resolution_resolve" {
+			continue
+		}
+		resolution, parseErr := parseForkResolutionConflict(event)
+		if parseErr != nil || resolution.ConflictForkID != conflictID || resolution.ConflictPreviousHash != fork.PreviousHash || resolution.SourceForkID != conflicts.SourceForkID || resolution.SourcePreviousHash != conflicts.SourcePreviousHash || resolution.FirstResolutionEventHash != conflicts.Events[0].EventHash || resolution.SecondResolutionEventHash != conflicts.Events[1].EventHash {
+			continue
+		}
+		if resolution.SelectedHead != resolution.FirstHeadHash && resolution.SelectedHead != resolution.SecondHeadHash {
+			continue
+		}
+		if resolution.SelectedResolutionEventHash != resolution.FirstResolutionEventHash && resolution.SelectedResolutionEventHash != resolution.SecondResolutionEventHash {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func forkResolvedInRecord(stored record, fork forkEvidence) bool {
+	if conflicts, conflicting := conflictingResolutionEvents(stored, fork); conflicting {
+		return resolutionConflictResolvedInHistory(stored.History, fork, conflicts)
+	}
+	return forkResolvedInHistory(stored.History, fork) || forkOrphanedByResolution(stored, fork)
 }
 
 func isAuthorizedForkResolutionAdvance(current, incoming record) bool {
@@ -519,10 +813,10 @@ func isAuthorizedForkResolutionAdvance(current, incoming record) bool {
 	}
 	resolvedAny := false
 	for _, fork := range current.ForkEvidence {
-		if forkResolvedInHistory(current.History, fork) || forkOrphanedByResolution(current, fork) {
+		if forkResolvedInRecord(current, fork) {
 			continue
 		}
-		if !forkResolvedInHistory(incoming.History, fork) && !forkOrphanedByResolution(incoming, fork) {
+		if !forkResolvedInRecord(incoming, fork) {
 			return false
 		}
 		resolvedAny = true

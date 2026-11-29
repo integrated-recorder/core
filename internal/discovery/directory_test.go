@@ -166,6 +166,41 @@ func TestDirectoryHTTPHandlerPublishesAndReturnsOnlyVerifiedActiveRecords(t *tes
 	}
 }
 
+func TestIdentityHistoryHTTPReadBudgetIsScopedAndFailClosed(t *testing.T) {
+	directory, err := OpenDirectory(filepath.Join(t.TempDir(), "directory"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := signedIdentityHistoryBundle(t, 0x45, 0x72)
+	if err := directory.PublishIdentityHistory(bundle); err != nil {
+		t.Fatal(err)
+	}
+	handler := HTTPHandler(directory)
+	for i := 0; i < identityHistoryReadsPerMinute; i++ {
+		request := httptest.NewRequest(http.MethodGet, "/v1/identity-histories/"+bundle.IdentityID, nil)
+		request.RemoteAddr = "192.0.2.92:443"
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("identity history read %d/%d status=%d body=%s", i+1, identityHistoryReadsPerMinute, response.Code, response.Body.String())
+		}
+	}
+	request := httptest.NewRequest(http.MethodGet, "/v1/identity-histories/"+bundle.IdentityID, nil)
+	request.RemoteAddr = "192.0.2.92:443"
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf("identity history read beyond per-client budget status=%d body=%s", response.Code, response.Body.String())
+	}
+	request = httptest.NewRequest(http.MethodGet, "/v1/identity-histories/"+bundle.IdentityID, nil)
+	request.RemoteAddr = "192.0.2.93:443"
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("distinct client was incorrectly rate limited: status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
 func TestDirectoryHTTPIssuesPublicIdentityHistoryMirrorWithoutFreshnessClaims(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "directory")
 	directory, err := OpenDirectory(root)

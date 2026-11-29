@@ -1,5 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { dirname, resolve, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import process from 'node:process'
@@ -12,7 +11,6 @@ if (!dataDir) throw new Error('IR_E2E_DATA_DIR must be set by Playwright config'
 
 const buildDir = createBuildDir()
 const serverBinary = join(buildDir, 'integrated-recorder-e2e-server')
-const moduleCache = join(buildDir, 'go-mod-cache')
 let child
 let stopping = false
 const cleanup = () => cleanupBuildDir(buildDir)
@@ -35,9 +33,11 @@ function run(command, args, options) {
 }
 
 try {
-  const moduleCacheSource = spawnSync('go', ['env', 'GOMODCACHE'], { encoding: 'utf8' }).stdout.trim()
-  if (moduleCacheSource && existsSync(moduleCacheSource)) cpSync(moduleCacheSource, moduleCache, { recursive: true })
-  const goEnvironment = { ...process.env, GOMODCACHE: moduleCache, GOCACHE: join(buildDir, 'go-build-cache') }
+  // The Go build cache is content-addressed and safe to share across isolated
+  // E2E runs. Keep only the binary output and DATA_DIR private per run; copying
+  // the full module cache and forcing a cold GOCACHE makes runner startup
+  // needlessly slow without improving test-state isolation.
+  const goEnvironment = { ...process.env }
   const build = await run('go', ['build', '-o', serverBinary, './web/e2e/backend'], {
     cwd: repositoryRoot,
     env: goEnvironment,

@@ -14,6 +14,7 @@ const IDENTITY_ID_DOMAIN = new TextEncoder().encode('IR/global-identity-id/v1\0'
 const IDENTITY_KEY_DOMAIN = new TextEncoder().encode('IR/identity-key/v1\0')
 const IDENTITY_EVENT_SIGN_DOMAIN = new TextEncoder().encode('IR/identity-event/v1/sign\0')
 const RECOVERY_CHECKSUM_DOMAIN = new TextEncoder().encode('IR/recovery-file/v1/check\0')
+const LEGACY_WITNESS_TRANSITION_DOMAIN = new TextEncoder().encode('IR/identity-witness-legacy-transition/v1/sign\0')
 
 export type RecoveryMaterial = {
   entropy: Uint8Array
@@ -36,6 +37,20 @@ export type RecoveryKeyMaterial = {
 export type SignedIdentityEvent = {
   canonicalEvent: Uint8Array
   signature: Uint8Array
+}
+
+export type LegacyIdentityWitnessTransitionPayload = {
+  transition_version: 'ir.identity.witness.legacy-transition/1'
+  subject_kind: 'global_identity' | 'owner_subject'
+  subject_id: string
+  sequence: string
+  head_hash: string
+  history_sha256: string
+  issued_at: string
+}
+
+export type SignedLegacyIdentityWitnessTransition = LegacyIdentityWitnessTransitionPayload & {
+  signature: string
 }
 
 function cryptoAPI(): Crypto {
@@ -221,7 +236,7 @@ export function signIdentityGenesis(keys: RecoveryKeyMaterial, challenge: string
 
 export function signIdentitySuccessor(
   keys: RecoveryKeyMaterial,
-  operation: 'credential_add' | 'credential_revoke' | 'node_delegate' | 'node_revoke' | 'fork_resolve',
+  operation: 'credential_add' | 'credential_revoke' | 'node_delegate' | 'node_revoke' | 'fork_resolve' | 'fork_resolution_resolve',
   sequence: string,
   previousEventHash: string,
   payload: Record<string, string>,
@@ -241,6 +256,76 @@ export function signIdentitySuccessor(
     signer_key_id: keys.signerKeyId,
     signer_public_key: base64url(keys.signingPublicKey),
   })
+}
+
+/**
+ * Hashes an exported identity-history bundle using the protocol canonical JSON
+ * profile. The result binds a legacy witness transition to the exact available
+ * history document, independent of incidental JSON property ordering.
+ */
+export async function legacyIdentityHistoryDigest(history: unknown): Promise<string> {
+  return digestCanonicalIdentityJSON(history)
+}
+
+/** Computes the OwnerSubject history digest using the witness protocol's
+ * canonical projection: numeric schema_version is represented as the fixed
+ * string "1", and absent arrays are normalized to empty arrays. */
+export async function legacyOwnerSubjectHistoryDigest(input: {
+  identity_id: string
+  subject_id: string
+  events: unknown[] | null | undefined
+  fork_events: unknown[] | null | undefined
+}): Promise<string> {
+  return digestCanonicalIdentityJSON({
+    schema_version: '1',
+    identity_id: input.identity_id,
+    subject_id: input.subject_id,
+    events: input.events ?? [],
+    fork_events: input.fork_events ?? [],
+  })
+}
+
+async function digestCanonicalIdentityJSON(value: unknown): Promise<string> {
+  const canonical = new TextEncoder().encode(canonicalIdentityJSON(value))
+  const digest = new Uint8Array(await cryptoAPI().subtle.digest('SHA-256', canonical))
+  return `sha256:${[...digest].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
+}
+
+/** Signs an offline recovery-root assertion for the exact currently available
+ * legacy identity head. This asserts control of the recovery root and does not
+ * prove that no later unwitnessed history existed. */
+export function signLegacyIdentityWitnessTransition(
+  keys: RecoveryKeyMaterial,
+  input: Omit<LegacyIdentityWitnessTransitionPayload, 'transition_version'>,
+): SignedLegacyIdentityWitnessTransition {
+  const validSubject = input.subject_kind === 'global_identity'
+    ? input.subject_id === keys?.identityId && /^gi_[A-Za-z0-9_-]{22}$/u.test(input.subject_id)
+    : input.subject_kind === 'owner_subject' && /^os_[A-Za-z0-9_-]{22}$/u.test(input.subject_id)
+  if (!keys || !validSubject ||
+      !/^(0|[1-9][0-9]{0,19})$/u.test(input.sequence) ||
+      !/^sha256:[0-9a-f]{64}$/u.test(input.head_hash) ||
+      !/^sha256:[0-9a-f]{64}$/u.test(input.history_sha256) ||
+      !isCanonicalUTCSecond(input.issued_at)) {
+    throw new TypeError('identity witness transition fields are invalid')
+  }
+  const payload: LegacyIdentityWitnessTransitionPayload = {
+    transition_version: 'ir.identity.witness.legacy-transition/1',
+    subject_kind: input.subject_kind,
+    subject_id: input.subject_id,
+    sequence: input.sequence,
+    head_hash: input.head_hash,
+    history_sha256: input.history_sha256,
+    issued_at: input.issued_at,
+  }
+  const canonical = new TextEncoder().encode(canonicalIdentityJSON(payload))
+  const signature = signRecoveryMessage(concat(LEGACY_WITNESS_TRANSITION_DOMAIN, canonical), keys.signingSeed)
+  return { ...payload, signature: base64url(signature) }
+}
+
+function isCanonicalUTCSecond(value: string): boolean {
+  if (typeof value !== 'string') return false
+  const date = new Date(value)
+  return Number.isFinite(date.getTime()) && date.toISOString().replace(/\.\d{3}Z$/u, 'Z') === value
 }
 
 export function canonicalIdentityJSON(value: unknown): string {

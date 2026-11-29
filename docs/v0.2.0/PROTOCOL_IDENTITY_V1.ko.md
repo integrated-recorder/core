@@ -49,6 +49,8 @@
 4. 같은 `previous_event_hash`에서 두 개의 서로 다른 유효 event가 발견되면 identity를 freeze하고 두 증거를 보존한다. timestamp, sequence 또는 도착 순서로 승자를 고르지 않는다.
 5. Fork resolution은 양측 head를 명시적으로 참조하는 별도 승인 event가 필요하다. 오프라인/분할 중 고위험 mutation은 freshness 정책이 허용하지 않으면 거부한다. 이미 진행 중인 로컬 capture는 신원 네트워크 장애로 중단하지 않는다.
 
+서로 다른 branch를 선택한 두 유효한 recovery-root `fork_resolve` event가 충돌하면 양측 결정을 모두 증거로 보존하고 freeze한다. 복구 root의 두 번째 명시 선택은 다음 exact payload를 가진 `fork_resolution_resolve` event로 기록한다: `fork_id`, `previous_event_hash`, `conflict_fork_id`, `conflict_previous_event_hash`, `first_head_hash`, `second_head_hash`, `selected_head_hash`, `first_resolution_event_hash`, `second_resolution_event_hash`, `selected_resolution_event_hash`. `fork_id`/`previous_event_hash`는 두 결정이 갈라진 원래 fork를 가리키며 `conflict_fork_id`/`conflict_previous_event_hash`는 결정 충돌을 담은 evidence fork를 가리킨다. Event의 own predecessor는 선택된 resolution branch head여야 한다. 수신자는 두 decision hash와 branch membership을 evidence에서 재구성하고, 선택 event가 선택 branch에 있는지 검증한다. 유효한 선택은 선택하지 않은 이벤트·branch evidence를 삭제하지 않는다. 동일한 서명 재전송은 멱등이며 다른 identity, fork 또는 decision 쌍에 재사용할 수 없다. 이 로컬 계약/저장소 테스트는 독립 노드 간 네트워크 수렴 acceptance를 대체하지 않는다.
+
 ## 시험 벡터
 
 `../../protocol/identity-v1/test-vector.json`은 canonical JSON, domain-separated event hash, key ID와 signature를 고정한다. Go와 Node.js 테스트는 동일 fixture를 읽는다. RFC 8032 test seed는 공개 시험 데이터이며 제품 키로 사용할 수 없다. JS harness는 시험 전용 in-memory model로 실제 분산 저장소/합의 구현을 의미하지 않는다.

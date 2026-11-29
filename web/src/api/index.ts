@@ -2,6 +2,12 @@ import { api, queryString } from './client'
 import { fetchCiphertextRangeWithRetry } from '@/identity/ciphertext-range'
 import type { AccountAuthorization, AccountRole, AccountSession, AccountUser, Adapter, AdapterConfig, AdapterDescriptor, AdapterReconcileResult, ApiSession, ArchiveIndexPage, ArchiveSnapshotIdentity, AuditEvent, Dashboard, ExportJob, GlobalIdentityForkChoice, GlobalIdentityHistoryBundle, GlobalIdentitySession, GlobalIdentitySnapshot, GlobalIdentityStatus, InstallationStatus, IntegrityJob, IntegrityResult, LogEntry, NodeEnrollmentProof, NodeIdentityInfo, NodeIdentityStatus, Notification, OwnerAuthoritySubject, OwnerAuthoritySubjects, PeerArchiveCapabilities, PeerArchiveHead, PeerSessions, PermissionID, PluginRegistryStatus, PreviewFramesResponse, RecordingDetail, RecordingEvent, RecordingMetadata, RecordingPage, RecordingSummary, RegisteredGlobalIdentity, ReplicaInbox, ReplicaLeaseList, ReplicaManifest, ReplicaTombstoneResult, Resource, ResourceRef, RuntimeUpdateStatus, Schema, SearchResult, SetupStorageTest, StorageInfo, StorageInstanceCreateBody, StorageInstanceSummary, StorageMetricsResponse, StoragePoolsResponse, StorageProviderConfig, StorageProviderConfigBody, StorageProviderStatus, StorageSettings, SystemInfo, SystemSettings, TimedEventPage, UserPreferences, VerifiedGlobalIdentityRecipient, WatchEvent, WatchView, WorkflowHistoryEvent, WorkflowProgress, WorkflowSummary } from '@/types/api'
 
+export type OwnerAuthorityHistoryEventWire = { event: Record<string, unknown>; signature: string }
+export type OwnerAuthorityHistoryResponse = {
+  events: OwnerAuthorityHistoryEventWire[]
+  forks: Array<{ previous_event_hash?: string; first_event: OwnerAuthorityHistoryEventWire; second_event: OwnerAuthorityHistoryEventWire }>
+}
+
 export const authAPI = {
   session: () => api<ApiSession>('/api/auth/session'),
   bootstrap: (login: string, password: string) => api<ApiSession>('/api/auth/bootstrap', { method: 'POST', body: { login, password } }),
@@ -12,6 +18,7 @@ export const globalIdentityAPI = {
   status: () => api<GlobalIdentityStatus>('/api/global-identity/status'),
   ownerAuthoritySubjects: () => api<OwnerAuthoritySubjects>('/api/owner-authority/subjects'),
   ownerAuthoritySubject: (subjectId: string) => api<OwnerAuthoritySubject>(`/api/owner-authority/subjects/${encodeURIComponent(subjectId)}`),
+  ownerAuthorityHistory: (subjectId: string) => api<OwnerAuthorityHistoryResponse>(`/api/owner-authority/subjects/${encodeURIComponent(subjectId)}/events`),
   syncOwnerAuthorityHistory: (subjectId: string) => api<OwnerAuthoritySubject>(`/api/owner-authority/subjects/${encodeURIComponent(subjectId)}/sync`, { method: 'POST' }),
   applyOwnerAuthorityEvent: (signedEvent: { event: unknown; signature: string }) => api<OwnerAuthoritySubject>('/api/owner-authority/events', { method: 'POST', body: signedEvent }),
   exportHistory: () => api<GlobalIdentityHistoryBundle>('/api/global-identity/history'),

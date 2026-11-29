@@ -58,6 +58,7 @@ const (
 	controlPrepareWait       = 2 * time.Minute
 	defaultCloseWait         = 20 * time.Second
 	maxControlTrustBytes     = 64 << 10
+	maxIdentityWitnessBytes  = 32 << 10
 )
 
 // defaultBundleDir is a linker-overridable build input so process-level tests
@@ -87,27 +88,29 @@ type Config struct {
 	// one image-bundled release with another. It lets cold startup distinguish
 	// a legacy image-bundled generation from a signed release without changing
 	// or reinterpreting the immutable generation record.
-	BundleUpgradeFrom     buildinfo.Info
-	StorageLocalBinary    string
-	BundledHLSBinary      string
-	ListenAddr            string
-	HTTPPublicPort        int
-	HTTPSListenAddr       string
-	HTTPSPublicPort       int
-	AdapterDirs           string
-	AllowOperatorPlugins  bool
-	FFmpegPath            string
-	AuthDisabled          bool
-	ForceSecureCookies    bool
-	TrustedReleaseKeys    map[string]ed25519.PublicKey
-	PluginRegistryURL     string
-	DiscoveryProviders    string
-	PeerTURNURLs          string
-	PeerSTUNURLs          string
-	PeerTURNSecretFile    string
-	PeerTURNCredentialTTL string
-	PeerICERelayOnly      string
-	PeerICEConfigInvalid  bool
+	BundleUpgradeFrom            buildinfo.Info
+	StorageLocalBinary           string
+	BundledHLSBinary             string
+	ListenAddr                   string
+	HTTPPublicPort               int
+	HTTPSListenAddr              string
+	HTTPSPublicPort              int
+	AdapterDirs                  string
+	AllowOperatorPlugins         bool
+	FFmpegPath                   string
+	AuthDisabled                 bool
+	ForceSecureCookies           bool
+	TrustedReleaseKeys           map[string]ed25519.PublicKey
+	PluginRegistryURL            string
+	DiscoveryProviders           string
+	IdentityWitnessConfig        string
+	IdentityWitnessConfigInvalid bool
+	PeerTURNURLs                 string
+	PeerSTUNURLs                 string
+	PeerTURNSecretFile           string
+	PeerTURNCredentialTTL        string
+	PeerICERelayOnly             string
+	PeerICEConfigInvalid         bool
 	// PluginRegistryHTTPClient is a deterministic test seam. Production hosts
 	// leave it nil and use the bounded public HTTPS client.
 	PluginRegistryHTTPClient *http.Client
@@ -192,6 +195,17 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		c.PluginRegistryURL = value
 	}
 	c.DiscoveryProviders = strings.TrimSpace(getenv("IR_DISCOVERY_PROVIDERS"))
+	witnessConfig := getenv("IR_IDENTITY_WITNESS_CONFIG")
+	if len(witnessConfig) > maxIdentityWitnessBytes || strings.ContainsRune(witnessConfig, 0) {
+		// Witness trust is optional for local recording. Reject unsafe process
+		// environment values here and tell Control Plane to fail closed without
+		// copying the oversized or malformed value into a child environment.
+		c.IdentityWitnessConfigInvalid = true
+	} else if strings.TrimSpace(witnessConfig) != "" {
+		// Preserve the operator's exact JSON bytes; Control Plane applies the
+		// strict schema and cryptographic configuration validation.
+		c.IdentityWitnessConfig = witnessConfig
+	}
 	c.PeerTURNURLs = strings.TrimSpace(getenv("IR_PEER_TURN_URLS"))
 	c.PeerSTUNURLs = strings.TrimSpace(getenv("IR_PEER_STUN_URLS"))
 	c.PeerTURNSecretFile = strings.TrimSpace(getenv("IR_PEER_TURN_SHARED_SECRET_FILE"))
@@ -998,7 +1012,18 @@ func identityDiscoveryChildEnv(providers string) []string {
 
 func controlNetworkingChildEnv(config Config) []string {
 	env := identityDiscoveryChildEnv(config.DiscoveryProviders)
+	env = append(env, identityWitnessChildEnv(config)...)
 	return append(env, peerICEChildEnv(config)...)
+}
+
+func identityWitnessChildEnv(config Config) []string {
+	if config.IdentityWitnessConfigInvalid || len(config.IdentityWitnessConfig) > maxIdentityWitnessBytes || strings.ContainsRune(config.IdentityWitnessConfig, 0) {
+		return []string{"IR_IDENTITY_WITNESS_CONFIG_INVALID=1"}
+	}
+	if strings.TrimSpace(config.IdentityWitnessConfig) == "" {
+		return nil
+	}
+	return []string{"IR_IDENTITY_WITNESS_CONFIG=" + config.IdentityWitnessConfig}
 }
 
 func peerICEChildEnv(config Config) []string {

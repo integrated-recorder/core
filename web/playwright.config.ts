@@ -18,6 +18,9 @@ export default defineConfig({
     // The QR decoder spec dynamically imports its TypeScript fixture from the
     // Vite dev server; the production-process E2E serves only built assets.
     '**/node-enrollment-qr.spec.ts',
+    // Cross-identity playback owns two native Core processes and isolated
+    // Discovery mirrors; run it only through playwright.cross-identity.config.ts.
+    '**/cross-identity-playback.spec.ts',
   ],
   fullyParallel: false,
   workers: 1,

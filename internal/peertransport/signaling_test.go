@@ -157,6 +157,10 @@ func TestEncryptedSignalingEstablishesMutuallyAuthenticatedPeer(t *testing.T) {
 		IdentityID: identityID, IdentityHead: head, NodeID: responderNode.NodeID,
 		PollInterval: 10 * time.Millisecond, AuthorizePeer: authorize, ICE: responderICE,
 	}
+	// The accept loop may have captured options before an identity-history
+	// update. AcceptIncoming must refresh the local head after receiving init,
+	// rather than signing with this stale snapshot.
+	responder.IdentityHead = "sha256:" + strings.Repeat("d", 64)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	type peerResult struct {
@@ -193,6 +197,9 @@ func TestEncryptedSignalingEstablishesMutuallyAuthenticatedPeer(t *testing.T) {
 	if initiatorPeer.Data.Remote().ID != responderNode.NodeID || responderPeer.Data.Remote().ID != initiatorNode.NodeID {
 		t.Fatalf("peer identities did not match the signed route: initiator=%+v responder=%+v", initiatorPeer.Data.Remote(), responderPeer.Data.Remote())
 	}
+	if initiatorPeer.InitiatorNodeID != initiatorNode.NodeID || responderPeer.InitiatorNodeID != initiatorNode.NodeID {
+		t.Fatalf("both endpoints must bind the deterministic session owner to the signed initiator: outgoing=%q incoming=%q want=%q", initiatorPeer.InitiatorNodeID, responderPeer.InitiatorNodeID, initiatorNode.NodeID)
+	}
 	for _, connection := range []*EstablishedPeer{initiatorPeer, responderPeer} {
 		pair, err := connection.PeerConnection.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
 		if err != nil || pair == nil || pair.Local.Typ != webrtc.ICECandidateTypeRelay || pair.Remote.Typ != webrtc.ICECandidateTypeRelay {
@@ -227,6 +234,72 @@ func TestEncryptedSignalingEstablishesMutuallyAuthenticatedPeer(t *testing.T) {
 				t.Fatalf("SDP/ICE appeared in relay envelope: %s", canonical)
 			}
 		}
+	}
+}
+
+type retryingTestSignalBroker struct {
+	message signalingprotocol.Message
+	calls   int
+}
+
+func (b *retryingTestSignalBroker) PublishPeerSignal(context.Context, signalingprotocol.Message, time.Time) error {
+	return nil
+}
+
+func (b *retryingTestSignalBroker) LookupPeerSignals(context.Context, string) ([]signalingprotocol.Message, error) {
+	b.calls++
+	return []signalingprotocol.Message{b.message}, nil
+}
+
+type staleOnceSignalReplay struct{ calls int }
+
+func (r *staleOnceSignalReplay) Consume(signalingprotocol.Message, signalingprotocol.IdentityResolver, time.Time) error {
+	r.calls++
+	if r.calls == 1 {
+		return signalingprotocol.ErrStale
+	}
+	return nil
+}
+
+func TestWaitForSignalRetriesTemporaryFreshnessFailure(t *testing.T) {
+	now := time.Now().UTC()
+	message := signalingprotocol.Message{
+		Kind: signalingprotocol.KindAccept, MessageID: "message-id",
+		ExpiresAt: now.Add(time.Minute).Format(time.RFC3339),
+	}
+	broker := &retryingTestSignalBroker{message: message}
+	replay := &staleOnceSignalReplay{}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := waitForSignal(ctx, SignalingOptions{
+		Broker: broker, SignalReplay: replay, PollInterval: time.Millisecond,
+		NodeID: "node-target",
+	}, func(candidate signalingprotocol.Message) bool {
+		return candidate.Kind == signalingprotocol.KindAccept
+	})
+	if err != nil {
+		t.Fatalf("waitForSignal: %v", err)
+	}
+	if got.MessageID != message.MessageID || replay.calls != 2 || broker.calls != 2 {
+		t.Fatalf("message=%q replay calls=%d lookup calls=%d; want same message accepted after one freshness retry", got.MessageID, replay.calls, broker.calls)
+	}
+}
+
+func TestSignalingPollIntervalsRespectDiscoveryRequestBudget(t *testing.T) {
+	if got := initialSignalPollInterval(0); got != time.Second {
+		t.Fatalf("default poll interval=%s, want 1s", got)
+	}
+	if got := initialSignalPollInterval(250 * time.Millisecond); got != 250*time.Millisecond {
+		t.Fatalf("explicit poll interval=%s, want configured value", got)
+	}
+	if got := initialSignalPollInterval(6 * time.Second); got != time.Second {
+		t.Fatalf("out-of-range poll interval=%s, want safe default", got)
+	}
+	if got := nextSignalPollInterval(time.Second); got != 2*time.Second {
+		t.Fatalf("backoff interval=%s, want 2s", got)
+	}
+	if got := nextSignalPollInterval(4 * time.Second); got != 5*time.Second {
+		t.Fatalf("maximum backoff interval=%s, want 5s", got)
 	}
 }
 

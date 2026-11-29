@@ -986,18 +986,18 @@ func (s *Store) ImportCiphertextObjectFromPeer(ctx context.Context, authorizatio
 		}
 		complete, err := s.peerImportObjectComplete(ctx, authorization, snapshot, manifest, object, size)
 		if err != nil {
-			return checkpoints, err
+			return checkpoints, fmt.Errorf("checking replica object readback: %w", err)
 		}
 		if complete {
 			return checkpoints, nil
 		}
 		offsetText, err := s.CiphertextTransferOffset(ctx, authorization, snapshot, manifest, object)
 		if err != nil {
-			return checkpoints, err
+			return checkpoints, fmt.Errorf("reading replica transfer offset: %w", err)
 		}
 		offset, err := parseTransferOffset(offsetText, size)
 		if err != nil {
-			return checkpoints, err
+			return checkpoints, fmt.Errorf("validating replica transfer offset: %w", err)
 		}
 		if offset == size {
 			return checkpoints, nil
@@ -1008,7 +1008,7 @@ func (s *Store) ImportCiphertextObjectFromPeer(ctx context.Context, authorizatio
 		}
 		reader, err := source.OpenCiphertextRange(ctx, manifest.ArchiveID, manifest.SnapshotID, object.ObjectID, keyEpoch, offset, length)
 		if err != nil {
-			return checkpoints, err
+			return checkpoints, fmt.Errorf("requesting replica ciphertext range: %w", err)
 		}
 		chunk, readErr := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: reader}, length+1))
 		closeErr := reader.Close()
@@ -1016,18 +1016,18 @@ func (s *Store) ImportCiphertextObjectFromPeer(ctx context.Context, authorizatio
 			if ctx.Err() != nil {
 				return checkpoints, ctx.Err()
 			}
-			return checkpoints, ErrObjectUnavailable
+			return checkpoints, fmt.Errorf("reading replica ciphertext range: %w", ErrObjectUnavailable)
 		}
 		if closeErr != nil {
-			return checkpoints, ErrObjectUnavailable
+			return checkpoints, fmt.Errorf("closing replica ciphertext range: %w", ErrObjectUnavailable)
 		}
 		checkpoint, importErr := s.ImportCiphertextChunk(ctx, authorization, snapshot, manifest, object, offsetText, bytes.NewReader(chunk), signer)
 		if importErr != nil {
-			return checkpoints, importErr
+			return checkpoints, fmt.Errorf("persisting replica ciphertext chunk: %w", importErr)
 		}
 		committed, err := strconv.ParseInt(checkpoint.Checkpoint.CommittedOffset, 10, 64)
 		if err != nil || committed <= offset || committed > offset+length || committed > size {
-			return checkpoints, ErrTransferConflict
+			return checkpoints, fmt.Errorf("validating replica checkpoint offset: %w", ErrTransferConflict)
 		}
 		checkpoints = append(checkpoints, checkpoint)
 		if committed == size {
@@ -1059,7 +1059,7 @@ func (s *Store) ImportReplicaFromPeer(ctx context.Context, authorization LeaseIm
 	}
 	for _, object := range manifest.Objects {
 		if _, err := s.ImportCiphertextObjectFromPeer(ctx, authorization, snapshot, manifest, object, source, signer); err != nil {
-			return Bundle{}, err
+			return Bundle{}, fmt.Errorf("importing replica object: %w", err)
 		}
 	}
 	// Re-forward the latest durable checkpoint for every object after the full
@@ -1073,11 +1073,15 @@ func (s *Store) ImportReplicaFromPeer(ctx context.Context, authorization LeaseIm
 		}
 		for _, checkpoint := range current.Checkpoints {
 			if err := authorization.ForwardCheckpoint(ctx, checkpoint); err != nil {
-				return Bundle{}, err
+				return Bundle{}, fmt.Errorf("forwarding replica checkpoint: %w", err)
 			}
 		}
 	}
-	return s.FinalizeImportedReplica(ctx, authorization, snapshot, manifest)
+	bundle, err := s.FinalizeImportedReplica(ctx, authorization, snapshot, manifest)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("finalizing replica import: %w", err)
+	}
+	return bundle, nil
 }
 
 func (a LeaseImportAuthorizer) forwardCheckpoint(ctx context.Context, checkpoint lease.SignedCheckpoint) error {

@@ -14,11 +14,12 @@ import (
 )
 
 type managerTestSession struct {
-	nodeID     string
-	identityID string
-	sessionID  string
-	closed     chan struct{}
-	one        sync.Once
+	nodeID      string
+	identityID  string
+	sessionID   string
+	closed      chan struct{}
+	requestGate chan struct{}
+	one         sync.Once
 }
 
 type managerLifecycleEvent struct {
@@ -31,6 +32,13 @@ type managerLifecycleSession struct {
 	events        chan managerLifecycleEvent
 	monitorExited chan struct{}
 }
+
+type managerInitiatorSession struct {
+	*managerTestSession
+	initiator string
+}
+
+func (s *managerInitiatorSession) InitiatorNodeID() string { return s.initiator }
 
 func newManagerLifecycleSession(nodeID, identityID, sessionID string) *managerLifecycleSession {
 	return &managerLifecycleSession{
@@ -57,8 +65,10 @@ func (s *managerLifecycleSession) MonitorConnection(ctx context.Context, _ time.
 }
 
 func newManagerTestSession(nodeID, identityID, sessionID string) *managerTestSession {
-	return &managerTestSession{nodeID: nodeID, identityID: identityID, sessionID: sessionID, closed: make(chan struct{})}
+	return &managerTestSession{nodeID: nodeID, identityID: identityID, sessionID: sessionID, closed: make(chan struct{}), requestGate: make(chan struct{}, 1)}
 }
+
+func (s *managerTestSession) PeerRequestGate() chan struct{} { return s.requestGate }
 
 func (s *managerTestSession) Remote() authority.Principal {
 	return authority.Principal{Kind: authority.PrincipalNode, ID: s.nodeID}
@@ -123,6 +133,64 @@ type managerTestReplay struct{}
 
 func (managerTestReplay) ConsumeCommand(peerprotocol.Command, peerprotocol.IdentityResolver, time.Time, string, authority.Principal, string, string) error {
 	return nil
+}
+
+type managerClientTestSigner struct{}
+
+func (managerClientTestSigner) SignPeerCommand(command peerprotocol.Command, _ peerprotocol.IdentityResolver, _ time.Time) (peerprotocol.Command, error) {
+	return command, nil
+}
+
+func TestSessionManagerClientsShareOrderedResponseGate(t *testing.T) {
+	session := newManagerTestSession("node-b", "identity-b", "session-a-b")
+	manager := &SessionManager{peers: map[string]*managedPeer{
+		"node-b": {
+			session: session, identity: "identity-b", node: "node-b",
+			requestGate: session.requestGate,
+		},
+	}}
+	scope := RequestScope{
+		IdentityID: "identity-a", IdentityHead: "head-a", NodeID: "node-a",
+		TargetIdentityID: "identity-b", TargetNodeID: "node-b",
+		OwnerSubjectID: "subject-a", ArchiveID: "archive-a", Action: "archive.view",
+		GrantChain: []authority.SignedGrant{{}},
+		Resolve: func(string, string, time.Time) (authority.IdentityState, error) {
+			return authority.IdentityState{}, nil
+		},
+		Signer: managerClientTestSigner{},
+	}
+	first, err := manager.Client("node-b", MaxPeerResponseBytes, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := manager.Client("node-b", MaxPeerResponseBytes, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.gate != second.gate {
+		t.Fatal("clients for one ordered peer response stream must share a serialization gate")
+	}
+	direct, err := NewClient(session, MaxPeerResponseBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if direct.gate != first.gate {
+		t.Fatal("clients constructed inside peer service must share the managed session gate")
+	}
+	first.gate <- struct{}{}
+	select {
+	case second.gate <- struct{}{}:
+		<-second.gate
+		t.Fatal("a concurrent client entered the shared response stream")
+	default:
+	}
+	<-first.gate
+	select {
+	case second.gate <- struct{}{}:
+		<-second.gate
+	case <-time.After(time.Second):
+		t.Fatal("shared response gate did not release after the in-flight request")
+	}
 }
 
 func testPeerService(nodeID string) *Service {
@@ -327,6 +395,119 @@ func TestSessionManagerAcceptsIncomingAndRejectsDuplicateNode(t *testing.T) {
 	case <-first.closed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("manager close did not close active peer")
+	}
+}
+
+func TestSessionManagerConvergesCrossedDialsOnLowestInitiator(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		firstInitiator  string
+		firstSession    string
+		secondInitiator string
+		secondSession   string
+		wantSession     string
+	}{
+		{name: "preferred arrives second", firstInitiator: "nd_peer", firstSession: "session_high", secondInitiator: "nd_local", secondSession: "session_low", wantSession: "session_low"},
+		{name: "preferred arrives first", firstInitiator: "nd_local", firstSession: "session_low", secondInitiator: "nd_peer", secondSession: "session_high", wantSession: "session_low"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			transport := &managerTestTransport{accepted: make(chan PeerSession, 2)}
+			manager, err := NewSessionManager(transport, testPeerService("nd_local"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			first := &managerInitiatorSession{managerTestSession: newManagerTestSession("nd_peer", "gi_remote", test.firstSession), initiator: test.firstInitiator}
+			second := &managerInitiatorSession{managerTestSession: newManagerTestSession("nd_peer", "gi_remote", test.secondSession), initiator: test.secondInitiator}
+			transport.accepted <- first
+			if !waitForPeerSessionID(t, manager, "nd_peer", first.sessionID) {
+				t.Fatal("first authenticated session was not attached")
+			}
+			transport.accepted <- second
+			loser := first
+			if test.firstInitiator == "nd_local" {
+				loser = second
+			}
+			select {
+			case <-loser.closed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("non-preferred session did not close after crossed dial")
+			}
+			if got := manager.List(); len(got) != 1 || got[0].SessionID != test.wantSession {
+				t.Fatalf("crossed-dial winner=%+v, want session %q", got, test.wantSession)
+			}
+			if err := manager.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for _, session := range []*managerInitiatorSession{first, second} {
+				select {
+				case <-session.closed:
+				default:
+					t.Fatalf("session %q remained open after manager close", session.sessionID)
+				}
+			}
+		})
+	}
+}
+
+func TestSessionManagerRejectsUnboundInitiatorMetadata(t *testing.T) {
+	transport := &managerTestTransport{accepted: make(chan PeerSession, 2)}
+	manager, err := NewSessionManager(transport, testPeerService("nd_local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	valid := &managerInitiatorSession{managerTestSession: newManagerTestSession("nd_peer", "gi_remote", "session_valid"), initiator: "nd_peer"}
+	transport.accepted <- valid
+	if !waitForPeerSessionID(t, manager, "nd_peer", valid.sessionID) {
+		t.Fatal("valid authenticated session was not attached")
+	}
+	invalid := &managerInitiatorSession{managerTestSession: newManagerTestSession("nd_peer", "gi_remote", "session_invalid"), initiator: "nd_aaaa"}
+	transport.accepted <- invalid
+	select {
+	case <-invalid.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session with unbound initiator metadata was not closed")
+	}
+	if got := manager.List(); len(got) != 1 || got[0].SessionID != valid.sessionID {
+		t.Fatalf("unbound initiator displaced the authenticated session: %+v", got)
+	}
+	crossIdentity := &managerInitiatorSession{managerTestSession: newManagerTestSession("nd_peer", "gi_other", "session_other_identity"), initiator: "nd_local"}
+	transport.accepted <- crossIdentity
+	select {
+	case <-crossIdentity.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("same Node ID under a different identity was not rejected")
+	}
+	if got := manager.List(); len(got) != 1 || got[0].SessionID != valid.sessionID {
+		t.Fatalf("cross-identity session displaced the authenticated session: %+v", got)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitForPeerSessionID(t *testing.T, manager *SessionManager, nodeID, sessionID string) bool {
+	t.Helper()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		for _, session := range manager.List() {
+			if session.NodeID == nodeID && session.SessionID == sessionID {
+				return true
+			}
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return false
+		}
 	}
 }
 

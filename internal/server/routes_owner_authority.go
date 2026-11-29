@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -11,9 +12,13 @@ import (
 
 	"github.com/integrated-recorder/core/internal/authn"
 	"github.com/integrated-recorder/core/internal/authority"
+	"github.com/integrated-recorder/core/internal/discovery"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 )
 
 const ownerAuthorityPublishTimeout = 10 * time.Second
+
+var errOwnerAuthorityPublicationUnavailable = errors.New("OwnerSubject publication requires both Discovery and independent witnesses")
 
 type ownerAuthorityGrantView struct {
 	GrantHash  string              `json:"grant_hash"`
@@ -134,8 +139,8 @@ func (s *Server) ownerAuthoritySync(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if s.identityFederation == nil {
-		writeCodedError(w, http.StatusServiceUnavailable, "owner_authority_sync_unavailable", "No verified authority mirrors are configured.")
+	if s.identityFederation == nil || s.identityWitness == nil {
+		writeCodedError(w, http.StatusServiceUnavailable, "owner_authority_sync_unavailable", "Independent authority witnesses are not configured.")
 		return
 	}
 	subjectID := r.PathValue("subjectID")
@@ -145,7 +150,7 @@ func (s *Server) ownerAuthoritySync(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), ownerAuthorityPublishTimeout)
 	defer cancel()
-	err := store.SynchronizeFederatedHistory(ctx, subjectID, s.identityFederation, resolver, time.Now().UTC())
+	err := store.SynchronizeFederatedHistory(ctx, subjectID, s.identityFederation, s.identityWitness, resolver, time.Now().UTC())
 	if !s.auditMutation(w, r, "owner_subject_history_sync", subjectID) {
 		writeCodedError(w, http.StatusServiceUnavailable, "audit_unavailable", "Authority history synchronization could not be recorded in the audit log.")
 		return
@@ -187,8 +192,10 @@ func (s *Server) ownerAuthorityApplyEvent(w http.ResponseWriter, r *http.Request
 	if err := s.prepareOwnerAuthorityMutation(r, store, resolver, event.Event.SubjectID); err != nil {
 		if errors.Is(err, authority.ErrAuthorityFork) || errors.Is(err, authority.ErrAuthorityStale) {
 			writeOwnerAuthorityError(w, err)
+		} else if errors.Is(err, errOwnerAuthorityPublicationUnavailable) {
+			writeCodedError(w, http.StatusServiceUnavailable, "owner_authority_publication_unavailable", "Both Discovery mirrors and independent witnesses must be configured before changing distributed OwnerSubject authority.")
 		} else {
-			writeCodedError(w, http.StatusServiceUnavailable, "owner_authority_federation_incomplete", "The current signed authority history is not synchronized across every configured mirror. Retry after synchronization recovers.")
+			writeCodedError(w, http.StatusServiceUnavailable, "owner_authority_publication_incomplete", "The current signed authority history is not synchronized with the configured Discovery mirrors and independent witness quorum. Retry after publication recovers.")
 		}
 		return
 	}
@@ -199,7 +206,7 @@ func (s *Server) ownerAuthorityApplyEvent(w http.ResponseWriter, r *http.Request
 	publishErr := s.publishOwnerAuthorityHistory(r, store, resolver, event.Event.SubjectID)
 	auditOK := s.auditMutation(w, r, "owner_subject_event_applied", event.Event.SubjectID)
 	if publishErr != nil {
-		writeCodedError(w, http.StatusServiceUnavailable, "owner_authority_federation_incomplete", "The signed change is stored locally but has not reached every configured authority mirror. Retry the same signed event to complete synchronization.")
+		writeCodedError(w, http.StatusServiceUnavailable, "owner_authority_publication_incomplete", "The signed change is stored locally but has not reached the configured Discovery mirrors and independent witness quorum. Retry the same signed event to complete synchronization.")
 		return
 	}
 	if !auditOK {
@@ -215,8 +222,11 @@ func (s *Server) ownerAuthorityApplyEvent(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) prepareOwnerAuthorityMutation(r *http.Request, store *authority.Store, resolver authority.AuthorityIdentityResolver, subjectID string) error {
-	if s.identityFederation == nil {
+	if s.identityFederation == nil && s.identityWitness == nil {
 		return nil
+	}
+	if s.identityFederation == nil || s.identityWitness == nil {
+		return errOwnerAuthorityPublicationUnavailable
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), ownerAuthorityPublishTimeout)
 	defer cancel()
@@ -231,12 +241,18 @@ func (s *Server) prepareOwnerAuthorityMutation(r *http.Request, store *authority
 	if _, err := s.identityFederation.PublishOwnerAuthorityHistory(ctx, subjectID, bundle); err != nil {
 		return err
 	}
-	return store.SynchronizeFederatedHistory(ctx, subjectID, s.identityFederation, resolver, time.Now().UTC())
+	if err := s.publishOwnerHistoryToWitness(ctx, store, resolver, subjectID, bundle); err != nil {
+		return err
+	}
+	return store.SynchronizeFederatedHistory(ctx, subjectID, s.identityFederation, s.identityWitness, resolver, time.Now().UTC())
 }
 
 func (s *Server) publishOwnerAuthorityHistory(r *http.Request, store *authority.Store, resolver authority.AuthorityIdentityResolver, subjectID string) error {
-	if s.identityFederation == nil {
+	if s.identityFederation == nil && s.identityWitness == nil {
 		return nil
+	}
+	if s.identityFederation == nil || s.identityWitness == nil {
+		return errOwnerAuthorityPublicationUnavailable
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), ownerAuthorityPublishTimeout)
 	defer cancel()
@@ -244,7 +260,22 @@ func (s *Server) publishOwnerAuthorityHistory(r *http.Request, store *authority.
 	if err != nil {
 		return err
 	}
-	_, err = s.identityFederation.PublishOwnerAuthorityHistory(ctx, subjectID, bundle)
+	if _, err = s.identityFederation.PublishOwnerAuthorityHistory(ctx, subjectID, bundle); err != nil {
+		return err
+	}
+	return s.publishOwnerHistoryToWitness(ctx, store, resolver, subjectID, bundle)
+}
+
+func (s *Server) publishOwnerHistoryToWitness(ctx context.Context, store *authority.Store, resolver authority.AuthorityIdentityResolver, subjectID string, bundle discovery.OwnerAuthorityHistoryBundle) error {
+	snapshot, err := store.Snapshot(subjectID, resolver, time.Now().UTC())
+	if err != nil || snapshot.Frozen || snapshot.ForkCount != 0 {
+		return authority.ErrAuthorityStale
+	}
+	encoded, err := json.Marshal(bundle)
+	if err != nil {
+		return authority.ErrAuthorityStale
+	}
+	_, err = s.publishWitnessHistory(ctx, identitywitness.OwnerSubject, subjectID, snapshot.Sequence, snapshot.HeadHash, encoded)
 	return err
 }
 

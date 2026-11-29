@@ -18,8 +18,21 @@ import (
 	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/management"
 )
+
+type toggleServerWitnessPublisher struct {
+	allowServerIdentityWitness
+	fail bool
+}
+
+func (w *toggleServerWitnessPublisher) PublishHistory(ctx context.Context, kind identitywitness.SubjectKind, subjectID, sequence, headHash string, body []byte, now time.Time) ([]identitywitness.Status, error) {
+	if w.fail {
+		return []identitywitness.Status{{Code: "quorum_unavailable"}}, identitywitness.ErrQuorum
+	}
+	return nil, nil
+}
 
 func TestOwnerAuthorityViewReportsSortedRekeyRequiredArchives(t *testing.T) {
 	view := ownerAuthorityView(authority.AuthoritySnapshot{
@@ -140,7 +153,7 @@ func TestOwnerAuthoritySyncImportsAgreedSignedHistoryWithRBACAndCSRF(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: global, OwnerAuthority: recipientStore, IdentityFederation: federation, Management: products})
+	handler := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: global, OwnerAuthority: recipientStore, IdentityFederation: federation, IdentityWitness: allowServerIdentityWitness{}, Management: products})
 	path := "https://recorder.example.com/api/owner-authority/subjects/" + subject.ID + "/sync"
 
 	denied := httptest.NewRecorder()
@@ -167,7 +180,7 @@ func TestOwnerAuthoritySyncImportsAgreedSignedHistoryWithRBACAndCSRF(t *testing.
 	if repeated.Code != http.StatusOK || !strings.Contains(repeated.Body.String(), `"sequence":"1"`) {
 		t.Fatalf("repeated authority sync was not idempotent: status=%d body=%s", repeated.Code, repeated.Body.String())
 	}
-	withoutAudit := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: global, OwnerAuthority: recipientStore, IdentityFederation: federation})
+	withoutAudit := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: global, OwnerAuthority: recipientStore, IdentityFederation: federation, IdentityWitness: allowServerIdentityWitness{}})
 	auditFailure := httptest.NewRecorder()
 	withoutAudit.ServeHTTP(auditFailure, authenticatedIdentityRequest(http.MethodPost, path, "", session))
 	if auditFailure.Code != http.StatusServiceUnavailable || !strings.Contains(auditFailure.Body.String(), `"error_code":"audit_unavailable"`) {
@@ -390,7 +403,8 @@ func TestOwnerAuthorityMutationPublishesHistoryToEveryConfiguredMirror(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: global, OwnerAuthority: ownerStore, IdentityFederation: federation, Management: products})
+	witness := &toggleServerWitnessPublisher{}
+	handler := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: global, OwnerAuthority: ownerStore, IdentityFederation: federation, IdentityWitness: witness, Management: products})
 	now := time.Now().UTC().Add(time.Second).Truncate(time.Second)
 	subject, err := authority.NewPersonOwnerSubject(identityID, "1", now, strings.NewReader("0123456789abcdef"))
 	if err != nil {
@@ -410,13 +424,20 @@ func TestOwnerAuthorityMutationPublishesHistoryToEveryConfiguredMirror(t *testin
 	}
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/owner-authority/events", string(body), session))
-	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "owner_authority_federation_incomplete") {
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "owner_authority_publication_incomplete") {
 		t.Fatalf("partial authority publication status=%d body=%s", response.Code, response.Body.String())
 	}
 	// Retry the exact signed event after the failed publication. The server
 	// first converges the already committed local head, then treats the event
 	// as an idempotent retry instead of creating a competing branch.
 	transport.failures["two.example"] = false
+	witness.fail = true
+	witnessPending := httptest.NewRecorder()
+	handler.ServeHTTP(witnessPending, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/owner-authority/events", string(body), session))
+	if witnessPending.Code != http.StatusServiceUnavailable || !strings.Contains(witnessPending.Body.String(), "owner_authority_publication_incomplete") {
+		t.Fatalf("witness quorum failure status=%d body=%s", witnessPending.Code, witnessPending.Body.String())
+	}
+	witness.fail = false
 	retry := httptest.NewRecorder()
 	handler.ServeHTTP(retry, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/owner-authority/events", string(body), session))
 	if retry.Code != http.StatusOK {
@@ -431,6 +452,72 @@ func TestOwnerAuthorityMutationPublishesHistoryToEveryConfiguredMirror(t *testin
 		if err := json.Unmarshal(histories[0], &bundle); err != nil || bundle.Identity != identityID || bundle.Subject != subject.ID || len(bundle.Events) != 1 {
 			t.Fatalf("%s mirrored bundle=%+v err=%v", label, bundle, err)
 		}
+	}
+
+	// A partial publication configuration must not let a new local authority
+	// event appear successfully published. Exercise the route before local
+	// Apply so a retry after restoring both dependencies remains safe.
+	for _, tc := range []struct {
+		name      string
+		seed      string
+		federated bool
+		witnessed bool
+	}{
+		{name: "witness_only", seed: "fedcba9876543210", witnessed: true},
+		{name: "discovery_only", seed: "abcdef9876543210", federated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.federated {
+				handler.identityFederation = federation
+			} else {
+				handler.identityFederation = nil
+			}
+			if tc.witnessed {
+				handler.identityWitness = witness
+			} else {
+				handler.identityWitness = nil
+			}
+			issuedAt := time.Now().UTC().Truncate(time.Second).Add(2 * time.Second)
+			unpublishedSubject, err := authority.NewPersonOwnerSubject(identityID, "1", issuedAt, strings.NewReader(tc.seed))
+			if err != nil {
+				t.Fatal(err)
+			}
+			unpublishedEvent, err := authority.NewAuthorityEvent(unpublishedSubject.ID, "1", "", authority.AuthorityCreateSubject, authority.SubjectCreatePayload{Subject: unpublishedSubject}, identityState, issuedAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unpublishedSigned, err := authority.SignAuthorityEvent(unpublishedEvent, rootKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unpublishedBody, err := json.Marshal(authority.AuthorityEventWire{Event: unpublishedSigned.Event, Signature: base64.RawURLEncoding.EncodeToString(unpublishedSigned.Signature)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/owner-authority/events", string(unpublishedBody), session))
+			if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "owner_authority_publication_unavailable") {
+				t.Fatalf("partial publication config returned status=%d body=%s", response.Code, response.Body.String())
+			}
+			if _, _, err := ownerStore.ExportEvidence(unpublishedSubject.ID); err == nil {
+				t.Fatal("partial publication config committed an OwnerSubject event")
+			}
+
+			// Once the missing dependency is restored, the exact same signed
+			// event can be submitted normally; repeating it stays idempotent.
+			handler.identityFederation = federation
+			handler.identityWitness = witness
+			published := httptest.NewRecorder()
+			handler.ServeHTTP(published, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/owner-authority/events", string(unpublishedBody), session))
+			if published.Code != http.StatusOK || !strings.Contains(published.Body.String(), `"sequence":"1"`) {
+				t.Fatalf("exact event retry after restoring publication dependencies status=%d body=%s", published.Code, published.Body.String())
+			}
+			repeated := httptest.NewRecorder()
+			handler.ServeHTTP(repeated, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/owner-authority/events", string(unpublishedBody), session))
+			if repeated.Code != http.StatusOK || !strings.Contains(repeated.Body.String(), `"sequence":"1"`) {
+				t.Fatalf("repeated exact event retry was not idempotent status=%d body=%s", repeated.Code, repeated.Body.String())
+			}
+		})
 	}
 }
 

@@ -276,7 +276,7 @@ func TestArchiveReplicaRekeyResolvesFederatedRecipientAndAuditsSuccess(t *testin
 	manager := &archiveRekeyCaptureManager{recordingManager: baseManager}
 	handler := NewWithOptions(manager, nil, nil, Options{
 		Auth: users, Management: products, GlobalIdentity: localIdentity,
-		GlobalIdentityRegistry: registry, IdentityFederation: federation,
+		GlobalIdentityRegistry: registry, IdentityFederation: federation, IdentityWitness: allowServerIdentityWitness{},
 		OwnerAuthority: ownerAuthority, ArchiveCatalog: catalog, NodeIdentity: localNodeStore,
 	})
 	body, err := json.Marshal(archiveReplicaRekeyRequest{
@@ -302,7 +302,7 @@ func TestArchiveReplicaRekeyResolvesFederatedRecipientAndAuditsSuccess(t *testin
 		t.Fatalf("manager received incomplete rekey request: %+v", manager.request)
 	}
 	gotRecipient := manager.request.Recipient
-	wantRecipient, err := authority.NewFederatedIdentityResolver(registry, federation).Resolve(recipientIdentityID, "", gotRecipient.VerifiedAt)
+	wantRecipient, err := authority.NewFederatedIdentityResolver(registry, federation, allowServerIdentityWitness{}).Resolve(recipientIdentityID, "", gotRecipient.VerifiedAt)
 	if err != nil {
 		t.Fatal(err)
 	}

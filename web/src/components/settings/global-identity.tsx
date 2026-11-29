@@ -5,9 +5,10 @@ import { globalIdentityAPI, peerArchivesAPI, peerSessionsAPI, recordingsAPI, rep
 import { accountAuthorizationQuery, globalIdentityForkChoicesQuery, globalIdentityQuery, globalIdentityRegistryQuery, globalIdentitySessionQuery, nodeIdentityQuery, ownerAuthoritySubjectsQuery, peerSessionsQuery, qk, replicaLeasesQuery } from '@/api/queries'
 import { useI18n } from '@/i18n/provider'
 import type { TranslationKey } from '@/i18n/catalog'
-import { canonicalIdentityJSON, createRecoveryMaterial, decodeRecoveryFileBlob, deriveRecoveryKeys, recoveryEntropyFromMnemonic, signIdentityGenesis, signIdentitySuccessor, type RecoveryKeyMaterial, type RecoveryMaterial } from '@/identity/recovery'
+import { canonicalIdentityJSON, createRecoveryMaterial, decodeRecoveryFileBlob, deriveRecoveryKeys, legacyIdentityHistoryDigest, legacyOwnerSubjectHistoryDigest, recoveryEntropyFromMnemonic, signIdentityGenesis, signIdentitySuccessor, signLegacyIdentityWitnessTransition, type RecoveryKeyMaterial, type RecoveryMaterial } from '@/identity/recovery'
 import { base64UrlBytes, webAuthnChallenge, webAuthnCreationOptions, webAuthnRequestOptions, serializeAssertionCredential, serializeRegistrationCredential } from '@/identity/webauthn'
 import type { GlobalIdentityForkChoice, GlobalIdentityHistoryBundle, NodeEnrollmentProof, OwnerAuthoritySubject, OwnerSubjectReplicationPolicy, ReplicaInboxOffer, ReplicaLeaseSummary } from '@/types/api'
+import type { OwnerAuthorityHistoryEventWire } from '@/api'
 import { errorMessage } from '@/lib/errors'
 import { acceptOwnerSubjectTransferOffer, createCapabilityNonce, createSignedOwnerSubjectTransferOffer, formatAuthorityTimestamp, signArchiveRekeyCompleteEvent, signCapabilityGrant, signOwnerAuthorityEvent, validOwnerSubjectReplicationPolicy, verifyAcceptedOwnerSubjectTransfer, type AcceptedOwnerSubjectTransfer, type CapabilityGrant, type SignedOwnerSubjectTransferOffer } from '@/identity/authority'
 import { wrapArchiveDEK, type KeyEnvelope } from '@/identity/cryptoarchive'
@@ -85,6 +86,25 @@ async function identityEventHash(event: { canonical_event: string; signature: st
   input.set(canonical, domain.length)
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input))
   return `sha256:${[...digest].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
+}
+
+async function ownerAuthorityEventHash(event: Record<string, unknown>): Promise<string> {
+  const canonical = new TextEncoder().encode(canonicalIdentityJSON(event))
+  const domain = new TextEncoder().encode('IR/owner-authority/v1/hash\0')
+  const input = new Uint8Array(domain.length + canonical.length)
+  input.set(domain)
+  input.set(canonical, domain.length)
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input))
+  return `sha256:${[...digest].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
+}
+
+function ownerAuthorityFederatedEvent(wire: OwnerAuthorityHistoryEventWire): { event: Record<string, unknown>; signature: string } {
+  if (!wire || typeof wire !== 'object' || !wire.event || typeof wire.event !== 'object' || Array.isArray(wire.event)) throw new TypeError('OwnerSubject history event is invalid')
+  const signature = decodeBase64URLStrict(wire.signature)
+  if (signature.length !== 64) throw new TypeError('OwnerSubject history signature is invalid')
+  // The public HTTP view uses base64url, while the Discovery bundle's Go []byte
+  // wire contract uses standard base64. Preserve the signature bytes exactly.
+  return { event: wire.event, signature: bytesToBase64(signature) }
 }
 
 async function matchForkTranscript(bundle: GlobalIdentityHistoryBundle, choice: GlobalIdentityForkChoice, identityID: string): Promise<ForkTranscriptEvidence | null> {
@@ -229,7 +249,7 @@ function parseNodeEnrollmentProof(text: string): NodeEnrollmentProof {
 }
 
 export function GlobalIdentityPanel() {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const client = useQueryClient()
   const authorization = useQuery(accountAuthorizationQuery)
   const mayManage = authorization.data?.permissions.includes('system.settings.manage') ?? false
@@ -827,6 +847,11 @@ export function GlobalIdentityPanel() {
     const credential = await navigator.credentials.get({ publicKey: webAuthnRequestOptions(options) })
     await globalIdentityAPI.loginFinish(serializeAssertionCredential(credential))
     await refresh()
+    // Login creates a separate Global Identity cookie. Explicitly reload its
+    // session after the credential response so the panel cannot keep showing
+    // the pre-authentication query result while other identity data refreshes.
+    const authenticatedSession = await globalIdentityAPI.session()
+    client.setQueryData(qk.globalIdentitySession, authenticatedSession)
     setMessage(t('identity.authenticated'))
   })
 
@@ -1325,19 +1350,35 @@ export function GlobalIdentityPanel() {
     const selectedHead = forkSelections[choice.fork_id]
     const transcript = forkTranscripts[choice.fork_id]
     if (!identity || !selectedHead || transcript?.state !== 'ready' || transcript.firstHeadHash !== choice.first_head_hash || transcript.secondHeadHash !== choice.second_head_hash || !transcript.first?.length || !transcript.second?.length || (selectedHead !== choice.first_head_hash && selectedHead !== choice.second_head_hash)) throw new Error(t('identity.forkTranscriptUnavailable'))
-    if (!window.confirm(t('identity.forkResolveConfirm', { head: selectedHead }))) return
+    const resolutionConflict = choice.resolution_conflict === true
+    const firstResolutionHash = choice.first_resolution_event_hash
+    const secondResolutionHash = choice.second_resolution_event_hash
+    const selectedResolutionHash = selectedHead === choice.first_head_hash ? firstResolutionHash : secondResolutionHash
+    if (resolutionConflict && (!choice.resolution_fork_id || choice.resolution_parent_hash == null || !firstResolutionHash || !secondResolutionHash || !selectedResolutionHash)) throw new Error(t('identity.forkTranscriptUnavailable'))
+    const confirmation = resolutionConflict
+      ? t('identity.forkConflictResolveConfirm', { head: selectedHead, first: firstResolutionHash!, second: secondResolutionHash! })
+      : t('identity.forkResolveConfirm', { head: selectedHead })
+    if (!window.confirm(confirmation)) return
     const selectedSequence = selectedHead === choice.first_head_hash ? choice.first_sequence : selectedHead === choice.second_head_hash ? choice.second_sequence : ''
     if (!selectedSequence) throw new Error(t('identity.forkSelectionRequired'))
     const keys = await readRecoveryKeys(identity.identity_id)
     keysRef.current = keys
     try {
-      const signed = signIdentitySuccessor(keys, 'fork_resolve', (BigInt(selectedSequence) + 1n).toString(), selectedHead, {
-        fork_id: choice.fork_id,
-        previous_event_hash: choice.previous_event_hash,
+      const payload: Record<string, string> = {
+        fork_id: resolutionConflict ? choice.resolution_fork_id! : choice.fork_id,
+        previous_event_hash: resolutionConflict ? choice.resolution_parent_hash! : choice.previous_event_hash,
         first_head_hash: choice.first_head_hash,
         second_head_hash: choice.second_head_hash,
         selected_head_hash: selectedHead,
-      })
+      }
+      if (resolutionConflict) {
+        payload.conflict_fork_id = choice.fork_id
+        payload.conflict_previous_event_hash = choice.previous_event_hash
+        payload.first_resolution_event_hash = firstResolutionHash!
+        payload.second_resolution_event_hash = secondResolutionHash!
+        payload.selected_resolution_event_hash = selectedResolutionHash!
+      }
+      const signed = signIdentitySuccessor(keys, resolutionConflict ? 'fork_resolution_resolve' : 'fork_resolve', (BigInt(selectedSequence) + 1n).toString(), selectedHead, payload)
       await globalIdentityAPI.resolveFork({ canonical_event: bytesToBase64URL(signed.canonicalEvent), signature: bytesToBase64URL(signed.signature) })
       clearRecovery()
       setForkSelections(current => { const next = { ...current }; delete next[choice.fork_id]; return next })
@@ -1350,6 +1391,96 @@ export function GlobalIdentityPanel() {
     const bundle = await globalIdentityAPI.exportHistory()
     downloadJSON('integrated-recorder-identity-history.json', bundle)
     setMessage(t('identity.historyExported'))
+  })
+
+  const exportLegacyWitnessTransition = () => run(async () => {
+    const current = status.data?.identity
+    if (!current || current.frozen || (!recoveryFile && !recoveryPhrase.trim())) throw new Error(t('identity.notAvailableForDelegation'))
+    const keys = await readRecoveryKeys(current.identity_id)
+    keysRef.current = keys
+    try {
+      const history = await globalIdentityAPI.exportHistory()
+      if (history.format !== 'ir.identity.history/1' || history.identity_id !== current.identity_id || !Array.isArray(history.events) || history.events.length === 0) {
+        throw new Error(t('identity.historyFileInvalid'))
+      }
+      const tail = history.events[history.events.length - 1]
+      let tailEvent: unknown
+      try { tailEvent = JSON.parse(new TextDecoder().decode(decodeSignedEvent(tail))) } catch { throw new Error(t('identity.historyFileInvalid')) }
+      if (!tailEvent || typeof tailEvent !== 'object' || Array.isArray(tailEvent)) throw new Error(t('identity.historyFileInvalid'))
+      const tailFields = tailEvent as Record<string, unknown>
+      const exportedHead = await identityEventHash(tail)
+      if (tailFields.identity_id !== current.identity_id || tailFields.sequence !== current.sequence || exportedHead !== current.head_hash) {
+        throw new Error(t('identity.enrollmentProofStale'))
+      }
+      const historyHash = await legacyIdentityHistoryDigest(history)
+      const issuedAt = new Date().toISOString().replace(/\.\d{3}Z$/u, 'Z')
+      const transition = signLegacyIdentityWitnessTransition(keys, {
+        subject_kind: 'global_identity',
+        subject_id: current.identity_id,
+        sequence: current.sequence,
+        head_hash: current.head_hash,
+        history_sha256: historyHash,
+        issued_at: issuedAt,
+      })
+      downloadJSON('integrated-recorder-identity-witness-transition.json', { history, transition })
+      setMessage(t('identity.historyExported'))
+    } finally {
+      keys.destroy()
+      if (keysRef.current === keys) keysRef.current = null
+    }
+  })
+
+  const exportOwnerSubjectWitnessTransition = (subject: OwnerAuthoritySubject) => run(async () => {
+    const current = status.data?.identity
+    if (!current || current.frozen || subject.subject.controller.kind !== 'identity' ||
+        subject.subject.controller.id !== current.identity_id || subject.frozen || subject.fork_count !== 0 ||
+        (!recoveryFile && !recoveryPhrase.trim())) throw new Error(t('identity.notAvailableForDelegation'))
+    const keys = await readRecoveryKeys(current.identity_id)
+    keysRef.current = keys
+    try {
+      const exported = await globalIdentityAPI.ownerAuthorityHistory(subject.subject.subject_id)
+      if (!Array.isArray(exported.events) || exported.events.length === 0 || !Array.isArray(exported.forks) || exported.forks.length !== 0) {
+        throw new Error(t('identity.historyFileInvalid'))
+      }
+      const events = exported.events.map(ownerAuthorityFederatedEvent)
+      const forkEvents: Array<{ event: Record<string, unknown>; signature: string }> = []
+      for (const fork of exported.forks) {
+        forkEvents.push(ownerAuthorityFederatedEvent(fork.second_event))
+      }
+      const tail = events[events.length - 1].event
+      const headHash = await ownerAuthorityEventHash(tail)
+      if (tail.identity_id !== current.identity_id || tail.subject_id !== subject.subject.subject_id ||
+          tail.sequence !== subject.sequence || headHash !== subject.head_hash) {
+        throw new Error(t('identity.enrollmentProofStale'))
+      }
+      const history = {
+        schema_version: 1,
+        identity_id: current.identity_id,
+        subject_id: subject.subject.subject_id,
+        events,
+        fork_events: forkEvents,
+      }
+      const historyHash = await legacyOwnerSubjectHistoryDigest({
+        identity_id: history.identity_id,
+        subject_id: history.subject_id,
+        events: history.events,
+        fork_events: history.fork_events,
+      })
+      const issuedAt = new Date().toISOString().replace(/\.\d{3}Z$/u, 'Z')
+      const transition = signLegacyIdentityWitnessTransition(keys, {
+        subject_kind: 'owner_subject',
+        subject_id: subject.subject.subject_id,
+        sequence: subject.sequence,
+        head_hash: subject.head_hash,
+        history_sha256: historyHash,
+        issued_at: issuedAt,
+      })
+      downloadJSON(`integrated-recorder-owner-subject-${subject.subject.subject_id}-witness-transition.json`, { history, transition })
+      setMessage(t('identity.historyExported'))
+    } finally {
+      keys.destroy()
+      if (keysRef.current === keys) keysRef.current = null
+    }
   })
 
   const publishIdentityHistory = () => run(async () => {
@@ -1497,14 +1628,16 @@ export function GlobalIdentityPanel() {
             const transcript = forkTranscripts[choice.fork_id]
             const transcriptReady = transcript?.state === 'ready' && transcript.firstHeadHash === choice.first_head_hash && transcript.secondHeadHash === choice.second_head_hash && Boolean(transcript.first?.length && transcript.second?.length)
             return <div key={choice.fork_id} className="space-y-2 rounded border border-border bg-background p-3">
+              {choice.resolution_conflict && <p role="alert" className="rounded border border-amber-500/40 bg-amber-500/5 p-2 text-xs">{t('identity.forkConflictHelp')}</p>}
               <p className="break-all font-mono text-xs">{choice.fork_id}</p>
               <p className="break-all text-xs text-muted-foreground">{choice.previous_event_hash || t('identity.forkGenesis')} · {t('identity.forkHeads')}</p>
+              {choice.resolution_conflict && <div className="space-y-1 text-xs"><p>{t('identity.forkConflictSource', { id: choice.resolution_fork_id ?? '', parent: choice.resolution_parent_hash || t('identity.forkGenesis') })}</p><p className="break-all font-mono">{t('identity.forkConflictDecisionHashes', { first: choice.first_resolution_event_hash ?? '', second: choice.second_resolution_event_hash ?? '' })}</p></div>}
               {transcriptReady ? <div className="space-y-2" aria-label={t('identity.forkTranscriptEvidence')}>
                 {renderSignedBranch(transcript.first, t('identity.forkBranchFirst'), t)}
                 {renderSignedBranch(transcript.second, t('identity.forkBranchSecond'), t)}
               </div> : <p role={transcript?.state === 'unavailable' ? 'alert' : 'status'} className="text-xs text-muted-foreground">{transcript?.state === 'unavailable' ? t('identity.forkTranscriptUnavailable') : t('identity.forkTranscriptLoading')}</p>}
               <div className="grid gap-2 sm:grid-cols-2">
-                {[{ head: choice.first_head_hash, sequence: choice.first_sequence, label: 'identity.forkBranchFirst' }, { head: choice.second_head_hash, sequence: choice.second_sequence, label: 'identity.forkBranchSecond' }].map(branch => <Button key={branch.head} type="button" size="sm" variant="outline" aria-pressed={selected === branch.head} className={selected === branch.head ? 'ring-2 ring-primary' : ''} disabled={pending || !transcriptReady} onClick={() => setForkSelections(current => ({ ...current, [choice.fork_id]: branch.head }))}>
+                {[{ head: choice.first_head_hash, sequence: choice.first_sequence, label: choice.resolution_conflict ? 'identity.forkConflictBranchFirst' : 'identity.forkBranchFirst' }, { head: choice.second_head_hash, sequence: choice.second_sequence, label: choice.resolution_conflict ? 'identity.forkConflictBranchSecond' : 'identity.forkBranchSecond' }].map(branch => <Button key={branch.head} type="button" size="sm" variant="outline" aria-pressed={selected === branch.head} className={selected === branch.head ? 'ring-2 ring-primary' : ''} disabled={pending || !transcriptReady} onClick={() => setForkSelections(current => ({ ...current, [choice.fork_id]: branch.head }))}>
                   {t(branch.label as TranslationKey)} · seq {branch.sequence}
                 </Button>)}
               </div>
@@ -1521,6 +1654,12 @@ export function GlobalIdentityPanel() {
           <p className="text-sm font-medium">{t('identity.recoveryTitle')}</p><p className="text-xs text-muted-foreground">{t('identity.recoveryHelp')}</p>
           <label className="block space-y-1.5 text-sm">{t('identity.recoveryPhrase')}<textarea className="min-h-24 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" value={recoveryPhrase} onChange={event => { setRecoveryPhrase(event.target.value); setRecoveryFile(null) }} autoComplete="off" spellCheck={false} /></label>
           <label className="block space-y-1.5 text-sm">{t('identity.recoveryFile')}<Input type="file" accept=".irrc,application/octet-stream" onChange={event => { setRecoveryFile(event.target.files?.[0] ?? null); if (event.target.files?.[0]) setRecoveryPhrase('') }} /></label>
+          {!identity.frozen && <div className="space-y-2 rounded-md bg-muted/40 p-3">
+            <p className="text-xs text-muted-foreground">{locale === 'ko-KR'
+              ? '기존 이력의 현재 머리값을 복구 키로 서명해 Witness 시작점으로 내보냅니다. 이 서명은 정확히 내보낸 머리값을 고정하지만, Witness 도입 전에 더 최신인 미게시 이력이 없었다는 사실까지 증명하지는 않습니다. 복구 키는 브라우저에서만 사용되며 전송되지 않습니다.'
+              : 'Export the exact currently available history head as a recovery-root-signed Witness anchor. This binds that head but cannot prove no later unpublished history existed before Witness adoption. The recovery key is used only in this browser and is never transmitted.'}</p>
+            <Button type="button" size="sm" variant="outline" disabled={pending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void exportLegacyWitnessTransition()}>{locale === 'ko-KR' ? '복구 서명 Witness 전환 파일 내보내기' : 'Export recovery-signed Witness transition'}</Button>
+          </div>}
           <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" disabled={identity.frozen || !isSecurePasskeyContext() || pending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void addPasskey()}><UserPlus className="h-4 w-4" />{t('identity.addPasskey')}</Button>{identity.credential_ids.map(id => <Button type="button" key={id} variant="ghost" size="sm" disabled={identity.frozen || pending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void revokePasskey(id)}>{t('identity.revokePasskey')}</Button>)}</div>
         </div>
         <div className="space-y-3 rounded-md border border-border p-3">
@@ -1584,6 +1723,9 @@ export function GlobalIdentityPanel() {
         <div className="space-y-3 rounded-md border border-border p-3">
           <p className="text-sm font-medium">{t('identity.ownerSubjects')}</p>
           <p className="text-xs text-muted-foreground">{t('identity.ownerSubjectsHelp')}</p>
+          <p className="text-xs text-amber-700 dark:text-amber-400">{locale === 'ko-KR'
+            ? 'OwnerSubject 전환 파일을 Witness에 승인하기 전에 컨트롤러 Global Identity의 전환을 먼저 승인해야 합니다. 아래 서명은 내보낸 정확한 OwnerSubject 머리값만 고정하며, Witness 도입 전 더 최신인 미게시 이력이 없었다는 사실은 증명하지 않습니다. 복구 키는 브라우저에서만 사용되고 서버로 전송되지 않습니다.'
+            : 'Approve the controller Global Identity transition with the Witness before approving an OwnerSubject transition. This signature anchors only the exact exported OwnerSubject head and cannot prove no later unpublished history existed before Witness adoption. The recovery key is used only in this browser and is never sent to the server.'}</p>
           <div className="space-y-2 rounded bg-muted/40 p-2">
             <p className="text-xs text-muted-foreground">{t('identity.syncAuthorityHistoryHelp')}</p>
             <label className="block space-y-1.5 text-xs">{t('identity.ownerSubjectID')}<Input value={authoritySyncSubjectID} onChange={event => setAuthoritySyncSubjectID(event.target.value)} autoComplete="off" spellCheck={false} /></label>
@@ -1630,6 +1772,7 @@ export function GlobalIdentityPanel() {
             <p>{item.subject.controller.kind}: <span className="break-all font-mono">{item.subject.controller.id}</span> · epoch {item.subject.policy_epoch}</p>
             <p>{t('identity.claimedArchives')}: {item.archive_ids.length ? item.archive_ids.map(id => <span key={id} className="ml-1 break-all font-mono">{id}</span>) : t('identity.noClaimedArchives')}</p>
             {!!item.rekey_required_archives?.length && <p role="alert" className="text-amber-700 dark:text-amber-400">{t('identity.rekeyRequired')} {item.rekey_required_archives.map(id => <span key={id} className="ml-1 break-all font-mono">{id}</span>)}</p>}
+            {identity && item.subject.controller.kind === 'identity' && item.subject.controller.id === identity.identity_id && <Button type="button" size="sm" variant="outline" disabled={pending || identity.frozen || item.frozen || item.fork_count !== 0 || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void exportOwnerSubjectWitnessTransition(item)}>{locale === 'ko-KR' ? '복구 서명 OwnerSubject Witness 전환 파일 내보내기' : 'Export recovery-signed OwnerSubject Witness transition'}</Button>}
             {item.subject.controller.kind === 'identity' && item.subject.controller.id === identity.identity_id && <section className="space-y-2 rounded border border-border p-2" aria-label={t('identity.replicationPolicyTitle')}>
               <div><p className="font-medium">{t('identity.replicationPolicyTitle')}</p><p className="text-muted-foreground">{t('identity.replicationPolicyHelp')}</p></div>
               {(() => {

@@ -404,6 +404,8 @@ func assertStagedAdapterReconcileDidNotTouchCatalog(t *testing.T, fixture *contr
 
 func TestAdapterReconcileActivatesPinnedSetAndRollbackRestoresTuple(t *testing.T) {
 	fixture := newControllerFixture(t, false)
+	const witnessConfig = `{"threshold":2,"witnesses":[{"url":"https://witness-a.example","public_key":"public-a"}]}`
+	fixture.controller.config.IdentityWitnessConfig = witnessConfig
 	oldSetID, newSetID := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	oldTrust := plugintrust.NewOperator()
 	newTrust := plugintrust.NewOfficialRegistry(plugintrust.FirstParty)
@@ -447,6 +449,14 @@ func TestAdapterReconcileActivatesPinnedSetAndRollbackRestoresTuple(t *testing.T
 	if got := childEnvValue(fixture.sup.controlSpecs[len(fixture.sup.controlSpecs)-1].Env, "ADAPTER_DIR"); got != newDir {
 		t.Fatalf("new Control ADAPTER_DIR = %q, want immutable set directory", got)
 	}
+	if got := childEnvValue(fixture.sup.controlSpecs[len(fixture.sup.controlSpecs)-1].Env, "IR_IDENTITY_WITNESS_CONFIG"); got != witnessConfig {
+		t.Fatalf("candidate Control witness config = %q, want exact configured value", got)
+	}
+	for _, spec := range fixture.sup.engineSpecs {
+		if got := childEnvValue(spec.Env, "IR_IDENTITY_WITNESS_CONFIG"); got != "" || childEnvValue(spec.Env, "IR_IDENTITY_WITNESS_CONFIG_INVALID") != "" {
+			t.Fatalf("Recorder Engine received witness config: %q", got)
+		}
+	}
 	assertChildAdapterTrust(t, fixture.sup.controlSpecs[len(fixture.sup.controlSpecs)-1].Env, "fixture", newTrust)
 
 	// Rollback reuses the retained generation's original adapter set.
@@ -459,6 +469,9 @@ func TestAdapterReconcileActivatesPinnedSetAndRollbackRestoresTuple(t *testing.T
 	}
 	if got := childEnvValue(fixture.sup.controlSpecs[len(fixture.sup.controlSpecs)-1].Env, "ADAPTER_DIR"); got != oldDir {
 		t.Fatalf("rollback Control ADAPTER_DIR = %q, want retained old set", got)
+	}
+	if got := childEnvValue(fixture.sup.controlSpecs[len(fixture.sup.controlSpecs)-1].Env, "IR_IDENTITY_WITNESS_CONFIG"); got != witnessConfig {
+		t.Fatalf("restarted Control witness config = %q, want exact configured value", got)
 	}
 	assertChildAdapterTrust(t, fixture.sup.controlSpecs[len(fixture.sup.controlSpecs)-1].Env, "fixture", oldTrust)
 }

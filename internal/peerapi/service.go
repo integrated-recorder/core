@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -139,6 +140,16 @@ type Service struct {
 	Resolve          peerprotocol.IdentityResolver
 	Replay           peertransport.PeerCommandReplayConsumer
 	Now              func() time.Time
+	// Diagnostic receives only bounded operation/stage/error-class codes. It is
+	// optional and must never be used to emit request payloads or raw errors.
+	Diagnostic func(operation, stage, code string)
+}
+
+func (s *Service) reportDiagnostic(operation, stage string, err error) {
+	if s == nil || s.Diagnostic == nil || err == nil {
+		return
+	}
+	s.Diagnostic(operation, stage, publicErrorCode(err))
 }
 
 func (s *Service) snapshot(ctx context.Context, archiveID, snapshotID string) (archivesnapshot.Snapshot, error) {
@@ -719,10 +730,12 @@ func (s *Service) executeOnSession(ctx context.Context, command peerprotocol.Com
 			Checkpoint(context.Context, lease.SignedCheckpoint) (lease.Lease, error)
 		})
 		if !ok || request.Checkpoint == nil || !validPeerLeaseID(request.LeaseID) {
+			s.reportDiagnostic(request.Operation, "request_shape", ErrInvalidRequest)
 			return 0, nil, ErrInvalidRequest
 		}
 		current, err := store.Get(ctx, request.LeaseID)
 		if err != nil {
+			s.reportDiagnostic(request.Operation, "lease_read", err)
 			return 0, nil, err
 		}
 		offer := current.Offer.Offer
@@ -731,16 +744,21 @@ func (s *Service) executeOnSession(ctx context.Context, command peerprotocol.Com
 			offer.SnapshotID != command.SnapshotID || offer.OwnerSubjectID != command.OwnerSubjectID ||
 			offer.ProviderNodeID != actor.ID || checkpoint.LeaseID != request.LeaseID ||
 			checkpoint.OfferHash != current.OfferHash || checkpoint.ProviderNodeID != actor.ID {
+			s.reportDiagnostic(request.Operation, "command_binding", peerprotocol.ErrCommandDenied)
 			return 0, nil, peerprotocol.ErrCommandDenied
 		}
 		updated, err := store.Checkpoint(ctx, *request.Checkpoint)
 		if err != nil {
+			s.reportDiagnostic(request.Operation, "lease_checkpoint", err)
 			return 0, nil, err
 		}
 		body, err := json.Marshal(leaseReceiptPayload{
 			Version: "ir.replica-lease-receipt/1", LeaseID: request.LeaseID,
 			OfferHash: updated.OfferHash, Status: string(updated.Status),
 		})
+		if err != nil {
+			s.reportDiagnostic(request.Operation, "receipt_encode", err)
+		}
 		return responseKindLeaseReceipt, body, err
 	case "replica.renewal.request":
 		store, ok := s.Leases.(interface {
@@ -1131,6 +1149,10 @@ type Client struct {
 	scope   *RequestScope
 }
 
+type requestGateProvider interface {
+	PeerRequestGate() chan struct{}
+}
+
 // PeerCommandSigner is normally nodeidentity.Store. It keeps the Node Key
 // private and rechecks current identity/key delegation before signing.
 type PeerCommandSigner interface {
@@ -1160,7 +1182,13 @@ func NewClient(session RequestSession, maxResponseBytes int) (*Client, error) {
 	if session == nil || session.SessionID() == "" || session.Remote().Kind != authority.PrincipalNode || session.Remote().ID == "" || maxResponseBytes < 1 || maxResponseBytes > MaxPeerResponseBytes {
 		return nil, ErrInvalidRequest
 	}
-	return &Client{session: session, maxBody: maxResponseBytes, gate: make(chan struct{}, 1)}, nil
+	gate := make(chan struct{}, 1)
+	if provider, ok := session.(requestGateProvider); ok {
+		if shared := provider.PeerRequestGate(); shared != nil {
+			gate = shared
+		}
+	}
+	return &Client{session: session, maxBody: maxResponseBytes, gate: gate}, nil
 }
 
 // NewScopedClient creates a client that can request ciphertext ranges using
@@ -1838,20 +1866,20 @@ func (c *Client) ImportReplicaFromPeer(
 	current, err := c.AcceptReplicaOffer(ctx, leases, acceptanceSigner, archiveID, snapshotID, leaseID)
 	result.Lease = current
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf("accepting replica offer: %w", err)
 	}
 	snapshot, err := c.GetSnapshot(ctx, snapshotID)
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf("reading replica snapshot: %w", err)
 	}
 	result.Snapshot = snapshot
 	keyEpoch, err := canonicalUint(current.Offer.Offer.KeyEpoch)
 	if err != nil || keyEpoch == 0 {
-		return result, lease.ErrInvalid
+		return result, fmt.Errorf("validating replica key epoch: %w", lease.ErrInvalid)
 	}
 	manifest, err := c.ReplicaManifest(ctx, snapshot, keyEpoch)
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf("reading replica manifest: %w", err)
 	}
 	result.Manifest = manifest
 	importAuthorization := replication.LeaseImportAuthorizer{
@@ -1865,18 +1893,18 @@ func (c *Client) ImportReplicaFromPeer(
 		if latest, getErr := leases.Get(ctx, leaseID); getErr == nil {
 			result.Lease = latest
 		}
-		return result, err
+		return result, fmt.Errorf("importing replica ciphertext: %w", err)
 	}
 	result.Bundle = bundle
 	if err := c.VerifyReplica(ctx, leases, archiveID, snapshotID, leaseID); err != nil {
 		if latest, getErr := leases.Get(ctx, leaseID); getErr == nil {
 			result.Lease = latest
 		}
-		return result, err
+		return result, fmt.Errorf("verifying replica readback: %w", err)
 	}
 	result.Lease, err = leases.Get(ctx, leaseID)
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf("reading final replica lease: %w", err)
 	}
 	if result.Lease.Status != lease.StatusActive {
 		return result, lease.ErrTransition
@@ -2236,7 +2264,7 @@ func validPublicErrorCode(code string) bool {
 // chunks, cross-request mixing, and payload corruption fail closed.
 func EncodeResponse(requestID string, kind byte, body []byte) ([][]byte, error) {
 	id, err := decodeRequestID(requestID)
-	if err != nil || kind < responseKindSnapshot || kind > responseKindOfferInbox || len(body) == 0 || len(body) > MaxPeerResponseBytes {
+	if err != nil || kind < responseKindSnapshot || kind > responseKindSessionDEK || len(body) == 0 || len(body) > MaxPeerResponseBytes {
 		return nil, ErrResponseInvalid
 	}
 	chunkSize := peertransport.MaxDataFrame - responseHeaderBytes
@@ -2319,7 +2347,7 @@ func decodeResponseFrame(frame, expectedID []byte, expectedIndex uint32, maxByte
 	meta := responseMeta{kind: frame[20], count: binary.BigEndian.Uint32(frame[25:29]), totalBytes: binary.BigEndian.Uint64(frame[29:37])}
 	index := binary.BigEndian.Uint32(frame[21:25])
 	copy(meta.digest[:], frame[37:responseHeaderBytes])
-	if meta.kind < responseKindSnapshot || meta.kind > responseKindOfferInbox || meta.count == 0 || index != expectedIndex || meta.totalBytes == 0 || meta.totalBytes > uint64(maxBytes) {
+	if meta.kind < responseKindSnapshot || meta.kind > responseKindSessionDEK || meta.count == 0 || index != expectedIndex || meta.totalBytes == 0 || meta.totalBytes > uint64(maxBytes) {
 		return responseMeta{}, nil, ErrResponseInvalid
 	}
 	chunk := frame[responseHeaderBytes:]

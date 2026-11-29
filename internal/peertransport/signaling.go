@@ -61,6 +61,10 @@ type EstablishedPeer struct {
 	PeerConnection   *webrtc.PeerConnection
 	Data             *AuthenticatedDataChannel
 	RemoteIdentityID string
+	// InitiatorNodeID identifies the Node that initiated the signed signaling
+	// exchange. Both endpoints observe the same value, allowing a session owner
+	// to converge on one deterministic connection if both sides dial at once.
+	InitiatorNodeID string
 }
 
 // MonitorConnection watches an already authenticated peer connection. A brief
@@ -290,7 +294,7 @@ func EstablishOutgoing(ctx context.Context, options SignalingOptions, targetIden
 		return nil, ErrMessageRejected
 	}
 	closePeer = false
-	return &EstablishedPeer{PeerConnection: peer, Data: session, RemoteIdentityID: targetIdentityID}, nil
+	return &EstablishedPeer{PeerConnection: peer, Data: session, RemoteIdentityID: targetIdentityID, InitiatorNodeID: options.NodeID}, nil
 }
 
 // AcceptIncoming waits for a valid init addressed to this Node, authorizes its
@@ -309,29 +313,39 @@ func AcceptIncoming(ctx context.Context, options SignalingOptions) (*Established
 	if err := options.AuthorizePeer(init.SourceIdentityID, init.SourceNodeID, now); err != nil {
 		return nil, fmt.Errorf("authorizing peer init: %w", err)
 	}
+	// Accept loops may have been waiting with options captured before an
+	// identity-history update. Refresh the local head after receiving and
+	// authorizing each init, before signing the reply or the Node-Key hello.
+	// Otherwise a valid init can be consumed while the responder signs with
+	// an obsolete head, permanently stranding that replay-protected message.
+	current, err := options.SignalIdentityResolver(options.IdentityID, "", now)
+	if err != nil || current.IdentityID != options.IdentityID || current.HeadHash == "" || current.Frozen || current.VerifiedAt.IsZero() || now.Before(current.VerifiedAt) || current.FreshUntil.IsZero() || !now.Before(current.FreshUntil) {
+		return nil, fmt.Errorf("refreshing responder identity head: %w", signalingprotocol.ErrStale)
+	}
+	options.IdentityHead = current.HeadHash
 	ephemeral, err := signalingprotocol.NewEphemeralKey(rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("creating responder signaling key: %w", err)
 	}
 	accept, err := signalingprotocol.NewMessage(signalingprotocol.KindAccept, init.SessionID, options.IdentityID, options.IdentityHead, options.NodeID, init.SourceIdentityID, init.SourceNodeID, now, rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("constructing peer accept: %w", err)
 	}
 	accept.ExpiresAt = init.ExpiresAt
 	accept.EphemeralPublicKey = base64.RawURLEncoding.EncodeToString(ephemeral.PublicKey().Bytes())
 	accept, err = options.SignalSigner.SignPeerSignal(accept, options.SignalIdentityResolver, now)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("signing peer accept: %w", err)
 	}
 	if err := signalingprotocol.ValidateReply(init, accept); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("validating peer accept: %w", err)
 	}
 	if err := options.Broker.PublishPeerSignal(ctx, accept, now); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("publishing peer accept: %w", err)
 	}
 	key, err := signalingprotocol.DeriveSessionKey(ephemeral, init, accept)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("deriving peer session key: %w", err)
 	}
 	defer clear(key)
 	offer, err := waitForSignal(ctx, options, func(message signalingprotocol.Message) bool {
@@ -345,15 +359,15 @@ func AcceptIncoming(ctx context.Context, options SignalingOptions) (*Established
 		return nil, fmt.Errorf("authorizing peer offer: %w", err)
 	}
 	if err := signalingprotocol.ValidateSessionMessage(init, offer); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("validating peer offer: %w", err)
 	}
 	offerSDP, err := signalingprotocol.OpenPayload(offer, key)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("opening peer offer payload: %w", err)
 	}
 	peer, err := NewPeerConnection(options.ICE)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("creating responder peer connection: %w", err)
 	}
 	closePeer := true
 	defer func() {
@@ -399,16 +413,16 @@ func AcceptIncoming(ctx context.Context, options SignalingOptions) (*Established
 	now = time.Now().UTC().Truncate(time.Second)
 	answer, err := signalingprotocol.NewMessage(signalingprotocol.KindAnswer, init.SessionID, options.IdentityID, options.IdentityHead, options.NodeID, init.SourceIdentityID, init.SourceNodeID, now, rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("constructing peer answer: %w", err)
 	}
 	answer.ExpiresAt = init.ExpiresAt
 	answer, err = signalingprotocol.SealPayload(answer, key, []byte(answerSDP.SDP), rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("sealing peer answer: %w", err)
 	}
 	answer, err = options.SignalSigner.SignPeerSignal(answer, options.SignalIdentityResolver, now)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("signing peer answer: %w", err)
 	}
 	if err := options.Broker.PublishPeerSignal(ctx, answer, now); err != nil {
 		return nil, fmt.Errorf("publishing encrypted answer: %w", err)
@@ -428,16 +442,12 @@ func AcceptIncoming(ctx context.Context, options SignalingOptions) (*Established
 		return nil, ErrMessageRejected
 	}
 	closePeer = false
-	return &EstablishedPeer{PeerConnection: peer, Data: authResult, RemoteIdentityID: init.SourceIdentityID}, nil
+	return &EstablishedPeer{PeerConnection: peer, Data: authResult, RemoteIdentityID: init.SourceIdentityID, InitiatorNodeID: init.SourceNodeID}, nil
 }
 
 func waitForSignal(ctx context.Context, options SignalingOptions, match func(signalingprotocol.Message) bool) (signalingprotocol.Message, error) {
-	interval := options.PollInterval
-	if interval <= 0 || interval > 5*time.Second {
-		interval = 250 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	interval := initialSignalPollInterval(options.PollInterval)
+	nextPoll := interval
 	ignored := make(map[string]struct{}, 16)
 	for {
 		messages, err := options.Broker.LookupPeerSignals(ctx, options.NodeID)
@@ -451,7 +461,20 @@ func waitForSignal(ctx context.Context, options SignalingOptions, match func(sig
 				}
 				now := time.Now().UTC()
 				if err := options.SignalReplay.Consume(message, options.SignalIdentityResolver, now); err != nil {
-					if errors.Is(err, signalingprotocol.ErrReplay) || errors.Is(err, signalingprotocol.ErrStale) || errors.Is(err, signalingprotocol.ErrDenied) || errors.Is(err, signalingprotocol.ErrInvalid) {
+					if errors.Is(err, signalingprotocol.ErrStale) {
+						// Freshness can be temporarily unverifiable while Discovery
+						// mirrors recover. Keep retrying the signed envelope, but never
+						// accept it until the normal verifier succeeds. Expired messages
+						// cannot become valid again and can be discarded.
+						expires, parseErr := time.Parse(time.RFC3339, message.ExpiresAt)
+						if parseErr != nil || !now.Before(expires) {
+							if len(ignored) < 16 {
+								ignored[message.MessageID] = struct{}{}
+							}
+						}
+						continue
+					}
+					if errors.Is(err, signalingprotocol.ErrReplay) || errors.Is(err, signalingprotocol.ErrDenied) || errors.Is(err, signalingprotocol.ErrInvalid) {
 						if len(ignored) < 16 {
 							ignored[message.MessageID] = struct{}{}
 						}
@@ -462,15 +485,43 @@ func waitForSignal(ctx context.Context, options SignalingOptions, match func(sig
 				return message, nil
 			}
 		}
+		timer := time.NewTimer(nextPoll)
 		select {
 		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			if err != nil {
 				return signalingprotocol.Message{}, errors.Join(ErrSignalTimeout, ctx.Err(), err)
 			}
 			return signalingprotocol.Message{}, errors.Join(ErrSignalTimeout, ctx.Err())
-		case <-ticker.C:
+		case <-timer.C:
+			nextPoll = nextSignalPollInterval(nextPoll)
 		}
 	}
+}
+
+func initialSignalPollInterval(configured time.Duration) time.Duration {
+	if configured <= 0 || configured > 5*time.Second {
+		// Discovery applies per-client request budgets. A 250ms poll across
+		// multiple peers can exhaust those budgets even during a valid handshake.
+		return time.Second
+	}
+	return configured
+}
+
+func nextSignalPollInterval(current time.Duration) time.Duration {
+	const maxPollInterval = 5 * time.Second
+	if current <= 0 {
+		return time.Second
+	}
+	if current >= maxPollInterval/2 {
+		return maxPollInterval
+	}
+	return current * 2
 }
 
 func receiveChannels(ctx context.Context, incoming <-chan *webrtc.DataChannel) (*webrtc.DataChannel, *webrtc.DataChannel, error) {

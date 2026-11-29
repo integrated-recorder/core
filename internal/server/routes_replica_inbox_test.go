@@ -263,7 +263,7 @@ func TestReplicaInboxUsesCurrentNodeScopedReplicationAuthority(t *testing.T) {
 			OfferHash: offerHash, KeyEpoch: "1", ExpiresAt: now.Add(time.Hour).Format(time.RFC3339), ReservedBytes: "1024", ObjectCount: 2}},
 	}
 	handler := NewWithOptions(nil, nil, nil, Options{Auth: users, GlobalIdentity: identity, GlobalIdentityRegistry: registry,
-		IdentityFederation: federation, NodeIdentity: localNodeStore, OwnerAuthority: ownerStore, PeerSessions: peers})
+		IdentityFederation: federation, IdentityWitness: allowServerIdentityWitness{}, NodeIdentity: localNodeStore, OwnerAuthority: ownerStore, PeerSessions: peers})
 	target := "/api/peer-archives/" + remoteNodeID + "/replica-offers?owner_subject_id=" + subject.ID + "&archive_id=" + archiveID
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+target, "", session))
@@ -289,7 +289,7 @@ func TestReplicaInboxUsesCurrentNodeScopedReplicationAuthority(t *testing.T) {
 	}
 	server := &Server{
 		globalIdentity: identity, globalIdentityRegistry: registry, ownerAuthority: ownerStore,
-		federatedIdentityResolver: authority.NewFederatedIdentityResolver(registry, federation),
+		federatedIdentityResolver: authority.NewFederatedIdentityResolver(registry, federation, allowServerIdentityWitness{}),
 		nodeIdentity:              localNodeStore, peerSessions: peers,
 	}
 	importResponse := httptest.NewRecorder()
@@ -322,7 +322,7 @@ func TestReplicaInboxUsesCurrentNodeScopedReplicationAuthority(t *testing.T) {
 	}
 	importHandler := NewWithOptions(nil, nil, nil, Options{
 		Auth: users, Management: products, GlobalIdentity: identity, GlobalIdentityRegistry: registry,
-		IdentityFederation: federation, NodeIdentity: localNodeStore, OwnerAuthority: ownerStore,
+		IdentityFederation: federation, IdentityWitness: allowServerIdentityWitness{}, NodeIdentity: localNodeStore, OwnerAuthority: ownerStore,
 		PeerSessions: peers, ReplicaLeases: leases, ReplicaCiphertexts: ciphertexts,
 	})
 	importBody := `{"source_node_id":"` + remoteNodeID + `","owner_subject_id":"` + subject.ID +

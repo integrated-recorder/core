@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/integrated-recorder/core/internal/discovery"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 )
 
 func TestSynchronizeFederatedAuthorityImportsCurrentHistoryAndFailsOnStaleMirror(t *testing.T) {
@@ -34,7 +35,7 @@ func TestSynchronizeFederatedAuthorityImportsCurrentHistoryAndFailsOnStaleMirror
 	if _, err := federation.PublishOwnerAuthorityHistory(context.Background(), f.subject.ID, bundle); err != nil {
 		t.Fatal(err)
 	}
-	if err := target.SynchronizeFederatedHistory(context.Background(), f.subject.ID, federation, resolve, now); err != nil {
+	if err := target.SynchronizeFederatedHistory(context.Background(), f.subject.ID, federation, allowAuthorityWitness{}, resolve, now); err != nil {
 		t.Fatalf("sync initial history: %v", err)
 	}
 	if snapshot, err := target.Snapshot(f.subject.ID, resolve, now); err != nil || snapshot.Sequence != "1" {
@@ -52,18 +53,24 @@ func TestSynchronizeFederatedAuthorityImportsCurrentHistoryAndFailsOnStaleMirror
 	if err := first.PublishOwnerAuthorityHistory(f.subject.ID, mustAuthorityBundleJSON(t, updated)); err != nil {
 		t.Fatal(err)
 	}
-	if err := target.SynchronizeFederatedHistory(context.Background(), f.subject.ID, federation, resolve, now.Add(time.Minute)); !errors.Is(err, ErrAuthorityStale) {
+	if err := target.SynchronizeFederatedHistory(context.Background(), f.subject.ID, federation, allowAuthorityWitness{}, resolve, now.Add(time.Minute)); !errors.Is(err, ErrAuthorityStale) {
 		t.Fatalf("one-provider update was accepted: %v", err)
 	}
 	if _, err := federation.PublishOwnerAuthorityHistory(context.Background(), f.subject.ID, updated); err != nil {
 		t.Fatal(err)
 	}
-	if err := target.SynchronizeFederatedHistory(context.Background(), f.subject.ID, federation, resolve, now.Add(time.Minute)); err != nil {
+	if err := target.SynchronizeFederatedHistory(context.Background(), f.subject.ID, federation, allowAuthorityWitness{}, resolve, now.Add(time.Minute)); err != nil {
 		t.Fatalf("sync agreed updated history: %v", err)
 	}
 	if snapshot, err := target.Snapshot(f.subject.ID, resolve, now.Add(time.Minute)); err != nil || snapshot.Sequence != "2" || !containsArchiveID(snapshot.ArchiveIDs, f.archiveID) {
 		t.Fatalf("target updated snapshot=%+v err=%v", snapshot, err)
 	}
+}
+
+type allowAuthorityWitness struct{}
+
+func (allowAuthorityWitness) VerifyFreshness(context.Context, identitywitness.SubjectKind, string, string, string, time.Time) error {
+	return nil
 }
 
 func TestSynchronizeFederatedAuthorityFreezesValidCompetingSuccessors(t *testing.T) {
@@ -114,7 +121,7 @@ func TestSynchronizeFederatedAuthorityFreezesValidCompetingSuccessors(t *testing
 			t.Fatal(err)
 		}
 	}
-	err = target.SynchronizeFederatedHistory(context.Background(), f.subject.ID, federation, resolve, f.now.Add(time.Minute))
+	err = target.SynchronizeFederatedHistory(context.Background(), f.subject.ID, federation, allowAuthorityWitness{}, resolve, f.now.Add(time.Minute))
 	if !errors.Is(err, ErrAuthorityFork) {
 		t.Fatalf("competing valid histories error=%v, want frozen fork", err)
 	}

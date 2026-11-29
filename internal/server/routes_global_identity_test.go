@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -20,9 +21,30 @@ import (
 	"github.com/integrated-recorder/core/internal/discoveryprotocol"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/management"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 )
+
+type recordingWitnessPublisher struct {
+	calls    int
+	kind     identitywitness.SubjectKind
+	subject  string
+	sequence string
+	headHash string
+	body     []byte
+}
+
+func (*recordingWitnessPublisher) VerifyFreshness(context.Context, identitywitness.SubjectKind, string, string, string, time.Time) error {
+	return nil
+}
+
+func (w *recordingWitnessPublisher) PublishHistory(_ context.Context, kind identitywitness.SubjectKind, subjectID, sequence, headHash string, body []byte, _ time.Time) ([]identitywitness.Status, error) {
+	w.calls++
+	w.kind, w.subject, w.sequence, w.headHash = kind, subjectID, sequence, headHash
+	w.body = append([]byte(nil), body...)
+	return nil, nil
+}
 
 func TestNodeIdentityAPIIsAuthenticatedCSRFProtectedAndNeverExposesPrivateKey(t *testing.T) {
 	root := t.TempDir()
@@ -243,6 +265,132 @@ func TestGlobalIdentityForkResolutionRouteAppliesRootSignedChoice(t *testing.T) 
 	}
 }
 
+func TestGlobalIdentityForkResolutionRouteAppliesSecondStageRootChoice(t *testing.T) {
+	root := t.TempDir()
+	auth, err := authn.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.Bootstrap("local-admin", "fork-resolution-second-stage-password"); err != nil {
+		t.Fatal(err)
+	}
+	session, err := auth.LoginAs("local-admin", "fork-resolution-second-stage-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rootKey, genesis, signature, handle, credential, challenge, identityID := signedTestGenesis(t)
+	seed, err := globalidentity.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.CreateGenesis(genesis, signature, handle, credential, challenge); err != nil {
+		t.Fatal(err)
+	}
+	initial, _, err := seed.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, firstSignature, _ := signedRouteNodeDelegation(t, rootKey, identityID, initial.HeadHash, 0x71)
+	second, secondSignature, _ := signedRouteNodeDelegation(t, rootKey, identityID, initial.HeadHash, 0x72)
+	if err := seed.ApplyNodeEvent(first, firstSignature); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.ApplyNodeEvent(second, secondSignature); !errors.Is(err, globalidentity.ErrIdentityFork) {
+		t.Fatalf("competing initial successors did not freeze seed history: %v", err)
+	}
+	forkedHistory, err := seed.ExportHistory()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stores := make([]*globalidentity.Store, 2)
+	for index := range stores {
+		stores[index], err = globalidentity.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stores[index].CreateGenesis(genesis, signature, handle, credential, challenge); err != nil {
+			t.Fatal(err)
+		}
+		if err := stores[index].ImportHistory(forkedHistory, ""); err != nil && !errors.Is(err, globalidentity.ErrIdentityFork) {
+			t.Fatalf("import initial fork into store %d: %v", index, err)
+		}
+		choices, err := stores[index].ForkChoices()
+		if err != nil || len(choices) != 1 {
+			t.Fatalf("store %d initial choices=%+v err=%v", index, choices, err)
+		}
+		choice := choices[0]
+		selected := choice.FirstHeadHash
+		if index == 1 {
+			selected = choice.SecondHeadHash
+		}
+		decision, decisionSignature := signRouteIdentityEvent(t, rootKey, identityID, "2", selected, "fork_resolve", map[string]any{
+			"fork_id": choice.ForkID, "previous_event_hash": choice.PreviousHash,
+			"first_head_hash": choice.FirstHeadHash, "second_head_hash": choice.SecondHeadHash,
+			"selected_head_hash": selected,
+		})
+		if err := stores[index].ApplyForkResolution(decision, decisionSignature); err != nil {
+			t.Fatalf("apply first-stage root decision %d: %v", index, err)
+		}
+	}
+	otherResolution, err := stores[1].ExportHistory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stores[0].ImportHistory(otherResolution, ""); !errors.Is(err, globalidentity.ErrIdentityFork) {
+		t.Fatalf("opposing valid first-stage decisions did not refreeze identity: %v", err)
+	}
+	choices, err := stores[0].ForkChoices()
+	if err != nil || len(choices) != 1 || !choices[0].ResolutionConflict {
+		t.Fatalf("second-stage resolution conflict unavailable: choices=%+v err=%v", choices, err)
+	}
+	choice := choices[0]
+	selectedHead := choice.FirstHeadHash
+	selectedResolution := choice.FirstResolutionEventHash
+	selectedSequence := choice.FirstSequence
+	if selectedHead == "" || selectedResolution == "" || selectedSequence == "" || choice.SecondResolutionEventHash == "" {
+		t.Fatalf("second-stage evidence incomplete: %+v", choice)
+	}
+	secondStage, secondStageSignature := signRouteIdentityEvent(t, rootKey, identityID, "3", selectedHead, "fork_resolution_resolve", map[string]any{
+		"fork_id":                        choice.ResolutionForkID,
+		"previous_event_hash":            choice.ResolutionParentHash,
+		"conflict_fork_id":               choice.ForkID,
+		"conflict_previous_event_hash":   choice.PreviousHash,
+		"first_head_hash":                choice.FirstHeadHash,
+		"second_head_hash":               choice.SecondHeadHash,
+		"selected_head_hash":             selectedHead,
+		"first_resolution_event_hash":    choice.FirstResolutionEventHash,
+		"second_resolution_event_hash":   choice.SecondResolutionEventHash,
+		"selected_resolution_event_hash": selectedResolution,
+	})
+	body, err := json.Marshal(identityEventEnvelope{
+		CanonicalEvent: base64.RawURLEncoding.EncodeToString(secondStage),
+		Signature:      base64.RawURLEncoding.EncodeToString(secondStageSignature),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	products, err := management.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: stores[0], Management: products})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/global-identity/forks/resolve", string(body), session))
+	if response.Code != http.StatusOK || response.Header().Get("X-Audit-Status") != "recorded" {
+		t.Fatalf("second-stage root resolution route status=%d body=%s", response.Code, response.Body.String())
+	}
+	resolved, exists, err := stores[0].Snapshot()
+	if err != nil || !exists || resolved.Frozen || resolved.Sequence != "3" || resolved.ForkCount != 1 {
+		t.Fatalf("second-stage route did not retain and resolve evidence: snapshot=%+v exists=%v err=%v", resolved, exists, err)
+	}
+	audit := products.Audit(10)
+	if len(audit) != 1 || audit[0].Type != "global_identity_fork_resolved" || audit[0].ObjectID != choice.ResolutionForkID {
+		t.Fatalf("second-stage route resolution was not safely audited: %+v", audit)
+	}
+}
+
 func signedRouteNodeDelegation(t *testing.T, rootKey ed25519.PrivateKey, identityID, parentHash string, seed byte) ([]byte, []byte, string) {
 	t.Helper()
 	seedBytes := make([]byte, ed25519.SeedSize)
@@ -444,7 +592,14 @@ func TestGlobalIdentityHistoryPublishRequiresConfiguredFederationAndPublishesSig
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: local, GlobalIdentityRegistry: registry, IdentityFederation: federation, Management: products})
+	withoutWitness := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: local, GlobalIdentityRegistry: registry, IdentityFederation: federation, Management: products})
+	witnessMissing := httptest.NewRecorder()
+	withoutWitness.ServeHTTP(witnessMissing, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/global-identity/history/publish", "", session))
+	if witnessMissing.Code != http.StatusBadGateway || !strings.Contains(witnessMissing.Body.String(), "identity_witness_publish_incomplete") {
+		t.Fatalf("unconfigured witness publication status=%d body=%s", witnessMissing.Code, witnessMissing.Body.String())
+	}
+	witness := &recordingWitnessPublisher{}
+	handler := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: local, GlobalIdentityRegistry: registry, IdentityFederation: federation, IdentityWitness: witness, Management: products})
 	csrf := authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/global-identity/history/publish", "", session)
 	csrf.Header.Del("X-CSRF-Token")
 	denied := httptest.NewRecorder()
@@ -456,6 +611,10 @@ func TestGlobalIdentityHistoryPublishRequiresConfiguredFederationAndPublishesSig
 	handler.ServeHTTP(published, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/global-identity/history/publish", "", session))
 	if published.Code != http.StatusOK || !strings.Contains(published.Body.String(), identityID) {
 		t.Fatalf("history publish status=%d body=%s", published.Code, published.Body.String())
+	}
+	publishedSummary, initialized, err := local.Snapshot()
+	if err != nil || !initialized || witness.calls != 1 || witness.kind != identitywitness.GlobalIdentity || witness.subject != identityID || witness.sequence != publishedSummary.Sequence || witness.headHash != publishedSummary.HeadHash || len(witness.body) == 0 {
+		t.Fatalf("identity history did not reach the witness publisher: snapshot=%+v calls=%d kind=%s subject=%s sequence=%s head=%s err=%v", publishedSummary, witness.calls, witness.kind, witness.subject, witness.sequence, witness.headHash, err)
 	}
 	for _, directory := range []*discovery.Directory{first, second} {
 		bundle, found, err := directory.LookupIdentityHistory(identityID)
@@ -558,7 +717,7 @@ func TestIdentityMutationRepublishesCurrentHistoryToEveryConfiguredProvider(t *t
 	if _, err := federation.PublishIdentityHistory(t.Context(), bundle, now); err != nil {
 		t.Fatal(err)
 	}
-	handler := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: identity, IdentityFederation: federation, Management: products})
+	handler := NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: identity, IdentityFederation: federation, IdentityWitness: allowServerIdentityWitness{}, Management: products})
 	identitySnapshot, _, err = identity.Snapshot()
 	if err != nil {
 		t.Fatal(err)

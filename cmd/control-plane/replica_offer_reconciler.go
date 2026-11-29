@@ -267,7 +267,10 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 				continue
 			}
 			for _, providerID := range plan {
-				if created >= maxPerPass || ctx.Err() != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if created >= maxPerPass {
 					break
 				}
 				leaseID, idErr := newAutomaticReplicaLeaseID()
@@ -299,6 +302,9 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 				}
 				leaseItems = append(leaseItems, issued)
 				created++
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 		}
 	}

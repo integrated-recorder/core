@@ -518,7 +518,7 @@ func TestPeerArchiveHeadAllowsForeignOwnerOnlyForMatchingAuthenticatedIdentity(t
 		snapshot:                  expectedSnapshot,
 	}
 	handler := NewWithOptions(nil, nil, nil, Options{
-		Auth: users, GlobalIdentity: localIdentity, GlobalIdentityRegistry: registry, IdentityFederation: federation,
+		Auth: users, GlobalIdentity: localIdentity, GlobalIdentityRegistry: registry, IdentityFederation: federation, IdentityWitness: allowServerIdentityWitness{},
 		OwnerAuthority: ownerStore, NodeIdentity: localNodeStore, PeerSessions: peerManager,
 	})
 	capabilities := httptest.NewRecorder()

@@ -76,6 +76,22 @@ func TestResponseFramesBoundChunksAndDetectReorderingOrMutation(t *testing.T) {
 	}
 }
 
+func TestSessionDEKResponseKindSurvivesFramingRoundTrip(t *testing.T) {
+	requestID, _, err := peerprotocol.NewCommand(bytes.NewReader(bytes.Repeat([]byte{0x3a}, 48)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"envelope_version":"ir.session-dek-envelope/1"}`)
+	frames, err := EncodeResponse(requestID, responseKindSessionDEK, body)
+	if err != nil {
+		t.Fatalf("encode session DEK response: %v", err)
+	}
+	response, err := ReceiveResponse(context.Background(), &memorySession{received: frames}, requestID, MaxPeerResponseBytes)
+	if err != nil || response.Kind != responseKindSessionDEK || !bytes.Equal(response.Body, body) {
+		t.Fatalf("session DEK response kind=%d body=%q err=%v", response.Kind, response.Body, err)
+	}
+}
+
 func TestClientRoundTripBindsResponseToSignedCommandAndRemoteNode(t *testing.T) {
 	command := peerAPIClientCommand(t, "nd_bbbbbbbbbbbbbbbbbbbbbb")
 	body := []byte(`{"ok":true}`)
@@ -292,6 +308,29 @@ func TestReplicaOfferPagingCrossesDurableReceiverValidation(t *testing.T) {
 	sourceProgress, err := sourceStore.Get(ctx, offer.LeaseID)
 	if err != nil || len(sourceProgress.Progress) != len(objects) || sourceProgress.Progress[0].ObjectID != objects[0].ObjectID || sourceProgress.Progress[0].CommittedOffset != "1" {
 		t.Fatalf("source did not persist the exact provider checkpoint: progress=%+v err=%v", sourceProgress.Progress, err)
+	}
+	var diagnosticOperation, diagnosticStage, diagnosticCode string
+	service.Diagnostic = func(operation, stage, code string) {
+		diagnosticOperation, diagnosticStage, diagnosticCode = operation, stage, code
+	}
+	zeroOffset, err := lease.SignCheckpoint(lease.Checkpoint{
+		Version: lease.ProtocolVersion, LeaseID: offer.LeaseID, OfferHash: offerHash,
+		ObjectID: objects[0].ObjectID, CommittedOffset: "0", ProviderNodeID: providerNodeID,
+		RecordedAt: now.Add(2 * time.Second).Format(time.RFC3339),
+	}, providerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SubmitReplicaCheckpoint(ctx, archiveID, snapshotID, offer.LeaseID, zeroOffset); err == nil {
+		t.Fatal("source accepted a validly signed zero-offset checkpoint")
+	} else {
+		var remote RemoteError
+		if !errors.As(err, &remote) || remote.Code != "request_invalid" {
+			t.Fatalf("invalid checkpoint returned an unexpected public failure: %v", err)
+		}
+	}
+	if diagnosticOperation != "replica.checkpoint" || diagnosticStage != "lease_checkpoint" || diagnosticCode != "request_invalid" {
+		t.Fatalf("checkpoint diagnostic=(%q,%q,%q), want bounded operation/stage/code", diagnosticOperation, diagnosticStage, diagnosticCode)
 	}
 	forged := checkpoint
 	forged.Checkpoint.CommittedOffset = "0"

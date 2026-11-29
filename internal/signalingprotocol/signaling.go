@@ -230,19 +230,19 @@ func ValidateSigningAuthority(m Message, resolve IdentityResolver, now time.Time
 	issued, _ := parseTime(m.IssuedAt)
 	expires, _ := parseTime(m.ExpiresAt)
 	if now.Before(issued.Add(-MaxClockSkew)) || !now.Before(expires) || expires.After(now.Add(MaxMessageTTL+MaxClockSkew)) {
-		return ErrStale
+		return fmt.Errorf("%w: signing time", ErrStale)
 	}
 	sourceHistorical, err := resolve(m.SourceIdentityID, m.SourceHeadHash, now)
 	if err != nil || !fresh(sourceHistorical, m.SourceIdentityID, m.SourceHeadHash, now) {
-		return ErrStale
+		return fmt.Errorf("%w: signing source historical state", ErrStale)
 	}
 	sourceCurrent, err := resolve(m.SourceIdentityID, "", now)
 	if err != nil || !fresh(sourceCurrent, m.SourceIdentityID, m.SourceHeadHash, now) {
-		return ErrStale
+		return fmt.Errorf("%w: signing source current state", ErrStale)
 	}
 	targetCurrent, err := resolve(m.TargetIdentityID, "", now)
 	if err != nil || targetCurrent.Frozen || targetCurrent.IdentityID != m.TargetIdentityID || targetCurrent.VerifiedAt.IsZero() || now.Before(targetCurrent.VerifiedAt) || targetCurrent.FreshUntil.IsZero() || !now.Before(targetCurrent.FreshUntil) {
-		return ErrStale
+		return fmt.Errorf("%w: signing target current state", ErrStale)
 	}
 	sourceKey := sourceCurrent.CurrentKeys["node:"+m.SourceNodeID]
 	historicalKey := sourceHistorical.CurrentKeys["node:"+m.SourceNodeID]

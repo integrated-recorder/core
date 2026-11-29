@@ -32,6 +32,7 @@ import (
 	"github.com/integrated-recorder/core/internal/derivative"
 	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/integrity"
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/management"
@@ -722,6 +723,21 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 			identityFederation = nil
 		}
 	}
+	var identityWitnessClient *identitywitness.Client
+	if os.Getenv("IR_IDENTITY_WITNESS_CONFIG_INVALID") == "1" {
+		// Runtime Host bounds optional witness configuration before launching
+		// this process. Keep malformed configuration fail-closed without
+		// disrupting local recording or logging operator-supplied trust data.
+		log.Printf("identity witness unavailable: configuration invalid")
+	} else if witnessConfig := strings.TrimSpace(os.Getenv("IR_IDENTITY_WITNESS_CONFIG")); witnessConfig != "" {
+		identityWitnessClient, err = identitywitness.NewClientFromJSON(witnessConfig, nil)
+		if err != nil {
+			// Public key configuration is a local trust decision. Invalid witness
+			// config disables distributed authority without affecting recording.
+			log.Printf("identity witness unavailable: configuration invalid")
+			identityWitnessClient = nil
+		}
+	}
 	var replicaLeaseStore *lease.Store
 	if globalIdentityStore != nil && ownerAuthorityStore != nil {
 		localNodeID := ""
@@ -730,7 +746,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 				localNodeID = info.NodeID
 			}
 		}
-		replicaLeaseStore, err = openReplicaLeaseStore(config.dataDir, globalIdentityStore, globalIdentityRegistry, identityFederation, ownerAuthorityStore, settings.Current().Replication.ProviderCapacityBytes, localNodeID)
+		replicaLeaseStore, err = openReplicaLeaseStore(config.dataDir, globalIdentityStore, globalIdentityRegistry, identityFederation, identityWitnessClient, ownerAuthorityStore, settings.Current().Replication.ProviderCapacityBytes, localNodeID)
 		if err != nil {
 			// Invalid replica-retention state disables only the distributed
 			// lease surface; local acquisition and archive access remain usable.
@@ -755,10 +771,10 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 		log.Printf("peer ICE configuration unavailable: settings invalid")
 		peerTURNAuth = nil
 	}
-	peerSessions := newPeerSessionSlot(config.dataDir, globalIdentityStore, globalIdentityRegistry, identityFederation, ownerAuthorityStore, archiveCatalogStore, nodeIdentityStore, replicaLeaseStore, replicaCiphertexts, peerTURNAuth)
+	peerSessions := newPeerSessionSlot(config.dataDir, globalIdentityStore, globalIdentityRegistry, identityFederation, identityWitnessClient, ownerAuthorityStore, archiveCatalogStore, nodeIdentityStore, replicaLeaseStore, replicaCiphertexts, peerTURNAuth)
 	var peerConnectionPass func(context.Context) error
 	if peerSessions != nil && globalIdentityStore != nil && globalIdentityRegistry != nil &&
-		identityFederation != nil && ownerAuthorityStore != nil && archiveCatalogStore != nil &&
+		identityFederation != nil && identityWitnessClient != nil && ownerAuthorityStore != nil && archiveCatalogStore != nil &&
 		nodeIdentityStore != nil && replicaLeaseStore != nil && replicaCiphertexts != nil {
 		cursorStore, cursorErr := openPeerConnectionCursorStore(filepath.Join(config.dataDir, "peer-connection"))
 		if cursorErr != nil {
@@ -769,7 +785,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 		} else {
 			identityResolver := authority.IdentityStateResolverFromFederated(
 				globalIdentityStore,
-				authority.NewFederatedIdentityResolver(globalIdentityRegistry, identityFederation),
+				authority.NewFederatedIdentityResolver(globalIdentityRegistry, identityFederation, identityWitnessClient),
 			)
 			peerReconciler := &peerConnectionReconciler{
 				identity: globalIdentityStore, node: nodeIdentityStore, peers: peerSessions,
@@ -784,10 +800,10 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 	var replicaOfferPass func(context.Context, time.Time) error
 	var replicaRenewalPass func(context.Context, time.Time) error
 	if replicaLeaseStore != nil && replicaCiphertexts != nil && globalIdentityStore != nil &&
-		globalIdentityRegistry != nil && ownerAuthorityStore != nil && nodeIdentityStore != nil && peerSessions != nil && identityFederation != nil {
+		globalIdentityRegistry != nil && ownerAuthorityStore != nil && nodeIdentityStore != nil && peerSessions != nil && identityFederation != nil && identityWitnessClient != nil {
 		identityResolver := authority.IdentityStateResolverFromFederated(
 			globalIdentityStore,
-			authority.NewFederatedIdentityResolver(globalIdentityRegistry, identityFederation),
+			authority.NewFederatedIdentityResolver(globalIdentityRegistry, identityFederation, identityWitnessClient),
 		)
 		transferReconciler := &replicaTransferReconciler{
 			leases: replicaLeaseStore, identity: globalIdentityStore, resolve: identityResolver,
@@ -825,7 +841,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 	api := server.NewWithOptions(manager, adapters, configs, server.Options{
 		Storage: store, Management: products, Integrity: integrityService, Derivatives: exportService,
 		StorageDiagnostics: storageDiagnostics,
-		Previews:           previewService, Watches: watchService, Auth: authService, GlobalIdentity: globalIdentityStore, GlobalIdentityRegistry: globalIdentityRegistry, IdentityFederation: identityFederation, OwnerAuthority: ownerAuthorityStore, ArchiveCatalog: archiveCatalogStore, NodeIdentity: nodeIdentityStore, PeerSessions: peerSessions, ReplicaLeases: replicaLeaseStore, ReplicaCiphertexts: replicaCiphertexts, Settings: settings,
+		Previews:           previewService, Watches: watchService, Auth: authService, GlobalIdentity: globalIdentityStore, GlobalIdentityRegistry: globalIdentityRegistry, IdentityFederation: identityFederation, IdentityWitness: identityWitnessClient, OwnerAuthority: ownerAuthorityStore, ArchiveCatalog: archiveCatalogStore, NodeIdentity: nodeIdentityStore, PeerSessions: peerSessions, ReplicaLeases: replicaLeaseStore, ReplicaCiphertexts: replicaCiphertexts, Settings: settings,
 		InitialIntegrityConcurrency: settings.IntegrityConcurrency(), InitialStorageSettings: &startupSettings.Storage,
 		ReplicaImportGate:  replicaImportGate,
 		ForceSecureCookies: config.forceSecureCookies, StartedAt: time.Now().UTC(), BuildInfo: buildinfo.Current(),
@@ -837,7 +853,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 	cleanupStorageRuntime = false
 	tombstoneDelivery := &replicaTombstoneDeliveryReconciler{
 		leases: replicaLeaseStore, identity: globalIdentityStore, registry: globalIdentityRegistry,
-		federated: identityFederation, authority: ownerAuthorityStore, node: nodeIdentityStore, peers: peerSessions,
+		federated: identityFederation, witness: identityWitnessClient, authority: ownerAuthorityStore, node: nodeIdentityStore, peers: peerSessions,
 	}
 	replicaMaintenancePass := func(ctx context.Context, now time.Time) error {
 		var passErrors []error

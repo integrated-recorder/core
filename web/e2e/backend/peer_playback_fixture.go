@@ -40,7 +40,9 @@ type e2ePlaybackPeer struct {
 type e2ePlaybackArchive struct {
 	snapshot   archivesnapshot.Snapshot
 	manifest   replication.ReplicaManifest
+	bundle     replication.Bundle
 	ciphertext map[string][]byte
+	canonical  map[archiveindex.Coordinate][]byte
 }
 
 func newE2EPlaybackPeer(identity *globalidentity.Store) *e2ePlaybackPeer {
@@ -288,7 +290,7 @@ func buildE2EPlaybackArchive(archiveID string, rawDEK []byte) (e2ePlaybackArchiv
 	if err != nil {
 		return e2ePlaybackArchive{}, err
 	}
-	return e2ePlaybackArchive{snapshot: snapshot, manifest: manifest, ciphertext: ciphertexts}, nil
+	return e2ePlaybackArchive{snapshot: snapshot, manifest: manifest, bundle: bundle, ciphertext: ciphertexts, canonical: payloads}, nil
 }
 
 func e2eObjectID(ciphertextSHA256 string) string {

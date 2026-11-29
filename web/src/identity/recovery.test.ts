@@ -12,6 +12,10 @@ import {
   signRecoveryMessage,
   signIdentityGenesis,
   signIdentitySuccessor,
+  canonicalIdentityJSON,
+  legacyIdentityHistoryDigest,
+  legacyOwnerSubjectHistoryDigest,
+  signLegacyIdentityWitnessTransition,
 } from './recovery'
 
 const vectorEntropy = new Uint8Array(32)
@@ -103,6 +107,103 @@ describe('global identity offline recovery', () => {
       material.entropy.fill(0)
       material.file.fill(0)
     }
+  })
+
+  it('exports a canonical recovery-root-signed legacy witness transition bound to the exact history', async () => {
+    const keys = await deriveRecoveryKeys(vectorEntropy)
+    const history = {
+      events: [{ canonical_event: 'eyJ2ZXJzaW9uIjoxfQ', signature: 'signature' }],
+      identity_id: keys.identityId,
+      format: 'ir.identity.history/1' as const,
+    }
+    try {
+      const historyHash = await legacyIdentityHistoryDigest(history)
+      expect(historyHash).toBe(await legacyIdentityHistoryDigest({
+        format: history.format,
+        identity_id: history.identity_id,
+        events: history.events,
+      }))
+      const transition = signLegacyIdentityWitnessTransition(keys, {
+        subject_kind: 'global_identity',
+        subject_id: keys.identityId,
+        sequence: '7',
+        head_hash: `sha256:${'a'.repeat(64)}`,
+        history_sha256: historyHash,
+        issued_at: '2026-01-02T03:04:05Z',
+      })
+      expect(transition).toMatchObject({
+        transition_version: 'ir.identity.witness.legacy-transition/1',
+        subject_kind: 'global_identity',
+        subject_id: keys.identityId,
+        sequence: '7',
+        head_hash: `sha256:${'a'.repeat(64)}`,
+        history_sha256: historyHash,
+        issued_at: '2026-01-02T03:04:05Z',
+      })
+      expect(Object.keys(transition).sort()).toEqual([
+        'head_hash', 'history_sha256', 'issued_at', 'sequence', 'signature', 'subject_id', 'subject_kind', 'transition_version',
+      ])
+      const { signature, ...payload } = transition
+      const signedBytes = new Uint8Array([
+        ...new TextEncoder().encode('IR/identity-witness-legacy-transition/v1/sign\0'),
+        ...new TextEncoder().encode(canonicalIdentityJSON(payload)),
+      ])
+      const signatureBytes = Uint8Array.from(Buffer.from(signature, 'base64url'))
+      expect(ed25519.verify(signatureBytes, signedBytes, keys.signingPublicKey)).toBe(true)
+      expect(ed25519.verify(signatureBytes, new TextEncoder().encode(`${new TextDecoder().decode(signedBytes)}x`), keys.signingPublicKey)).toBe(false)
+      expect(() => signLegacyIdentityWitnessTransition(keys, {
+        subject_kind: 'global_identity',
+        subject_id: keys.identityId,
+        sequence: '07',
+        head_hash: `sha256:${'a'.repeat(64)}`,
+        history_sha256: historyHash,
+        issued_at: '2026-01-02T03:04:05.000Z',
+      })).toThrow(/fields/u)
+    } finally {
+      keys.destroy()
+    }
+    expect(keys.signingSeed.every(byte => byte === 0)).toBe(true)
+    expect(keys.encryptionPrivateKey.every(byte => byte === 0)).toBe(true)
+  })
+
+  it('hashes the OwnerSubject witness projection and signs an os_ subject with its controller recovery root', async () => {
+    const keys = await deriveRecoveryKeys(vectorEntropy)
+    const subjectID = 'os_abcdefghijklmnopqrstuv'
+    const events = [{ event: { event_version: 'ir.owner-authority.event/1', sequence: '1' }, signature: 'AQ==' }]
+    try {
+      const digest = await legacyOwnerSubjectHistoryDigest({
+        identity_id: keys.identityId,
+        subject_id: subjectID,
+        events,
+        fork_events: null,
+      })
+      const expectedProjection = {
+        schema_version: '1', identity_id: keys.identityId, subject_id: subjectID, events, fork_events: [],
+      }
+      const expectedBytes = new TextEncoder().encode(canonicalIdentityJSON(expectedProjection))
+      const expectedDigestBytes = new Uint8Array(await webcrypto.subtle.digest('SHA-256', expectedBytes))
+      expect(digest).toBe(`sha256:${[...expectedDigestBytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`)
+      expect(digest).toBe(await legacyOwnerSubjectHistoryDigest({
+        identity_id: keys.identityId, subject_id: subjectID, events, fork_events: [],
+      }))
+      const transition = signLegacyIdentityWitnessTransition(keys, {
+        subject_kind: 'owner_subject',
+        subject_id: subjectID,
+        sequence: '1',
+        head_hash: `sha256:${'b'.repeat(64)}`,
+        history_sha256: digest,
+        issued_at: '2026-01-02T03:04:05Z',
+      })
+      expect(transition.subject_id).toBe(subjectID)
+      expect(transition.subject_id).not.toBe(keys.identityId)
+      expect(transition.subject_kind).toBe('owner_subject')
+      const { signature, ...payload } = transition
+      const signedBytes = new Uint8Array([
+        ...new TextEncoder().encode('IR/identity-witness-legacy-transition/v1/sign\0'),
+        ...new TextEncoder().encode(canonicalIdentityJSON(payload)),
+      ])
+      expect(ed25519.verify(Uint8Array.from(Buffer.from(signature, 'base64url')), signedBytes, keys.signingPublicKey)).toBe(true)
+    } finally { keys.destroy() }
   })
 
   it('rejects values that cannot be represented in canonical identity event JSON', async () => {

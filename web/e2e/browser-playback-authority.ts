@@ -115,3 +115,122 @@ export async function openPlaybackEnvelope(
     keyPair.destroy()
   }
 }
+
+/**
+ * Test-only authority fixture for a second, independently enrolled controller
+ * identity. The browser derives its normal recovery signing key and submits
+ * standard signed OwnerSubject events through the real authenticated API.
+ */
+export async function createCrossIdentityPlaybackAuthority(phrase: string, audienceNodeID: string, archiveID: string, sourceNodeID?: string, replicationProviderNodeIDs: string[] = []) {
+  const session = await authAPI.session()
+  if (!session.authenticated) throw new Error('controller local Owner session is unavailable')
+  const entropy = recoveryEntropyFromMnemonic(phrase)
+  const keys = await deriveRecoveryKeys(entropy)
+  entropy.fill(0)
+  try {
+    const status = await globalIdentityAPI.status()
+    const identity = status.identity
+    if (!identity || identity.frozen) throw new Error('controller Global Identity is unavailable')
+    const rawSubject = crypto.getRandomValues(new Uint8Array(16))
+    const ownerSubjectID = `os_${base64url(rawSubject)}`
+    rawSubject.fill(0)
+    const subject = {
+      subject_id: ownerSubjectID, subject_type: 'person' as const,
+      controller: { kind: 'identity' as const, id: identity.identity_id },
+      controller_policy: 'global_identity_recovery_root/1', policy_epoch: '1',
+      created_at: formatAuthorityTimestamp(new Date()),
+    }
+    const createdAt = formatAuthorityTimestamp(new Date())
+    await globalIdentityAPI.applyOwnerAuthorityEvent(signOwnerAuthorityEvent({
+      event_version: 'ir.owner-authority.event/1', identity_id: identity.identity_id,
+      identity_head_hash: identity.head_hash, subject_id: ownerSubjectID, sequence: '1',
+      operation: 'subject_create', issued_at: createdAt,
+      signer: { kind: 'identity', id: identity.identity_id }, signer_key_id: keys.signerKeyId,
+      payload: { subject },
+    }, keys.signingSeed))
+
+    let current = await globalIdentityAPI.ownerAuthoritySubject(ownerSubjectID)
+    const claimAt = formatAuthorityTimestamp(new Date())
+    await globalIdentityAPI.applyOwnerAuthorityEvent(signOwnerAuthorityEvent({
+      event_version: 'ir.owner-authority.event/1', identity_id: identity.identity_id,
+      identity_head_hash: identity.head_hash, subject_id: ownerSubjectID,
+      sequence: (BigInt(current.sequence) + 1n).toString(), previous_event_hash: current.head_hash,
+      operation: 'archive_claim', issued_at: claimAt,
+      signer: subject.controller, signer_key_id: keys.signerKeyId,
+      payload: { archive_id: archiveID },
+    }, keys.signingSeed))
+
+    current = await globalIdentityAPI.ownerAuthoritySubject(ownerSubjectID)
+    const now = new Date()
+    const issuedAt = formatAuthorityTimestamp(now)
+    const grant = {
+      grant_version: 'ir.capability.grant/1' as const, subject_id: ownerSubjectID,
+      issuer: subject.controller, audience: { kind: 'node' as const, id: audienceNodeID },
+      archive_id: archiveID, actions: ['archive.view'], not_before: issuedAt,
+      expires_at: formatAuthorityTimestamp(new Date(now.getTime() + 60 * 60 * 1000)),
+      delegation_depth: '0', nonce: createCapabilityNonce(),
+      policy_epoch: current.subject.policy_epoch, issuer_key_id: keys.signerKeyId,
+    }
+    const signedGrant = signCapabilityGrant(grant, keys.signingSeed)
+    const grantHash = await capabilityGrantHash(grant)
+    await globalIdentityAPI.applyOwnerAuthorityEvent(signOwnerAuthorityEvent({
+      event_version: 'ir.owner-authority.event/1', identity_id: identity.identity_id,
+      identity_head_hash: identity.head_hash, subject_id: ownerSubjectID,
+      sequence: (BigInt(current.sequence) + 1n).toString(), previous_event_hash: current.head_hash,
+      operation: 'grant_issue', issued_at: issuedAt,
+      signer: subject.controller, signer_key_id: keys.signerKeyId,
+      payload: { chain: [signedGrant] },
+    }, keys.signingSeed))
+    const replicaGrantHashes: string[] = []
+    for (const nodeID of [...new Set([audienceNodeID, sourceNodeID, ...replicationProviderNodeIDs].filter((value): value is string => Boolean(value)))]) {
+      current = await globalIdentityAPI.ownerAuthoritySubject(ownerSubjectID)
+      const replicaAt = formatAuthorityTimestamp(new Date())
+      const replicaGrant = {
+        grant_version: 'ir.capability.grant/1' as const, subject_id: ownerSubjectID,
+        issuer: subject.controller, audience: { kind: 'node' as const, id: nodeID },
+        archive_id: archiveID, actions: ['archive.replicate'], not_before: replicaAt,
+        expires_at: formatAuthorityTimestamp(new Date(Date.now() + 60 * 60 * 1000)),
+        delegation_depth: '0', nonce: createCapabilityNonce(),
+        policy_epoch: current.subject.policy_epoch, issuer_key_id: keys.signerKeyId,
+      }
+      const signedReplicaGrant = signCapabilityGrant(replicaGrant, keys.signingSeed)
+      const replicaGrantHash = await capabilityGrantHash(replicaGrant)
+      await globalIdentityAPI.applyOwnerAuthorityEvent(signOwnerAuthorityEvent({
+        event_version: 'ir.owner-authority.event/1', identity_id: identity.identity_id,
+        identity_head_hash: identity.head_hash, subject_id: ownerSubjectID,
+        sequence: (BigInt(current.sequence) + 1n).toString(), previous_event_hash: current.head_hash,
+        operation: 'grant_issue', issued_at: replicaAt,
+        signer: subject.controller, signer_key_id: keys.signerKeyId,
+        payload: { chain: [signedReplicaGrant] },
+      }, keys.signingSeed))
+      replicaGrantHashes.push(replicaGrantHash)
+    }
+    return { controllerIdentityID: identity.identity_id, ownerSubjectID, archiveID, grantHash, audienceNodeID, replicaGrantHashes }
+  } finally {
+    keys.destroy()
+  }
+}
+
+export async function revokeCrossIdentityPlaybackGrant(phrase: string, ownerSubjectID: string, grantHash: string) {
+  const session = await authAPI.session()
+  if (!session.authenticated) throw new Error('controller local Owner session is unavailable')
+  const entropy = recoveryEntropyFromMnemonic(phrase)
+  const keys = await deriveRecoveryKeys(entropy)
+  entropy.fill(0)
+  try {
+    const identity = (await globalIdentityAPI.status()).identity
+    if (!identity || identity.frozen) throw new Error('controller Global Identity is unavailable')
+    const current = await globalIdentityAPI.ownerAuthoritySubject(ownerSubjectID)
+    const issuedAt = formatAuthorityTimestamp(new Date())
+    return globalIdentityAPI.applyOwnerAuthorityEvent(signOwnerAuthorityEvent({
+      event_version: 'ir.owner-authority.event/1', identity_id: identity.identity_id,
+      identity_head_hash: identity.head_hash, subject_id: ownerSubjectID,
+      sequence: (BigInt(current.sequence) + 1n).toString(), previous_event_hash: current.head_hash,
+      operation: 'grant_revoke', issued_at: issuedAt,
+      signer: current.subject.controller, signer_key_id: keys.signerKeyId,
+      payload: { grant_hash: grantHash },
+    }, keys.signingSeed))
+  } finally {
+    keys.destroy()
+  }
+}

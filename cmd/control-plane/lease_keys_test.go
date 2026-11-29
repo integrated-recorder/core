@@ -37,7 +37,7 @@ func (f leaseKeyHistoryFixture) AuthorityProjectionAt(head string) (globalidenti
 
 func TestLocalLeaseKeyResolverUsesVerifiedHistoricalIdentityKey(t *testing.T) {
 	fixture, private := newLeaseKeyHistoryFixture(t, time.Now().UTC().Add(-time.Minute))
-	resolver := localLeaseKeyResolver{identity: fixture}
+	resolver := localLeaseKeyResolver{Identity: fixture}
 	key, err := resolver.VerifiedKey(context.Background(), authority.Principal{Kind: authority.PrincipalIdentity, ID: fixture.snapshot.IdentityID}, fixture.projection.VerifiedAt)
 	if err != nil || !key.Equal(private.Public().(ed25519.PublicKey)) {
 		t.Fatalf("historical identity key = %x, err = %v", key, err)
@@ -50,7 +50,7 @@ func TestLocalLeaseKeyResolverUsesVerifiedHistoricalIdentityKey(t *testing.T) {
 func TestLocalLeaseKeyResolverRejectsAmbiguousAndUntrustedTime(t *testing.T) {
 	issued := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	fixture, _ := newLeaseKeyHistoryFixture(t, issued)
-	resolver := localLeaseKeyResolver{identity: fixture}
+	resolver := localLeaseKeyResolver{Identity: fixture}
 	principal := authority.Principal{Kind: authority.PrincipalIdentity, ID: fixture.snapshot.IdentityID}
 	if _, err := resolver.VerifiedKey(context.Background(), principal, issued); !errors.Is(err, errLeaseIdentityKeyUnavailable) {
 		t.Fatalf("equal-timestamp signature boundary accepted: %v", err)
@@ -69,7 +69,7 @@ func TestLeaseKeyResolverFindsForeignNodeInVerifiedRegistryHistory(t *testing.T)
 	issued := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	local, _ := newLeaseKeyHistoryFixture(t, issued.Add(-time.Minute))
 	registry, foreignIdentityID, foreignNodeID, foreignNodePublic, foreignIdentityPublic := newRegisteredLeaseNodeIdentity(t, issued)
-	resolver := localLeaseKeyResolver{identity: local, registry: registry}
+	resolver := localLeaseKeyResolver{Identity: local, Registry: registry}
 
 	for principal, expected := range map[authority.Principal]ed25519.PublicKey{
 		{Kind: authority.PrincipalNode, ID: foreignNodeID}:         foreignNodePublic,

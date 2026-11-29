@@ -36,6 +36,12 @@ const (
 	maxLookupBody      = 8 << 10
 	maxRateEntries     = 10000
 	requestsPerMinute  = 120
+	// Identity histories are fetched repeatedly by freshness resolvers while
+	// multiple nodes may share one NAT address. Give this read-only endpoint a
+	// separate request budget, while bounding aggregate bytes independently so
+	// a high request allowance cannot become an unbounded egress allowance.
+	identityHistoryReadsPerMinute = 1200
+	identityHistoryBytesPerMinute = 64 << 20
 )
 
 var (
@@ -395,6 +401,7 @@ func (d *Directory) writeLocked(state directoryState) error {
 type rateBucket struct {
 	started time.Time
 	count   int
+	bytes   int64
 }
 
 // HTTPHandler exposes the bounded rendezvous storage API. It trusts no
@@ -402,6 +409,7 @@ type rateBucket struct {
 // bodies. Advertisement signature validity is checked before durable writes.
 func HTTPHandler(directory *Directory) http.Handler {
 	limiter := &requestLimiter{buckets: map[string]rateBucket{}}
+	identityHistoryReadLimiter := &requestLimiter{buckets: map[string]rateBucket{}}
 	mux := http.NewServeMux()
 	registerAuthorityHistoryRoutes(mux, directory, limiter)
 	mux.HandleFunc("PUT /v1/identity-histories/{identityID}", func(w http.ResponseWriter, r *http.Request) {
@@ -447,7 +455,7 @@ func HTTPHandler(directory *Directory) http.Handler {
 			http.Error(w, "directory unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if !limiter.allow(r.RemoteAddr, time.Now()) {
+		if !identityHistoryReadLimiter.allowWithLimit(r.RemoteAddr, time.Now(), identityHistoryReadsPerMinute) {
 			http.Error(w, "request unavailable", http.StatusTooManyRequests)
 			return
 		}
@@ -464,9 +472,19 @@ func HTTPHandler(directory *Directory) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		body, err := json.Marshal(bundle)
+		if err != nil || len(body) == 0 || len(body) > maxHistoryBody {
+			http.Error(w, "directory unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !identityHistoryReadLimiter.allowBytes(r.RemoteAddr, time.Now(), int64(len(body)), identityHistoryBytesPerMinute) {
+			http.Error(w, "request unavailable", http.StatusTooManyRequests)
+			return
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(bundle)
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		_, _ = w.Write(body)
 	})
 	mux.HandleFunc("POST /v1/advertisements", func(w http.ResponseWriter, r *http.Request) {
 		if directory == nil {
@@ -614,6 +632,13 @@ type requestLimiter struct {
 }
 
 func (l *requestLimiter) allow(remoteAddress string, now time.Time) bool {
+	return l.allowWithLimit(remoteAddress, now, requestsPerMinute)
+}
+
+func (l *requestLimiter) allowWithLimit(remoteAddress string, now time.Time, limit int) bool {
+	if limit <= 0 {
+		return false
+	}
 	host, _, err := net.SplitHostPort(remoteAddress)
 	if err != nil || host == "" {
 		return false
@@ -634,11 +659,44 @@ func (l *requestLimiter) allow(remoteAddress string, now time.Time) bool {
 	if now.Sub(bucket.started) >= time.Minute || bucket.started.IsZero() {
 		bucket = rateBucket{started: now}
 	}
-	if bucket.count >= requestsPerMinute {
+	if bucket.count >= limit {
 		l.buckets[host] = bucket
 		return false
 	}
 	bucket.count++
+	l.buckets[host] = bucket
+	return true
+}
+
+func (l *requestLimiter) allowBytes(remoteAddress string, now time.Time, bytes int64, limit int64) bool {
+	if bytes < 0 || limit <= 0 || bytes > limit {
+		return false
+	}
+	host, _, err := net.SplitHostPort(remoteAddress)
+	if err != nil || host == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.buckets) >= maxRateEntries {
+		for key, bucket := range l.buckets {
+			if now.Sub(bucket.started) > time.Minute {
+				delete(l.buckets, key)
+			}
+		}
+		if len(l.buckets) >= maxRateEntries {
+			return false
+		}
+	}
+	bucket := l.buckets[host]
+	if now.Sub(bucket.started) >= time.Minute || bucket.started.IsZero() {
+		bucket = rateBucket{started: now}
+	}
+	if bucket.bytes+bytes > limit {
+		l.buckets[host] = bucket
+		return false
+	}
+	bucket.bytes += bytes
 	l.buckets[host] = bucket
 	return true
 }

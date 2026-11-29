@@ -43,6 +43,13 @@ type peerSessionLifecycle interface {
 	MonitorConnection(context.Context, time.Duration) error
 }
 
+// peerSessionInitiator is exposed by the authenticated signaling transport.
+// A Node pair may receive two valid sessions when both operators initiate at
+// once. Both ends use the same Node-ID order to retain the same session.
+type peerSessionInitiator interface {
+	InitiatorNodeID() string
+}
+
 // A short ICE disconnect can recover by itself. This grace matches the
 // periodic peer reconciler cadence, after which removing the session permits
 // its next normal, freshly authenticated dial.
@@ -66,7 +73,7 @@ func (t SignalingTransport) Dial(ctx context.Context, identityID, nodeID string)
 	if err != nil {
 		return nil, err
 	}
-	return establishedSession{EstablishedPeer: peer}, nil
+	return establishedSession{EstablishedPeer: peer, requestGate: make(chan struct{}, 1)}, nil
 }
 
 func (t SignalingTransport) Accept(ctx context.Context) (PeerSession, error) {
@@ -78,7 +85,7 @@ func (t SignalingTransport) Accept(ctx context.Context) (PeerSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	return establishedSession{EstablishedPeer: peer}, nil
+	return establishedSession{EstablishedPeer: peer, requestGate: make(chan struct{}, 1)}, nil
 }
 
 func (t SignalingTransport) options() (peertransport.SignalingOptions, error) {
@@ -88,7 +95,13 @@ func (t SignalingTransport) options() (peertransport.SignalingOptions, error) {
 	return t.Options, nil
 }
 
-type establishedSession struct{ *peertransport.EstablishedPeer }
+type establishedSession struct {
+	*peertransport.EstablishedPeer
+	requestGate chan struct{}
+}
+
+func (s establishedSession) PeerRequestGate() chan struct{} { return s.requestGate }
+func (s establishedSession) InitiatorNodeID() string        { return s.EstablishedPeer.InitiatorNodeID }
 
 func (s establishedSession) Remote() authority.Principal { return s.Data.Remote() }
 func (s establishedSession) SessionID() string           { return s.Data.SessionID() }
@@ -113,8 +126,13 @@ type managedPeer struct {
 	session   PeerSession
 	identity  string
 	node      string
+	initiator string
 	connected time.Time
 	cancel    context.CancelFunc
+	// requestGate is shared by all scope-bound Clients for this session. The
+	// ordered data channel has one response stream, so independent per-Client
+	// locks would allow concurrent requests to consume each other's responses.
+	requestGate chan struct{}
 }
 
 type SessionInfo struct {
@@ -272,7 +290,15 @@ func (m *SessionManager) Client(nodeID string, maxResponseBytes int, scope Reque
 	session, identity, targetNode := peer.session, peer.identity, peer.node
 	m.mu.RUnlock()
 	scope.TargetIdentityID, scope.TargetNodeID = identity, targetNode
-	return NewScopedClient(session, maxResponseBytes, scope)
+	client, err := NewScopedClient(session, maxResponseBytes, scope)
+	if err != nil {
+		return nil, err
+	}
+	if peer.requestGate == nil {
+		return nil, ErrPeerNotConnected
+	}
+	client.gate = peer.requestGate
+	return client, nil
 }
 
 func (m *SessionManager) Close() error {
@@ -380,20 +406,51 @@ func (m *SessionManager) attach(session PeerSession) error {
 	if remote.Kind != authority.PrincipalNode || identityID == "" || nodeID == "" || session.SessionID() == "" {
 		return peertransport.ErrMessageRejected
 	}
+	initiator := ""
+	if source, ok := session.(peerSessionInitiator); ok {
+		initiator = source.InitiatorNodeID()
+		if initiator != "" && initiator != nodeID && initiator != m.service.NodeID {
+			return peertransport.ErrMessageRejected
+		}
+	}
 	m.mu.Lock()
 	if m.closed || !m.started || m.ctx == nil {
 		m.mu.Unlock()
 		return ErrSessionManagerClosed
 	}
-	if _, exists := m.peers[nodeID]; exists {
-		m.mu.Unlock()
-		return ErrPeerAlreadyConnected
+	var replaced *managedPeer
+	if existing := m.peers[nodeID]; existing != nil {
+		if existing.identity != identityID {
+			m.mu.Unlock()
+			return ErrPeerAlreadyConnected
+		}
+		// A deterministic initiator breaks the crossed-dial tie. Keep legacy
+		// first-session behavior for transports without authenticated direction
+		// metadata; never let caller-supplied or empty metadata replace a live
+		// session. The real signaling transport supplies this from the signed
+		// exchange itself.
+		if initiator == "" || existing.initiator == "" || initiator >= existing.initiator {
+			m.mu.Unlock()
+			return ErrPeerAlreadyConnected
+		}
+		replaced = existing
+		delete(m.peers, nodeID)
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
-	managed := &managedPeer{session: session, identity: identityID, node: nodeID, connected: time.Now().UTC(), cancel: cancel}
+	managed := &managedPeer{
+		session: session, identity: identityID, node: nodeID, initiator: initiator, connected: time.Now().UTC(), cancel: cancel,
+		requestGate: make(chan struct{}, 1),
+	}
+	if provider, ok := session.(requestGateProvider); ok && provider.PeerRequestGate() != nil {
+		managed.requestGate = provider.PeerRequestGate()
+	}
 	m.peers[nodeID] = managed
 	m.wg.Add(1)
 	m.mu.Unlock()
+	if replaced != nil {
+		replaced.cancel()
+		_ = replaced.session.Close()
+	}
 	go func() {
 		defer m.wg.Done()
 		serveDone := make(chan struct{})

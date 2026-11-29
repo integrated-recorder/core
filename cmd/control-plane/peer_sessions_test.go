@@ -266,7 +266,7 @@ func TestAuthorizePeerSessionAllowsCrossIdentityOnlyWithCurrentCapability(t *tes
 }
 
 func TestNewPeerSessionSlotUnavailableWithoutDurableIdentityPrerequisites(t *testing.T) {
-	slot := newPeerSessionSlot(t.TempDir(), nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	slot := newPeerSessionSlot(t.TempDir(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	if slot == nil {
 		t.Fatal("slot was not constructed")
 	}

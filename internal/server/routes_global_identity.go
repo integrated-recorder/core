@@ -21,6 +21,7 @@ import (
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 )
 
@@ -133,31 +134,56 @@ func (s *Server) globalIdentityHistoryPublish(w http.ResponseWriter, r *http.Req
 		writeCodedError(w, http.StatusBadGateway, "identity_history_publish_incomplete", "The signed identity history did not reach every configured Discovery provider.")
 		return
 	}
+	summary, err := globalidentity.SummarizeHistoryBundle(bundle)
+	if err != nil {
+		writeCodedError(w, http.StatusServiceUnavailable, "global_identity_unavailable", "The signed public identity history is unavailable.")
+		return
+	}
+	encoded, err := json.Marshal(bundle)
+	if err != nil {
+		writeCodedError(w, http.StatusServiceUnavailable, "global_identity_unavailable", "The signed public identity history is unavailable.")
+		return
+	}
+	witnesses, err := s.publishWitnessHistory(r.Context(), identitywitness.GlobalIdentity, snapshot.IdentityID, summary.Sequence, summary.HeadHash, encoded)
+	if err != nil {
+		writeCodedError(w, http.StatusBadGateway, "identity_witness_publish_incomplete", "The signed identity history did not reach the configured independent witness quorum.")
+		return
+	}
 	if !s.auditMutation(w, r, "global_identity_history_published", snapshot.IdentityID) {
 		writeCodedError(w, http.StatusServiceUnavailable, "audit_unavailable", "Identity history was published but its audit record could not be written.")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"identity_id": snapshot.IdentityID, "head_hash": snapshot.HeadHash, "providers": providers})
+	writeJSON(w, http.StatusOK, map[string]any{"identity_id": snapshot.IdentityID, "head_hash": summary.HeadHash, "providers": providers, "witnesses": witnesses})
 }
 
 // publishCurrentIdentityHistory mirrors a committed local identity mutation
-// after it has already been durably accepted. Federation outages never roll
-// back local identity changes or interrupt local recording; they remain
-// visible as a bounded, sanitized status for an operator to retry.
+// to Discovery and the independent witness quorum after it has already been
+// durably accepted. Publication outages never roll back local identity state
+// or interrupt local recording; the response reports a sanitized pending
+// status and remote authority remains fail-closed until publication recovers.
 func (s *Server) publishCurrentIdentityHistory(w http.ResponseWriter) {
-	if s.identityFederation == nil {
+	if s.identityFederation == nil && s.identityWitness == nil {
 		w.Header().Set("X-IR-Identity-History-Sync", "disabled")
+		return
+	}
+	if s.identityFederation == nil || s.identityWitness == nil {
+		w.Header().Set("X-IR-Identity-History-Sync", "pending")
 		return
 	}
 	status := "pending"
 	if s.globalIdentity != nil {
 		if snapshot, initialized, err := s.globalIdentity.Snapshot(); err == nil && initialized && !snapshot.Frozen {
 			if bundle, err := s.globalIdentity.ExportHistory(); err == nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				_, publishErr := s.identityFederation.PublishIdentityHistory(ctx, bundle, time.Now().UTC())
-				cancel()
-				if publishErr == nil {
-					status = "published"
+				summary, summaryErr := globalidentity.SummarizeHistoryBundle(bundle)
+				encoded, encodeErr := json.Marshal(bundle)
+				if summaryErr == nil && encodeErr == nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					_, discoveryErr := s.identityFederation.PublishIdentityHistory(ctx, bundle, time.Now().UTC())
+					_, witnessErr := s.publishWitnessHistory(ctx, identitywitness.GlobalIdentity, snapshot.IdentityID, summary.Sequence, summary.HeadHash, encoded)
+					cancel()
+					if discoveryErr == nil && witnessErr == nil {
+						status = "published"
+					}
 				}
 			}
 		}
@@ -301,7 +327,7 @@ func (s *Server) globalIdentityForkResolve(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	event, err := identityprotocol.VerifyEvent(canonical, signature)
-	if err != nil || event.Operation != "fork_resolve" {
+	if err != nil || (event.Operation != "fork_resolve" && event.Operation != "fork_resolution_resolve") {
 		writeCodedError(w, http.StatusUnprocessableEntity, "identity_fork_resolution_invalid", "The signed event is not a valid fork resolution.")
 		return
 	}

@@ -31,6 +31,7 @@ import (
 	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/domain"
 	"github.com/integrated-recorder/core/internal/globalidentity"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/integrity"
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/management"
@@ -62,6 +63,7 @@ type Server struct {
 	globalIdentity              *globalidentity.Store
 	globalIdentityRegistry      *globalidentity.HistoryRegistry
 	identityFederation          *discovery.FederationClient
+	identityWitness             identitywitness.FreshnessVerifier
 	federatedIdentityResolver   *authority.FederatedIdentityResolver
 	ownerAuthority              *authority.Store
 	globalIdentityCeremonies    *globalidentity.CeremonyManager
@@ -166,6 +168,7 @@ type Options struct {
 	GlobalIdentity              *globalidentity.Store
 	GlobalIdentityRegistry      *globalidentity.HistoryRegistry
 	IdentityFederation          *discovery.FederationClient
+	IdentityWitness             identitywitness.FreshnessVerifier
 	OwnerAuthority              *authority.Store
 	ArchiveCatalog              *archivecatalog.Store
 	NodeIdentity                *nodeidentity.Store
@@ -263,9 +266,9 @@ func NewWithOptions(manager recordingManager, adapters *adapterhost.Host, config
 	if importGate == nil {
 		importGate = replication.NewImportGate()
 	}
-	s := &Server{manager: manager, storage: archiveStore, archiveCatalog: options.ArchiveCatalog, adapters: adapters, adapterTrust: validatedAdapterTrust(options.AdapterTrust), configs: configs, products: options.Management, integrity: options.Integrity, derivatives: options.Derivatives, previews: options.Previews, watches: options.Watches, auth: options.Auth, globalIdentity: options.GlobalIdentity, globalIdentityRegistry: options.GlobalIdentityRegistry, identityFederation: options.IdentityFederation, ownerAuthority: options.OwnerAuthority, nodeIdentity: options.NodeIdentity, peerSessions: options.PeerSessions, replicaLeases: options.ReplicaLeases, replicaCiphertexts: options.ReplicaCiphertexts, replicaImportGate: importGate, storageDiagnostics: options.StorageDiagnostics, settings: options.Settings, effectiveStorage: effectiveStorage, logs: logs, initialIntegrityConcurrency: options.InitialIntegrityConcurrency, forceSecureCookie: options.ForceSecureCookies, installationManaged: options.InstallationManaged, version: version, commit: commit, buildInfo: build, mux: http.NewServeMux(), workflowTitles: map[string]workflowTitle{}, startedAt: startedAt, retentionGate: make(chan struct{}, 1), backgroundMutationGate: options.BackgroundMutationGate}
-	if options.GlobalIdentityRegistry != nil && options.IdentityFederation != nil {
-		s.federatedIdentityResolver = authority.NewFederatedIdentityResolver(options.GlobalIdentityRegistry, options.IdentityFederation)
+	s := &Server{manager: manager, storage: archiveStore, archiveCatalog: options.ArchiveCatalog, adapters: adapters, adapterTrust: validatedAdapterTrust(options.AdapterTrust), configs: configs, products: options.Management, integrity: options.Integrity, derivatives: options.Derivatives, previews: options.Previews, watches: options.Watches, auth: options.Auth, globalIdentity: options.GlobalIdentity, globalIdentityRegistry: options.GlobalIdentityRegistry, identityFederation: options.IdentityFederation, identityWitness: options.IdentityWitness, ownerAuthority: options.OwnerAuthority, nodeIdentity: options.NodeIdentity, peerSessions: options.PeerSessions, replicaLeases: options.ReplicaLeases, replicaCiphertexts: options.ReplicaCiphertexts, replicaImportGate: importGate, storageDiagnostics: options.StorageDiagnostics, settings: options.Settings, effectiveStorage: effectiveStorage, logs: logs, initialIntegrityConcurrency: options.InitialIntegrityConcurrency, forceSecureCookie: options.ForceSecureCookies, installationManaged: options.InstallationManaged, version: version, commit: commit, buildInfo: build, mux: http.NewServeMux(), workflowTitles: map[string]workflowTitle{}, startedAt: startedAt, retentionGate: make(chan struct{}, 1), backgroundMutationGate: options.BackgroundMutationGate}
+	if options.GlobalIdentityRegistry != nil && options.IdentityFederation != nil && options.IdentityWitness != nil {
+		s.federatedIdentityResolver = authority.NewFederatedIdentityResolver(options.GlobalIdentityRegistry, options.IdentityFederation, options.IdentityWitness)
 	}
 	if options.GlobalIdentity != nil {
 		s.globalIdentityCeremonies = globalidentity.NewCeremonyManager(options.GlobalIdentity)

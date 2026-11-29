@@ -379,7 +379,19 @@ export type OwnerSubjectReplicationPolicy = { minimum_replicas: string; grace_pe
 export type OwnerAuthoritySubject = { subject: { subject_id: string; subject_type: 'person'; controller: { kind: 'identity' | 'node'; id: string }; controller_policy: string; policy_epoch: string; created_at: string }; replication_policy: OwnerSubjectReplicationPolicy; archive_ids: string[]; rekey_required_archives?: string[]; rekey_required_since_event_hash?: string; sequence: string; head_hash: string; frozen: boolean; fork_count: number; grants: { grant_hash: string; issuer: { kind: 'identity' | 'node'; id: string }; audience: { kind: 'identity' | 'node'; id: string }; archive_id: string; snapshot_id?: string; actions: string[]; expires_at: string; revoked: boolean; delegation_depth: string }[] }
 export type OwnerAuthoritySubjects = { subjects: OwnerAuthoritySubject[] }
 export type GlobalIdentityHistoryEvent = { canonical_event: string; signature: string }
-export type GlobalIdentityForkChoice = { fork_id: string; previous_event_hash: string; first_head_hash: string; second_head_hash: string; first_sequence: string; second_sequence: string }
+export type GlobalIdentityForkChoice = {
+  fork_id: string
+  previous_event_hash: string
+  first_head_hash: string
+  second_head_hash: string
+  first_sequence: string
+  second_sequence: string
+  resolution_conflict?: boolean
+  resolution_fork_id?: string
+  resolution_parent_hash?: string
+  first_resolution_event_hash?: string
+  second_resolution_event_hash?: string
+}
 export type GlobalIdentityHistoryBundle = { format: 'ir.identity.history/1'; identity_id: string; events: GlobalIdentityHistoryEvent[]; fork_evidence?: { previous_event_hash: string; first_event: GlobalIdentityHistoryEvent; second_event: GlobalIdentityHistoryEvent; first_branch?: GlobalIdentityHistoryEvent[]; second_branch?: GlobalIdentityHistoryEvent[] }[] }
 export type RegisteredGlobalIdentity = { identity_id: string; sequence: string; head_hash: string; frozen: boolean; fork_count: number; node_ids: string[]; verified_at: string }
 export type VerifiedGlobalIdentityRecipient = { identity_id: string; head_hash: string; verified_at: string; fresh_until: string; frozen: boolean; identity_signing_public_key: string; recovery_encryption_public_key: string }

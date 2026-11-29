@@ -32,7 +32,7 @@ var (
 		"genesis": {}, "credential_add": {}, "credential_revoke": {},
 		"node_delegate": {}, "node_revoke": {}, "subject_policy_update": {},
 		"recovery_rotate": {}, "identity_freeze": {}, "identity_unfreeze": {},
-		"fork_resolve": {},
+		"fork_resolve": {}, "fork_resolution_resolve": {},
 	}
 )
 

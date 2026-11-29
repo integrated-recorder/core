@@ -2,6 +2,7 @@ package authority
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -19,6 +20,7 @@ import (
 	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 )
 
 func TestFederatedResolverRequiresAllProviderHistoriesOnEveryAuthorization(t *testing.T) {
@@ -35,7 +37,7 @@ func TestFederatedResolverRequiresAllProviderHistoriesOnEveryAuthorization(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolver := NewFederatedIdentityResolver(registry, federation)
+	resolver := NewFederatedIdentityResolver(registry, federation, allowIdentityWitness{})
 	state, err := resolver.Resolve(bundle.IdentityID, "", now)
 	if err != nil || state.IdentityID != bundle.IdentityID || state.Frozen || len(state.CurrentKeys) != 1 {
 		t.Fatalf("agreed identity did not resolve: state=%+v err=%v", state, err)
@@ -64,7 +66,7 @@ func TestFederatedResolverImportsDivergenceThenFailsClosedOnFrozenIdentity(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolver := NewFederatedIdentityResolver(registry, federation)
+	resolver := NewFederatedIdentityResolver(registry, federation, allowIdentityWitness{})
 	if _, err := resolver.Resolve(firstBundle.IdentityID, "", now); !errors.Is(err, ErrStaleIdentity) && !errors.Is(err, ErrFrozenIdentity) {
 		t.Fatalf("provider disagreement authorized a remote identity: %v", err)
 	}
@@ -96,9 +98,35 @@ func TestFederatedResolverDoesNotTreatDurableImportAsFreshAfterRestart(t *testin
 	}
 	// Durable imported history is evidence, not proof that all configured
 	// providers still agree at the time of this authorization decision.
-	resolver := NewFederatedIdentityResolver(registry, federation)
+	resolver := NewFederatedIdentityResolver(registry, federation, allowIdentityWitness{})
 	if _, err := resolver.Resolve(bundle.IdentityID, "", now); !errors.Is(err, ErrStaleIdentity) {
 		t.Fatalf("durable imported history became fresh after restart without federation lookup: %v", err)
+	}
+}
+
+type allowIdentityWitness struct{}
+
+func (allowIdentityWitness) VerifyFreshness(context.Context, identitywitness.SubjectKind, string, string, string, time.Time) error {
+	return nil
+}
+
+func TestFederatedResolverFailsClosedWithoutIndependentWitness(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	bundle := authorityFederatedHistoryFixture(t, 0x54, 0x65, now)
+	first := newAuthorityHistoryDirectory(t, bundle)
+	second := newAuthorityHistoryDirectory(t, bundle)
+	transport := &authorityDirectoryTransport{handlers: map[string]http.Handler{"one.example": discovery.HTTPHandler(first), "two.example": discovery.HTTPHandler(second)}}
+	federation, err := discovery.NewFederationClient([]string{"https://one.example", "https://two.example"}, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := globalidentity.OpenHistoryRegistry(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := NewFederatedIdentityResolver(registry, federation, nil)
+	if _, err := resolver.Resolve(bundle.IdentityID, "", now); !errors.Is(err, ErrStaleIdentity) {
+		t.Fatalf("unwitnessed mirror agreement authorized identity: %v", err)
 	}
 }
 

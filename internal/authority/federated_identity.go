@@ -7,6 +7,7 @@ import (
 
 	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 )
 
 const identityFederationRefreshTimeout = 10 * time.Second
@@ -17,10 +18,11 @@ const identityFederationRefreshTimeout = 10 * time.Second
 type FederatedIdentityResolver struct {
 	registry   *globalidentity.HistoryRegistry
 	federation *discovery.FederationClient
+	witness    identitywitness.FreshnessVerifier
 }
 
-func NewFederatedIdentityResolver(registry *globalidentity.HistoryRegistry, federation *discovery.FederationClient) *FederatedIdentityResolver {
-	return &FederatedIdentityResolver{registry: registry, federation: federation}
+func NewFederatedIdentityResolver(registry *globalidentity.HistoryRegistry, federation *discovery.FederationClient, witness identitywitness.FreshnessVerifier) *FederatedIdentityResolver {
+	return &FederatedIdentityResolver{registry: registry, federation: federation, witness: witness}
 }
 
 // Refresh fetches from all configured providers, imports each valid history
@@ -29,7 +31,7 @@ func NewFederatedIdentityResolver(registry *globalidentity.HistoryRegistry, fede
 // mismatch. Provider agreement is operational freshness evidence only and
 // assumes the configured operators are not all colluding to replay stale data.
 func (r *FederatedIdentityResolver) Refresh(ctx context.Context, identityID string, now time.Time) error {
-	if r == nil || r.registry == nil || r.federation == nil || ctx == nil || identityID == "" || now.IsZero() {
+	if r == nil || r.registry == nil || r.federation == nil || r.witness == nil || ctx == nil || identityID == "" || now.IsZero() {
 		return ErrStaleIdentity
 	}
 	lookup, lookupErr := r.federation.LookupIdentityHistory(ctx, identityID, now)
@@ -55,6 +57,19 @@ func (r *FederatedIdentityResolver) Refresh(ctx context.Context, identityID stri
 		return ErrFrozenIdentity
 	}
 	if projection.HeadHash != lookup.Summary.HeadHash {
+		return ErrStaleIdentity
+	}
+	if err := r.witness.VerifyFreshness(ctx, identitywitness.GlobalIdentity, identityID, lookup.Summary.Sequence, lookup.Summary.HeadHash, now); err != nil {
+		return ErrStaleIdentity
+	}
+	return nil
+}
+
+func (r *FederatedIdentityResolver) VerifyLocalHead(ctx context.Context, identityID, sequence, headHash string, now time.Time) error {
+	if r == nil || r.witness == nil || ctx == nil || identityID == "" || now.IsZero() {
+		return ErrStaleIdentity
+	}
+	if err := r.witness.VerifyFreshness(ctx, identitywitness.GlobalIdentity, identityID, sequence, headHash, now); err != nil {
 		return ErrStaleIdentity
 	}
 	return nil
@@ -102,10 +117,28 @@ func IdentityStateResolverFromFederated(local *globalidentity.Store, remote *Fed
 				return IdentityState{}, ErrStaleIdentity
 			}
 			if initialized && snapshot.IdentityID == identityID {
-				if headHash == "" {
-					return IdentityStateFromStore(local, now)
+				// A local durable history is authoritative for local capture and UI,
+				// but a restored old backup is not proof of distributed freshness.
+				// The independent witness, rather than Discovery, confirms the local
+				// head for external authority decisions.
+				state, stateErr := IdentityStateFromStore(local, now)
+				if stateErr != nil || remote == nil {
+					return IdentityState{}, ErrStaleIdentity
 				}
-				return IdentityStateFromStoreAt(local, headHash, now)
+				if headHash != "" && headHash != snapshot.HeadHash {
+					state, stateErr = IdentityStateFromStoreAt(local, headHash, now)
+					if stateErr != nil {
+						return IdentityState{}, ErrStaleIdentity
+					}
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), identityFederationRefreshTimeout)
+				defer cancel()
+				if err := remote.VerifyLocalHead(ctx, identityID, snapshot.Sequence, snapshot.HeadHash, now); err != nil {
+					return IdentityState{}, err
+				}
+				state.VerifiedAt = now.UTC()
+				state.FreshUntil = state.VerifiedAt.Add(maxIdentityFreshness)
+				return state, nil
 			}
 		}
 		return remote.Resolve(identityID, headHash, now)

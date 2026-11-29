@@ -24,15 +24,20 @@ import (
 
 	"github.com/integrated-recorder/core/internal/acquire"
 	"github.com/integrated-recorder/core/internal/adapterhost"
+	"github.com/integrated-recorder/core/internal/archivecatalog"
 	"github.com/integrated-recorder/core/internal/authn"
 	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/derivative"
+	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/integrity"
+	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/management"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/pluginconfig"
 	"github.com/integrated-recorder/core/internal/preview"
+	"github.com/integrated-recorder/core/internal/replication"
 	"github.com/integrated-recorder/core/internal/runtimehost/httpapi"
 	"github.com/integrated-recorder/core/internal/runtimehost/tlsserver"
 	"github.com/integrated-recorder/core/internal/server"
@@ -242,21 +247,89 @@ func run() error {
 		adapters.Close()
 		return fmt.Errorf("open isolated Node Key store: %w", err)
 	}
+	if os.Getenv("IR_E2E_CROSS_IDENTITY") == "1" {
+		if _, err := nodeIdentityStore.Create(); err != nil {
+			return fmt.Errorf("prepare isolated cross-identity Node Key: %w", err)
+		}
+	}
 	ownerAuthorityStore, err := authority.Open(dataDir)
 	if err != nil {
 		return fmt.Errorf("open isolated OwnerSubject authority store: %w", err)
 	}
 	var playbackPeer *e2ePlaybackPeer
+	var identityFederation *discovery.FederationClient
+	var identityWitness identitywitness.FreshnessVerifier
+	var crossPeerSessions *e2eDiagnosticPeerSessions
+	var crossReplicaLeases *lease.Store
+	var crossReplicaCiphertexts *replication.Store
+	var crossArchiveCatalog *archivecatalog.Store
 	if os.Getenv("IR_E2E_SECOND_NODE") == "1" {
 		playbackPeer = newE2EPlaybackPeer(identityStore)
 	}
-	api := server.NewWithOptions(manager, adapters, configs, server.Options{
+	crossIdentityEnabled := os.Getenv("IR_E2E_CROSS_IDENTITY") == "1"
+	if os.Getenv("IR_E2E_SECOND_NODE") == "1" || crossIdentityEnabled {
+		crossDiscovery, discoveryErr := startE2ECrossDiscovery(dataDir)
+		if discoveryErr != nil {
+			return fmt.Errorf("start isolated cross-identity Discovery mirrors: %w", discoveryErr)
+		}
+		defer crossDiscovery.Close()
+		if err := os.Setenv("IR_E2E_CROSS_IDENTITY_DISCOVERY_CONFIG", crossDiscovery.configA); err != nil {
+			return err
+		}
+		if crossIdentityEnabled {
+			if err := os.Setenv("IR_E2E_CROSS_IDENTITY_DISCOVERY_CONFIG_B", crossDiscovery.configB); err != nil {
+				return err
+			}
+		}
+		identityFederation, err = e2eCrossFederationFromConfig(crossDiscovery.configA)
+		if err != nil {
+			return fmt.Errorf("configure isolated cross-identity Discovery client: %w", err)
+		}
+		identityWitness, err = e2eCrossWitnessFromConfig(crossDiscovery.configA)
+		if err != nil {
+			return fmt.Errorf("configure isolated cross-identity Witness client: %w", err)
+		}
+	}
+	if crossIdentityEnabled {
+		archive, archiveErr := newE2ECrossArchiveService()
+		if archiveErr != nil {
+			return fmt.Errorf("prepare encrypted cross-identity archive fixture: %w", archiveErr)
+		}
+		crossReplicaLeases, crossReplicaCiphertexts, archive.authorizer, _, err = newE2ECrossLeaseState(filepath.Join(dataDir, "cross-replica"), identityStore, identityRegistry, ownerAuthorityStore, nodeIdentityStore, identityFederation, identityWitness)
+		if err != nil {
+			return fmt.Errorf("prepare durable cross-identity replica state: %w", err)
+		}
+		archive.replicas = crossReplicaCiphertexts
+		archive.leases = crossReplicaLeases
+		crossArchiveCatalog, err = newE2ECrossArchiveCatalog(filepath.Join(dataDir, "cross-replica", "archive-catalog"), archive)
+		if err != nil {
+			return fmt.Errorf("prepare cross-identity archive catalog: %w", err)
+		}
+		crossPeerSessions, err = newE2ECrossPeerSlot("node-a", identityStore, identityRegistry, ownerAuthorityStore, nodeIdentityStore, identityFederation, identityWitness, archive)
+		if err != nil {
+			return fmt.Errorf("prepare authenticated cross-identity peer session: %w", err)
+		}
+		defer crossPeerSessions.Close()
+	}
+	serverOptions := server.Options{
 		Management: products, Integrity: integrityService, Derivatives: exportService,
 		Previews: previewService, Watches: watchService,
 		Auth: auth, GlobalIdentity: identityStore, GlobalIdentityRegistry: identityRegistry, OwnerAuthority: ownerAuthorityStore, NodeIdentity: nodeIdentityStore, Settings: settings, InitialIntegrityConcurrency: startupSettings.Integrity.Concurrency, InitialStorageSettings: &startupSettings.Storage,
-		PeerSessions: playbackPeer,
-		StartedAt:    time.Now().UTC(), Version: "browser-e2e", Commit: "test-fixture",
-	})
+		IdentityFederation: identityFederation, IdentityWitness: identityWitness,
+		StartedAt: time.Now().UTC(), Version: "browser-e2e", Commit: "test-fixture",
+	}
+	if crossReplicaLeases != nil {
+		serverOptions.ArchiveCatalog = crossArchiveCatalog
+		serverOptions.ReplicaLeases = crossReplicaLeases
+		serverOptions.ReplicaCiphertexts = crossReplicaCiphertexts
+		serverOptions.ReplicaImportGate = replication.NewImportGate()
+	}
+	if crossPeerSessions != nil {
+		serverOptions.PeerSessions = crossPeerSessions
+	} else {
+		serverOptions.PeerSessions = playbackPeer
+	}
+	api := server.NewWithOptions(manager, adapters, configs, serverOptions)
 	httpsProbe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("select HTTPS browser fixture port: %w", err)
@@ -282,16 +355,27 @@ func run() error {
 		_ = httpsManager.Close(context.Background())
 		return fmt.Errorf("start HTTPS browser fixture: %w", err)
 	}
+	if os.Getenv("IR_E2E_CROSS_IDENTITY") == "1" {
+		if err := httpsManager.EnableSelfSigned([]string{"localhost", "127.0.0.1"}, false); err != nil {
+			_ = httpsManager.Close(context.Background())
+			return fmt.Errorf("enable isolated cross-identity HTTPS: %w", err)
+		}
+	}
 	defer func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = httpsManager.Close(closeCtx)
 	}()
-	initialHTTPSURL := "https://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(httpsPort))
+	initialHTTPSHost := "127.0.0.1"
+	if os.Getenv("IR_E2E_CROSS_IDENTITY") == "1" {
+		initialHTTPSHost = "localhost"
+	}
+	initialHTTPSURL := "https://" + net.JoinHostPort(initialHTTPSHost, strconv.Itoa(httpsPort))
 	if err := os.WriteFile(filepath.Join(dataDir, "e2e-https-url"), []byte(initialHTTPSURL), 0o600); err != nil {
 		return fmt.Errorf("record HTTPS browser fixture URL: %w", err)
 	}
 	var identityPeer *identityPeerManager
+	var replicaPeer *identityPeerManager
 	if os.Getenv("IR_E2E_SECOND_NODE") == "1" {
 		if err := os.WriteFile(filepath.Join(dataDir, "e2e-node-a-pid"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
 			return fmt.Errorf("record isolated first-node process identity: %w", err)
@@ -301,6 +385,13 @@ func run() error {
 			return fmt.Errorf("start isolated second identity process: %w", err)
 		}
 		defer identityPeer.Close()
+		if os.Getenv("IR_E2E_REPLICA_LIFECYCLE") == "1" {
+			replicaPeer, err = startIdentityPeerManagerRole(dataDir, "c")
+			if err != nil {
+				return fmt.Errorf("start isolated replica receiver process: %w", err)
+			}
+			defer replicaPeer.Close()
+		}
 	}
 
 	addr := strings.TrimSpace(os.Getenv("ADDR"))
@@ -372,15 +463,20 @@ type identityPeerProcess struct {
 type identityPeerManager struct {
 	mu      sync.Mutex
 	dataDir string
+	role    string
 	process *identityPeerProcess
 }
 
 func startIdentityPeerManager(dataDir string) (*identityPeerManager, error) {
-	_, process, err := startIdentityPeer(dataDir)
+	return startIdentityPeerManagerRole(dataDir, "b")
+}
+
+func startIdentityPeerManagerRole(dataDir, role string) (*identityPeerManager, error) {
+	_, process, err := startIdentityPeerRole(dataDir, role)
 	if err != nil {
 		return nil, err
 	}
-	return &identityPeerManager{dataDir: dataDir, process: process}, nil
+	return &identityPeerManager{dataDir: dataDir, role: role, process: process}, nil
 }
 
 func (m *identityPeerManager) Restart() error {
@@ -391,7 +487,7 @@ func (m *identityPeerManager) Restart() error {
 	defer m.mu.Unlock()
 	stopIdentityPeerProcess(m.process)
 	m.process = nil
-	_, process, err := startIdentityPeer(m.dataDir)
+	_, process, err := startIdentityPeerRole(m.dataDir, m.role)
 	if err != nil {
 		return err
 	}
@@ -449,15 +545,22 @@ func identityPeerTestControl(next http.Handler, peer *identityPeerManager, playb
 }
 
 func startIdentityPeer(dataDir string) (string, *identityPeerProcess, error) {
-	peerData := filepath.Join(dataDir, "identity-peer-b")
+	return startIdentityPeerRole(dataDir, "b")
+}
+
+func startIdentityPeerRole(dataDir, role string) (string, *identityPeerProcess, error) {
+	if role != "b" && role != "c" {
+		return "", nil, errors.New("unsupported isolated identity peer role")
+	}
+	peerData := filepath.Join(dataDir, "identity-peer-"+role)
 	if err := os.MkdirAll(peerData, 0o700); err != nil {
 		return "", nil, err
 	}
-	urlFile := filepath.Join(dataDir, "e2e-node-b-url")
+	urlFile := filepath.Join(dataDir, "e2e-node-"+role+"-url")
 	if err := os.Remove(urlFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", nil, err
 	}
-	pidFile := filepath.Join(dataDir, "e2e-node-b-pid")
+	pidFile := filepath.Join(dataDir, "e2e-node-"+role+"-pid")
 	if err := os.Remove(pidFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", nil, err
 	}
@@ -468,8 +571,20 @@ func startIdentityPeer(dataDir string) (string, *identityPeerProcess, error) {
 	peer := exec.Command(executable, "--identity-peer")
 	peer.Env = replaceEnvironment(os.Environ(), map[string]string{
 		"IR_E2E_IDENTITY_PEER_DATA_DIR": peerData,
-		"IR_E2E_NODE_B_URL_FILE":        urlFile,
+		"IR_E2E_IDENTITY_PEER_ROLE":     role,
+		"IR_E2E_IDENTITY_PEER_URL_FILE": urlFile,
+		"IR_E2E_IDENTITY_PEER_PID_FILE": pidFile,
 	})
+	if configPath := strings.TrimSpace(os.Getenv("IR_E2E_CROSS_IDENTITY_DISCOVERY_CONFIG_B")); configPath != "" {
+		peer.Env = replaceEnvironment(peer.Env, map[string]string{"IR_E2E_CROSS_IDENTITY_DISCOVERY_CONFIG": configPath})
+	} else if os.Getenv("IR_E2E_CROSS_IDENTITY") != "1" {
+		// The identity lifecycle E2E uses a local Discovery only for publication
+		// checks on node A; node B must remain an uninitialized enrollment target.
+		peer.Env = replaceEnvironment(peer.Env, map[string]string{
+			"IR_E2E_CROSS_IDENTITY_DISCOVERY_CONFIG":   "",
+			"IR_E2E_CROSS_IDENTITY_DISCOVERY_CONFIG_B": "",
+		})
+	}
 	peer.Stdout = os.Stdout
 	peer.Stderr = os.Stderr
 	if err := peer.Start(); err != nil {
@@ -520,9 +635,17 @@ func startIdentityPeer(dataDir string) (string, *identityPeerProcess, error) {
 
 func runIdentityPeerProcess() error {
 	dataDir := strings.TrimSpace(os.Getenv("IR_E2E_IDENTITY_PEER_DATA_DIR"))
-	urlFile := strings.TrimSpace(os.Getenv("IR_E2E_NODE_B_URL_FILE"))
+	role := strings.TrimSpace(os.Getenv("IR_E2E_IDENTITY_PEER_ROLE"))
+	if role == "" {
+		role = "b"
+	}
+	urlFile := strings.TrimSpace(os.Getenv("IR_E2E_IDENTITY_PEER_URL_FILE"))
+	pidFile := strings.TrimSpace(os.Getenv("IR_E2E_IDENTITY_PEER_PID_FILE"))
 	if dataDir == "" || urlFile == "" {
 		return errors.New("isolated identity peer configuration is missing")
+	}
+	if role != "b" && role != "c" {
+		return errors.New("isolated identity peer role is invalid")
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
@@ -544,7 +667,22 @@ func runIdentityPeerProcess() error {
 	if err != nil {
 		return err
 	}
+	configPath := strings.TrimSpace(os.Getenv("IR_E2E_CROSS_IDENTITY_DISCOVERY_CONFIG_B"))
+	if configPath == "" {
+		configPath = strings.TrimSpace(os.Getenv("IR_E2E_CROSS_IDENTITY_DISCOVERY_CONFIG"))
+	}
+	if configPath != "" {
+		if _, err := node.Info(); err != nil {
+			if _, createErr := node.Create(); createErr != nil {
+				return fmt.Errorf("prepare isolated cross-identity Node Key: %w", createErr)
+			}
+		}
+	}
 	ownerAuthority, err := authority.Open(dataDir)
+	if err != nil {
+		return err
+	}
+	registry, err := globalidentity.OpenHistoryRegistry(dataDir)
 	if err != nil {
 		return err
 	}
@@ -552,14 +690,128 @@ func runIdentityPeerProcess() error {
 	if err != nil {
 		return err
 	}
-	handler := legacyWorkflowReadyHostProjection(server.NewWithOptions(nil, nil, nil, server.Options{Auth: auth, GlobalIdentity: identity, OwnerAuthority: ownerAuthority, NodeIdentity: node, Management: products}), auth)
+	var identityFederation *discovery.FederationClient
+	var identityWitness identitywitness.FreshnessVerifier
+	var peerSessions *e2eDiagnosticPeerSessions
+	var replicaLeases *lease.Store
+	var replicaCiphertexts *replication.Store
+	var replicaCatalog *archivecatalog.Store
+	var sourceManager *e2eCrossRecordingManager
+	// server.NewWithOptions takes the recording manager through an interface.
+	// Always provide a concrete manager here: passing the nil *e2eCrossRecordingManager
+	// below as that interface creates a non-nil typed-nil value and panics when
+	// ordinary recording routes call through it.
+	recordingRoot := filepath.Join(dataDir, "recordings")
+	if configPath != "" {
+		// Keep replica fixtures isolated from the ordinary identity-peer store.
+		recordingRoot = filepath.Join(dataDir, "cross-replica", "recordings")
+	}
+	backing, storageErr := storage.New(recordingRoot)
+	if storageErr != nil {
+		return fmt.Errorf("prepare identity peer fixture storage: %w", storageErr)
+	}
+	manager, managerErr := acquire.NewManager(backing, &http.Client{Timeout: 5 * time.Second}, nil, nil)
+	if managerErr != nil {
+		return fmt.Errorf("prepare identity peer fixture manager: %w", managerErr)
+	}
+	if configPath != "" {
+		identityFederation, err = e2eCrossFederationFromConfig(configPath)
+		if err != nil {
+			return fmt.Errorf("configure identity peer Discovery: %w", err)
+		}
+		identityWitness, err = e2eCrossWitnessFromConfig(configPath)
+		if err != nil {
+			return fmt.Errorf("configure identity peer Witness: %w", err)
+		}
+		archive, archiveErr := newE2ECrossArchiveService()
+		if archiveErr != nil {
+			return archiveErr
+		}
+		replicaLeases, replicaCiphertexts, archive.authorizer, _, err = newE2ECrossLeaseState(filepath.Join(dataDir, "cross-replica"), identity, registry, ownerAuthority, node, identityFederation, identityWitness)
+		if err != nil {
+			return fmt.Errorf("prepare durable identity peer replica state: %w", err)
+		}
+		archive.replicas = replicaCiphertexts
+		archive.leases = replicaLeases
+		replicaCatalog, err = newE2ECrossArchiveCatalog(filepath.Join(dataDir, "cross-replica", "archive-catalog"), archive)
+		if err != nil {
+			return fmt.Errorf("prepare identity peer archive catalog: %w", err)
+		}
+		sourceManager = &e2eCrossRecordingManager{Manager: manager, archive: archive, ciphertexts: replicaCiphertexts, identity: identity, authority: ownerAuthority, node: node}
+		sourceManager.resolve = authority.IdentityStateResolverFromFederated(identity, authority.NewFederatedIdentityResolver(registry, identityFederation, identityWitness))
+		peerSessions, err = newE2ECrossPeerSlot("node-"+role, identity, registry, ownerAuthority, node, identityFederation, identityWitness, archive)
+		if err != nil {
+			return err
+		}
+		defer peerSessions.Close()
+	}
+	serverOptions := server.Options{Auth: auth, GlobalIdentity: identity, GlobalIdentityRegistry: registry, IdentityFederation: identityFederation, IdentityWitness: identityWitness, OwnerAuthority: ownerAuthority, NodeIdentity: node, Management: products}
+	if replicaLeases != nil {
+		serverOptions.ArchiveCatalog = replicaCatalog
+		serverOptions.ReplicaLeases = replicaLeases
+		serverOptions.ReplicaCiphertexts = replicaCiphertexts
+		serverOptions.ReplicaImportGate = replication.NewImportGate()
+	}
+	if peerSessions != nil {
+		serverOptions.PeerSessions = peerSessions
+	}
+	var backend http.Handler
+	if sourceManager != nil {
+		backend = server.NewWithOptions(sourceManager, nil, nil, serverOptions)
+	} else {
+		backend = server.NewWithOptions(manager, nil, nil, serverOptions)
+	}
+	handler := legacyWorkflowReadyHostProjection(backend, auth)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 	address := listener.Addr().(*net.TCPAddr)
-	url := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(address.Port))
-	pidFile := filepath.Join(filepath.Dir(urlFile), "e2e-node-b-pid")
+	host := "127.0.0.1"
+	// The cross-identity browser fixture exercises real WebAuthn ceremonies on
+	// both independent processes. Use localhost for the second process so the
+	// browser treats the dynamically-port-bound HTTP origin as a secure
+	// context, matching the primary E2E origin without relaxing RP validation.
+	if strings.TrimSpace(os.Getenv("IR_E2E_CROSS_IDENTITY_DISCOVERY_CONFIG")) != "" {
+		host = "localhost"
+	}
+	url := "http://" + net.JoinHostPort(host, strconv.Itoa(address.Port))
+	httpsProbe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+	httpsPort := httpsProbe.Addr().(*net.TCPAddr).Port
+	_ = httpsProbe.Close()
+	httpsAddress := net.JoinHostPort("127.0.0.1", strconv.Itoa(httpsPort))
+	httpsManager, err := tlsserver.Open(filepath.Join(dataDir, "https"), httpsAddress, httpsPort)
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+	_ = httpsManager.SetHTTPPublicPort(address.Port)
+	publicHandler, err := httpapi.WithHTTPS(auth, false, httpsManager, handler)
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+	publicHandler = httpsManager.WrapHTTP(publicHandler)
+	if err := httpsManager.SetHandler(publicHandler); err != nil {
+		_ = listener.Close()
+		return err
+	}
+	if err := httpsManager.EnableSelfSigned([]string{"localhost", "127.0.0.1"}, false); err != nil {
+		_ = listener.Close()
+		return err
+	}
+	httpsURL := "https://" + net.JoinHostPort(host, strconv.Itoa(httpsPort))
+	if err := os.WriteFile(filepath.Join(filepath.Dir(urlFile), "e2e-node-"+role+"-https-url"), []byte(httpsURL), 0o600); err != nil {
+		_ = listener.Close()
+		return err
+	}
+	if pidFile == "" {
+		pidFile = filepath.Join(filepath.Dir(urlFile), "e2e-node-"+role+"-pid")
+	}
 	if err := os.WriteFile(urlFile, []byte(url), 0o600); err != nil {
 		_ = listener.Close()
 		return err
@@ -581,7 +833,12 @@ func runIdentityPeerProcess() error {
 	case <-shutdown.Done():
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return web.Shutdown(ctx)
+		shutdownErr := web.Shutdown(ctx)
+		_ = httpsManager.Close(ctx)
+		if manager != nil {
+			_ = manager.Close(ctx)
+		}
+		return shutdownErr
 	}
 	return nil
 }

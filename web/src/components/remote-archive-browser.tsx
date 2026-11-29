@@ -54,7 +54,8 @@ async function resolvePeerArchiveHead(
   const firstSnapshot = first.response.snapshot
   if (heads.some(item => item.response.snapshot.snapshot_id !== firstSnapshot.snapshot_id ||
     item.response.snapshot.content_hash !== firstSnapshot.content_hash ||
-    item.response.snapshot.sequence !== firstSnapshot.sequence)) {
+    item.response.snapshot.sequence !== firstSnapshot.sequence ||
+    item.response.snapshot.previous_snapshot_id !== firstSnapshot.previous_snapshot_id)) {
     throw new Error('Connected archive replicas disagree about the current immutable snapshot.')
   }
   return {
@@ -87,7 +88,8 @@ async function resolvePeerArchiveSnapshot(
   const first = snapshots[0]
   if (!first) throw new Error('No connected archive replica returned the requested historical snapshot.')
   if (snapshots.some(item => item.response.snapshot.content_hash !== first.response.snapshot.content_hash ||
-    item.response.snapshot.sequence !== first.response.snapshot.sequence)) {
+    item.response.snapshot.sequence !== first.response.snapshot.sequence ||
+    item.response.snapshot.previous_snapshot_id !== first.response.snapshot.previous_snapshot_id)) {
     throw new Error('Connected archive replicas disagree about the immutable snapshot history.')
   }
   return { ...first.response, peerIdentityID: first.peerIdentityID, checkedReplicaCount: snapshots.length, unavailableReplicaCount: results.length - snapshots.length }

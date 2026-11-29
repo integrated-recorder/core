@@ -202,6 +202,54 @@ describe('remote archive browser', () => {
     expect(screen.queryByText(/스냅샷 5/u)).not.toBeInTheDocument()
   })
 
+  it('refuses to auto-select matching snapshot content with different predecessor links', async () => {
+    const predecessorA = `snap_${'a'.repeat(64)}`
+    const predecessorB = `snap_${'b'.repeat(64)}`
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path === '/api/peer-archives/capabilities') {
+        return new Response(JSON.stringify(capabilities()), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      const requestedNode = path.match(/^\/api\/peer-archives\/([^/]+)\//u)?.[1] ?? ''
+      const predecessor = requestedNode === nodeA ? predecessorA : predecessorB
+      return new Response(JSON.stringify(head(requestedNode, `snap_${'c'.repeat(64)}`, 5, predecessor)), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    renderBrowser()
+
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('연결된 복제본의 불변 스냅샷이 서로 다릅니다')
+    expect(screen.queryByText(/스냅샷 5/u)).not.toBeInTheDocument()
+  })
+
+  it('refuses historical snapshots with matching content but different predecessor links', async () => {
+    const selectedPreviousID = `snap_${'b'.repeat(64)}`
+    const predecessorA = `snap_${'a'.repeat(64)}`
+    const predecessorB = `snap_${'c'.repeat(64)}`
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path === '/api/peer-archives/capabilities') {
+        return new Response(JSON.stringify(capabilities()), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      const requestedNode = path.match(/^\/api\/peer-archives\/([^/]+)\//u)?.[1] ?? ''
+      if (path.includes('/head?')) {
+        return new Response(JSON.stringify(head(requestedNode, `snap_${'d'.repeat(64)}`, 5, selectedPreviousID)), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      const predecessor = requestedNode === nodeA ? predecessorA : predecessorB
+      return new Response(JSON.stringify(head(requestedNode, selectedPreviousID, 4, predecessor)), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    renderBrowser()
+
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    expect(await screen.findByText('스냅샷 5 · 객체 1개')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '이전 스냅샷' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('연결된 복제본의 불변 스냅샷이 서로 다릅니다')
+    expect(screen.queryByText('스냅샷 4 · 객체 1개')).not.toBeInTheDocument()
+  })
+
   it('reports connected replicas that could not be compared when another replica is available', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const path = String(input)

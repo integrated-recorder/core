@@ -442,7 +442,7 @@ func parseTime(value string) (time.Time, error) {
 
 func knownAction(action string) bool {
 	switch action {
-	case "archive.view", "archive.export", "archive.replicate", "archive.annotate", "archive.manage", "archive.delegate", "archive.transfer", "archive.delete", "node.manage", "node.enroll", "identity.manage", "key.rotate":
+	case "archive.view", "archive.export", "archive.replicate", "archive.restore", "archive.annotate", "archive.manage", "archive.delegate", "archive.transfer", "archive.delete", "node.manage", "node.enroll", "identity.manage", "key.rotate":
 		return true
 	default:
 		return false

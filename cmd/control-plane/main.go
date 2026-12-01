@@ -755,6 +755,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 		}
 	}
 	var replicaCiphertexts *replication.Store
+	var restoreCopies *replication.RestoreCopyStore
 	if replicaLeaseStore != nil {
 		replicaCiphertexts, err = replication.Open(filepath.Join(config.dataDir, "replication", "ciphertext"))
 		if err != nil {
@@ -762,6 +763,16 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 			// catalog is invalid; local recording and the rest of the API continue.
 			log.Printf("replica ciphertext storage unavailable: validation failed")
 			replicaCiphertexts = nil
+		}
+	}
+	if replicaCiphertexts != nil {
+		// Restored plaintext media belongs on the dedicated recordings mount,
+		// never in the application configuration volume. It is isolated from
+		// canonical recording directories and exposed only through read-only VOD.
+		restoreCopies, err = replication.OpenRestoreCopyStore(filepath.Join(config.dataDir, "recordings", ".ir-restored-copies"))
+		if err != nil {
+			log.Printf("restored archive storage unavailable: private archive directory could not be validated")
+			restoreCopies = nil
 		}
 	}
 	peerTURNAuth, peerTURNErr := loadPeerTURNAuthConfig()
@@ -841,7 +852,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 	api := server.NewWithOptions(manager, adapters, configs, server.Options{
 		Storage: store, Management: products, Integrity: integrityService, Derivatives: exportService,
 		StorageDiagnostics: storageDiagnostics,
-		Previews:           previewService, Watches: watchService, Auth: authService, GlobalIdentity: globalIdentityStore, GlobalIdentityRegistry: globalIdentityRegistry, IdentityFederation: identityFederation, IdentityWitness: identityWitnessClient, OwnerAuthority: ownerAuthorityStore, ArchiveCatalog: archiveCatalogStore, NodeIdentity: nodeIdentityStore, PeerSessions: peerSessions, ReplicaLeases: replicaLeaseStore, ReplicaCiphertexts: replicaCiphertexts, Settings: settings,
+		Previews:           previewService, Watches: watchService, Auth: authService, GlobalIdentity: globalIdentityStore, GlobalIdentityRegistry: globalIdentityRegistry, IdentityFederation: identityFederation, IdentityWitness: identityWitnessClient, OwnerAuthority: ownerAuthorityStore, ArchiveCatalog: archiveCatalogStore, NodeIdentity: nodeIdentityStore, PeerSessions: peerSessions, ReplicaLeases: replicaLeaseStore, ReplicaCiphertexts: replicaCiphertexts, RestoreCopies: restoreCopies, Settings: settings,
 		InitialIntegrityConcurrency: settings.IntegrityConcurrency(), InitialStorageSettings: &startupSettings.Storage,
 		ReplicaImportGate:  replicaImportGate,
 		ForceSecureCookies: config.forceSecureCookies, StartedAt: time.Now().UTC(), BuildInfo: buildinfo.Current(),

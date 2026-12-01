@@ -373,7 +373,18 @@ export type PeerArchiveCapabilities = {
   local_node_id: string
   sessions: PeerSessionInfo[]
   capabilities: { owner_subject_id: string; archive_id: string; grant_hash: string; expires_at: string }[]
+  restore_capabilities?: { owner_subject_id: string; archive_id: string; snapshot_id?: string; grant_hash: string; expires_at: string }[]
 }
+export type RestoredArchiveCopy = {
+  recording_id: string
+  archive_id: string
+  snapshot_id: string
+  sequence?: number
+  previous_snapshot_id?: string
+  read_only: true
+  playlist_url?: string
+}
+export type RestoredArchiveCopies = { restored_archives: RestoredArchiveCopy[] }
 export type NodeEnrollmentProof = { identity_id: string; previous_event_hash: string; node_id: string; node_public_key: string; enrollment_nonce: string; node_proof: string; expires_at: string }
 export type OwnerSubjectReplicationPolicy = { minimum_replicas: string; grace_period_seconds: string; capacity_limit_bytes: string; relocate_after_grace: boolean }
 export type OwnerAuthoritySubject = { subject: { subject_id: string; subject_type: 'person'; controller: { kind: 'identity' | 'node'; id: string }; controller_policy: string; policy_epoch: string; created_at: string }; replication_policy: OwnerSubjectReplicationPolicy; archive_ids: string[]; rekey_required_archives?: string[]; rekey_required_since_event_hash?: string; sequence: string; head_hash: string; frozen: boolean; fork_count: number; grants: { grant_hash: string; issuer: { kind: 'identity' | 'node'; id: string }; audience: { kind: 'identity' | 'node'; id: string }; archive_id: string; snapshot_id?: string; actions: string[]; expires_at: string; revoked: boolean; delegation_depth: string }[] }

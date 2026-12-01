@@ -49,6 +49,35 @@ func TestCapabilityChainAllowsOnlyAttenuatedDelegation(t *testing.T) {
 	}
 }
 
+func TestArchiveRestoreGrantSupportsAttenuationAndRejectsUnknownAction(t *testing.T) {
+	f := newAuthorityFixture(t)
+	parent := f.rootGrant()
+	parent.Actions = []string{"archive.delegate", "archive.restore"}
+	rootSigned := mustSign(t, parent, f.rootPrivate)
+	parentHash, err := GrantHash(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := f.grant(f.delegate, f.recipient, []string{"archive.restore"}, "0")
+	child.ParentGrantHash = parentHash
+	childSigned := mustSign(t, child, f.delegatePrivate)
+
+	if err := VerifyGrantChain(f.context(), []SignedGrant{rootSigned, childSigned}, f.recipient, f.archiveID, "", "archive.restore"); err != nil {
+		t.Fatalf("valid attenuated archive.restore chain rejected: %v", err)
+	}
+	if err := VerifyGrantChain(f.context(), []SignedGrant{rootSigned, childSigned}, f.recipient, f.archiveID, "", "archive.export"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("restore grant authorized archive.export: %v", err)
+	}
+
+	invalid := f.grant(f.owner, f.delegate, []string{"archive.restroe"}, "0")
+	if _, err := SignGrant(invalid, f.rootPrivate); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown action signing result = %v, want invalid", err)
+	}
+	if err := VerifyGrantChain(f.context(), []SignedGrant{rootSigned}, f.delegate, f.archiveID, "", "archive.restroe"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("unknown requested action result = %v, want denied", err)
+	}
+}
+
 func TestCapabilityChainRejectsScopeTimeActionAndDepthEscalation(t *testing.T) {
 	cases := []struct {
 		name         string

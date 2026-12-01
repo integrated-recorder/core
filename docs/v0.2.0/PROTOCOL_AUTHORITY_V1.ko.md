@@ -32,7 +32,7 @@ Grant는 다음 권한을 명시한다.
 - 선택적 parent grant hash와 policy epoch
 - 현재 신원 이력에서 resolve되는 issuer key ID
 
-지원 action은 `archive.view`, `archive.export`, `archive.replicate`, `archive.annotate`, `archive.manage`, `archive.delegate`, `archive.transfer`, `archive.delete`, `node.manage`, `node.enroll`, `identity.manage`, `key.rotate`다. 공식 `view`와 `export`는 UX 및 API 권한 구분이며, 이미 받은 평문 복사를 기술적으로 금지하는 DRM은 아니다.
+지원 action은 `archive.view`, `archive.export`, `archive.restore`, `archive.replicate`, `archive.annotate`, `archive.manage`, `archive.delegate`, `archive.transfer`, `archive.delete`, `node.manage`, `node.enroll`, `identity.manage`, `key.rotate`다. `archive.restore`는 허용된 Archive/Snapshot 범위의 스냅샷 암호문을 명시적으로 복호화해 로컬 읽기 전용 복사본을 만들 권한이다. 공식 `view`와 `export`는 UX 및 API 권한 구분이며, 이미 받은 평문 복사를 기술적으로 금지하는 DRM은 아니다.
 
 ## 위임 규칙
 

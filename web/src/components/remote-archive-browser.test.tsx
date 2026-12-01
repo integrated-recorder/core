@@ -24,7 +24,11 @@ vi.mock('@/identity/cryptoarchive', () => ({
 }))
 
 vi.mock('@/identity/webauthn', () => ({
-  base64UrlBytes: vi.fn(() => 'AQID'),
+  base64UrlBytes: vi.fn((bytes: Uint8Array) => {
+    let binary = ''
+    for (const byte of bytes) binary += String.fromCharCode(byte)
+    return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
+  }),
   serializeAssertionCredential: vi.fn(() => ({ id: 'test-assertion' })),
   webAuthnRequestOptions: vi.fn((value: unknown) => value),
 }))
@@ -51,6 +55,7 @@ const nodeB = `nd_${'B'.repeat(22)}`
 const ownerSubjectID = `os_${'S'.repeat(22)}`
 const archiveID = `arc_${'A'.repeat(22)}`
 const grantHash = `sha256:${'a'.repeat(64)}`
+const restoreGrantHash = `sha256:${'b'.repeat(64)}`
 
 function capabilities() {
   return {
@@ -60,6 +65,13 @@ function capabilities() {
       { identity_id: `gi_${'I'.repeat(22)}`, node_id: nodeA, connected_at: new Date().toISOString() },
     ],
     capabilities: [{ owner_subject_id: ownerSubjectID, archive_id: archiveID, grant_hash: grantHash, expires_at: new Date(Date.now() + 60_000).toISOString() }],
+  }
+}
+
+function capabilitiesWithRestore() {
+  return {
+    ...capabilities(),
+    restore_capabilities: [{ owner_subject_id: ownerSubjectID, archive_id: archiveID, grant_hash: restoreGrantHash, expires_at: new Date(Date.now() + 60_000).toISOString() }],
   }
 }
 
@@ -74,10 +86,42 @@ function head(nodeID: string, snapshotID = `snap_${'c'.repeat(64)}`, sequence = 
   }
 }
 
-function renderBrowser() {
+function renderBrowser(seedEmptyRestoredList = true) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  if (seedEmptyRestoredList) queryClient.setQueryData(['restoredArchives'], { restored_archives: [] })
   render(<QueryClientProvider client={queryClient}><RemoteArchiveBrowser /></QueryClientProvider>)
   return queryClient
+}
+
+function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlaylist = true) {
+  vi.stubGlobal('crypto', { subtle: {} })
+  Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true })
+  const NativeURL = URL
+  vi.stubGlobal('URL', Object.assign(class extends NativeURL {}, { createObjectURL: vi.fn(() => 'blob:restore-playback'), revokeObjectURL: vi.fn() }))
+  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+  vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+  vi.mocked(openArchiveDEK).mockResolvedValue(dek)
+  const requests: Array<{ path: string; init?: RequestInit }> = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input)
+    requests.push({ path, init })
+    let body: unknown = {}
+    let status = 200
+    if (path === '/api/peer-archives/capabilities') body = capabilitiesWithRestore()
+    else if (path === '/api/restored-archives') body = { restored_archives: [] }
+    else if (path.includes('/head?')) body = head(path.match(/^\/api\/peer-archives\/([^/]+)\/head/u)?.[1] ?? nodeA)
+    else if (path.includes('/key-epochs?')) body = { node_id: nodeA, archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, key_epochs: ['7'] }
+    else if (path.includes('/manifest?')) body = { replica_manifest_version: 'ir.replica-manifest/1', archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, key_epoch: '7', objects: [] }
+    else if (path.includes('/key-envelope?')) body = { envelope_version: 'ir.key-envelope/1' }
+    else if (path === '/api/replica-restores') {
+      status = restoreStatus
+      body = restoreStatus === 200
+        ? { recording_id: 'rec-restored', archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, read_only: true, ...(includePlaylist ? { playlist_url: '/api/restored-archives/rec-restored/play/master.m3u8' } : {}) }
+        : { error_code: 'replica_restore_unavailable', message: 'Restored copy is unavailable.' }
+    } else status = 404
+    return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+  }))
+  return requests
 }
 
 describe('remote archive browser', () => {
@@ -108,6 +152,34 @@ describe('remote archive browser', () => {
       expect(request).toContain(`archive_id=${archiveID}`)
       expect(request).toContain(`grant_hash=${encodeURIComponent(grantHash)}`)
     }
+  })
+
+  it('lists restored copies without a remote view grant and distinguishes playable from byte-only copies', async () => {
+    const playableID = 'rec-playable-copy'
+    const byteOnlyID = 'rec-byte-copy'
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input)
+      calls.push(path)
+      const body = path === '/api/peer-archives/capabilities'
+        ? { ...capabilities(), sessions: [], capabilities: [] }
+        : path === '/api/restored-archives'
+          ? { restored_archives: [
+            { recording_id: playableID, archive_id: archiveID, snapshot_id: `snap_${'a'.repeat(64)}`, sequence: 3, previous_snapshot_id: `snap_${'b'.repeat(64)}`, read_only: true, playlist_url: `/api/restored-archives/${playableID}/play/index.m3u8` },
+            { recording_id: byteOnlyID, archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, sequence: 1, read_only: true },
+          ] }
+          : {}
+      return new Response(JSON.stringify(body), { status: path === '/api/peer-archives/capabilities' || path === '/api/restored-archives' ? 200 : 404, headers: { 'Content-Type': 'application/json' } })
+    }))
+    renderBrowser(false)
+
+    expect(await screen.findByRole('heading', { name: '복원된 스냅샷' })).toBeInTheDocument()
+    expect(await screen.findAllByText('불변 읽기 전용 복사본')).toHaveLength(2)
+    expect(screen.getByRole('link', { name: '복원된 복사본 재생목록 열기' })).toHaveAttribute('href', `/api/restored-archives/${playableID}/play/index.m3u8`)
+    expect(screen.getByText('이 스냅샷은 원본 바이트로 복원됐지만 안전한 재생목록을 재구성할 수 없습니다.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '스냅샷 목록 불러오기' })).not.toBeInTheDocument()
+    expect(calls).toContain('/api/restored-archives')
+    expect(screen.queryByText(/\.ir-restored-copies/u)).not.toBeInTheDocument()
   })
 
   it('fails closed when one Node ID is simultaneously attributed to multiple identities', async () => {
@@ -413,6 +485,77 @@ describe('remote archive browser', () => {
     expect(sessionEnvelope).toHaveBeenCalledWith(nodeA, ownerSubjectID, archiveID, grantHash, `snap_${'c'.repeat(64)}`, '7', 'test-global-csrf')
     expect(calls.some(path => path.includes('/key-envelope?'))).toBe(false)
     expect(screen.queryByText('복구 문구 또는 복구 파일을 제공하세요.')).not.toBeInTheDocument()
+  })
+
+  it('requires explicit confirmation, sends the restore capability and clears the transient key on success', async () => {
+    const dek = new Uint8Array(32).fill(0x7b)
+    const requests = prepareRestoreBrowser(dek)
+    renderBrowser()
+
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    await screen.findByText('확인된 키 Epoch: 7')
+
+    const restoreButton = screen.getByRole('button', { name: '읽기 전용 복사본 복원' })
+    expect(restoreButton).toBeDisabled()
+    expect(requests.some(request => request.path === '/api/replica-restores')).toBe(false)
+    fireEvent.click(screen.getByLabelText('이 장치에 평문 복사본을 저장하는 것을 확인합니다.'))
+    fireEvent.click(restoreButton)
+
+    expect(await screen.findAllByText('불변 읽기 전용 복사본을 복원했습니다.')).toHaveLength(2)
+    const restoreRequest = requests.find(request => request.path === '/api/replica-restores')
+    expect(restoreRequest?.init?.method).toBe('POST')
+    expect(JSON.parse(String(restoreRequest?.init?.body))).toEqual({
+      owner_subject_id: ownerSubjectID,
+      grant_hash: restoreGrantHash,
+      archive_id: archiveID,
+      snapshot_id: `snap_${'c'.repeat(64)}`,
+      key_epoch: '7',
+      data_key: 'e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3s',
+      confirm_plaintext_restore: true,
+    })
+    expect(dek.every(byte => byte === 0)).toBe(true)
+    expect(screen.getByRole('link', { name: '복원된 복사본 재생목록 열기' })).toHaveAttribute('href', '/api/restored-archives/rec-restored/play/master.m3u8')
+  })
+
+  it('clears the transient key and reports a safe error when restore fails', async () => {
+    const dek = new Uint8Array(32).fill(0x42)
+    const requests = prepareRestoreBrowser(dek, 503)
+    renderBrowser()
+
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    await screen.findByText('확인된 키 Epoch: 7')
+    fireEvent.click(screen.getByLabelText('이 장치에 평문 복사본을 저장하는 것을 확인합니다.'))
+    fireEvent.click(screen.getByRole('button', { name: '읽기 전용 복사본 복원' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('서버가 요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요.')
+    expect(requests.some(request => request.path === '/api/replica-restores')).toBe(true)
+    expect(dek.every(byte => byte === 0)).toBe(true)
+    expect(screen.queryByRole('link', { name: '복원된 복사본 재생목록 열기' })).not.toBeInTheDocument()
+  })
+
+  it('treats a byte-exact restore without a safe playback projection as success', async () => {
+    const dek = new Uint8Array(32).fill(0x62)
+    prepareRestoreBrowser(dek, 200, false)
+    renderBrowser()
+
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    await screen.findByText('확인된 키 Epoch: 7')
+    fireEvent.click(screen.getByLabelText('이 장치에 평문 복사본을 저장하는 것을 확인합니다.'))
+    fireEvent.click(screen.getByRole('button', { name: '읽기 전용 복사본 복원' }))
+
+    expect(await screen.findByText('이 스냅샷은 원본 바이트로 복원됐지만 안전한 재생목록을 재구성할 수 없습니다.')).toBeInTheDocument()
+    expect(screen.getByText(/rec-restored/u)).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: '복원된 복사본 재생목록 열기' })).not.toBeInTheDocument()
+    expect(dek.every(byte => byte === 0)).toBe(true)
   })
 
   it('clears playback secrets when the page is hidden and refreshes authorization when visible', async () => {

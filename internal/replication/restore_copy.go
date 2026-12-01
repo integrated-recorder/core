@@ -1,0 +1,573 @@
+package replication
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/integrated-recorder/core/internal/archivesnapshot"
+	"github.com/integrated-recorder/core/internal/cryptoarchive"
+)
+
+const (
+	restoreCopiesDir       = "copies"
+	restoreCopyLocksDir    = ".copy-locks"
+	restoreCopyMetadata    = "copy.json"
+	maxRestoreCopyMetadata = 32 << 20
+	maxRestoreCopies       = 1000
+)
+
+// RestoreCopy is a durable, read-only view of an explicitly restored snapshot.
+// RecordingID is local to the destination; ArchiveID and SnapshotID retain
+// the source's immutable logical identity.
+type RestoreCopy struct {
+	Version          string             `json:"restore_copy_version"`
+	RecordingID      string             `json:"recording_id"`
+	ArchiveID        string             `json:"archive_id"`
+	SnapshotID       string             `json:"snapshot_id"`
+	Sequence         uint64             `json:"sequence"`
+	PreviousSnapshot string             `json:"previous_snapshot_id,omitempty"`
+	PlaybackPlaylist string             `json:"playback_playlist,omitempty"`
+	TrackPlaylists   []RestoredPlaylist `json:"track_playlists,omitempty"`
+	Objects          []RestoredObject   `json:"objects"`
+}
+
+type restoreCopyDisk struct {
+	Copy          RestoreCopy       `json:"copy"`
+	Content       RestoreManifest   `json:"content"`
+	PlaylistFiles []restoreCopyFile `json:"playlist_files,omitempty"`
+}
+
+type restoreCopyFile struct {
+	Path   string `json:"path"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// RestoreCopyStore publishes trusted plaintext snapshot copies below a
+// dedicated private directory. It intentionally has no mutation or deletion
+// API for already-published copies.
+type RestoreCopyStore struct {
+	root string
+}
+
+// OpenRestoreCopyStore opens or creates a dedicated private copy root.
+func OpenRestoreCopyStore(root string) (*RestoreCopyStore, error) {
+	if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		return nil, ErrInvalid
+	}
+	parentInfo, err := os.Lstat(filepath.Dir(root))
+	if err != nil || !parentInfo.IsDir() || parentInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, ErrInvalid
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return nil, ErrObjectUnavailable
+	}
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0700 {
+		return nil, ErrInvalid
+	}
+	store := &RestoreCopyStore{root: root}
+	if err := ensurePrivateDirectories(root, filepath.Join(root, restoreCopiesDir)); err != nil {
+		return nil, err
+	}
+	if err := ensurePrivateDirectories(root, filepath.Join(root, restoreCopyLocksDir)); err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
+// Restore explicitly decrypts and verifies a snapshot, then atomically
+// publishes it as an immutable local copy. An identical retry returns the
+// existing verified copy; a corrupt or conflicting destination is rejected.
+func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapshot archivesnapshot.Snapshot, bundle Bundle, dek *cryptoarchive.DEK, auth Authorization) (RestoreCopy, error) {
+	if s == nil || encrypted == nil || ctx == nil || dek == nil || archivesnapshot.Verify(snapshot) != nil || validateBundle(snapshot, bundle) != nil || bundle.ArchiveID != snapshot.Content.ArchiveID || bundle.SnapshotID != snapshot.SnapshotID {
+		return RestoreCopy{}, ErrInvalid
+	}
+	recordingID := restoredCopyRecordingID(bundle.ArchiveID, bundle.SnapshotID)
+	unlock, err := s.lock(ctx, recordingID)
+	if err != nil {
+		return RestoreCopy{}, err
+	}
+	defer unlock()
+
+	final := s.copyPath(recordingID)
+	if _, err := os.Lstat(final); err == nil {
+		return s.loadAndVerify(final, recordingID, bundle.ArchiveID, bundle.SnapshotID, snapshot)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return RestoreCopy{}, ErrObjectUnavailable
+	}
+	stage, err := os.MkdirTemp(filepath.Join(s.root, restoreCopiesDir), ".restore-copy-stage-")
+	if err != nil {
+		return RestoreCopy{}, ErrObjectUnavailable
+	}
+	if err := os.Chmod(stage, 0700); err != nil {
+		_ = os.RemoveAll(stage)
+		return RestoreCopy{}, ErrObjectUnavailable
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	contentPath := filepath.Join(stage, "content")
+	content, err := encrypted.RestoreSnapshot(ctx, snapshot, bundle, dek, contentPath, auth)
+	if err != nil {
+		return RestoreCopy{}, err
+	}
+	copy := RestoreCopy{
+		Version: "ir.restore-copy/1", RecordingID: recordingID, ArchiveID: bundle.ArchiveID,
+		SnapshotID: bundle.SnapshotID, Sequence: snapshot.Sequence,
+		PreviousSnapshot: snapshot.PreviousSnapshotID, PlaybackPlaylist: content.PlaybackPlaylist,
+		TrackPlaylists: append([]RestoredPlaylist(nil), content.TrackPlaylists...),
+		Objects:        append([]RestoredObject(nil), content.Objects...),
+	}
+	disk := restoreCopyDisk{Copy: copy, Content: content}
+	for _, relative := range restoredPlaylistPaths(content) {
+		data, err := os.ReadFile(filepath.Join(contentPath, filepath.FromSlash(relative)))
+		if err != nil {
+			return RestoreCopy{}, ErrObjectUnavailable
+		}
+		digest := sha256.Sum256(data)
+		disk.PlaylistFiles = append(disk.PlaylistFiles, restoreCopyFile{Path: relative, Size: int64(len(data)), SHA256: "sha256:" + hex.EncodeToString(digest[:])})
+	}
+	encoded, err := json.Marshal(disk)
+	if err != nil || len(encoded) > maxRestoreCopyMetadata {
+		return RestoreCopy{}, ErrInvalid
+	}
+	if err := writeAtomic(filepath.Join(stage, restoreCopyMetadata), encoded); err != nil {
+		return RestoreCopy{}, err
+	}
+	if err := syncDirectory(stage); err != nil {
+		return RestoreCopy{}, ErrObjectUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return RestoreCopy{}, err
+	}
+	if err := replicationRenameNoReplace(stage, final); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return s.loadAndVerify(final, recordingID, bundle.ArchiveID, bundle.SnapshotID, snapshot)
+		}
+		return RestoreCopy{}, ErrObjectUnavailable
+	}
+	committed = true
+	if err := syncDirectory(filepath.Join(s.root, restoreCopiesDir)); err != nil {
+		return RestoreCopy{}, ErrObjectUnavailable
+	}
+	return copy, nil
+}
+
+// List returns copies persisted in the dedicated store. Hidden staging
+// directories are never exposed.
+func (s *RestoreCopyStore) List(ctx context.Context) ([]RestoreCopy, error) {
+	if s == nil || ctx == nil {
+		return nil, ErrInvalid
+	}
+	root := filepath.Join(s.root, restoreCopiesDir)
+	rootInfo, rootErr := os.Lstat(root)
+	if rootErr != nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 || rootInfo.Mode().Perm() != 0700 {
+		return nil, ErrInvalid
+	}
+	directory, err := os.Open(root)
+	if err != nil {
+		return nil, ErrObjectUnavailable
+	}
+	entries, err := directory.Readdirnames(maxRestoreCopies + 1)
+	closeErr := directory.Close()
+	if err != nil && err != io.EOF {
+		return nil, ErrObjectUnavailable
+	}
+	if closeErr != nil {
+		return nil, ErrObjectUnavailable
+	}
+	if len(entries) > maxRestoreCopies {
+		return nil, ErrInvalid
+	}
+	var copies []RestoreCopy
+	for _, name := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if !validRestoreRecordingID(name) {
+			return nil, ErrInvalid
+		}
+		copy, err := s.load(filepath.Join(root, name), name, "", "", false)
+		if err != nil {
+			return nil, err
+		}
+		copies = append(copies, copy)
+	}
+	sort.Slice(copies, func(i, j int) bool { return copies[i].RecordingID < copies[j].RecordingID })
+	return copies, nil
+}
+
+// Get returns one persisted copy after validating its private metadata and
+// filesystem layout.
+func (s *RestoreCopyStore) Get(ctx context.Context, recordingID string) (RestoreCopy, error) {
+	if s == nil || ctx == nil || !validRestoreRecordingID(recordingID) {
+		return RestoreCopy{}, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return RestoreCopy{}, err
+	}
+	return s.load(s.copyPath(recordingID), recordingID, "", "", false)
+}
+
+// ReadPlaylist returns only a playlist explicitly listed in the immutable
+// restore manifest. It does not accept arbitrary filesystem paths.
+func (s *RestoreCopyStore) ReadPlaylist(ctx context.Context, recordingID, relativePath string) ([]byte, error) {
+	copy, err := s.Get(ctx, recordingID)
+	if err != nil {
+		return nil, err
+	}
+	allowed := relativePath == copy.PlaybackPlaylist && relativePath != ""
+	for _, playlist := range copy.TrackPlaylists {
+		allowed = allowed || relativePath == playlist.Path
+	}
+	if !allowed || !safeRestoreRelativePath(relativePath) {
+		return nil, ErrInvalid
+	}
+	disk, err := readRestoreCopyMetadata(filepath.Join(s.copyPath(recordingID), restoreCopyMetadata))
+	if err != nil {
+		return nil, err
+	}
+	for _, playlist := range disk.PlaylistFiles {
+		if playlist.Path == relativePath {
+			return s.readVerifiedFile(filepath.Join(s.copyPath(recordingID), "content", filepath.FromSlash(relativePath)), playlist.Size, playlist.SHA256)
+		}
+	}
+	return nil, ErrInvalid
+}
+
+// OpenObject returns a fully digest-verified object stream. The path is
+// resolved only from the persisted restore manifest; no caller-supplied path
+// is joined to the store root.
+func (s *RestoreCopyStore) OpenObject(ctx context.Context, recordingID, objectID string) (io.ReadCloser, RestoredObject, error) {
+	copy, err := s.Get(ctx, recordingID)
+	if err != nil {
+		return nil, RestoredObject{}, err
+	}
+	if !validObjectID(objectID) {
+		return nil, RestoredObject{}, ErrInvalid
+	}
+	for _, object := range copy.Objects {
+		if filepath.Base(object.Path) != objectID+".payload" {
+			continue
+		}
+		if !safeRestoreRelativePath(object.Path) {
+			return nil, RestoredObject{}, ErrInvalid
+		}
+		file, err := s.openVerifiedFile(filepath.Join(s.copyPath(recordingID), "content", filepath.FromSlash(object.Path)), object.Size, object.SHA256)
+		if err != nil {
+			return nil, RestoredObject{}, err
+		}
+		return file, object, nil
+	}
+	return nil, RestoredObject{}, ErrObjectUnavailable
+}
+
+func (s *RestoreCopyStore) copyPath(recordingID string) string {
+	return filepath.Join(s.root, restoreCopiesDir, recordingID)
+}
+
+func (s *RestoreCopyStore) loadAndVerify(path, recordingID, archiveID, snapshotID string, snapshot archivesnapshot.Snapshot) (RestoreCopy, error) {
+	copy, err := s.load(path, recordingID, archiveID, snapshotID, true)
+	if err != nil {
+		return RestoreCopy{}, err
+	}
+	master, tracks, files, err := buildRestoredPlaylists(snapshot, copy.Objects)
+	if err != nil || copy.PlaybackPlaylist != master || !equalRestoredPlaylists(copy.TrackPlaylists, tracks) {
+		return RestoreCopy{}, ErrInvalid
+	}
+	for relative, expected := range files {
+		actual, err := s.readVerifiedFile(filepath.Join(path, "content", filepath.FromSlash(relative)), -1, "")
+		if err != nil || !bytes.Equal(actual, expected) {
+			return RestoreCopy{}, ErrInvalid
+		}
+	}
+	return copy, nil
+}
+
+func equalRestoredPlaylists(a, b []RestoredPlaylist) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *RestoreCopyStore) load(path, recordingID, archiveID, snapshotID string, verifyPayload bool) (RestoreCopy, error) {
+	copiesRoot := filepath.Join(s.root, restoreCopiesDir)
+	rootInfo, rootErr := os.Lstat(copiesRoot)
+	if rootErr != nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 || rootInfo.Mode().Perm() != 0700 {
+		return RestoreCopy{}, ErrInvalid
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return RestoreCopy{}, ErrSnapshotNotFound
+		}
+		return RestoreCopy{}, ErrObjectUnavailable
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0700 {
+		return RestoreCopy{}, ErrInvalid
+	}
+	disk, err := readRestoreCopyMetadata(filepath.Join(path, restoreCopyMetadata))
+	if err != nil {
+		return RestoreCopy{}, err
+	}
+	copy := disk.Copy
+	if copy.Version != "ir.restore-copy/1" || copy.RecordingID != recordingID || !validRestoreRecordingID(copy.RecordingID) || !validReplicaArchiveID(copy.ArchiveID) || !validReplicaSnapshotID(copy.SnapshotID) || copy.ArchiveID != disk.Content.ArchiveID || copy.SnapshotID != disk.Content.SnapshotID || copy.Sequence == 0 || disk.Content.Version != "ir.restored-snapshot/1" && disk.Content.Version != "ir.restored-snapshot/2" {
+		return RestoreCopy{}, ErrInvalid
+	}
+	if archiveID != "" && copy.ArchiveID != archiveID || snapshotID != "" && copy.SnapshotID != snapshotID {
+		return RestoreCopy{}, ErrRestoreConflict
+	}
+	if !equalRestoreContent(copy, disk.Content) {
+		return RestoreCopy{}, ErrInvalid
+	}
+	playlistPaths := restoredPlaylistPaths(disk.Content)
+	if len(playlistPaths) != len(disk.PlaylistFiles) {
+		return RestoreCopy{}, ErrInvalid
+	}
+	playlistSet := make(map[string]struct{}, len(playlistPaths))
+	for _, relative := range playlistPaths {
+		playlistSet[relative] = struct{}{}
+	}
+	for _, playlist := range disk.PlaylistFiles {
+		if _, ok := playlistSet[playlist.Path]; !ok || playlist.Size < 0 || !validSHA256(playlist.SHA256) || !safeRestoreRelativePath(playlist.Path) {
+			return RestoreCopy{}, ErrInvalid
+		}
+		delete(playlistSet, playlist.Path)
+		path := filepath.Join(path, "content", filepath.FromSlash(playlist.Path))
+		if verifyPayload {
+			if err := s.verifyFile(path, playlist.Size, playlist.SHA256); err != nil {
+				return RestoreCopy{}, err
+			}
+		} else if err := s.verifyFile(path, playlist.Size, ""); err != nil {
+			return RestoreCopy{}, err
+		}
+	}
+	if len(playlistSet) != 0 {
+		return RestoreCopy{}, ErrInvalid
+	}
+	if (copy.PlaybackPlaylist == "") != (len(copy.TrackPlaylists) == 0) || copy.PlaybackPlaylist != "" && copy.PlaybackPlaylist != "index.m3u8" {
+		return RestoreCopy{}, ErrInvalid
+	}
+	for _, playlist := range copy.TrackPlaylists {
+		if playlist.TrackID == "" || !safeRestoreRelativePath(playlist.Path) || !strings.HasPrefix(playlist.Path, "playlists/") || !strings.HasSuffix(playlist.Path, ".m3u8") {
+			return RestoreCopy{}, ErrInvalid
+		}
+		if _, err := s.readVerifiedFile(filepath.Join(path, "content", filepath.FromSlash(playlist.Path)), -1, ""); err != nil {
+			return RestoreCopy{}, err
+		}
+	}
+	if copy.PlaybackPlaylist != "" {
+		if _, err := s.readVerifiedFile(filepath.Join(path, "content", copy.PlaybackPlaylist), -1, ""); err != nil {
+			return RestoreCopy{}, err
+		}
+	}
+	for _, object := range copy.Objects {
+		if object.Size < 0 || !validSHA256(object.SHA256) || !safeRestoreRelativePath(object.Path) || !strings.HasPrefix(object.Path, "objects/") || !strings.HasSuffix(object.Path, ".payload") {
+			return RestoreCopy{}, ErrInvalid
+		}
+		if verifyPayload {
+			if err := s.verifyFile(filepath.Join(path, "content", filepath.FromSlash(object.Path)), object.Size, object.SHA256); err != nil {
+				return RestoreCopy{}, err
+			}
+		} else if err := s.verifyFile(filepath.Join(path, "content", filepath.FromSlash(object.Path)), object.Size, ""); err != nil {
+			return RestoreCopy{}, err
+		}
+	}
+	return copy, nil
+}
+
+func restoredPlaylistPaths(manifest RestoreManifest) []string {
+	var paths []string
+	if manifest.PlaybackPlaylist != "" {
+		paths = append(paths, manifest.PlaybackPlaylist)
+	}
+	for _, playlist := range manifest.TrackPlaylists {
+		paths = append(paths, playlist.Path)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func readRestoreCopyMetadata(path string) (restoreCopyDisk, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0600 || info.Size() > maxRestoreCopyMetadata {
+		return restoreCopyDisk{}, ErrInvalid
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return restoreCopyDisk{}, ErrObjectUnavailable
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var disk restoreCopyDisk
+	if err := decoder.Decode(&disk); err != nil {
+		return restoreCopyDisk{}, ErrInvalid
+	}
+	if decoder.Decode(new(any)) != io.EOF {
+		return restoreCopyDisk{}, ErrInvalid
+	}
+	return disk, nil
+}
+
+func equalRestoreContent(copy RestoreCopy, content RestoreManifest) bool {
+	if copy.ArchiveID != content.ArchiveID || copy.SnapshotID != content.SnapshotID || copy.PlaybackPlaylist != content.PlaybackPlaylist || len(copy.Objects) != len(content.Objects) || len(copy.TrackPlaylists) != len(content.TrackPlaylists) {
+		return false
+	}
+	for i := range copy.Objects {
+		if copy.Objects[i] != content.Objects[i] {
+			return false
+		}
+	}
+	for i := range copy.TrackPlaylists {
+		if copy.TrackPlaylists[i] != content.TrackPlaylists[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *RestoreCopyStore) readVerifiedFile(path string, size int64, digest string) ([]byte, error) {
+	file, err := s.openVerifiedFile(path, size, digest)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(file)
+}
+
+func (s *RestoreCopyStore) verifyFile(path string, size int64, digest string) error {
+	file, err := s.openVerifiedFile(path, size, digest)
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+func (s *RestoreCopyStore) openVerifiedFile(path string, size int64, digest string) (*os.File, error) {
+	root := filepath.Join(s.root, restoreCopiesDir)
+	rel, err := filepath.Rel(root, path)
+	if err != nil || !safeRestoreRelativePath(filepath.ToSlash(rel)) {
+		return nil, ErrInvalid
+	}
+	current := root
+	for _, component := range strings.Split(filepath.FromSlash(rel), string(filepath.Separator)) {
+		current = filepath.Join(current, component)
+		info, err := os.Lstat(current)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return nil, ErrObjectUnavailable
+		}
+		if current != path && !info.IsDir() {
+			return nil, ErrInvalid
+		}
+		if current != path && info.Mode().Perm() != 0700 {
+			return nil, ErrInvalid
+		}
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, ErrObjectUnavailable
+	}
+	info, statErr := file.Stat()
+	pathInfo, pathErr := os.Lstat(path)
+	if statErr != nil || pathErr != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || pathInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(info, pathInfo) || size >= 0 && info.Size() != size {
+		_ = file.Close()
+		return nil, ErrInvalid
+	}
+	if digest != "" {
+		h := sha256.New()
+		if _, err := io.Copy(h, file); err != nil {
+			_ = file.Close()
+			return nil, ErrObjectUnavailable
+		}
+		if "sha256:"+hex.EncodeToString(h.Sum(nil)) != digest {
+			_ = file.Close()
+			return nil, ErrInvalid
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			_ = file.Close()
+			return nil, ErrObjectUnavailable
+		}
+	}
+	return file, nil
+}
+
+func (s *RestoreCopyStore) lock(ctx context.Context, recordingID string) (func(), error) {
+	path := filepath.Join(s.root, restoreCopyLocksDir, recordingID+".lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, ErrObjectUnavailable
+	}
+	info, statErr := os.Lstat(path)
+	opened, fileErr := file.Stat()
+	if statErr != nil || fileErr != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0600 || !os.SameFile(info, opened) {
+		_ = file.Close()
+		return nil, ErrInvalid
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		if err := replicationFlock(file); err == nil {
+			return func() { replicationFunlock(file); _ = file.Close() }, nil
+		} else if !replicationLockWouldBlock(err) {
+			_ = file.Close()
+			return nil, ErrObjectUnavailable
+		}
+		select {
+		case <-ctx.Done():
+			_ = file.Close()
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func restoredCopyRecordingID(archiveID, snapshotID string) string {
+	h := sha256.Sum256([]byte("IR/restore-copy-recording/v1\x00" + archiveID + "\x00" + snapshotID))
+	return "rec_" + base64.RawURLEncoding.EncodeToString(h[:16])
+}
+
+func validRestoreRecordingID(value string) bool {
+	if !strings.HasPrefix(value, "rec_") {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(value, "rec_"))
+	return err == nil && len(decoded) == 16 && "rec_"+base64.RawURLEncoding.EncodeToString(decoded) == value
+}
+
+func safeRestoreRelativePath(value string) bool {
+	if value == "" || strings.Contains(value, "\\") || strings.HasPrefix(value, "/") || filepath.IsAbs(value) || filepath.ToSlash(filepath.Clean(filepath.FromSlash(value))) != value {
+		return false
+	}
+	for _, part := range strings.Split(value, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}

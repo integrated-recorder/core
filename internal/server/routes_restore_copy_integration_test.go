@@ -1,0 +1,279 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/integrated-recorder/core/internal/archiveindex"
+	"github.com/integrated-recorder/core/internal/archivesnapshot"
+	"github.com/integrated-recorder/core/internal/authn"
+	"github.com/integrated-recorder/core/internal/authority"
+	"github.com/integrated-recorder/core/internal/cryptoarchive"
+	"github.com/integrated-recorder/core/internal/globalidentity"
+	"github.com/integrated-recorder/core/internal/identityprotocol"
+	"github.com/integrated-recorder/core/internal/lease"
+	"github.com/integrated-recorder/core/internal/management"
+	"github.com/integrated-recorder/core/internal/nodeidentity"
+	"github.com/integrated-recorder/core/internal/replication"
+)
+
+type restoreRouteSource struct {
+	coordinate archiveindex.Coordinate
+	payload    []byte
+}
+
+func (s restoreRouteSource) OpenCanonical(_ context.Context, coordinate archiveindex.Coordinate) (io.ReadCloser, error) {
+	if coordinate != s.coordinate {
+		return nil, io.EOF
+	}
+	return io.NopCloser(bytes.NewReader(s.payload)), nil
+}
+
+type restoreRouteEncryptAuthorizer struct{}
+
+func (restoreRouteEncryptAuthorizer) Authorize(_ context.Context, _, _, _, action string, _ authority.Principal, _ []authority.SignedGrant, _ time.Time) error {
+	if action != "archive.replicate" {
+		return authority.ErrDenied
+	}
+	return nil
+}
+
+func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	const archiveID = "arc_AAAAAAAAAAAAAAAAAAAAAA"
+	payload := []byte("restored original segment bytes preserved exactly")
+	session, err := archiveindex.NewSessionIdentity("restore-recording", "hls", nil, "restore-broadcast")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := archiveindex.NewInventory("restore-recording", session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory.ArchiveID = archiveID
+	coordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: "main", SourceEpoch: 1, DiscontinuitySequence: 1, Sequence: 1, Kind: archiveindex.ObjectMedia}
+	digest := sha256.Sum256(payload)
+	if _, err := archiveindex.ApplyClaim(&inventory, archiveindex.ClaimInput{
+		Coordinate: coordinate, ClaimID: "restore-route-fixture", Source: archiveindex.ClaimLiveOrigin,
+		AcquiredAt: time.Now().UTC(), PayloadPath: "recordings/source/segment.ts", Size: int64(len(payload)),
+		SHA256: hex.EncodeToString(digest[:]), Verification: archiveindex.VerificationVerified, Duration: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := archivesnapshot.Build(inventory, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipherStore, err := replication.Open(filepath.Join(root, "replication", "ciphertext"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cipherStore.PersistSnapshot(snapshot); err != nil {
+		t.Fatalf("persist snapshot descriptor: %v", err)
+	}
+	dataKey := bytes.Repeat([]byte{0x4c}, 32)
+	dek, err := cryptoarchive.DEKFromBytes(dataKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dek.Destroy()
+	actor := authority.Principal{Kind: authority.PrincipalNode, ID: "nd_AAAAAAAAAAAAAAAAAAAAAA"}
+	bundle, err := cipherStore.EncryptSnapshot(ctx, snapshot, restoreRouteSource{coordinate: coordinate, payload: payload}, dek, 1, replication.Authorization{
+		SubjectID: "os_AAAAAAAAAAAAAAAAAAAAAA", Actor: actor,
+		Chain: []authority.SignedGrant{{Grant: authority.Grant{SubjectID: "os_AAAAAAAAAAAAAAAAAAAAAA"}}}, Verifier: restoreRouteEncryptAuthorizer{},
+	})
+	if err != nil {
+		t.Fatalf("prepare locally imported ciphertext fixture: %v", err)
+	}
+
+	users, err := openRestoreTestAuth(t, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, err := users.LoginAs("restore-owner", "restore-owner-secure-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := globalidentity.Open(filepath.Join(root, "identity"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootKey, genesis, signature, handle, credential, challenge, identityID := signedTestGenesis(t)
+	if err := identity.CreateGenesis(genesis, signature, handle, credential, challenge); err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := nodeidentity.Open(filepath.Join(root, "node"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	localNode, err := nodes.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityBefore, _, err := identity.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := nodes.BeginEnrollmentProof(identityID, identityBefore.HeadHash, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	delegation, delegationSignature := signedTestNodeDelegation(t, rootKey, proof, "1", time.Now().UTC())
+	if err := identity.ApplyNodeEvent(delegation, delegationSignature); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	identityState, err := authority.IdentityStateFromStore(identity, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners, err := authority.Open(filepath.Join(root, "owner-authority"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerSubject, err := authority.NewPersonOwnerSubject(identityID, "1", now, bytes.NewReader(bytes.Repeat([]byte{0x5a}, 16)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	create, err := authority.NewAuthorityEvent(ownerSubject.ID, "1", "", authority.AuthorityCreateSubject,
+		authority.SubjectCreatePayload{Subject: ownerSubject, ArchiveIDs: []string{archiveID}}, identityState, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createSigned, err := authority.SignAuthorityEvent(create, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolve := resolverForGlobalIdentity(identity)
+	if err := owners.Apply(createSigned, resolve, now); err != nil {
+		t.Fatal(err)
+	}
+	rootKeyID, err := identityprotocol.KeyID(rootKey.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := sha256.Sum256([]byte("restore route capability"))
+	grant := authority.Grant{
+		Version: authority.ProfileVersion, SubjectID: ownerSubject.ID,
+		Issuer:    authority.Principal{Kind: authority.PrincipalIdentity, ID: identityID},
+		Audience:  authority.Principal{Kind: authority.PrincipalNode, ID: localNode.NodeID},
+		ArchiveID: archiveID, Actions: []string{"archive.restore"},
+		NotBefore: now.Add(-time.Minute).Format(time.RFC3339), ExpiresAt: now.Add(time.Hour).Format(time.RFC3339),
+		DelegationDepth: "0", Nonce: base64.RawURLEncoding.EncodeToString(nonce[:]), PolicyEpoch: ownerSubject.PolicyEpoch, IssuerKeyID: rootKeyID,
+	}
+	signedGrant, err := authority.SignGrant(grant, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerState, err := owners.Snapshot(ownerSubject.ID, resolve, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantEvent, err := authority.NewAuthorityEvent(ownerSubject.ID, "2", ownerState.HeadHash, authority.AuthorityIssueGrant,
+		authority.GrantIssuePayload{Chain: []authority.SignedGrant{signedGrant}}, identityState, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantEventSigned, err := authority.SignAuthorityEvent(grantEvent, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owners.Apply(grantEventSigned, resolve, now); err != nil {
+		t.Fatal(err)
+	}
+	grantHash, err := authority.GrantHash(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordingsRoot := filepath.Join(root, "recordings")
+	if err := os.MkdirAll(recordingsRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	restoreCopies, err := replication.OpenRestoreCopyStore(filepath.Join(recordingsRoot, ".ir-restored-copies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	products, err := management.Open(filepath.Join(root, "management"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewWithOptions(nil, nil, nil, Options{
+		Auth: users, Management: products, GlobalIdentity: identity, OwnerAuthority: owners, NodeIdentity: nodes,
+		ReplicaLeases:      replicaLeaseSnapshotFixture{tombstones: []lease.TombstoneRecord{{Signed: lease.SignedTombstone{Tombstone: lease.Tombstone{ArchiveID: archiveID}}}}},
+		ReplicaCiphertexts: cipherStore, RestoreCopies: restoreCopies,
+	})
+	body, err := json.Marshal(map[string]any{
+		"owner_subject_id": ownerSubject.ID, "grant_hash": grantHash, "archive_id": archiveID,
+		"snapshot_id": snapshot.SnapshotID, "key_epoch": "1", "data_key": base64.RawURLEncoding.EncodeToString(dataKey),
+		"confirm_plaintext_restore": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "replica_restore_tombstoned") {
+		t.Fatalf("tombstoned restore status=%d body=%s", response.Code, response.Body.String())
+	}
+	if copies, err := restoreCopies.List(context.Background()); err != nil || len(copies) != 0 {
+		t.Fatalf("tombstoned request created plaintext copy: copies=%d err=%v", len(copies), err)
+	}
+	handler.replicaLeases = replicaLeaseSnapshotFixture{}
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
+	if response.Code != http.StatusOK {
+		t.Fatalf("restore status=%d body=%s", response.Code, response.Body.String())
+	}
+	var restored replicaRestoreResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.ArchiveID != archiveID || restored.SnapshotID != snapshot.SnapshotID || !restored.ReadOnly || restored.RecordingID == "" || restored.PlaylistURL == "" {
+		t.Fatalf("unexpected restored copy response: %+v", restored)
+	}
+	playlist := httptest.NewRecorder()
+	handler.ServeHTTP(playlist, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+restored.PlaylistURL, "", login))
+	if playlist.Code != http.StatusOK || !bytes.Contains(playlist.Body.Bytes(), []byte("playlists/track-001.m3u8")) {
+		t.Fatalf("restored master playlist status=%d body=%s", playlist.Code, playlist.Body.String())
+	}
+	list := httptest.NewRecorder()
+	handler.ServeHTTP(list, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com/api/restored-archives", "", login))
+	if list.Code != http.StatusOK || !bytes.Contains(list.Body.Bytes(), []byte(restored.RecordingID)) || bytes.Contains(list.Body.Bytes(), []byte("data_key")) {
+		t.Fatalf("restored copy list status=%d body=%s", list.Code, list.Body.String())
+	}
+	if len(bundle.Objects) != 1 {
+		t.Fatalf("fixture bundle object count=%d", len(bundle.Objects))
+	}
+	objectPath := "/api/restored-archives/" + restored.RecordingID + "/play/objects/" + bundle.Objects[0].ObjectID + ".payload"
+	objectResponse := httptest.NewRecorder()
+	handler.ServeHTTP(objectResponse, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+objectPath, "", login))
+	if objectResponse.Code != http.StatusOK || !bytes.Equal(objectResponse.Body.Bytes(), payload) {
+		t.Fatalf("restored object status=%d bytes=%d body=%q", objectResponse.Code, objectResponse.Body.Len(), objectResponse.Body.String())
+	}
+}
+
+func openRestoreTestAuth(t *testing.T, root string) (*authn.Service, error) {
+	t.Helper()
+	users, err := authn.Open(filepath.Join(root, "auth"))
+	if err != nil {
+		return nil, err
+	}
+	if err := users.Bootstrap("restore-owner", "restore-owner-secure-password"); err != nil {
+		return nil, err
+	}
+	return users, nil
+}

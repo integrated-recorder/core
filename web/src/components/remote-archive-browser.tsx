@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { globalIdentityAPI, peerArchivesAPI } from '@/api'
+import { globalIdentityAPI, peerArchivesAPI, replicaRestoresAPI } from '@/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -10,7 +10,7 @@ import { decodeRecoveryFileBlob, deriveRecoveryKeys, recoveryEntropyFromMnemonic
 import { createSessionDEKKeyPair, openArchiveDEK, openSessionDEKEnvelope, type KeyEnvelope, type SessionDEKBinding } from '@/identity/cryptoarchive'
 import { createPeerArchiveFragmentLoader, createPeerPlaybackPlan, decryptPeerPlaybackObject, type PeerPlaybackPlan } from '@/identity/peer-playback'
 import { serializeAssertionCredential, webAuthnRequestOptions, base64UrlBytes } from '@/identity/webauthn'
-import type { PeerArchiveCapabilities, PeerArchiveHead, ReplicaManifest } from '@/types/api'
+import type { PeerArchiveCapabilities, PeerArchiveHead, ReplicaManifest, RestoredArchiveCopy } from '@/types/api'
 
 const maxPeerArchiveHeadFanout = 16
 
@@ -20,6 +20,10 @@ function isDocumentHidden() {
 
 type ArchiveGrant = PeerArchiveCapabilities['capabilities'][number]
 type ResolvedArchiveHead = PeerArchiveHead & { peerIdentityID: string; checkedReplicaCount: number; unavailableReplicaCount: number }
+
+function isSafeRestoredPlaylistURL(value: string | undefined): value is string {
+  return Boolean(value && value.startsWith('/') && !value.startsWith('//') && !value.includes('\\'))
+}
 
 function uniquePeerSessions(sessions: PeerArchiveCapabilities['sessions']) {
   const peers = new Map<string, PeerArchiveCapabilities['sessions'][number]>()
@@ -109,6 +113,10 @@ export function RemoteArchiveBrowser() {
   const [playbackError, setPlaybackError] = useState('')
   const [playbackMessage, setPlaybackMessage] = useState('')
   const [peerRecoveryPending, setPeerRecoveryPending] = useState(false)
+  const [restoreConfirmed, setRestoreConfirmed] = useState(false)
+  const [restorePending, setRestorePending] = useState(false)
+  const [restoreError, setRestoreError] = useState('')
+  const [restoredCopy, setRestoredCopy] = useState<RestoredArchiveCopy | null>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const hlsRef = useRef<{ destroy: () => void } | null>(null)
   const playlistURLRef = useRef('')
@@ -127,6 +135,12 @@ export function RemoteArchiveBrowser() {
     refetchIntervalInBackground: false,
     retry: false,
   })
+  const restoredCopiesQuery = useQuery({
+    queryKey: ['restoredArchives'],
+    queryFn: replicaRestoresAPI.list,
+    staleTime: 30_000,
+    retry: false,
+  })
   const refetchCapabilities = capabilities.refetch
   const head = useMutation({
     mutationFn: (input: { sessions: PeerArchiveCapabilities['sessions']; grant: ArchiveGrant }) =>
@@ -141,6 +155,9 @@ export function RemoteArchiveBrowser() {
     selectedNodeSessions[0]?.identity_id === selectedSnapshot.peerIdentityID)
   const selectedGrantActive = Boolean(selectedGrant && grants.some(grant => grant.owner_subject_id === selectedGrant.owner_subject_id &&
     grant.archive_id === selectedGrant.archive_id && grant.grant_hash === selectedGrant.grant_hash && Date.parse(grant.expires_at) > Date.now()))
+  const selectedRestoreGrant = capabilities.data?.restore_capabilities?.find(item =>
+    item.owner_subject_id === selectedGrant?.owner_subject_id && item.archive_id === selectedGrant?.archive_id &&
+    (!item.snapshot_id || item.snapshot_id === selectedSnapshot?.snapshot.snapshot_id) && Date.parse(item.expires_at) > Date.now())
   const canStartPlayback = !capabilities.error && selectedPeerConnected && selectedGrantActive && Boolean(selectedSnapshot && nodeID)
 
   const clearPlayback = useCallback(() => {
@@ -166,7 +183,50 @@ export function RemoteArchiveBrowser() {
     setPlaybackPlan(null)
     setTrackID('')
     setPlaybackKeyEpoch('')
+    setRestoreConfirmed(false)
   }, [])
+
+  const restoreSelectedSnapshot = async () => {
+    const snapshot = selectedSnapshot?.snapshot
+    const dek = dekRef.current
+    const grant = selectedRestoreGrant
+    if (!snapshot || !dek || !grant || !playbackKeyEpoch || !window.isSecureContext || !restoreConfirmed || restorePending) return
+    if (grant.snapshot_id && grant.snapshot_id !== snapshot.snapshot_id) return
+    setRestorePending(true)
+    setRestoreError('')
+    setRestoredCopy(null)
+    let encodedKey = ''
+    try {
+      encodedKey = base64UrlBytes(dek)
+      const result = await replicaRestoresAPI.restore({
+        owner_subject_id: grant.owner_subject_id,
+        grant_hash: grant.grant_hash,
+        archive_id: snapshot.content.archive_id,
+        snapshot_id: snapshot.snapshot_id,
+        key_epoch: playbackKeyEpoch,
+        data_key: encodedKey,
+        confirm_plaintext_restore: true,
+      })
+      if (result.archive_id !== snapshot.content.archive_id || result.snapshot_id !== snapshot.snapshot_id || result.read_only !== true ||
+        !result.recording_id || (result.playlist_url !== undefined && !isSafeRestoredPlaylistURL(result.playlist_url))) {
+        throw new TypeError('restored archive response is invalid')
+      }
+      setRestoredCopy(result)
+      void restoredCopiesQuery.refetch()
+      setPlaybackMessage(t('identity.remoteArchiveRestored'))
+      clearPlayback()
+    } catch (cause) {
+      setRestoreError(errorMessage(cause))
+      clearPlayback()
+      setRecoveryPhrase('')
+      setRecoveryFile(null)
+    } finally {
+      // The encoded key exists only for this explicit HTTPS request. clearPlayback
+      // also zeroes the original DEK so it cannot linger in the player.
+      encodedKey = ''
+      setRestorePending(false)
+    }
+  }
 
   useEffect(() => {
     const clearSensitivePlayback = () => {
@@ -617,15 +677,32 @@ export function RemoteArchiveBrowser() {
     setTrackID(value)
   }
 
-  if (capabilities.isLoading) return null
-  if (capabilities.error && !playbackPlan) return <Card className="mb-4"><CardContent className="pt-5 text-sm text-destructive" role="alert">{errorMessage(capabilities.error)}</CardContent></Card>
+  const restoredArchives = restoredCopiesQuery.data?.restored_archives ?? []
+  const restoredCopiesSection = <Card className="mb-4">
+    <CardHeader><CardTitle>{t('identity.restoredArchivesTitle')}</CardTitle><p className="text-xs text-muted-foreground">{t('identity.restoredArchivesHelp')}</p></CardHeader>
+    <CardContent className="space-y-3">
+      {restoredCopiesQuery.isLoading && <p role="status" className="text-sm text-muted-foreground">{t('common.loading')}</p>}
+      {restoredCopiesQuery.error && <p role="alert" className="text-sm text-destructive">{errorMessage(restoredCopiesQuery.error)}</p>}
+      {!restoredCopiesQuery.isLoading && !restoredCopiesQuery.error && restoredArchives.length === 0 && <p className="text-sm text-muted-foreground">{t('identity.restoredArchivesEmpty')}</p>}
+      {restoredArchives.filter(copy => copy.read_only === true).map(copy => <div key={`${copy.archive_id}:${copy.snapshot_id}`} className="space-y-1 rounded-md border border-border p-3 text-xs">
+        <p className="font-medium">{t('identity.restoredArchiveReadOnly')}</p>
+        <p className="break-all">{t('identity.restoredArchiveID')}: <span className="font-mono">{copy.archive_id}</span></p>
+        <p className="break-all">{copy.sequence !== undefined ? `#${copy.sequence} · ` : ''}<span className="font-mono">{copy.snapshot_id}</span></p>
+        {copy.previous_snapshot_id && <p className="break-all text-muted-foreground">{t('identity.restoredArchivePrevious')}: <span className="font-mono">{copy.previous_snapshot_id}</span></p>}
+        {isSafeRestoredPlaylistURL(copy.playlist_url)
+          ? <a className="text-primary underline" href={copy.playlist_url}>{t('identity.remoteArchiveRestoredPlaylist')}</a>
+          : <p className="text-muted-foreground">{t('identity.remoteArchiveRestorePlaybackUnavailable')}</p>}
+      </div>)}
+    </CardContent>
+  </Card>
+
+  if (capabilities.isLoading) return restoredCopiesSection
+  if (capabilities.error && !playbackPlan) return <>{restoredCopiesSection}<Card className="mb-4"><CardContent className="pt-5 text-sm text-destructive" role="alert">{errorMessage(capabilities.error)}</CardContent></Card></>
   if (grants.length === 0 && !playbackPlan) {
-    return playbackError
-      ? <Card className="mb-4"><CardContent className="pt-5 text-sm text-destructive" role="alert">{playbackError}</CardContent></Card>
-      : null
+    return <>{restoredCopiesSection}{playbackError ? <Card className="mb-4"><CardContent className="pt-5 text-sm text-destructive" role="alert">{playbackError}</CardContent></Card> : null}</>
   }
 
-  return <Card className="mb-4">
+  return <>{restoredCopiesSection}<Card className="mb-4">
     <CardHeader><CardTitle>{t('identity.remoteArchiveBrowse')}</CardTitle><p className="text-xs text-muted-foreground">{t('identity.remoteArchiveHelp')}</p></CardHeader>
     <CardContent className="space-y-3">
       <div className="grid gap-3">
@@ -669,11 +746,31 @@ export function RemoteArchiveBrowser() {
               <Button type="button" size="sm" variant="outline" onClick={clearPlayback}>{t('identity.remotePlaybackStop')}</Button>
             </>}
           </div>
+          {playbackPlan && dekRef.current && selectedRestoreGrant && <div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+            <p className="text-sm font-medium">{t('identity.remoteArchiveRestoreTitle')}</p>
+            <p className="text-xs text-muted-foreground">{t('identity.remoteArchiveRestoreHelp')}</p>
+            <label className="flex items-start gap-2 text-xs">
+              <input type="checkbox" className="mt-0.5" checked={restoreConfirmed} onChange={event => setRestoreConfirmed(event.target.checked)} />
+              <span>{t('identity.remoteArchiveRestoreConfirm')}</span>
+            </label>
+            <Button type="button" size="sm" variant="outline" disabled={!restoreConfirmed || restorePending || !window.isSecureContext} onClick={() => void restoreSelectedSnapshot()}>
+              {restorePending ? t('common.loading') : t('identity.remoteArchiveRestoreAction')}
+            </Button>
+            {!window.isSecureContext && <p className="text-xs text-destructive">{t('identity.remoteArchiveRestoreNeedsHTTPS')}</p>}
+          </div>}
           {playbackMessage && <p role="status" className="text-xs text-muted-foreground">{playbackMessage}</p>}
           {playbackError && <p role="alert" className="text-sm text-destructive">{playbackError}</p>}
       <video ref={videoRef} controls playsInline hidden={!playbackPlan} className="aspect-video w-full rounded-md bg-black" />
         </div>
       </>}
+      {restoredCopy && <div className="rounded-md border border-border bg-muted/30 p-3 text-xs" role="status">
+        <p>{t('identity.remoteArchiveRestored')}</p>
+        <p className="break-all font-mono">{restoredCopy.recording_id} · {restoredCopy.snapshot_id}</p>
+        {isSafeRestoredPlaylistURL(restoredCopy.playlist_url)
+          ? <a className="text-primary underline" href={restoredCopy.playlist_url}>{t('identity.remoteArchiveRestoredPlaylist')}</a>
+          : <p>{t('identity.remoteArchiveRestorePlaybackUnavailable')}</p>}
+      </div>}
+      {restoreError && <p role="alert" className="text-sm text-destructive">{restoreError}</p>}
     </CardContent>
-  </Card>
+  </Card></>
 }

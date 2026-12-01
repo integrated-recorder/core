@@ -1,0 +1,234 @@
+package replication
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/integrated-recorder/core/internal/cryptoarchive"
+)
+
+func TestRestoreCopyIsIdempotentDurableAndReadOnly(t *testing.T) {
+	ctx := context.Background()
+	replica, err := Open(filepath.Join(t.TempDir(), "replica-state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, coordinate, payload := snapshotFixture(t)
+	dek, err := cryptoarchive.NewDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dek.Destroy()
+	bundle, err := replica.EncryptSnapshot(ctx, snapshot, &mapSource{coordinate: coordinate, payload: payload}, dek, 1, testAuthorization(&testAuthorizer{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copiesRoot := filepath.Join(t.TempDir(), "restored-copies")
+	copies, err := OpenRestoreCopyStore(copiesRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy, err := copies.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{}))
+	if err != nil {
+		t.Fatalf("restore copy: %v", err)
+	}
+	if copy.RecordingID == "" || copy.ArchiveID != snapshot.Content.ArchiveID || copy.SnapshotID != snapshot.SnapshotID || copy.PlaybackPlaylist == "" {
+		t.Fatalf("copy identity/playback metadata incomplete: %+v", copy)
+	}
+	reader, object, err := copies.OpenObject(ctx, copy.RecordingID, bundle.Objects[0].ObjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, readErr := ioReadAllAndClose(reader)
+	if readErr != nil || object.SHA256 != bundle.Objects[0].PlaintextSHA256 || !bytes.Equal(got, payload) {
+		t.Fatalf("read restored object: bytes=%d err=%v", len(got), readErr)
+	}
+	playlist, err := copies.ReadPlaylist(ctx, copy.RecordingID, copy.PlaybackPlaylist)
+	if err != nil || !bytes.Contains(playlist, []byte(copy.TrackPlaylists[0].Path)) {
+		t.Fatalf("read restored playback playlist: body=%q err=%v", playlist, err)
+	}
+	if _, err := copies.ReadPlaylist(ctx, copy.RecordingID, "../../copy.json"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("arbitrary path was accepted: %v", err)
+	}
+
+	retry, err := copies.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{}))
+	if err != nil || retry.RecordingID != copy.RecordingID {
+		t.Fatalf("identical restore was not idempotent: copy=%+v err=%v", retry, err)
+	}
+	reopened, err := OpenRestoreCopyStore(copiesRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := reopened.List(ctx)
+	if err != nil || len(listed) != 1 || listed[0].RecordingID != copy.RecordingID {
+		t.Fatalf("restart list: copies=%+v err=%v", listed, err)
+	}
+	loaded, err := reopened.Get(ctx, copy.RecordingID)
+	if err != nil || loaded.ArchiveID != copy.ArchiveID || loaded.SnapshotID != copy.SnapshotID {
+		t.Fatalf("restart get: copy=%+v err=%v", loaded, err)
+	}
+	metadata, err := os.ReadFile(filepath.Join(copies.copyPath(copy.RecordingID), restoreCopyMetadata))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(bytes.ToLower(metadata), []byte("dek")) {
+		t.Fatal("restore-copy metadata contains a DEK field")
+	}
+}
+
+func TestRestoreCopyRejectsUnsafeFilesAndCorruptConflict(t *testing.T) {
+	ctx := context.Background()
+	replica, err := Open(filepath.Join(t.TempDir(), "replica-state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, coordinate, payload := snapshotFixture(t)
+	dek, err := cryptoarchive.NewDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dek.Destroy()
+	bundle, err := replica.EncryptSnapshot(ctx, snapshot, &mapSource{coordinate: coordinate, payload: payload}, dek, 1, testAuthorization(&testAuthorizer{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copies, err := OpenRestoreCopyStore(filepath.Join(t.TempDir(), "restored-copies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy, err := copies.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	objectPath := filepath.Join(copies.copyPath(copy.RecordingID), "content", filepath.FromSlash(copy.Objects[0].Path))
+	if err := os.Chmod(objectPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := copies.OpenObject(ctx, copy.RecordingID, bundle.Objects[0].ObjectID); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("world-readable restored object was accepted: %v", err)
+	}
+	if err := os.Chmod(objectPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	playlistPath := filepath.Join(copies.copyPath(copy.RecordingID), "content", copy.PlaybackPlaylist)
+	playlistBytes, err := os.ReadFile(playlistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	playlistBytes[0] ^= 0xff
+	if err := os.WriteFile(playlistPath, playlistBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copies.ReadPlaylist(ctx, copy.RecordingID, copy.PlaybackPlaylist); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("corrupt requested playlist was served: %v", err)
+	}
+	// Restore the local test fixture from the same immutable snapshot tree.
+	refDir := filepath.Join(t.TempDir(), "playlist-reference")
+	originalPlaylist, err := replica.RestoreSnapshot(ctx, snapshot, bundle, dek, refDir, testAuthorization(&testAuthorizer{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalBytes, err := os.ReadFile(filepath.Join(refDir, originalPlaylist.PlaybackPlaylist))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(playlistPath, originalBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := append([]byte(nil), payload...)
+	corrupt[0] ^= 0xff
+	if err := os.WriteFile(objectPath, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := copies.OpenObject(ctx, copy.RecordingID, bundle.Objects[0].ObjectID); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("corrupt requested object was served: %v", err)
+	}
+	if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{})); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("corrupt existing copy was overwritten or accepted: %v", err)
+	}
+
+	// A symlink at a manifest-selected path must fail before any bytes are read.
+	if err := os.Remove(objectPath); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.payload")
+	if err := os.WriteFile(outside, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, objectPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := copies.OpenObject(ctx, copy.RecordingID, bundle.Objects[0].ObjectID); !errors.Is(err, ErrInvalid) && !errors.Is(err, ErrObjectUnavailable) {
+		t.Fatalf("symlink object was accepted: %v", err)
+	}
+}
+
+func TestRestoreCopyRejectsPreexistingConflictingDestination(t *testing.T) {
+	ctx := context.Background()
+	replica, err := Open(filepath.Join(t.TempDir(), "replica-state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, coordinate, payload := snapshotFixture(t)
+	dek, err := cryptoarchive.NewDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dek.Destroy()
+	bundle, err := replica.EncryptSnapshot(ctx, snapshot, &mapSource{coordinate: coordinate, payload: payload}, dek, 1, testAuthorization(&testAuthorizer{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copiesRoot := filepath.Join(t.TempDir(), "restored-copies")
+	copies, err := OpenRestoreCopyStore(copiesRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordingID := restoredCopyRecordingID(bundle.ArchiveID, bundle.SnapshotID)
+	conflictPath := copies.copyPath(recordingID)
+	if err := os.Mkdir(conflictPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(conflictPath, "preserve")
+	if err := os.WriteFile(marker, []byte("do not replace"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{})); err == nil {
+		t.Fatal("conflicting destination was accepted")
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != "do not replace" {
+		t.Fatalf("conflicting destination was modified: %q err=%v", got, err)
+	}
+}
+
+func TestOpenRestoreCopyStoreRejectsSymlinkParent(t *testing.T) {
+	base := t.TempDir()
+	intended := filepath.Join(base, "intended")
+	if err := os.Mkdir(intended, 0700); err != nil {
+		t.Fatal(err)
+	}
+	redirect := filepath.Join(base, "redirect")
+	if err := os.Symlink(intended, redirect); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(redirect, "restore-copies")
+	if _, err := OpenRestoreCopyStore(root); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("symlink parent was accepted: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(intended, "restore-copies")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("store root was created through symlink parent: %v", err)
+	}
+}
+
+func ioReadAllAndClose(r io.ReadCloser) ([]byte, error) {
+	b, err := io.ReadAll(r)
+	if closeErr := r.Close(); err == nil {
+		err = closeErr
+	}
+	return b, err
+}

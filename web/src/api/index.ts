@@ -57,6 +57,11 @@ export const replicaImportsAPI = {
   importFromPeer: (body: { source_node_id: string; owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; lease_id: string }) =>
     api<{ lease: import('@/types/api').ReplicaLeaseSummary; snapshot_id: string; objects: number }>('/api/replica-imports', { method: 'POST', body }),
 }
+export const replicaRestoresAPI = {
+  list: () => api<import('@/types/api').RestoredArchiveCopies>('/api/restored-archives'),
+  restore: (body: { owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; key_epoch: string; data_key: string; confirm_plaintext_restore: true }) =>
+    api<import('@/types/api').RestoredArchiveCopy>('/api/replica-restores', { method: 'POST', body }),
+}
 export const replicaLeasesAPI = {
   list: () => api<ReplicaLeaseList>('/api/replica-leases'),
 }

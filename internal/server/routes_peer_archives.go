@@ -72,9 +72,18 @@ type peerArchiveCapabilityView struct {
 }
 
 type peerArchiveCapabilitiesResponse struct {
-	LocalNodeID  string                      `json:"local_node_id"`
-	Sessions     []peerapi.SessionInfo       `json:"sessions"`
-	Capabilities []peerArchiveCapabilityView `json:"capabilities"`
+	LocalNodeID         string                             `json:"local_node_id"`
+	Sessions            []peerapi.SessionInfo              `json:"sessions"`
+	Capabilities        []peerArchiveCapabilityView        `json:"capabilities"`
+	RestoreCapabilities []peerArchiveRestoreCapabilityView `json:"restore_capabilities"`
+}
+
+type peerArchiveRestoreCapabilityView struct {
+	OwnerSubjectID string `json:"owner_subject_id"`
+	ArchiveID      string `json:"archive_id"`
+	SnapshotID     string `json:"snapshot_id,omitempty"`
+	GrantHash      string `json:"grant_hash"`
+	ExpiresAt      string `json:"expires_at"`
 }
 
 // peerArchiveCapabilities returns only current archive-wide read capabilities
@@ -82,7 +91,7 @@ type peerArchiveCapabilitiesResponse struct {
 // chains or signing material; every actual snapshot request rechecks the
 // durable chain independently in peerArchiveHead.
 func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, _ *http.Request) {
-	response := peerArchiveCapabilitiesResponse{Sessions: []peerapi.SessionInfo{}, Capabilities: []peerArchiveCapabilityView{}}
+	response := peerArchiveCapabilitiesResponse{Sessions: []peerapi.SessionInfo{}, Capabilities: []peerArchiveCapabilityView{}, RestoreCapabilities: []peerArchiveRestoreCapabilityView{}}
 	if s.globalIdentity == nil || s.nodeIdentity == nil || s.ownerAuthority == nil {
 		writeJSON(w, http.StatusOK, response)
 		return
@@ -141,6 +150,13 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, _ *http.Request)
 				continue
 			}
 			grant := chain[len(chain)-1].Grant
+			if grant.Audience == audience && containsPeerAction(grant.Actions, "archive.restore") &&
+				authority.VerifyGrantChain(verification, chain, audience, grant.ArchiveID, grant.SnapshotID, "archive.restore") == nil {
+				response.RestoreCapabilities = append(response.RestoreCapabilities, peerArchiveRestoreCapabilityView{
+					OwnerSubjectID: subject.Subject.ID, ArchiveID: grant.ArchiveID, SnapshotID: grant.SnapshotID,
+					GrantHash: hash, ExpiresAt: grant.ExpiresAt,
+				})
+			}
 			if grant.Audience != audience || grant.SnapshotID != "" || !containsPeerAction(grant.Actions, "archive.view") ||
 				authority.VerifyGrantChain(verification, chain, audience, grant.ArchiveID, "", "archive.view") != nil {
 				continue
@@ -156,6 +172,15 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, _ *http.Request)
 			return response.Capabilities[i].ArchiveID < response.Capabilities[j].ArchiveID
 		}
 		return response.Capabilities[i].OwnerSubjectID < response.Capabilities[j].OwnerSubjectID
+	})
+	sort.Slice(response.RestoreCapabilities, func(i, j int) bool {
+		if response.RestoreCapabilities[i].ArchiveID != response.RestoreCapabilities[j].ArchiveID {
+			return response.RestoreCapabilities[i].ArchiveID < response.RestoreCapabilities[j].ArchiveID
+		}
+		if response.RestoreCapabilities[i].SnapshotID != response.RestoreCapabilities[j].SnapshotID {
+			return response.RestoreCapabilities[i].SnapshotID < response.RestoreCapabilities[j].SnapshotID
+		}
+		return response.RestoreCapabilities[i].OwnerSubjectID < response.RestoreCapabilities[j].OwnerSubjectID
 	})
 	writeJSON(w, http.StatusOK, response)
 }

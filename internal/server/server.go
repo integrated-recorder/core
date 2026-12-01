@@ -71,6 +71,7 @@ type Server struct {
 	peerSessions                peerSessionManager
 	replicaLeases               replicaLeaseStore
 	replicaCiphertexts          *replication.Store
+	restoreCopies               *replication.RestoreCopyStore
 	replicaImportGate           *replication.ImportGate
 	logoutSession               func(string) error
 	storageDiagnostics          *storagediagnostic.Store
@@ -175,6 +176,7 @@ type Options struct {
 	PeerSessions                peerSessionManager
 	ReplicaLeases               replicaLeaseStore
 	ReplicaCiphertexts          *replication.Store
+	RestoreCopies               *replication.RestoreCopyStore
 	ReplicaImportGate           *replication.ImportGate
 	StorageDiagnostics          *storagediagnostic.Store
 	Settings                    *systemsettings.Store
@@ -266,7 +268,7 @@ func NewWithOptions(manager recordingManager, adapters *adapterhost.Host, config
 	if importGate == nil {
 		importGate = replication.NewImportGate()
 	}
-	s := &Server{manager: manager, storage: archiveStore, archiveCatalog: options.ArchiveCatalog, adapters: adapters, adapterTrust: validatedAdapterTrust(options.AdapterTrust), configs: configs, products: options.Management, integrity: options.Integrity, derivatives: options.Derivatives, previews: options.Previews, watches: options.Watches, auth: options.Auth, globalIdentity: options.GlobalIdentity, globalIdentityRegistry: options.GlobalIdentityRegistry, identityFederation: options.IdentityFederation, identityWitness: options.IdentityWitness, ownerAuthority: options.OwnerAuthority, nodeIdentity: options.NodeIdentity, peerSessions: options.PeerSessions, replicaLeases: options.ReplicaLeases, replicaCiphertexts: options.ReplicaCiphertexts, replicaImportGate: importGate, storageDiagnostics: options.StorageDiagnostics, settings: options.Settings, effectiveStorage: effectiveStorage, logs: logs, initialIntegrityConcurrency: options.InitialIntegrityConcurrency, forceSecureCookie: options.ForceSecureCookies, installationManaged: options.InstallationManaged, version: version, commit: commit, buildInfo: build, mux: http.NewServeMux(), workflowTitles: map[string]workflowTitle{}, startedAt: startedAt, retentionGate: make(chan struct{}, 1), backgroundMutationGate: options.BackgroundMutationGate}
+	s := &Server{manager: manager, storage: archiveStore, archiveCatalog: options.ArchiveCatalog, adapters: adapters, adapterTrust: validatedAdapterTrust(options.AdapterTrust), configs: configs, products: options.Management, integrity: options.Integrity, derivatives: options.Derivatives, previews: options.Previews, watches: options.Watches, auth: options.Auth, globalIdentity: options.GlobalIdentity, globalIdentityRegistry: options.GlobalIdentityRegistry, identityFederation: options.IdentityFederation, identityWitness: options.IdentityWitness, ownerAuthority: options.OwnerAuthority, nodeIdentity: options.NodeIdentity, peerSessions: options.PeerSessions, replicaLeases: options.ReplicaLeases, replicaCiphertexts: options.ReplicaCiphertexts, restoreCopies: options.RestoreCopies, replicaImportGate: importGate, storageDiagnostics: options.StorageDiagnostics, settings: options.Settings, effectiveStorage: effectiveStorage, logs: logs, initialIntegrityConcurrency: options.InitialIntegrityConcurrency, forceSecureCookie: options.ForceSecureCookies, installationManaged: options.InstallationManaged, version: version, commit: commit, buildInfo: build, mux: http.NewServeMux(), workflowTitles: map[string]workflowTitle{}, startedAt: startedAt, retentionGate: make(chan struct{}, 1), backgroundMutationGate: options.BackgroundMutationGate}
 	if options.GlobalIdentityRegistry != nil && options.IdentityFederation != nil && options.IdentityWitness != nil {
 		s.federatedIdentityResolver = authority.NewFederatedIdentityResolver(options.GlobalIdentityRegistry, options.IdentityFederation, options.IdentityWitness)
 	}
@@ -309,6 +311,7 @@ func NewWithOptions(manager recordingManager, adapters *adapterhost.Host, config
 	s.registerPeerSessionRoutes()
 	s.registerReplicaLeaseRoutes()
 	s.registerPeerArchiveRoutes()
+	s.registerRestoreCopyRoutes()
 	s.mux.HandleFunc("GET /api/recordings/{id}/play/master.m3u8", s.masterPlaylist)
 	s.mux.HandleFunc("GET /api/recordings/{id}/play/tracks/{track}/playlist.m3u8", s.trackPlaylist)
 	s.mux.HandleFunc("GET /api/recordings/{id}/play/live/master.m3u8", s.liveMasterPlaylist)

@@ -614,7 +614,7 @@ describe('global identity account panel', () => {
     expect(screen.getByText(/검증된 순번 1/u)).toBeInTheDocument()
   })
 
-  it('issues and revokes a scoped capability with browser-only recovery signing material', async () => {
+  it('issues archive.restore and revokes a scoped capability with browser-only recovery signing material', async () => {
     vi.stubGlobal('crypto', webcrypto as unknown as Crypto)
     const entropy = Uint8Array.from({ length: 32 }, (_, index) => index + 1)
     const recoveryPhrase = recoveryMnemonic(entropy)
@@ -685,10 +685,11 @@ describe('global identity account panel', () => {
     const rotateKeyAction = await screen.findByLabelText('아카이브 키 회전')
     expect(rotateKeyAction).not.toBeChecked()
     fireEvent.click(rotateKeyAction)
+    fireEvent.click(screen.getByLabelText('복호화 복원'))
     fireEvent.change(screen.getByLabelText('24개 복구 단어'), { target: { value: recoveryPhrase } })
     fireEvent.click(screen.getByRole('button', { name: '아카이브 Capability 발급' }))
     await waitFor(() => expect(postedEvents).toHaveLength(2))
-    expect(postedEvents[1].event).toMatchObject({ operation: 'grant_issue', identity_id: identityID, sequence: '3', payload: { chain: [{ grant: { issuer: { kind: 'identity', id: identityID }, audience: { kind: 'node', id: nodeID }, archive_id: archiveID, actions: ['archive.view', 'key.rotate'], policy_epoch: '1' } }] } })
+    expect(postedEvents[1].event).toMatchObject({ operation: 'grant_issue', identity_id: identityID, sequence: '3', payload: { chain: [{ grant: { issuer: { kind: 'identity', id: identityID }, audience: { kind: 'node', id: nodeID }, archive_id: archiveID, actions: ['archive.restore', 'archive.view', 'key.rotate'], policy_epoch: '1' } }] } })
     expect(JSON.stringify(postedEvents[1])).not.toContain(recoveryPhrase)
     expect(JSON.stringify(postedEvents[1])).not.toContain('private_key')
 

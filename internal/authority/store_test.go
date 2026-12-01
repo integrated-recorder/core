@@ -574,6 +574,68 @@ func TestAuthorityStoreAcceptsDelegatedNodeGrantAndRevocation(t *testing.T) {
 	}
 }
 
+func TestAuthorityStoreIssuesDelegatesAndRevokesArchiveRestoreGrant(t *testing.T) {
+	f := newAuthorityFixture(t)
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := f.context().Identity
+	resolve := staticAuthorityResolver{f.identityID: identity}.resolve
+	createAuthoritySubject(t, store, f, resolve)
+
+	rootGrant := f.rootGrant()
+	rootGrant.Actions = []string{"archive.delegate", "archive.restore"}
+	rootSigned := mustSign(t, rootGrant, f.rootPrivate)
+	rootIssue := signedAuthorityEvent(t, f, f.subject.ID, "2", mustHead(t, store, f.subject.ID, resolve, f.now), AuthorityIssueGrant, GrantIssuePayload{Chain: []SignedGrant{rootSigned}}, f.now.Add(time.Minute))
+	if err := store.Apply(rootIssue, resolve, f.now.Add(time.Minute)); err != nil {
+		t.Fatalf("issue root restore authority: %v", err)
+	}
+	rootHash, err := GrantHash(rootGrant)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	child := f.grant(f.delegate, f.recipient, []string{"archive.restore"}, "0")
+	child.ParentGrantHash = rootHash
+	childSigned := mustSign(t, child, f.delegatePrivate)
+	childEvent, err := NewAuthorityEventForSigner(f.subject.ID, "3", mustHead(t, store, f.subject.ID, resolve, f.now.Add(time.Minute)), AuthorityIssueGrant,
+		GrantIssuePayload{Chain: []SignedGrant{rootSigned, childSigned}}, f.delegate, identity, f.now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	childEventSigned, err := SignAuthorityEvent(childEvent, f.delegatePrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Apply(childEventSigned, resolve, f.now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("issue delegated restore authority: %v", err)
+	}
+	if err := store.AuthorizeChain(f.subject.ID, []SignedGrant{rootSigned, childSigned}, resolve, f.now.Add(2*time.Minute), f.recipient, f.archiveID, "", "archive.restore"); err != nil {
+		t.Fatalf("delegated restore authority denied before revocation: %v", err)
+	}
+
+	childHash, err := GrantHash(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoke, err := NewAuthorityEventForSigner(f.subject.ID, "4", mustHead(t, store, f.subject.ID, resolve, f.now.Add(2*time.Minute)), AuthorityRevokeGrant,
+		GrantRevokePayload{GrantHash: childHash}, f.delegate, identity, f.now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokeSigned, err := SignAuthorityEvent(revoke, f.delegatePrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Apply(revokeSigned, resolve, f.now.Add(3*time.Minute)); err != nil {
+		t.Fatalf("revoke delegated restore authority: %v", err)
+	}
+	if err := store.AuthorizeChain(f.subject.ID, []SignedGrant{rootSigned, childSigned}, resolve, f.now.Add(3*time.Minute), f.recipient, f.archiveID, "", "archive.restore"); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("revoked restore authority result = %v, want revoked", err)
+	}
+}
+
 func TestAuthorityStoreTransferPersistsEpochAndInvalidatesOldAuthority(t *testing.T) {
 	f := newAuthorityFixture(t)
 	root := t.TempDir()

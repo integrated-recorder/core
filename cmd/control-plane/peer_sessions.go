@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -86,6 +87,9 @@ func newPeerSessionSlot(dataDir string, identity *globalidentity.Store, registry
 			SessionKeys: controlPlaneSessionDEKProvider{store: ciphertexts, protector: nodeStore, nodeID: info.NodeID},
 			IdentityID:  local.IdentityID, NodeID: info.NodeID, Resolve: resolvePeer, Signer: nodeStore,
 			Replay: nodeidentity.PeerCommandReplayConsumer{NodeStore: nodeStore},
+			Diagnostic: func(operation, stage, code string) {
+				log.Printf("peer request rejected: operation=%s stage=%s code=%s", operation, stage, code)
+			},
 		}
 		transport := peerapi.SignalingTransport{ResolveOptions: func() (peertransport.SignalingOptions, error) {
 			at := time.Now().UTC()

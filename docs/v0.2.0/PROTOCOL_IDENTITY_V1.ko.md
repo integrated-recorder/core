@@ -1,6 +1,6 @@
 # `ir.identity.event/1` 프로토콜 계약 초안
 
-상태: M0/M1 구현 기준 초안. 이 계약은 signed identity event의 직렬화·해시·서명을 정의한다. 네트워크 저장소, 최신성 quorum, 분산 이벤트 권한 판정은 아직 구현하지 않으며 서명만 검증해도 권한이 성립하지 않는다. 로컬 M1 genesis는 검증된 WebAuthn 등록 ceremony와 복구 키 서명의 상호 결속을 요구한다.
+상태: M0/M1 구현 기준 초안. 이 계약은 signed identity event의 직렬화·해시·서명을 정의한다. 이 문서 자체는 네트워크 최신성이나 quorum을 정의하지 않는다. 현재 분산 최신성·권한 검증은 [Witness v1](PROTOCOL_WITNESS_V1.ko.md) 및 Authority v1의 검증된 경로에 위임되며, 서명만 검증해도 현재 권한이 성립하지 않는다. 로컬 M1 genesis는 검증된 WebAuthn 등록 ceremony와 복구 키 서명의 상호 결속을 요구한다.
 
 ## 인코딩과 제한
 

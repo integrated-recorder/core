@@ -79,6 +79,27 @@ func (s *Store) Snapshot(ctx context.Context) ([]Lease, []TombstoneRecord, error
 	return leases, tombstones, err
 }
 
+// PublishRestoreIfNotTombstoned serializes restore-copy visibility with local
+// tombstone commits. The callback must be a short, atomic publication step;
+// it runs while the cross-process lease-state lock is held. Therefore either
+// the restore publication precedes a concurrent tombstone, or the tombstone
+// is observed and publication is denied. This does not revoke plaintext that
+// was already published before a later tombstone.
+func (s *Store) PublishRestoreIfNotTombstoned(ctx context.Context, archiveID string, publish func() error) error {
+	if s == nil || ctx == nil || !archiveIDPattern.MatchString(archiveID) || publish == nil {
+		return ErrInvalid
+	}
+	return s.withLocked(ctx, func(state *snapshot) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if findTombstone(state.Tombstones, archiveID) != nil {
+			return false, ErrDenied
+		}
+		return false, publish()
+	})
+}
+
 // GetTombstoneDeliveryCursor returns the last planned tombstone delivery
 // target. A zero-value cursor means iteration starts at the first target.
 func (s *Store) GetTombstoneDeliveryCursor(ctx context.Context) (TombstoneDeliveryCursor, error) {

@@ -79,6 +79,68 @@ func TestAuthorityStorePersistsGrantRevocationAndRevalidatesOnRestart(t *testing
 	}
 }
 
+func TestAuthorizeChainAndRunSerializesRevocationWithPublication(t *testing.T) {
+	f := newAuthorityFixture(t)
+	root := t.TempDir()
+	store, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolve := staticAuthorityResolver{f.identityID: f.context().Identity}.resolve
+	createAuthoritySubjectWithArchives(t, store, f, resolve, []string{f.archiveID})
+	grant := f.rootGrant()
+	grant.Actions = []string{"archive.restore"}
+	chain := []SignedGrant{mustSign(t, grant, f.rootPrivate)}
+	issue := signedAuthorityEvent(t, f, f.subject.ID, "2", mustHead(t, store, f.subject.ID, resolve, f.now), AuthorityIssueGrant, GrantIssuePayload{Chain: chain}, f.now.Add(time.Minute))
+	if err := store.Apply(issue, resolve, f.now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	grantHash, err := GrantHash(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoke := signedAuthorityEvent(t, f, f.subject.ID, "3", mustHead(t, store, f.subject.ID, resolve, f.now.Add(time.Minute)), AuthorityRevokeGrant, GrantRevokePayload{GrantHash: grantHash}, f.now.Add(2*time.Minute))
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	published := make(chan error, 1)
+	go func() {
+		published <- store.AuthorizeChainAndRun(f.subject.ID, chain, resolve, f.now.Add(time.Minute), f.delegate, f.archiveID, "", "archive.restore", func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	revoked := make(chan error, 1)
+	go func() { revoked <- other.Apply(revoke, resolve, f.now.Add(2*time.Minute)) }()
+	select {
+	case err := <-revoked:
+		close(release)
+		<-published
+		t.Fatalf("authority mutation committed during publication: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(release)
+	if err := <-published; err != nil {
+		t.Fatalf("authorized publication failed: %v", err)
+	}
+	if err := <-revoked; err != nil {
+		t.Fatalf("revocation did not commit after publication: %v", err)
+	}
+
+	called := false
+	if err := other.AuthorizeChainAndRun(f.subject.ID, chain, resolve, f.now.Add(3*time.Minute), f.delegate, f.archiveID, "", "archive.restore", func() error {
+		called = true
+		return nil
+	}); !errors.Is(err, ErrRevoked) || called {
+		t.Fatalf("revoked publication callback result=%v called=%t, want revoked and not called", err, called)
+	}
+}
+
 func TestAuthorityStoreRequiresArchiveClaimBeforeGrantAndPersistsClaim(t *testing.T) {
 	f := newAuthorityFixture(t)
 	root := t.TempDir()

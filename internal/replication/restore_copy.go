@@ -103,6 +103,18 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 
 	final := s.copyPath(recordingID)
 	if _, err := os.Lstat(final); err == nil {
+		// Idempotent retry may return an existing copy, but the restore request
+		// still must carry current authority and must not cross a durable archive
+		// tombstone. This does not revoke or hide a copy already exposed through
+		// the destination's local recording.read policy.
+		if err := authorize(ctx, auth, snapshot, "archive.restore"); err != nil {
+			return RestoreCopy{}, err
+		}
+		if auth.PublishIfAllowed != nil {
+			if err := auth.PublishIfAllowed(ctx, func() error { return nil }); err != nil {
+				return RestoreCopy{}, err
+			}
+		}
 		return s.loadAndVerify(final, recordingID, bundle.ArchiveID, bundle.SnapshotID, snapshot)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return RestoreCopy{}, ErrObjectUnavailable
@@ -155,16 +167,47 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 	if err := ctx.Err(); err != nil {
 		return RestoreCopy{}, err
 	}
-	if err := replicationRenameNoReplace(stage, final); err != nil {
+	// RestoreSnapshot checked authority before writing this private staging
+	// directory. When the product supplies a publication guard, it performs the
+	// final authority check while holding the authority mutation lock and the
+	// tombstone store lock across the atomic visibility operation.
+	renamed := false
+	publish := func() error {
+		if err := replicationRenameNoReplace(stage, final); err != nil {
+			return err
+		}
+		renamed = true
+		// Include the containing-directory durability barrier in the same
+		// tombstone transaction as the visibility rename.
+		if err := syncDirectory(filepath.Join(s.root, restoreCopiesDir)); err != nil {
+			return ErrObjectUnavailable
+		}
+		return nil
+	}
+	var publishErr error
+	if auth.PublishIfAllowed != nil {
+		publishErr = auth.PublishIfAllowed(ctx, publish)
+	} else {
+		if err := authorize(ctx, auth, snapshot, "archive.restore"); err != nil {
+			return RestoreCopy{}, err
+		}
+		publishErr = publish()
+	}
+	if err := publishErr; err != nil {
+		if renamed {
+			// The atomic visibility point already happened. Preserve the copy for
+			// a verified retry even if the durability barrier reported failure.
+			committed = true
+		}
 		if errors.Is(err, os.ErrExist) {
 			return s.loadAndVerify(final, recordingID, bundle.ArchiveID, bundle.SnapshotID, snapshot)
+		}
+		if errors.Is(err, ErrRestoreTombstoned) || errors.Is(err, ErrUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return RestoreCopy{}, err
 		}
 		return RestoreCopy{}, ErrObjectUnavailable
 	}
 	committed = true
-	if err := syncDirectory(filepath.Join(s.root, restoreCopiesDir)); err != nil {
-		return RestoreCopy{}, ErrObjectUnavailable
-	}
 	return copy, nil
 }
 

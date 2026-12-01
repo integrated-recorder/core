@@ -1,15 +1,22 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/integrated-recorder/core/internal/authn"
+	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/lease"
+	"github.com/integrated-recorder/core/internal/replication"
 )
 
 func TestRestoreCopyRoutesAreClassifiedAndUnknownActionsFailClosed(t *testing.T) {
@@ -55,6 +62,80 @@ func TestReplicaRestoreTombstoneGateFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReplicaRestorePublicationGuardRechecksTombstoneAtCommitBoundary(t *testing.T) {
+	archiveID := "arc_AAAAAAAAAAAAAAAAAAAAAA"
+	store := &mutableRestoreLeaseFixture{}
+	if blocked, err := replicaArchiveRestoreBlockedByTombstone(context.Background(), store, archiveID); err != nil || blocked {
+		t.Fatalf("initial state should allow restore staging: blocked=%t err=%v", blocked, err)
+	}
+	store.tombstones = []lease.TombstoneRecord{{Signed: lease.SignedTombstone{Tombstone: lease.Tombstone{ArchiveID: archiveID}}}}
+	publish := replicaRestorePublisher(store, archiveID, "os_AAAAAAAAAAAAAAAAAAAAAA", "snap_"+strings.Repeat("b", 64), authority.Principal{Kind: authority.PrincipalNode, ID: "nd_AAAAAAAAAAAAAAAAAAAAAA"}, nil, restorePublicationAuthFixture{})
+	if err := publish(context.Background(), func() error { return nil }); !errors.Is(err, replication.ErrRestoreTombstoned) {
+		t.Fatalf("newly committed tombstone was not enforced at final publication: %v", err)
+	}
+	store.err = context.DeadlineExceeded
+	if err := publish(context.Background(), func() error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unavailable deletion state did not fail closed: %v", err)
+	}
+}
+
+type restorePublicationAuthFixture struct{}
+
+func (restorePublicationAuthFixture) Authorize(context.Context, string, string, string, string, authority.Principal, []authority.SignedGrant, time.Time) error {
+	return nil
+}
+
+func (restorePublicationAuthFixture) AuthorizeAndRun(_ context.Context, _, _, _, _ string, _ authority.Principal, _ []authority.SignedGrant, _ time.Time, publish func() error) error {
+	return publish()
+}
+
+func TestDecodeRestoreDataKeyRequiresCanonicalJSONBase64URL(t *testing.T) {
+	want := bytes.Repeat([]byte{0x42}, 32)
+	encoded := base64.RawURLEncoding.EncodeToString(want)
+	raw, err := json.Marshal(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeRestoreDataKey(raw)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("canonical one-time key decode: len=%d err=%v", len(got), err)
+	}
+	clear(got)
+
+	for _, invalid := range []json.RawMessage{
+		[]byte(`"` + encoded + `="`), // padding is not canonical for RawURLEncoding
+		[]byte(`"` + encoded[:42] + `!"`),
+		[]byte(`null`),
+		[]byte(`"\\u0042"`), // escaped forms are not accepted as canonical key tokens
+	} {
+		if decoded, err := decodeRestoreDataKey(invalid); err == nil {
+			clear(decoded)
+			t.Fatalf("noncanonical key token was accepted: %q", invalid)
+		}
+	}
+}
+
+type mutableRestoreLeaseFixture struct {
+	tombstones []lease.TombstoneRecord
+	err        error
+}
+
+func (f *mutableRestoreLeaseFixture) Snapshot(context.Context) ([]lease.Lease, []lease.TombstoneRecord, error) {
+	return nil, f.tombstones, f.err
+}
+
+func (f *mutableRestoreLeaseFixture) PublishRestoreIfNotTombstoned(_ context.Context, archiveID string, publish func() error) error {
+	if f.err != nil {
+		return f.err
+	}
+	for _, record := range f.tombstones {
+		if record.Signed.Tombstone.ArchiveID == archiveID {
+			return lease.ErrDenied
+		}
+	}
+	return publish()
 }
 
 func TestReplicaRestoreRequiresHTTPSBeforeHandlingOneTimeKey(t *testing.T) {

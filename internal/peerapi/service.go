@@ -354,33 +354,41 @@ func (s *Service) executeOnSession(ctx context.Context, command peerprotocol.Com
 		store, hasEpochs := s.Ciphertexts.(KeyEpochStore)
 		envelopes, hasEnvelopes := s.Ciphertexts.(KeyEnvelopeStore)
 		if s.Ciphertexts == nil || !hasEpochs || !hasEnvelopes || !validRecipientKeyID(request.RecipientKeyID) || len(command.GrantChain) == 0 {
+			s.reportDiagnostic(request.Operation, "request_shape", ErrInvalidRequest)
 			return 0, nil, ErrInvalidRequest
 		}
 		snapshot, err := s.snapshot(ctx, command.ArchiveID, command.SnapshotID)
 		if err != nil {
+			s.reportDiagnostic(request.Operation, "snapshot_read", err)
 			return 0, nil, err
 		}
 		if archivesnapshot.Verify(snapshot) != nil || snapshot.Content.ArchiveID != command.ArchiveID || snapshot.SnapshotID != command.SnapshotID {
+			s.reportDiagnostic(request.Operation, "snapshot_binding", archivecatalog.ErrInvalid)
 			return 0, nil, archivecatalog.ErrInvalid
 		}
 		issuer := command.GrantChain[0].Grant.Issuer
 		if issuer.Kind != authority.PrincipalIdentity || issuer.ID == "" {
+			s.reportDiagnostic(request.Operation, "capability_issuer", peerprotocol.ErrCommandDenied)
 			return 0, nil, peerprotocol.ErrCommandDenied
 		}
 		state, err := s.Resolve(issuer.ID, "", now)
 		if err != nil || state.IdentityID != issuer.ID || state.Frozen || state.VerifiedAt.IsZero() || state.FreshUntil.IsZero() || now.Before(state.VerifiedAt) || now.After(state.FreshUntil) {
+			s.reportDiagnostic(request.Operation, "identity_freshness", peerprotocol.ErrCommandDenied)
 			return 0, nil, peerprotocol.ErrCommandDenied
 		}
 		signerPublic := state.CurrentKeys[authority.PrincipalIdentity+":"+issuer.ID]
 		signerKeyID, err := identityprotocol.KeyID(signerPublic)
 		if err != nil {
+			s.reportDiagnostic(request.Operation, "signer_key", peerprotocol.ErrCommandDenied)
 			return 0, nil, peerprotocol.ErrCommandDenied
 		}
 		epochs, err := store.KeyEpochs(snapshot)
 		if err != nil {
+			s.reportDiagnostic(request.Operation, "key_epoch_read", err)
 			return 0, nil, err
 		}
 		if len(epochs) > replication.MaxSnapshotKeyEpochs {
+			s.reportDiagnostic(request.Operation, "key_epoch_limit", ErrResponseInvalid)
 			return 0, nil, ErrResponseInvalid
 		}
 		response := keyEpochsPayload{Version: "ir.peer-key-epochs/1", ArchiveID: command.ArchiveID, SnapshotID: command.SnapshotID, KeyEpochs: []string{}}
@@ -403,6 +411,9 @@ func (s *Service) executeOnSession(ctx context.Context, command peerprotocol.Com
 			response.KeyEpochs = append(response.KeyEpochs, strconv.FormatUint(epoch, 10))
 		}
 		body, err := json.Marshal(response)
+		if err != nil {
+			s.reportDiagnostic(request.Operation, "response_encode", err)
+		}
 		return responseKindKeyEpochs, body, err
 	case "replica.key-envelope":
 		store, ok := s.Ciphertexts.(KeyEnvelopeStore)

@@ -567,6 +567,65 @@ func (s *Store) AuthorizeChain(subjectID string, chain []SignedGrant, resolve Au
 	return VerifyGrantChain(context, chain, audience, archiveID, snapshotID, action)
 }
 
+// AuthorizeChainAndRun verifies the exact current grant chain and runs a short
+// publication callback while holding the same cross-process lock used by
+// Apply. A revoke, transfer, or policy mutation accepted by this Store is
+// therefore ordered either before the authorization check (and denies it) or
+// after the callback completes. The callback must not call back into Store.
+// External identity/witness changes not yet committed to this Store remain
+// subject to the freshness of the supplied resolver observation; this is not
+// a distributed consensus primitive.
+func (s *Store) AuthorizeChainAndRun(subjectID string, chain []SignedGrant, resolve AuthorityIdentityResolver, now time.Time, audience Principal, archiveID, snapshotID, action string, publish func() error) error {
+	if s == nil || resolve == nil || now.IsZero() || len(chain) == 0 || publish == nil {
+		return ErrDenied
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	stored, err := s.readLocked()
+	if err != nil {
+		return ErrAuthorityStore
+	}
+	index := subjectRecordIndex(stored.Subjects, subjectID)
+	if index < 0 {
+		return ErrAuthorityStore
+	}
+	state, err := validateSubjectLog(stored.Subjects[index], resolve, now)
+	if err != nil {
+		return err
+	}
+	if len(stored.Subjects[index].Forks) > 0 {
+		return ErrAuthorityFork
+	}
+	if _, pending := state.RekeyRequiredArchives[archiveID]; pending {
+		return ErrRekeyRequired
+	}
+	leafHash, err := GrantHash(chain[len(chain)-1].Grant)
+	if err != nil {
+		return ErrDenied
+	}
+	committed, exists := state.Grants[leafHash]
+	if !exists || !sameGrantChain(committed, chain) {
+		return ErrDenied
+	}
+	identity, err := resolve(state.Subject.Controller.ID, "", now)
+	if err != nil || identity.Frozen || validateIdentityState(identity, now) != nil {
+		return ErrStaleIdentity
+	}
+	verification := VerificationContext{
+		Subject: state.Subject, SubjectPolicyEpoch: state.Subject.PolicyEpoch,
+		RevokedGrantHashes: state.RevokedHashes, Identity: identity, Now: now,
+	}
+	if err := VerifyGrantChain(verification, chain, audience, archiveID, snapshotID, action); err != nil {
+		return err
+	}
+	return publish()
+}
+
 func (s *Store) Export(subjectID string) ([]SignedAuthorityEvent, error) {
 	events, _, err := s.ExportEvidence(subjectID)
 	return events, err

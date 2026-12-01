@@ -52,6 +52,7 @@ var (
 	ErrSnapshotNotFound   = errors.New("replica snapshot was not found")
 	ErrTransferConflict   = errors.New("ciphertext transfer offset conflicts with durable state")
 	ErrRestoreConflict    = errors.New("restore destination already exists")
+	ErrRestoreTombstoned  = errors.New("restore blocked by archive tombstone")
 	errCipherFileMismatch = errors.New("ciphertext object does not match its digest binding")
 )
 
@@ -165,6 +166,12 @@ type Authorization struct {
 	Actor     authority.Principal
 	Chain     []authority.SignedGrant
 	Verifier  lease.Authorizer
+	// PublishIfAllowed must revalidate current product authority and serialize
+	// durable local deletion state with the atomic visibility operation. The
+	// restore API composes the OwnerSubject mutation lock and lease/tombstone
+	// lock before invoking this callback. It should remain short and perform
+	// only the atomic publication step.
+	PublishIfAllowed func(context.Context, func() error) error
 }
 
 type ObjectBinding struct {

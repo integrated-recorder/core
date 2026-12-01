@@ -25,6 +25,18 @@ func (f replicaLeaseSnapshotFixture) Snapshot(context.Context) ([]lease.Lease, [
 	return f.leases, f.tombstones, f.err
 }
 
+func (f replicaLeaseSnapshotFixture) PublishRestoreIfNotTombstoned(_ context.Context, archiveID string, publish func() error) error {
+	if f.err != nil {
+		return f.err
+	}
+	for _, tombstone := range f.tombstones {
+		if tombstone.Signed.Tombstone.ArchiveID == archiveID {
+			return lease.ErrDenied
+		}
+	}
+	return publish()
+}
+
 func TestReplicaLeaseListReturnsOnlySanitizedProjection(t *testing.T) {
 	ownerSubjectID := "os_AAAAAAAAAAAAAAAAAAAAAA"
 	identityID := "gi_BBBBBBBBBBBBBBBBBBBBBB"

@@ -54,6 +54,18 @@ func (a DurableAuthority) Authorize(ctx context.Context, subjectID, archiveID, s
 	return ErrDenied
 }
 
+// AuthorizeAndRun rechecks the exact grant against durable authority while
+// holding the authority mutation lock through a short publication callback.
+// This orders a local revoke, transfer, or policy change either before the
+// publication (denied) or after it completes. The callback must not call back
+// into the authority Store.
+func (a DurableAuthority) AuthorizeAndRun(ctx context.Context, subjectID, archiveID, snapshotID, action string, audience authority.Principal, chain []authority.SignedGrant, now time.Time, publish func() error) error {
+	if ctx == nil || ctx.Err() != nil || a.Store == nil || a.Resolve == nil || now.IsZero() || len(chain) == 0 || publish == nil {
+		return ErrDenied
+	}
+	return a.Store.AuthorizeChainAndRun(subjectID, chain, a.Resolve, now, audience, archiveID, snapshotID, action, publish)
+}
+
 func equalGrantChains(a, b []authority.SignedGrant) bool {
 	if len(a) != len(b) {
 		return false

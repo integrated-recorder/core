@@ -1,4 +1,5 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test'
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -130,7 +131,7 @@ test('same-host processes: signed Offer → recipient inbox → explicit import 
     await b.page.route('**/__e2e/replica-authority.js', route => route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: bundle }))
     await b.page.addScriptTag({ url: '/__e2e/replica-authority.js' })
     const authority = await b.page.evaluate(async ({ phrase, sourceNodeID, providerNodeID, archiveID }) => {
-      const harness = (window as unknown as { IRCrossIdentityAuthorityTest: { createCrossIdentityPlaybackAuthority: (phrase: string, nodeID: string, archiveID: string, sourceNodeID?: string, providerNodeIDs?: string[]) => Promise<{ ownerSubjectID: string }> } }).IRCrossIdentityAuthorityTest
+      const harness = (window as unknown as { IRCrossIdentityAuthorityTest: { createCrossIdentityPlaybackAuthority: (phrase: string, nodeID: string, archiveID: string, sourceNodeID?: string, providerNodeIDs?: string[]) => Promise<{ ownerSubjectID: string; restoreGrantHash: string }> } }).IRCrossIdentityAuthorityTest
       return harness.createCrossIdentityPlaybackAuthority(phrase, providerNodeID, archiveID, sourceNodeID, [providerNodeID])
     }, { phrase: source.phrase, sourceNodeID: source.nodeID, providerNodeID: cNode.node.node_id, archiveID })
 
@@ -197,6 +198,90 @@ test('same-host processes: signed Offer → recipient inbox → explicit import 
     expect(imported.objects).toBe(offer.manifest.objects.length)
     const targetLeases = await (await c.page.request.get(new URL('/api/replica-leases', nodeCURL).href)).json() as { leases: Array<{ lease_id: string; status: string; object_count: number; completed_objects: number }> }
     expect(targetLeases.leases.find(item => item.lease_id === offer.lease.lease_id)).toMatchObject({ status: 'active', object_count: offer.manifest.objects.length, completed_objects: offer.manifest.objects.length })
+
+    // Exercise the actual recipient product UI. The archive.view grant above
+    // authorizes encrypted playback; the separately signed archive.restore
+    // grant authorizes only this destination Node to publish a plaintext copy.
+    const capabilityResponse = await c.page.request.get(new URL('/api/peer-archives/capabilities', nodeCURL).href)
+    expect(capabilityResponse.ok()).toBe(true)
+    const capabilityState = await capabilityResponse.json() as {
+      capabilities: Array<{ archive_id: string; grant_hash: string }>
+      restore_capabilities: Array<{ archive_id: string; grant_hash: string }>
+    }
+    expect(capabilityState.capabilities.some(item => item.archive_id === archiveID)).toBe(true)
+    expect(capabilityState.restore_capabilities.some(item => item.archive_id === archiveID && item.grant_hash === authority.restoreGrantHash)).toBe(true)
+
+    await c.page.goto(`${nodeCURL}/recordings`)
+    await c.page.getByRole('button', { name: '스냅샷 목록 불러오기' }).click()
+    await expect(c.page.getByText(offer.lease.snapshot_id, { exact: true }).first()).toBeVisible()
+    await c.page.getByLabel('Global Identity 복구 문구').fill(source.phrase)
+    const encryptedObjects: Array<{ url: string; status: number }> = []
+    c.page.on('response', response => {
+      const path = new URL(response.url()).pathname
+      if (path.includes('/api/peer-archives/') && path.includes('/objects/')) encryptedObjects.push({ url: response.url(), status: response.status() })
+    })
+    await c.page.getByRole('button', { name: '복호화 재생' }).click()
+    await expect(c.page.getByText('복구 키가 브라우저에서 검증되었습니다. 재생 버튼을 누르세요.', { exact: true })).toBeVisible({ timeout: 15_000 })
+    const video = c.page.locator('video')
+    await expect(video).toBeVisible()
+    await video.evaluate(element => {
+      const media = element as HTMLVideoElement
+      media.muted = true
+      void media.play().catch(() => undefined)
+    })
+    await c.page.waitForFunction(() => {
+      const media = document.querySelector('video')
+      return Boolean(media && media.readyState >= HTMLMediaElement.HAVE_METADATA && media.duration > 2.5)
+    }, undefined, { timeout: 20_000 })
+    expect(encryptedObjects.length).toBeGreaterThan(0)
+    expect(encryptedObjects.every(item => item.status === 200 && item.url.startsWith('https://'))).toBe(true)
+
+    await c.page.getByRole('checkbox', { name: '이 장치에 평문 복사본을 저장하는 것을 확인합니다.' }).check()
+    const restoreResponsePromise = c.page.waitForResponse(response =>
+      response.url().endsWith('/api/replica-restores') && response.request().method() === 'POST',
+    )
+    await c.page.getByRole('button', { name: '읽기 전용 복사본 복원' }).click()
+    const restoreResponse = await restoreResponsePromise
+    expect(restoreResponse.url()).toMatch(/^https:\/\//u)
+    expect(restoreResponse.status(), `restore API status: ${restoreResponse.status()}`).toBe(200)
+    const requestBody = restoreResponse.request().postDataJSON() as {
+      archive_id: string; snapshot_id: string; grant_hash: string; confirm_plaintext_restore: boolean; data_key: string
+    }
+    expect(requestBody).toMatchObject({ archive_id: archiveID, snapshot_id: offer.lease.snapshot_id, grant_hash: authority.restoreGrantHash, confirm_plaintext_restore: true })
+    expect(requestBody.data_key).toMatch(/^[A-Za-z0-9_-]{43}$/u)
+    const restored = await restoreResponse.json() as { recording_id: string; archive_id: string; snapshot_id: string; read_only: boolean; playlist_url?: string }
+    expect(restored).toMatchObject({ archive_id: archiveID, snapshot_id: offer.lease.snapshot_id, read_only: true })
+    expect(restored.recording_id).toBeTruthy()
+    expect(restored.playlist_url).toBe(`/api/restored-archives/${restored.recording_id}/play/index.m3u8`)
+
+    await expect(c.page.getByText('불변 읽기 전용 복사본', { exact: true }).first()).toBeVisible()
+    await expect(c.page.getByText(archiveID, { exact: true })).toBeVisible()
+    await expect(c.page.getByText(offer.lease.snapshot_id, { exact: true }).first()).toBeVisible()
+    const masterURL = new URL(restored.playlist_url, nodeCURL)
+    const masterResponse = await c.page.request.get(masterURL.href)
+    expect(masterURL.protocol).toBe('https:')
+    expect(masterResponse.status()).toBe(200)
+    const master = await masterResponse.text()
+    const trackPath = master.split(/\r?\n/u).find(line => line.endsWith('.m3u8'))
+    expect(trackPath).toBeTruthy()
+    const trackURL = new URL(trackPath!, masterURL)
+    const trackResponse = await c.page.request.get(trackURL.href)
+    expect(trackResponse.status()).toBe(200)
+    const trackPlaylist = await trackResponse.text()
+    const objectNames = [...trackPlaylist.matchAll(/(?:\.\.\/)?objects\/([^/\s"\r\n]+\.payload)/gu)].map(match => match[1]!)
+    expect(new Set(objectNames).size).toBe(4)
+    const restoredHashes: string[] = []
+    for (const objectName of objectNames) {
+      const objectURL = new URL(`../objects/${objectName}`, trackURL)
+      expect(objectURL.protocol).toBe('https:')
+      const objectResponse = await c.page.request.get(objectURL.href)
+      expect(objectResponse.status()).toBe(200)
+      restoredHashes.push(createHash('sha256').update(await objectResponse.body()).digest('hex'))
+    }
+    const expectedHashes = await Promise.all(['init.mp4', 'segment00.m4s', 'segment01.m4s', 'segment02.m4s'].map(async name =>
+      createHash('sha256').update(await readFile(resolve(webRoot, 'e2e/fixtures/peer-playback', name))).digest('hex'),
+    ))
+    expect(restoredHashes.sort()).toEqual(expectedHashes.sort())
   } finally {
     await c.context.close()
     await b.context.close()

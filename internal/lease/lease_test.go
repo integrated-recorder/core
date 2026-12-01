@@ -443,6 +443,65 @@ func TestOfferRequiresReplicaManifestBindingHash(t *testing.T) {
 	}
 }
 
+func TestRestorePublicationSerializesWithConcurrentTombstone(t *testing.T) {
+	f := newLeaseFixture(t)
+	ctx := context.Background()
+	keys := testKeys{
+		f.owner.Kind + ":" + f.owner.ID:              f.ownerPrivate.Public().(ed25519.PublicKey),
+		authority.PrincipalNode + ":" + f.providerID: f.providerPrivate.Public().(ed25519.PublicKey),
+	}
+	other, err := Open(Options{Root: f.root, Authorizer: allowAuthority{}, Keys: keys, Now: func() time.Time { return f.now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := grantEvidenceHash(f.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tombstone := Tombstone{
+		Version: TombstoneVersion, ArchiveID: f.offer.ArchiveID, DeletionEpoch: "1",
+		ReasonCode: "owner_requested", IssuedAt: f.now.Add(time.Second).Format(time.RFC3339),
+		AuthorizedEvidence: evidence,
+	}
+	signed, err := SignTombstone(tombstone, f.offer.OwnerSubjectID, f.owner, f.chain, f.ownerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	published := make(chan error, 1)
+	go func() {
+		published <- f.store.PublishRestoreIfNotTombstoned(ctx, f.offer.ArchiveID, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	tombstoneDone := make(chan error, 1)
+	go func() {
+		_, err := other.AddTombstone(ctx, signed)
+		tombstoneDone <- err
+	}()
+	select {
+	case err := <-tombstoneDone:
+		close(release)
+		<-published
+		t.Fatalf("tombstone committed during restore publication callback: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(release)
+	if err := <-published; err != nil {
+		t.Fatalf("restore publication failed: %v", err)
+	}
+	if err := <-tombstoneDone; err != nil {
+		t.Fatalf("tombstone did not commit after restore publication: %v", err)
+	}
+	called := false
+	if err := other.PublishRestoreIfNotTombstoned(ctx, f.offer.ArchiveID, func() error { called = true; return nil }); !errors.Is(err, ErrDenied) || called {
+		t.Fatalf("restore published after tombstone: called=%t err=%v", called, err)
+	}
+}
+
 func TestTombstoneForkFreezesAndDeletionReportBindsExactDecision(t *testing.T) {
 	f := newLeaseFixture(t)
 	ctx := context.Background()

@@ -60,6 +60,9 @@ func TestRestoreCopyIsIdempotentDurableAndReadOnly(t *testing.T) {
 	if err != nil || retry.RecordingID != copy.RecordingID {
 		t.Fatalf("identical restore was not idempotent: copy=%+v err=%v", retry, err)
 	}
+	if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{denyOn: 1})); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("idempotent retry returned an existing copy after current authority was denied: %v", err)
+	}
 	reopened, err := OpenRestoreCopyStore(copiesRoot)
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +81,61 @@ func TestRestoreCopyIsIdempotentDurableAndReadOnly(t *testing.T) {
 	}
 	if bytes.Contains(bytes.ToLower(metadata), []byte("dek")) {
 		t.Fatal("restore-copy metadata contains a DEK field")
+	}
+}
+
+func TestRestoreCopyRechecksAuthorityAndFinalGuardBeforePublication(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		deny bool
+	}{
+		{name: "capability revoked after inner staging publication", deny: true},
+		{name: "tombstone observed at final publish guard"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			replica, err := Open(filepath.Join(t.TempDir(), "replica-state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot, coordinate, payload := snapshotFixture(t)
+			dek, err := cryptoarchive.NewDEK()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dek.Destroy()
+			bundle, err := replica.EncryptSnapshot(ctx, snapshot, &mapSource{coordinate: coordinate, payload: payload}, dek, 1, testAuthorization(&testAuthorizer{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			copiesRoot := filepath.Join(t.TempDir(), "restored-copies")
+			copies, err := OpenRestoreCopyStore(copiesRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			authorizer := &testAuthorizer{denyOn: 3}
+			auth := testAuthorization(authorizer)
+			if !test.deny {
+				// Model a durable deletion decision rejecting the atomic visibility
+				// operation after the inner plaintext snapshot has been staged.
+				auth.Verifier = &testAuthorizer{}
+				auth.PublishIfAllowed = func(_ context.Context, _ func() error) error { return ErrRestoreTombstoned }
+			}
+			wantErr := ErrUnauthorized
+			if !test.deny {
+				wantErr = ErrRestoreTombstoned
+			}
+			if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, auth); !errors.Is(err, wantErr) {
+				t.Fatalf("restore crossed a failed final authorization guard: %v", err)
+			}
+			entries, err := os.ReadDir(filepath.Join(copiesRoot, restoreCopiesDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("plaintext copy became visible despite failed final guard: %v", entries)
+			}
+		})
 	}
 }
 

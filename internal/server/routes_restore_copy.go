@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -19,13 +20,13 @@ import (
 )
 
 type replicaRestoreRequest struct {
-	OwnerSubjectID          string `json:"owner_subject_id"`
-	GrantHash               string `json:"grant_hash"`
-	ArchiveID               string `json:"archive_id"`
-	SnapshotID              string `json:"snapshot_id"`
-	KeyEpoch                string `json:"key_epoch"`
-	DataKey                 string `json:"data_key"`
-	ConfirmPlaintextRestore bool   `json:"confirm_plaintext_restore"`
+	OwnerSubjectID          string          `json:"owner_subject_id"`
+	GrantHash               string          `json:"grant_hash"`
+	ArchiveID               string          `json:"archive_id"`
+	SnapshotID              string          `json:"snapshot_id"`
+	KeyEpoch                string          `json:"key_epoch"`
+	DataKey                 json.RawMessage `json:"data_key"`
+	ConfirmPlaintextRestore bool            `json:"confirm_plaintext_restore"`
 }
 
 type replicaRestoreResponse struct {
@@ -72,10 +73,12 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request replicaRestoreRequest
-	if err := decodeJSONBody(w, r, 8<<10, &request); err != nil ||
+	decodeErr := decodeJSONBody(w, r, 8<<10, &request)
+	defer clear(request.DataKey)
+	if decodeErr != nil ||
 		request.OwnerSubjectID == "" || !validReplicaGrantHash(request.GrantHash) ||
 		!replicaArchiveIDPattern.MatchString(request.ArchiveID) || !replicaSnapshotIDPattern.MatchString(request.SnapshotID) ||
-		!positiveRestoreEpoch(request.KeyEpoch) || !request.ConfirmPlaintextRestore || request.DataKey == "" {
+		!positiveRestoreEpoch(request.KeyEpoch) || !request.ConfirmPlaintextRestore || len(request.DataKey) == 0 {
 		writeCodedError(w, http.StatusBadRequest, "replica_restore_invalid", "A current restore capability, exact snapshot and key epoch, and explicit plaintext confirmation are required.")
 		return
 	}
@@ -96,13 +99,14 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 		writeCodedError(w, http.StatusConflict, "replica_restore_tombstoned", "This archive has a durable deletion decision and cannot be restored from the replica.")
 		return
 	}
-	rawKey, err := base64.RawURLEncoding.DecodeString(request.DataKey)
-	if err != nil || len(rawKey) != 32 || base64.RawURLEncoding.EncodeToString(rawKey) != request.DataKey {
+	rawKey, err := decodeRestoreDataKey(request.DataKey)
+	clear(request.DataKey)
+	request.DataKey = nil
+	if err != nil {
 		clear(rawKey)
 		writeCodedError(w, http.StatusBadRequest, "replica_restore_invalid", "The one-time archive key is invalid.")
 		return
 	}
-	request.DataKey = ""
 	dek, err := cryptoarchive.DEKFromBytes(rawKey)
 	clear(rawKey)
 	if err != nil {
@@ -130,6 +134,7 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	copy, err := s.restoreCopies.Restore(ctx, s.replicaCiphertexts, snapshot, bundle, dek, replication.Authorization{
 		SubjectID: request.OwnerSubjectID, Actor: actor, Chain: chain, Verifier: verifier,
+		PublishIfAllowed: replicaRestorePublisher(s.replicaLeases, request.ArchiveID, request.OwnerSubjectID, request.SnapshotID, actor, chain, verifier),
 	})
 	if err != nil {
 		switch {
@@ -139,6 +144,8 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 			writeCodedError(w, http.StatusForbidden, "replica_restore_denied", "The current archive.restore capability is no longer valid.")
 		case errors.Is(err, replication.ErrRestoreConflict):
 			writeCodedError(w, http.StatusConflict, "replica_restore_conflict", "A different or damaged immutable restore copy already exists for this snapshot.")
+		case errors.Is(err, replication.ErrRestoreTombstoned):
+			writeCodedError(w, http.StatusConflict, "replica_restore_tombstoned", "This archive received a deletion decision before the restore copy was published.")
 		case errors.Is(err, replication.ErrInvalid):
 			writeCodedError(w, http.StatusUnprocessableEntity, "replica_restore_invalid", "The encrypted snapshot or one-time key failed integrity validation.")
 		default:
@@ -160,6 +167,81 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 		RecordingID: copy.RecordingID, ArchiveID: copy.ArchiveID, SnapshotID: copy.SnapshotID,
 		ReadOnly: true, PlaylistURL: playlistURL,
 	})
+}
+
+// decodeRestoreDataKey decodes directly from the JSON token so the request
+// does not create an additional immutable Go string containing the DEK. The
+// caller clears both this decoded buffer and the RawMessage afterward. Go's
+// JSON/network/runtime internals may still make copies; this is best-effort
+// lifetime reduction, not a guarantee of physical-memory erasure.
+func decodeRestoreDataKey(raw json.RawMessage) ([]byte, error) {
+	if len(raw) != 45 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return nil, errors.New("invalid archive key")
+	}
+	encoded := raw[1 : len(raw)-1]
+	decoded := make([]byte, 32)
+	n, err := base64.RawURLEncoding.Strict().Decode(decoded, encoded)
+	if err != nil || n != len(decoded) {
+		clear(decoded)
+		return nil, errors.New("invalid archive key")
+	}
+	return decoded, nil
+}
+
+type replicaRestorePublicationStore interface {
+	PublishRestoreIfNotTombstoned(context.Context, string, func() error) error
+}
+
+type replicaRestorePublicationAuthorizer interface {
+	AuthorizeAndRun(context.Context, string, string, string, string, authority.Principal, []authority.SignedGrant, time.Time, func() error) error
+}
+
+func replicaRestorePublisher(store replicaLeaseStore, archiveID, subjectID, snapshotID string, actor authority.Principal, chain []authority.SignedGrant, verifier lease.Authorizer) func(context.Context, func() error) error {
+	return func(ctx context.Context, publish func() error) error {
+		publisher, ok := store.(replicaRestorePublicationStore)
+		if !ok {
+			return replication.ErrObjectUnavailable
+		}
+		authorizer, err := prepareReplicaRestorePublicationAuthorizer(ctx, subjectID, verifier)
+		if err != nil {
+			return replication.ErrUnauthorized
+		}
+		err = publisher.PublishRestoreIfNotTombstoned(ctx, archiveID, func() error {
+			publicationStarted := false
+			err := authorizer.AuthorizeAndRun(ctx, subjectID, archiveID, snapshotID, "archive.restore", actor, chain, time.Now().UTC(), func() error {
+				publicationStarted = true
+				return publish()
+			})
+			if err != nil && !publicationStarted {
+				return replication.ErrUnauthorized
+			}
+			return err
+		})
+		if errors.Is(err, lease.ErrDenied) {
+			return replication.ErrRestoreTombstoned
+		}
+		return err
+	}
+}
+
+func prepareReplicaRestorePublicationAuthorizer(ctx context.Context, subjectID string, verifier lease.Authorizer) (replicaRestorePublicationAuthorizer, error) {
+	switch current := verifier.(type) {
+	case lease.DurableAuthority:
+		return current, nil
+	case *lease.DurableAuthority:
+		if current != nil {
+			return current, nil
+		}
+	case lease.FederatedAuthority:
+		return current.PreparePublication(ctx, subjectID, time.Now().UTC())
+	case *lease.FederatedAuthority:
+		if current != nil {
+			return current.PreparePublication(ctx, subjectID, time.Now().UTC())
+		}
+	case replicaRestorePublicationAuthorizer:
+		return current, nil
+	}
+	return nil, replication.ErrUnauthorized
 }
 
 // A durable archive tombstone is an Owner-authorized deletion decision. A

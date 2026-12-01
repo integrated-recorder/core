@@ -695,6 +695,7 @@ func runIdentityPeerProcess() error {
 	var peerSessions *e2eDiagnosticPeerSessions
 	var replicaLeases *lease.Store
 	var replicaCiphertexts *replication.Store
+	var restoreCopies *replication.RestoreCopyStore
 	var replicaCatalog *archivecatalog.Store
 	var sourceManager *e2eCrossRecordingManager
 	// server.NewWithOptions takes the recording manager through an interface.
@@ -731,6 +732,10 @@ func runIdentityPeerProcess() error {
 		if err != nil {
 			return fmt.Errorf("prepare durable identity peer replica state: %w", err)
 		}
+		restoreCopies, err = replication.OpenRestoreCopyStore(filepath.Join(recordingRoot, ".ir-restored-copies"))
+		if err != nil {
+			return fmt.Errorf("prepare private identity peer restore-copy store: %w", err)
+		}
 		archive.replicas = replicaCiphertexts
 		archive.leases = replicaLeases
 		replicaCatalog, err = newE2ECrossArchiveCatalog(filepath.Join(dataDir, "cross-replica", "archive-catalog"), archive)
@@ -750,6 +755,7 @@ func runIdentityPeerProcess() error {
 		serverOptions.ArchiveCatalog = replicaCatalog
 		serverOptions.ReplicaLeases = replicaLeases
 		serverOptions.ReplicaCiphertexts = replicaCiphertexts
+		serverOptions.RestoreCopies = restoreCopies
 		serverOptions.ReplicaImportGate = replication.NewImportGate()
 	}
 	if peerSessions != nil {

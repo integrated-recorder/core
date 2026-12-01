@@ -966,6 +966,17 @@ func (s *e2eCrossArchiveService) KeyEpochs(snapshot archivesnapshot.Snapshot) ([
 	}
 	return append(epochs, 1), nil
 }
+
+// LoadKeyEnvelope exposes only the immutable, signed recovery envelope stored
+// with the imported ciphertext fixture. The peer API still validates the
+// current identity history and envelope signature before advertising an epoch;
+// this wrapper never unwraps or returns a plaintext DEK.
+func (s *e2eCrossArchiveService) LoadKeyEnvelope(snapshot archivesnapshot.Snapshot, keyEpoch uint64, recipientKeyID string) (cryptoarchive.KeyEnvelope, error) {
+	if s == nil || s.replicas == nil {
+		return cryptoarchive.KeyEnvelope{}, replication.ErrObjectUnavailable
+	}
+	return s.replicas.LoadKeyEnvelope(snapshot, keyEpoch, recipientKeyID)
+}
 func (s *e2eCrossArchiveService) HasSessionDEK(snapshot archivesnapshot.Snapshot, epoch uint64) bool {
 	return snapshot.SnapshotID == s.archive.snapshot.SnapshotID && epoch == 1
 }

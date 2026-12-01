@@ -205,7 +205,29 @@ export async function createCrossIdentityPlaybackAuthority(phrase: string, audie
       }, keys.signingSeed))
       replicaGrantHashes.push(replicaGrantHash)
     }
-    return { controllerIdentityID: identity.identity_id, ownerSubjectID, archiveID, grantHash, audienceNodeID, replicaGrantHashes }
+    // Restoring plaintext is a separate authority from viewing or replicating
+    // ciphertext. Issue its own signed grant, scoped to the destination Node.
+    current = await globalIdentityAPI.ownerAuthoritySubject(ownerSubjectID)
+    const restoreAt = formatAuthorityTimestamp(new Date())
+    const restoreGrant = {
+      grant_version: 'ir.capability.grant/1' as const, subject_id: ownerSubjectID,
+      issuer: subject.controller, audience: { kind: 'node' as const, id: audienceNodeID },
+      archive_id: archiveID, actions: ['archive.restore'], not_before: restoreAt,
+      expires_at: formatAuthorityTimestamp(new Date(Date.now() + 60 * 60 * 1000)),
+      delegation_depth: '0', nonce: createCapabilityNonce(),
+      policy_epoch: current.subject.policy_epoch, issuer_key_id: keys.signerKeyId,
+    }
+    const signedRestoreGrant = signCapabilityGrant(restoreGrant, keys.signingSeed)
+    const restoreGrantHash = await capabilityGrantHash(restoreGrant)
+    await globalIdentityAPI.applyOwnerAuthorityEvent(signOwnerAuthorityEvent({
+      event_version: 'ir.owner-authority.event/1', identity_id: identity.identity_id,
+      identity_head_hash: identity.head_hash, subject_id: ownerSubjectID,
+      sequence: (BigInt(current.sequence) + 1n).toString(), previous_event_hash: current.head_hash,
+      operation: 'grant_issue', issued_at: restoreAt,
+      signer: subject.controller, signer_key_id: keys.signerKeyId,
+      payload: { chain: [signedRestoreGrant] },
+    }, keys.signingSeed))
+    return { controllerIdentityID: identity.identity_id, ownerSubjectID, archiveID, grantHash, restoreGrantHash, audienceNodeID, replicaGrantHashes }
   } finally {
     keys.destroy()
   }

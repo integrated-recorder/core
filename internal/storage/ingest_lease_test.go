@@ -278,6 +278,10 @@ func TestCoordinatorAcquireRetriesSameIDAndDoesNotPoisonRecording(t *testing.T) 
 		if err := waitCommit(t, service, coordinator, "writer-recover", func() error { return nil }); err != nil {
 			t.Fatalf("same recording stayed poisoned after transient acquire failure: %v", err)
 		}
+		// Commit completion reports the operation result before writer() updates
+		// ActiveWriters. Synchronize on that accounting transition instead of
+		// racing the snapshot against the worker's final bookkeeping.
+		waitForActiveWriters(t, service, 0)
 		if got := service.Snapshot(); got.StorageErrorsTotal != 0 || got.QueueObjects != 0 || got.ActiveWriters != 0 {
 			t.Fatalf("writer failure poisoned or drifted accounting: %#v", got)
 		}

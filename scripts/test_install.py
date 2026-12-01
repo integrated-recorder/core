@@ -193,6 +193,145 @@ class ReleaseSelectionTests(unittest.TestCase):
         self.assertEqual(state, "committed")
         self.assertEqual(run_command.call_args.args[0][-2:], ["archiver", "/data/runtime/state/generations.json"])
 
+    def test_post_activation_readiness_failure_keeps_pending_candidate_and_retries_without_rollback(self):
+        for generation_state in ("committed", "unknown"):
+            with self.subTest(generation_state=generation_state), tempfile.TemporaryDirectory(
+                prefix=f"installer {generation_state} activation retry "
+            ) as root:
+                install_dir = Path(root) / "deployment"
+                archive = Path(root) / "recordings"
+                source = install_dir / "source" / ("b" * 40)
+                install_dir.mkdir()
+                archive.mkdir()
+                source.mkdir(parents=True)
+                (source / ".git").mkdir()
+                source_marker = source / "source-marker"
+                source_marker.write_text("pinned candidate source", encoding="utf-8")
+                archive_marker = archive / "archive-marker.bin"
+                archive_marker.write_bytes(b"canonical archive remains untouched")
+                state_marker = install_dir / "persistent-volume-marker.bin"
+                state_marker.write_bytes(b"application state remains untouched")
+
+                previous_commit = "9" * 40
+                previous_release = {
+                    "tag": "v0.1.0-rc.11", "source": install.REPOSITORY_SOURCE,
+                    "version": "0.1.0-rc.11", "commit": previous_commit,
+                    "build_time": BUILD_TIME_GIT, "channel": "prerelease",
+                    "architecture_manifest": "amd64", "manifest_identity_checked": True,
+                    "manifest_signature_independently_verified": False,
+                }
+                candidate_release = {
+                    "tag": "v0.1.0-rc.12", "source": install.REPOSITORY_SOURCE,
+                    "version": "0.1.0-rc.12", "commit": "b" * 40,
+                    "build_time": BUILD_TIME_GIT, "channel": "prerelease",
+                    "architecture_manifest": "amd64", "manifest_identity_checked": True,
+                    "manifest_signature_independently_verified": False,
+                }
+                current = {
+                    "schema_version": 1, "repository": install.REPOSITORY,
+                    "release": previous_release, "recordings_dir": str(archive),
+                    "port": 18080, "https_port": 18443, "bind": "127.0.0.1",
+                    "architecture": "amd64", "compose_project": install.COMPOSE_PROJECT,
+                    "state_volume": install.STATE_VOLUME, "source_dir": str(install_dir / "source" / previous_commit),
+                    "image": f"localhost/integrated-recorder-core:{previous_commit}",
+                    "container_uid": install.CONTAINER_UID, "container_gid": install.CONTAINER_GID,
+                }
+                candidate = {
+                    "schema_version": 1, "repository": install.REPOSITORY,
+                    "release": candidate_release, "recordings_dir": str(archive),
+                    "port": 18080, "https_port": 18443, "bind": "127.0.0.1",
+                    "architecture": "amd64", "compose_project": install.COMPOSE_PROJECT,
+                    "state_volume": install.STATE_VOLUME, "source_dir": str(source),
+                    "image": f"localhost/integrated-recorder-core:{candidate_release['commit']}",
+                    "container_uid": install.CONTAINER_UID, "container_gid": install.CONTAINER_GID,
+                    "compose_started": True,
+                    "bundle_upgrade_from": {"version": previous_release["version"], "commit": previous_commit},
+                }
+                metadata_path = install_dir / "deployment.json"
+                pending_path = install_dir / "deployment.pending.json"
+                old_compose = install_dir / "compose.yaml"
+                candidate_compose = install_dir / "compose.pending.yaml"
+                install.write_metadata(metadata_path, current)
+                install.write_metadata(pending_path, candidate)
+                old_compose.write_text("previous Compose definition", encoding="utf-8")
+                args = install.cli_parser().parse_args([
+                    "--install-dir", str(install_dir), "--recordings-dir", str(archive),
+                    "--upgrade", "--version", candidate_release["tag"],
+                ])
+                ready_status = {
+                    "state": "ready", "administrator_configured": True, "auth_disabled": False,
+                    "version": candidate_release["version"], "release_channel": "prerelease",
+                }
+                readiness = mock.Mock(side_effect=[
+                    install.InstallError("injected readiness failure after activation"), ready_status,
+                ])
+                run_calls = []
+
+                def fake_run(argv, **kwargs):
+                    run_calls.append(list(argv))
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+
+                with mock.patch.object(install, "docker_preflight", return_value="amd64"), \
+                     mock.patch.object(install, "verify_existing_state_volume"), \
+                     mock.patch.object(install, "prepare_source", return_value=(source, BUILD_TIME_GIT)) as prepare, \
+                     mock.patch.object(install, "verify_image_labels"), \
+                     mock.patch.object(install, "verify_image_binaries"), \
+                     mock.patch.object(install, "verify_peer_ice_secret_access"), \
+                     mock.patch.object(install, "probe_archive_permissions"), \
+                     mock.patch.object(install, "candidate_generation_state", return_value=generation_state) as inspect_generation, \
+                     mock.patch.object(install, "wait_for_runtime", readiness), \
+                     mock.patch.object(install, "bind_port_available", return_value=True), \
+                     mock.patch.object(install, "network_settings", return_value=("127.0.0.1", 18443)), \
+                     mock.patch.object(install, "run", side_effect=fake_run):
+                    with self.assertRaisesRegex(install.InstallError, "after activation"):
+                        install.install(args)
+
+                    inspect_generation.assert_called_once()
+                    self.assertEqual(inspect_generation.call_args.args[1], {
+                        "tag": candidate_release["tag"], "source": install.REPOSITORY_SOURCE,
+                        "version": candidate_release["version"], "commit": candidate_release["commit"],
+                        "build_time": BUILD_TIME_GIT, "channel": "prerelease",
+                        "architecture_manifest": "amd64", "manifest_identity_checked": True,
+                        "manifest_signature_independently_verified": False,
+                    })
+                    self.assertFalse(any(
+                        len(call) > 2 and call[0] == "docker" and call[1] == "compose"
+                        and str(old_compose.resolve()) in call and "up" in call
+                        for call in run_calls
+                    ), "previous Compose was restarted after activation was committed or unknown")
+                    pending_after_failure = install.read_pending(pending_path)
+                    self.assertTrue(pending_after_failure["compose_started"])
+                    self.assertEqual(pending_after_failure["release"], candidate_release)
+                    self.assertEqual(install.load_metadata(metadata_path)["release"], previous_release)
+                    self.assertIn('VERSION: "0.1.0-rc.12"', candidate_compose.read_text(encoding="utf-8"))
+                    self.assertEqual(old_compose.read_text(encoding="utf-8"), "previous Compose definition")
+                    self.assertEqual(source_marker.read_text(encoding="utf-8"), "pinned candidate source")
+                    self.assertEqual(archive_marker.read_bytes(), b"canonical archive remains untouched")
+                    self.assertEqual(state_marker.read_bytes(), b"application state remains untouched")
+
+                    # The same explicit pinned request resumes the pending
+                    # candidate. It does not query GitHub or select a new tag.
+                    install.install(args)
+
+                self.assertEqual(prepare.call_count, 2)
+                for prepare_call in prepare.call_args_list:
+                    self.assertEqual(prepare_call.args[:3], (
+                        install_dir.resolve(), {"tag": candidate_release["tag"]}, candidate_release["commit"],
+                    ))
+                self.assertEqual(readiness.call_count, 2)
+                self.assertIsNone(install.read_pending(pending_path))
+                installed = install.load_metadata(metadata_path)
+                self.assertEqual(installed["release"], candidate_release)
+                self.assertEqual(installed["recordings_dir"], str(archive.resolve()))
+                self.assertEqual(source_marker.read_text(encoding="utf-8"), "pinned candidate source")
+                self.assertEqual(archive_marker.read_bytes(), b"canonical archive remains untouched")
+                self.assertEqual(state_marker.read_bytes(), b"application state remains untouched")
+                self.assertTrue(any(
+                    len(call) > 2 and call[0] == "docker" and call[1] == "compose"
+                    and str(candidate_compose.resolve()) in call and "up" in call
+                    for call in run_calls
+                ), "pinned candidate was not started again during recovery")
+
     def test_direct_tls_ports_are_mapped_to_runtime_host_without_proxy_container(self):
         config = deployment_config()
         config.update(bind="0.0.0.0", https_port=18443)

@@ -511,8 +511,15 @@ func planAutomaticReplicaOffers(policy authority.ReplicationPolicy, ownerSubject
 		if offer.ArchiveID != archiveID {
 			continue
 		}
+		// Replication targets and relocation grace are evaluated for the exact
+		// immutable snapshot being planned. A terminal lease for an older (or
+		// otherwise different) snapshot must not delay a newly sealed snapshot;
+		// capacity accounting above intentionally remains OwnerSubject-wide.
+		if offer.SnapshotID != snapshotID {
+			continue
+		}
 		if replicaLeaseTerminal(item.Status) {
-			if offer.SnapshotID == snapshotID && item.Status == lease.StatusFailed && item.FailureCode == "ciphertext_readback_mismatch" {
+			if item.Status == lease.StatusFailed && item.FailureCode == "ciphertext_readback_mismatch" {
 				// Do not immediately place another copy on a provider whose exact
 				// ciphertext failed a complete source-side digest readback. A later
 				// explicit owner/provider action can restore trust; until then choose
@@ -523,9 +530,6 @@ func planAutomaticReplicaOffers(policy authority.ReplicationPolicy, ownerSubject
 				latestTerminal = terminalAt
 				hasTerminal = true
 			}
-			continue
-		}
-		if offer.SnapshotID != snapshotID {
 			continue
 		}
 		provider := offer.ProviderNodeID

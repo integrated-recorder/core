@@ -62,7 +62,7 @@ func TestReplicaOfferPlannerEnforcesSubjectCapacityAndRelocationGrace(t *testing
 		t.Fatalf("capacity-limited plan=%v err=%v, want one provider", got, err)
 	}
 
-	expired := replicaOfferPlanningLease("rl_0000000000000000000002", "owner", "archive", "snapshot-old", "provider-old", lease.StatusExpired, "20", now.Add(-30*time.Second))
+	expired := replicaOfferPlanningLease("rl_0000000000000000000002", "owner", "archive", "snapshot", "provider-old", lease.StatusExpired, "20", now.Add(-30*time.Second))
 	policy.CapacityLimitBytes = "0"
 	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
 		[]lease.Lease{expired}, nil, []string{"provider-new"}, now, 1, 10); err != nil || len(got) != 0 {
@@ -98,6 +98,28 @@ func TestReplicaOfferPlannerRelocatesReadbackMismatchAfterFailureGrace(t *testin
 	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
 		[]lease.Lease{damaged}, nil, []string{"provider-bad", "provider-good"}, now.Add(31*time.Second), 2, 10); err != nil || !reflect.DeepEqual(got, []string{"provider-good"}) {
 		t.Fatalf("valid replacement was blocked by failed lease or returned to damaged provider: providers=%v err=%v", got, err)
+	}
+}
+
+func TestReplicaOfferPlannerDoesNotApplyOldSnapshotGraceToNewSnapshot(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "3600", CapacityLimitBytes: "0", RelocateAfterGrace: true}
+	oldSnapshotExpired := replicaOfferPlanningLease(
+		"rl_0000000000000000000012", "owner", "archive", "snapshot-old", "provider-old",
+		lease.StatusExpired, "20", now.Add(-time.Minute),
+	)
+
+	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot-new", "source",
+		[]lease.Lease{oldSnapshotExpired}, nil, []string{"provider-new"}, now, 1, 10)
+	if err != nil || !reflect.DeepEqual(got, []string{"provider-new"}) {
+		t.Fatalf("old snapshot grace blocked a new snapshot offer: providers=%v err=%v", got, err)
+	}
+
+	// The grace remains in force when replanning the exact failed snapshot.
+	got, err = planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot-old", "source",
+		[]lease.Lease{oldSnapshotExpired}, nil, []string{"provider-new"}, now, 1, 10)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("same-snapshot relocation bypassed grace: providers=%v err=%v", got, err)
 	}
 }
 

@@ -21,6 +21,9 @@ export default defineConfig({
     // Cross-identity playback owns two native Core processes and isolated
     // Discovery mirrors; run it only through playwright.cross-identity.config.ts.
     '**/cross-identity-playback.spec.ts',
+    // Replica lifecycle owns a multi-process backend fixture with marker files;
+    // run it only through playwright.replica-lifecycle.config.ts.
+    '**/replica-lifecycle.spec.ts',
   ],
   fullyParallel: false,
   workers: 1,

@@ -15,6 +15,7 @@
     "test:e2e:auth": "node e2e/run-playwright.mjs --config=playwright.auth.config.ts",
     "test:e2e:identity": "node e2e/run-playwright.mjs --config=playwright.identity.config.ts",
     "test:e2e:cross-identity": "node e2e/run-playwright.mjs --config=playwright.cross-identity.config.ts",
+    "test:e2e:replica-lifecycle": "node e2e/run-playwright.mjs --config=playwright.replica-lifecycle.config.ts",
     "test:e2e:peer-mobile": "node e2e/run-playwright.mjs --config=playwright.peer-mobile.config.ts",
     "preview": "vite preview --host 127.0.0.1"
   },

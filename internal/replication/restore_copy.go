@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/integrated-recorder/core/internal/archiveindex"
 	"github.com/integrated-recorder/core/internal/archivesnapshot"
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
 )
@@ -450,12 +451,35 @@ func (s *RestoreCopyStore) loadAndVerify(path, recordingID, archiveID, snapshotI
 	if err != nil {
 		return RestoreCopy{}, err
 	}
+	if copy.Sequence != snapshot.Sequence || copy.PreviousSnapshot != snapshot.PreviousSnapshotID {
+		return RestoreCopy{}, ErrRestoreConflict
+	}
+	// V1 has no playback projection to check the plaintext bindings. Compare
+	// coordinates and bytes, not the encryption epoch or ciphertext object IDs.
+	if snapshot.SchemaVersion < 2 {
+		present := make(map[archiveindex.Coordinate]archivesnapshot.Object)
+		for _, obj := range snapshot.Content.Objects {
+			if obj.State == archiveindex.CoveragePresent {
+				present[obj.Coordinate] = obj
+			}
+		}
+		for _, obj := range copy.Objects {
+			expected, ok := present[obj.Coordinate]
+			if !ok || expected.PlaintextSHA256 != obj.SHA256 || expected.PlaintextSize != obj.Size {
+				return RestoreCopy{}, ErrInvalid
+			}
+			delete(present, obj.Coordinate)
+		}
+		if len(present) != 0 {
+			return RestoreCopy{}, ErrInvalid
+		}
+	}
 	master, tracks, files, err := buildRestoredPlaylists(snapshot, copy.Objects)
 	if err != nil || copy.PlaybackPlaylist != master || !equalRestoredPlaylists(copy.TrackPlaylists, tracks) {
 		return RestoreCopy{}, ErrInvalid
 	}
 	for relative, expected := range files {
-		actual, err := s.readVerifiedFile(filepath.Join(path, "content", filepath.FromSlash(relative)), -1, "")
+		actual, err := s.readVerifiedFile(filepath.Join(path, "content", filepath.FromSlash(relative)), int64(len(expected)), "")
 		if err != nil || !bytes.Equal(actual, expected) {
 			return RestoreCopy{}, ErrInvalid
 		}
@@ -502,6 +526,11 @@ func (s *RestoreCopyStore) load(path, recordingID, archiveID, snapshotID string,
 	if archiveID != "" && copy.ArchiveID != archiveID || snapshotID != "" && copy.SnapshotID != snapshotID {
 		return RestoreCopy{}, ErrRestoreConflict
 	}
+	if recordingID != restoredCopyRecordingID(copy.ArchiveID, copy.SnapshotID) ||
+		(copy.Sequence == 1 && copy.PreviousSnapshot != "") ||
+		(copy.Sequence > 1 && (!validReplicaSnapshotID(copy.PreviousSnapshot) || copy.PreviousSnapshot == copy.SnapshotID)) {
+		return RestoreCopy{}, ErrInvalid
+	}
 	if !equalRestoreContent(copy, disk.Content) {
 		return RestoreCopy{}, ErrInvalid
 	}
@@ -519,11 +548,9 @@ func (s *RestoreCopyStore) load(path, recordingID, archiveID, snapshotID string,
 		}
 		delete(playlistSet, playlist.Path)
 		path := filepath.Join(path, "content", filepath.FromSlash(playlist.Path))
-		if verifyPayload {
-			if err := s.verifyFile(path, playlist.Size, playlist.SHA256); err != nil {
-				return RestoreCopy{}, err
-			}
-		} else if err := s.verifyFile(path, playlist.Size, ""); err != nil {
+		// Stream the playlist once even during listing. Reading the full file
+		// into memory without checking its digest could mask same-size damage.
+		if err := s.verifyFile(path, playlist.Size, playlist.SHA256); err != nil {
 			return RestoreCopy{}, err
 		}
 	}
@@ -536,14 +563,6 @@ func (s *RestoreCopyStore) load(path, recordingID, archiveID, snapshotID string,
 	for _, playlist := range copy.TrackPlaylists {
 		if playlist.TrackID == "" || !safeRestoreRelativePath(playlist.Path) || !strings.HasPrefix(playlist.Path, "playlists/") || !strings.HasSuffix(playlist.Path, ".m3u8") {
 			return RestoreCopy{}, ErrInvalid
-		}
-		if _, err := s.readVerifiedFile(filepath.Join(path, "content", filepath.FromSlash(playlist.Path)), -1, ""); err != nil {
-			return RestoreCopy{}, err
-		}
-	}
-	if copy.PlaybackPlaylist != "" {
-		if _, err := s.readVerifiedFile(filepath.Join(path, "content", copy.PlaybackPlaylist), -1, ""); err != nil {
-			return RestoreCopy{}, err
 		}
 	}
 	for _, object := range copy.Objects {
@@ -640,6 +659,9 @@ func (s *RestoreCopyStore) openVerifiedFile(path string, size int64, digest stri
 		info, err := os.Lstat(current)
 		if err != nil || info.Mode()&os.ModeSymlink != 0 {
 			return nil, ErrObjectUnavailable
+		}
+		if current == path && (!info.Mode().IsRegular() || info.Mode().Perm() != 0600) {
+			return nil, ErrInvalid
 		}
 		if current != path && !info.IsDir() {
 			return nil, ErrInvalid

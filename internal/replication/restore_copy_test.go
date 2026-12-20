@@ -3,6 +3,9 @@ package replication
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -10,8 +13,10 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/integrated-recorder/core/internal/archivesnapshot"
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
 )
 
@@ -258,6 +263,53 @@ func TestRestoreCopyRejectsUnsafeFilesAndCorruptConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	metadataPath := filepath.Join(copies.copyPath(copy.RecordingID), restoreCopyMetadata)
+	meta, err := readRestoreCopyMetadata(metadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	altered := meta
+	altered.Copy.Sequence++
+	altered.Copy.PreviousSnapshot = "snap_" + strings.Repeat("1", 64)
+	replacement, err := json.Marshal(altered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intact, err := os.ReadFile(metadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metadataPath, replacement, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{})); err == nil {
+		t.Error("retry accepted different history")
+	}
+	if err := os.WriteFile(metadataPath, intact, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A moved directory with a correspondingly relabeled manifest is
+	// still the same archive and snapshot. It cannot acquire a new identity.
+	original := copies.copyPath(copy.RecordingID)
+	aliasID := restoredCopyRecordingID("other", "other")
+	alias := copies.copyPath(aliasID)
+	if err := os.Rename(original, alias); err != nil {
+		t.Fatal(err)
+	}
+	changed := bytes.Replace(intact, []byte(copy.RecordingID), []byte(aliasID), 1)
+	if err := os.WriteFile(filepath.Join(alias, restoreCopyMetadata), changed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copies.Get(ctx, aliasID); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("relabeled copy: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(alias, restoreCopyMetadata), intact, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(alias, original); err != nil {
+		t.Fatal(err)
+	}
+
 	objectPath := filepath.Join(copies.copyPath(copy.RecordingID), "content", filepath.FromSlash(copy.Objects[0].Path))
 	if err := os.Chmod(objectPath, 0644); err != nil {
 		t.Fatal(err)
@@ -279,6 +331,9 @@ func TestRestoreCopyRejectsUnsafeFilesAndCorruptConflict(t *testing.T) {
 	}
 	if _, err := copies.ReadPlaylist(ctx, copy.RecordingID, copy.PlaybackPlaylist); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("corrupt requested playlist was served: %v", err)
+	}
+	if _, err := copies.Get(ctx, copy.RecordingID); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("catalog accepted same-size playlist corruption: %v", err)
 	}
 	// Restore the local test fixture from the same immutable snapshot tree.
 	refDir := filepath.Join(t.TempDir(), "playlist-reference")
@@ -499,5 +554,67 @@ func TestRestoreCatalogPagesAreOrderedAndBounded(t *testing.T) {
 	cancel()
 	if _, _, err := s.ListPage(canceled, "", 32); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestRestoreLegacyRetryChecksBindingsEvenWithoutPlaylist(t *testing.T) {
+	ctx := t.Context()
+	snapshot, coordinate, payload := snapshotFixture(t)
+	wire, err := archivesnapshot.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(wire, &fields); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(append([]byte("IR/archive-snapshot/v1/content\x00"), fields["content"]...))
+	snapshot.SchemaVersion = 1
+	snapshot.ContentHash = "sha256:" + hex.EncodeToString(digest[:])
+	snapshot.SnapshotID = "snap_" + hex.EncodeToString(digest[:])
+	if err := archivesnapshot.Verify(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	replica, err := Open(filepath.Join(t.TempDir(), "ciphertext"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek, err := cryptoarchive.NewDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dek.Destroy()
+	auth := testAuthorization(&testAuthorizer{})
+	bundle, err := replica.EncryptSnapshot(ctx, snapshot, &mapSource{coordinate: coordinate, payload: payload}, dek, 1, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copies, err := OpenRestoreCopyStore(filepath.Join(t.TempDir(), "copies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := copies.Restore(ctx, replica, snapshot, bundle, dek, auth)
+	if err != nil || restored.PlaybackPlaylist != "" {
+		t.Fatalf("legacy restore: %v", err)
+	}
+	if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, auth); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(copies.copyPath(restored.RecordingID), restoreCopyMetadata)
+	disk, err := readRestoreCopyMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk.Copy.Objects[0].Coordinate.Sequence++
+	disk.Content.Objects[0] = disk.Copy.Objects[0]
+	changed, err := json.Marshal(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, changed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, auth); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("changed coordinate: %v", err)
 	}
 }

@@ -73,7 +73,7 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request replicaRestoreRequest
-	decodeErr := decodeJSONBody(w, r, 8<<10, &request)
+	decodeErr := decodeRestoreRequest(http.MaxBytesReader(w, r.Body, 8<<10), &request)
 	defer clear(request.DataKey)
 	if decodeErr != nil ||
 		request.OwnerSubjectID == "" || !validReplicaGrantHash(request.GrantHash) ||
@@ -171,6 +171,44 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 		RecordingID: copy.RecordingID, ArchiveID: copy.ArchiveID, SnapshotID: copy.SnapshotID,
 		ReadOnly: true, PlaylistURL: playlistURL,
 	})
+}
+
+// Require each field exactly once. A struct decode alone accepts case aliases
+// and lets a later value silently replace the user's plaintext confirmation.
+// The caller clears DataKey even when a subsequent field is rejected.
+func decodeRestoreRequest(body io.Reader, request *replicaRestoreRequest) error {
+	invalid := errors.New("invalid restore request")
+	fields := map[string]any{
+		"owner_subject_id":          &request.OwnerSubjectID,
+		"grant_hash":                &request.GrantHash,
+		"archive_id":                &request.ArchiveID,
+		"snapshot_id":               &request.SnapshotID,
+		"key_epoch":                 &request.KeyEpoch,
+		"data_key":                  &request.DataKey,
+		"confirm_plaintext_restore": &request.ConfirmPlaintextRestore,
+	}
+	decoder := json.NewDecoder(body)
+	if start, err := decoder.Token(); err != nil || start != json.Delim('{') {
+		return invalid
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		name, ok := token.(string)
+		if err != nil || !ok || fields[name] == nil {
+			return invalid
+		}
+		if err := decoder.Decode(fields[name]); err != nil {
+			return invalid
+		}
+		delete(fields, name)
+	}
+	if end, err := decoder.Token(); err != nil || end != json.Delim('}') || len(fields) != 0 {
+		return invalid
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return invalid
+	}
+	return nil
 }
 
 // decodeRestoreDataKey decodes directly from the JSON token so the request

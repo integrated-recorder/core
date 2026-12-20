@@ -168,3 +168,37 @@ func TestReplicaRestoreRequiresHTTPSBeforeHandlingOneTimeKey(t *testing.T) {
 		t.Fatal("restore response reflected the one-time DEK")
 	}
 }
+
+func TestRestoreRejectsAmbiguousPlaintextConsentBeforeAuthorityLookup(t *testing.T) {
+	users, err := authn.Open(filepath.Join(t.TempDir(), "auth"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const password = "restore-local-test-account"
+	if err := users.Bootstrap("local-owner", password); err != nil {
+		t.Fatal(err)
+	}
+	session, err := users.LoginAs("local-owner", password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewWithOptions(nil, nil, nil, Options{Auth: users})
+	key := strings.Repeat("x", 43)
+	body := `{"owner_subject_id":"os_AAAAAAAAAAAAAAAAAAAAAA","grant_hash":"sha256:` + strings.Repeat("a", 64) + `","archive_id":"arc_AAAAAAAAAAAAAAAAAAAAAA","snapshot_id":"snap_` + strings.Repeat("b", 64) + `","key_epoch":"1","data_key":"` + key + `","confirm_plaintext_restore":true}`
+	for name, input := range map[string]string{
+		"contradictory confirmation": `{"confirm_plaintext_restore":false,` + body[1:],
+		"duplicate epoch":            `{"key_epoch":"2",` + body[1:],
+		"escaped duplicate":          `{"data_\u006bey":"secret-original",` + body[1:],
+		"case alias":                 strings.Replace(body, "confirm_plaintext_restore", "CONFIRM_PLAINTEXT_RESTORE", 1),
+		"trailing":                   body + `{}`,
+		"oversized":                  body + strings.Repeat(" ", 8192),
+	} {
+		t.Run(name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", input, session))
+			if response.Code != 400 || !strings.Contains(response.Body.String(), "replica_restore_invalid") || strings.Contains(response.Body.String(), key) || strings.Contains(response.Body.String(), "secret-original") {
+				t.Fatalf("invalid restore status=%d or unsafe response", response.Code)
+			}
+		})
+	}
+}

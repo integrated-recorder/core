@@ -408,7 +408,7 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		NodeIdentity: localNodeStore, OwnerAuthority: targetOwnerStore, PeerSessions: manager, ReplicaLeases: targetLeases, ReplicaCiphertexts: targetCiphertexts})
 	query := "/api/peer-archives/" + sourceNode.NodeID + "/replica-offers?owner_subject_id=" + subject.ID + "&archive_id=" + archiveID
 	inbox := httptest.NewRecorder()
-	handler.ServeHTTP(inbox, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.test"+query, "", webSession))
+	handler.ServeHTTP(inbox, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.test"+query, "", webSession).WithContext(ctx))
 	if inbox.Code != http.StatusOK || !strings.Contains(inbox.Body.String(), leaseID) {
 		t.Fatalf("real cross-identity inbox status=%d peer_error=%v body=%s", inbox.Code, manager.lastErr, inbox.Body.String())
 	}
@@ -422,7 +422,7 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 	requestBody := `{"source_node_id":"` + sourceNode.NodeID + `","owner_subject_id":"` + subject.ID + `","grant_hash":"` + targetGrantHash +
 		`","archive_id":"` + archiveID + `","snapshot_id":"` + snapshot.SnapshotID + `","lease_id":"` + leaseID + `"}`
 	imported := httptest.NewRecorder()
-	handler.ServeHTTP(imported, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.test/api/replica-imports", requestBody, webSession))
+	handler.ServeHTTP(imported, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.test/api/replica-imports", requestBody, webSession).WithContext(ctx))
 	if imported.Code != http.StatusOK || !strings.Contains(imported.Body.String(), `"objects":1`) {
 		t.Fatalf("real cross-identity import status=%d body=%s", imported.Code, imported.Body.String())
 	}
@@ -472,6 +472,62 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 			t.Fatal("peer service did not stop")
 		}
 	}
+	// Exercise the scheduler's witnessed publication separately from the
+	// manual offer used for the peer exchange below.
+	t.Run("automatic offer bound to planning head", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		history, err := ownerStore.ExportFederatedHistory(subject.ID, resolve, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := federation.PublishOwnerAuthorityHistory(ctx, subject.ID, history); err != nil {
+			t.Fatal(err)
+		}
+		current, err := ownerStore.Snapshot(subject.ID, resolve, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clock := now
+		planned, err := lease.Open(lease.Options{
+			Root: filepath.Join(t.TempDir(), "leases"), Keys: keys, Now: func() time.Time { return clock },
+			Authorizer: lease.FederatedAuthority{Store: ownerStore, Federation: federation, Witness: allowServerIdentityWitness{}, Resolve: resolve},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		place := func(items []lease.Lease, _ time.Time) error {
+			if len(items) != 0 {
+				return lease.ErrConflict
+			}
+			return nil
+		}
+		if _, err := planned.IssuePlannedOffer(ctx, offer, "stale", place); err == nil {
+			t.Fatal("stale plan accepted")
+		}
+		// Advance only the fixture clock while placement holds the lease
+		// lock. The witness expires, but the signed offer still has 59 minutes.
+		reached := false
+		if _, err := planned.IssuePlannedOffer(ctx, offer, current.HeadHash, func([]lease.Lease, time.Time) error {
+			reached = true
+			clock = clock.Add(time.Minute)
+			return nil
+		}); err == nil || !reached {
+			t.Fatalf("expired observation reached=%t err=%v", reached, err)
+		}
+		if items, _, err := planned.Snapshot(ctx); err != nil || len(items) != 0 {
+			t.Fatalf("rejected placement persisted: %d %v", len(items), err)
+		}
+		clock = now
+		if _, err := planned.IssuePlannedOffer(ctx, offer, current.HeadHash, place); err != nil {
+			t.Fatalf("witnessed placement: %v", err)
+		}
+		saved, err := planned.Get(ctx, leaseID)
+		if err != nil || saved.Status != lease.StatusOffered {
+			t.Fatalf("planned offer not durable: %v", err)
+		}
+	})
+
 }
 
 type replicaInboxSnapshotCatalog struct{ snapshot archivesnapshot.Snapshot }

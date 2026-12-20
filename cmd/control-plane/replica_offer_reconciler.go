@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -41,7 +42,7 @@ func (e replicaOfferReconcileError) Error() string { return "replica offer recon
 // child, storage, filesystem, and authority errors.
 func (e replicaOfferReconcileError) DiagnosticStage() string {
 	switch e.stage {
-	case "snapshot_lookup", "policy_plan", "snapshot_encryption", "manifest_validation", "lease_id", "offer_build", "offer_sign", "lease_persist":
+	case "snapshot_lookup", "offer_refresh", "policy_plan", "snapshot_encryption", "manifest_validation", "lease_id", "offer_build", "offer_sign", "lease_persist":
 		return e.stage
 	default:
 		return "unknown"
@@ -50,10 +51,11 @@ func (e replicaOfferReconcileError) DiagnosticStage() string {
 
 type replicaOfferLeaseStore interface {
 	Snapshot(context.Context) ([]lease.Lease, []lease.TombstoneRecord, error)
-	IssueOffer(context.Context, lease.SignedOffer) (lease.Lease, error)
+	IssuePlannedOffer(context.Context, lease.SignedOffer, string, func([]lease.Lease, time.Time) error) (lease.Lease, error)
 }
 
 type replicaOfferAuthorityStore interface {
+	Snapshot(string, authority.AuthorityIdentityResolver, time.Time) (authority.AuthoritySnapshot, error)
 	List(authority.AuthorityIdentityResolver, time.Time) ([]authority.AuthoritySnapshot, error)
 	AuthorizeChain(string, []authority.SignedGrant, authority.AuthorityIdentityResolver, time.Time, authority.Principal, string, string, string) error
 }
@@ -104,6 +106,7 @@ type replicaOfferReconciler struct {
 	ciphertext replicaOfferCiphertextStore
 	manager    replicaOfferManager
 	maxPerPass int
+	clock      func() time.Time
 
 	mu sync.Mutex
 }
@@ -120,6 +123,10 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 		return err
 	}
 	now := at.UTC().Truncate(time.Second)
+	clock := r.clock
+	if clock == nil {
+		clock = time.Now
+	}
 
 	localIdentity, initialized, err := r.identity.Snapshot()
 	if err != nil || !initialized || localIdentity.IdentityID == "" || localIdentity.Frozen {
@@ -273,18 +280,33 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 				if created >= maxPerPass {
 					break
 				}
+				// Encryption and earlier offers may have blocked for longer than a
+				// witness receipt. The preflight plan is only a set of candidates.
+				issuedAt := clock().UTC().Truncate(time.Second)
+				if issuedAt.Before(now) {
+					markFailed("offer_refresh")
+					break
+				}
+				providerChain, refreshErr := r.refreshOffer(ctx, owner, snapshot, epoch, identityState, localNode.NodeID, providerID, chain, issuedAt)
+				if refreshErr != nil {
+					markFailed("offer_refresh")
+					break
+				}
+				if len(providerChain) == 0 {
+					continue
+				}
 				leaseID, idErr := newAutomaticReplicaLeaseID()
 				if idErr != nil {
 					markFailed("lease_id")
 					break
 				}
-				expiresAt := now.Add(automaticReplicaOfferTTL)
-				if maximum := now.Add(lease.MaxLeaseDuration); expiresAt.After(maximum) {
-					expiresAt = maximum
+				expiresAt := replicaTermDeadline(issuedAt, chain, providerChain)
+				if !expiresAt.After(clock().UTC()) {
+					continue
 				}
 				offer, offerErr := replication.BuildLeaseOffer(snapshot, manifest, replication.LeaseOfferSpec{
 					LeaseID: leaseID, ProviderNodeID: providerID, OwnerSubjectID: owner.Subject.ID,
-					KeyEpoch: epoch, IssuedAt: now, ExpiresAt: expiresAt,
+					KeyEpoch: epoch, IssuedAt: issuedAt, ExpiresAt: expiresAt,
 				})
 				if offerErr != nil {
 					markFailed("offer_build")
@@ -295,7 +317,24 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 					markFailed("offer_sign")
 					break
 				}
-				issued, issueErr := r.leases.IssueOffer(ctx, signed)
+				// Another Control process may have filled the target or used
+				// the remaining quota while this offer was being prepared.
+				superseded := errors.New("replica placement no longer needed")
+				issued, issueErr := r.leases.IssuePlannedOffer(ctx, signed, owner.HeadHash, func(current []lease.Lease, commitAt time.Time) error {
+					// IssuePlannedOffer checks tombstones in this same transaction.
+					selected, err := planAutomaticReplicaOffers(owner.ReplicationPolicy, owner.Subject.ID, archiveID,
+						snapshot.SnapshotID, localNode.NodeID, epoch, current, nil, []string{providerID}, commitAt, 1, reservedBytes)
+					if err != nil {
+						return err
+					}
+					if len(selected) == 0 {
+						return superseded
+					}
+					return nil
+				})
+				if errors.Is(issueErr, superseded) {
+					continue
+				}
 				if issueErr != nil {
 					markFailed("lease_persist")
 					break
@@ -312,6 +351,42 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 		return replicaOfferReconcileError{stage: failureStage}
 	}
 	return nil
+}
+
+// refreshOffer rejects obsolete work, leaving any changed policy or key
+// generation to a new pass. This does not authorize a transfer: IssuePlannedOffer
+// verifies the source again, and the provider must independently consent.
+func (r *replicaOfferReconciler) refreshOffer(ctx context.Context, owner authority.AuthoritySnapshot, snapshot archivesnapshot.Snapshot,
+	epoch uint64, source authority.IdentityState, localID, providerID string, chain []authority.SignedGrant, now time.Time) ([]authority.SignedGrant, error) {
+	archiveID := snapshot.Content.ArchiveID
+	head, err := r.catalog.Head(ctx, archiveID)
+	if err != nil || head.SnapshotID != snapshot.SnapshotID || archivesnapshot.Verify(head) != nil {
+		return nil, authority.ErrDenied
+	}
+	latest, err := r.ciphertext.LatestBundleEpoch(head)
+	if err != nil || latest != epoch {
+		return nil, authority.ErrDenied
+	}
+	current, err := r.resolve(source.IdentityID, "", now)
+	if err != nil || !replicaOfferIdentityUsable(current, source.IdentityID, now) || current.HeadHash != source.HeadHash {
+		return nil, authority.ErrDenied
+	}
+	connected := automaticReplicaProviders(localID, current, r.resolve, r.peers.List(), now)
+	if !slices.Contains(connected, providerID) {
+		return nil, nil
+	}
+	fresh, err := r.authority.Snapshot(owner.Subject.ID, r.resolve, now)
+	if err != nil || fresh.Frozen || fresh.HeadHash == "" || fresh.HeadHash != owner.HeadHash || fresh.Subject.ID != owner.Subject.ID ||
+		fresh.ReplicationPolicy != owner.ReplicationPolicy || fresh.Subject.Controller != owner.Subject.Controller || !containsArchiveID(fresh.ArchiveIDs, archiveID) {
+		return nil, authority.ErrDenied
+	}
+	if _, pending := fresh.RekeyRequiredArchives[archiveID]; pending {
+		return nil, authority.ErrDenied
+	}
+	if err := r.authority.AuthorizeChain(owner.Subject.ID, chain, r.resolve, now, authority.Principal{Kind: authority.PrincipalNode, ID: localID}, archiveID, snapshot.SnapshotID, "archive.replicate"); err != nil {
+		return nil, authority.ErrDenied
+	}
+	return r.authorizedReplicaOfferChain(fresh, now, providerID, archiveID, snapshot.SnapshotID), nil
 }
 
 func replicaOfferIdentityUsable(state authority.IdentityState, identityID string, now time.Time) bool {
@@ -342,7 +417,7 @@ func (r *replicaOfferReconciler) authorizedReplicaOfferChain(owner authority.Aut
 	sort.Strings(hashes)
 	for _, hash := range hashes {
 		chain := owner.Grants[hash]
-		if len(chain) == 0 {
+		if !replicaGrantTargets(chain, authority.Principal{Kind: authority.PrincipalNode, ID: localNodeID}, archiveID, snapshotID) {
 			continue
 		}
 		if r.authority.AuthorizeChain(owner.Subject.ID, chain, r.resolve, now,

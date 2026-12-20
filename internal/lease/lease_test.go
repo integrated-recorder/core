@@ -1699,3 +1699,42 @@ func TestExpiredActiveLeaseCannotStartRenewalBeforeExpirySweep(t *testing.T) {
 		t.Fatalf("expired active lease changed: %v", err)
 	}
 }
+
+func TestConcurrentConditionalOffersReserveOnceAcrossStores(t *testing.T) {
+	f := newLeaseFixture(t)
+	ctx := context.Background()
+	other, err := Open(Options{Root: f.root, Authorizer: allowAuthority{}, Keys: f.store.keys, Now: f.store.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := errors.New("placement full")
+	check := func(items []Lease, _ time.Time) error {
+		if len(items) > 0 {
+			return full
+		}
+		return nil
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for i, store := range []*Store{f.store, other} {
+		offer := f.signedOffer(t, []string{f.offer.LeaseID, "rl_bbbbbbbbbbbbbbbbbbbbbb"}[i])
+		go func() {
+			<-start
+			_, err := store.issueOffer(ctx, offer, "", check)
+			results <- err
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if !(first == nil && errors.Is(second, full) || second == nil && errors.Is(first, full)) {
+		t.Fatalf("conditional placements %v, %v", first, second)
+	}
+	items, _, err := other.Snapshot(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("durable count %d: %v", len(items), err)
+	}
+	retry, err := f.store.issueOffer(ctx, items[0].Offer, "", check)
+	if err != nil || !reflect.DeepEqual(retry, items[0]) {
+		t.Fatalf("idempotent retry failed: %v", err)
+	}
+}

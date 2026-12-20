@@ -282,6 +282,22 @@ func (s *Store) PendingOffersForProvider(ctx context.Context, providerNodeID, ow
 // IssueOffer persists one owner-authorized offer. Duplicate delivery of the
 // byte-identical offer is idempotent; a lease ID cannot be rebound.
 func (s *Store) IssueOffer(ctx context.Context, signed SignedOffer) (Lease, error) {
+	return s.issueOffer(ctx, signed, "", nil)
+}
+
+// IssuePlannedOffer binds automatic placement to the exact witnessed
+// OwnerSubject head containing the policy and both grants.
+// The predicate sees a detached snapshot under the same process-shared lock
+// as insertion. It must not perform I/O or reenter the lease store. Exact
+// retries do not allocate another reservation and bypass only this predicate.
+func (s *Store) IssuePlannedOffer(ctx context.Context, signed SignedOffer, head string, check func([]Lease, time.Time) error) (Lease, error) {
+	if head == "" || check == nil {
+		return Lease{}, ErrDenied
+	}
+	return s.issueOffer(ctx, signed, head, check)
+}
+
+func (s *Store) issueOffer(ctx context.Context, signed SignedOffer, head string, check func([]Lease, time.Time) error) (Lease, error) {
 	canonical, err := signed.Offer.canonical()
 	if err != nil {
 		return Lease{}, err
@@ -290,7 +306,22 @@ func (s *Store) IssueOffer(ctx context.Context, signed SignedOffer) (Lease, erro
 	if err != nil || evidence != signed.Offer.AuthorizedEvidence {
 		return Lease{}, ErrDenied
 	}
-	if err := s.authorize(ctx, signed.Offer.OwnerSubjectID, signed.Offer.ArchiveID, signed.Offer.SnapshotID, "archive.replicate", signed.Actor, signed.GrantChain); err != nil {
+	var prepared DurableAuthority
+	if head != "" {
+		federated, ok := s.authorizer.(interface {
+			PreparePublication(context.Context, string, time.Time) (DurableAuthority, error)
+		})
+		if !ok {
+			return Lease{}, ErrDenied
+		}
+		prepared, err = federated.PreparePublication(ctx, signed.Offer.OwnerSubjectID, s.now().UTC())
+		if err != nil || prepared.observation == nil || prepared.observation.HeadHash != head {
+			return Lease{}, ErrDenied
+		}
+		if err := prepared.Authorize(ctx, signed.Offer.OwnerSubjectID, signed.Offer.ArchiveID, signed.Offer.SnapshotID, "archive.replicate", signed.Actor, signed.GrantChain, s.now().UTC()); err != nil {
+			return Lease{}, ErrDenied
+		}
+	} else if err := s.authorize(ctx, signed.Offer.OwnerSubjectID, signed.Offer.ArchiveID, signed.Offer.SnapshotID, "archive.replicate", signed.Actor, signed.GrantChain); err != nil {
 		return Lease{}, err
 	}
 	if err := s.verifyPrincipalSignature(ctx, signed.Actor, parseTime(signed.Offer.IssuedAt), signed.Signature, offerDomain, canonical); err != nil {
@@ -322,9 +353,38 @@ func (s *Store) IssueOffer(ctx context.Context, signed SignedOffer) (Lease, erro
 				return false, ErrConflict
 			}
 		}
+		if check != nil {
+			items := make([]Lease, len(state.Leases))
+			for i := range items {
+				items[i] = cloneLease(state.Leases[i])
+			}
+			if err := check(items, s.now().UTC()); err != nil {
+				return false, err
+			}
+		}
+		if !expires.After(s.now().UTC()) {
+			return false, ErrDenied
+		}
 		lease := Lease{Offer: cloneSignedOffer(signed), OfferHash: hash, Status: StatusOffered, Revision: "1", Progress: initialProgress(signed.Offer)}
 		state.Leases = append(state.Leases, lease)
 		sort.Slice(state.Leases, func(i, j int) bool { return state.Leases[i].Offer.Offer.LeaseID < state.Leases[j].Offer.Offer.LeaseID })
+		if head != "" {
+			// Lock order matches restore publication: lease then authority.
+			// Persist here so the authority lock spans the atomic rename.
+			o := signed.Offer
+			err := prepared.AuthorizeAndRun(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", signed.Actor, signed.GrantChain, s.now,
+				func(run func() error) error { return run() }, func() error {
+					if ctx.Err() != nil || !expires.After(s.now().UTC()) {
+						return ErrDenied
+					}
+					return s.writeState(*state)
+				})
+			if err != nil {
+				return false, err
+			}
+			result = cloneLease(lease)
+			return false, nil
+		}
 		result = cloneLease(lease)
 		return true, nil
 	})

@@ -274,6 +274,7 @@ func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetry
 		t.Fatal(err)
 	}
 	owner := authority.AuthoritySnapshot{
+		HeadHash:          "sha256:" + strings.Repeat("7", 64),
 		Subject:           authority.OwnerSubject{ID: ownerID, Controller: authority.Principal{Kind: authority.PrincipalIdentity, ID: identityID}},
 		ReplicationPolicy: authority.ReplicationPolicy{MinimumReplicas: "2", GracePeriodSeconds: "0", CapacityLimitBytes: "0", RelocateAfterGrace: true},
 		ArchiveIDs:        []string{archiveID}, Grants: map[string][]authority.SignedGrant{"source-grant": {grant}, "provider-grant": {providerGrant}, "second-provider-grant": {secondProviderGrant}},
@@ -299,12 +300,13 @@ func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetry
 			CiphertextSize: strconv.Itoa(len(manifestCiphertext)), CiphertextSHA256: "sha256:" + hex.EncodeToString(cipherHash[:]),
 		}},
 	}
-	leases := &replicaOfferTestLeaseStore{cancel: cancel}
+	leases := &replicaOfferTestLeaseStore{}
 	manager := &replicaOfferTestManager{
 		recordings: []*domain.Recording{{ID: recordingID, ArchiveID: archiveID, ArchiveSealed: true, State: domain.StateStopped}},
 		manifest:   manifest,
 	}
 	reconciler := &replicaOfferReconciler{
+		clock:  func() time.Time { return now.Add(3 * time.Second) },
 		leases: leases,
 		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{
 			IdentityID:                  identityID,
@@ -327,6 +329,49 @@ func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetry
 		ciphertext: replicaOfferTestCiphertext{envelope: envelope},
 		manager:    manager,
 	}
+	// Encryption can run long enough for a different process to change
+	// policy, rotate the DEK or establish coverage. No preflight decision
+	// is itself permission to publish.
+	for _, tc := range []struct {
+		name   string
+		change func()
+	}{
+		{"policy disabled", func() {
+			updated := owner
+			updated.HeadHash = "sha256:" + strings.Repeat("8", 64)
+			updated.ReplicationPolicy.MinimumReplicas = "0"
+			reconciler.authority = replicaOfferTestAuthority{owner: updated}
+		}},
+		{"provider disconnected", func() { reconciler.peers = &fakePeerConnectionManager{} }},
+		{"key rotated", func() { reconciler.ciphertext = replicaOfferTestCiphertext{envelope: envelope, epoch: 2} }},
+		{"freshness lost", func() {
+			reconciler.resolve = func(string, string, time.Time) (authority.IdentityState, error) {
+				return authority.IdentityState{}, authority.ErrDenied
+			}
+		}},
+		{"other process offered", func() {
+			for _, id := range []string{providerNodeID, secondProviderNodeID} {
+				leases.issued = append(leases.issued, replicaOfferPlanningLease("existing", ownerID, archiveID, snapshot.SnapshotID, id, lease.StatusOffered, "50", now.Add(time.Hour)))
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth, peers, ciphertext, resolve := reconciler.authority, reconciler.peers, reconciler.ciphertext, reconciler.resolve
+			defer func() {
+				reconciler.authority, reconciler.peers, reconciler.ciphertext, reconciler.resolve = auth, peers, ciphertext, resolve
+				leases.issued = nil
+				manager.afterEncrypt = nil
+				manager.encryptCalls = 0
+			}()
+			existing := 0
+			manager.afterEncrypt = func() { tc.change(); existing = len(leases.issued) }
+			err := reconciler.Reconcile(context.Background(), now)
+			if manager.encryptCalls != 1 || len(leases.issued) != existing {
+				t.Fatalf("encryption calls=%d new offers=%d err=%v", manager.encryptCalls, len(leases.issued)-existing, err)
+			}
+		})
+	}
+	leases.cancel = cancel
 	if err := reconciler.Reconcile(ctx, now); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled offer pass error=%v, want context.Canceled (encrypt calls=%d issued=%d)", err, manager.encryptCalls, len(leases.issued))
 	}
@@ -336,6 +381,9 @@ func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetry
 	if manager.lastRequest.SubjectID != ownerID || manager.lastRequest.SnapshotID != snapshot.SnapshotID ||
 		manager.lastRequest.KeyEpoch != 1 || !manager.lastRequest.UseStoredKey || len(manager.lastRequest.DataKey) != 0 || manager.lastRequest.KeyEnvelope != envelope {
 		t.Fatalf("scheduler did not use the existing protected DEK/recovery envelope scope: %+v", manager.lastRequest)
+	}
+	if got := leases.issued[0].Offer.Offer.ExpiresAt; got != grant.Grant.ExpiresAt {
+		t.Fatalf("automatic offer outlived grant: %s", got)
 	}
 	if got := leases.issued[0].Offer.Offer.ReservedBytes; got != strconv.Itoa(len(manifestCiphertext)) {
 		t.Fatalf("reserved bytes=%q, want exact ciphertext size %d", got, len(manifestCiphertext))
@@ -375,7 +423,10 @@ func (s *replicaOfferTestLeaseStore) Snapshot(context.Context) ([]lease.Lease, [
 	return append([]lease.Lease(nil), s.issued...), nil, nil
 }
 
-func (s *replicaOfferTestLeaseStore) IssueOffer(_ context.Context, signed lease.SignedOffer) (lease.Lease, error) {
+func (s *replicaOfferTestLeaseStore) IssuePlannedOffer(_ context.Context, signed lease.SignedOffer, _ string, check func([]lease.Lease, time.Time) error) (lease.Lease, error) {
+	if err := check(s.issued, parseReplicaExpiry(signed.Offer.IssuedAt)); err != nil {
+		return lease.Lease{}, err
+	}
 	hash, err := lease.OfferHash(signed.Offer)
 	if err != nil {
 		return lease.Lease{}, err
@@ -389,6 +440,10 @@ func (s *replicaOfferTestLeaseStore) IssueOffer(_ context.Context, signed lease.
 }
 
 type replicaOfferTestAuthority struct{ owner authority.AuthoritySnapshot }
+
+func (a replicaOfferTestAuthority) Snapshot(_ string, _ authority.AuthorityIdentityResolver, _ time.Time) (authority.AuthoritySnapshot, error) {
+	return a.owner, nil
+}
 
 func (a replicaOfferTestAuthority) List(_ authority.AuthorityIdentityResolver, _ time.Time) ([]authority.AuthoritySnapshot, error) {
 	return []authority.AuthoritySnapshot{a.owner}, nil
@@ -423,10 +478,13 @@ func (c replicaOfferTestCatalog) Head(_ context.Context, archiveID string) (arch
 	return c.snapshot, nil
 }
 
-type replicaOfferTestCiphertext struct{ envelope cryptoarchive.KeyEnvelope }
+type replicaOfferTestCiphertext struct {
+	envelope cryptoarchive.KeyEnvelope
+	epoch    uint64
+}
 
 func (c replicaOfferTestCiphertext) LatestBundleEpoch(archivesnapshot.Snapshot) (uint64, error) {
-	return 1, nil
+	return max(1, c.epoch), nil
 }
 func (c replicaOfferTestCiphertext) LoadKeyEnvelope(_ archivesnapshot.Snapshot, epoch uint64, _ string) (cryptoarchive.KeyEnvelope, error) {
 	if epoch != 1 {
@@ -440,6 +498,7 @@ type replicaOfferTestManager struct {
 	manifest     replication.ReplicaManifest
 	lastRequest  recorderengine.EncryptArchiveSnapshotRequest
 	encryptCalls int
+	afterEncrypt func()
 }
 
 func (m *replicaOfferTestManager) List() []*domain.Recording {
@@ -450,6 +509,9 @@ func (m *replicaOfferTestManager) EncryptArchiveSnapshot(_ context.Context, requ
 	m.encryptCalls++
 	if request.SnapshotID != m.manifest.SnapshotID || strconv.FormatUint(request.KeyEpoch, 10) != m.manifest.KeyEpoch {
 		return replication.ReplicaManifest{}, errors.New("unexpected snapshot encryption request")
+	}
+	if m.afterEncrypt != nil {
+		m.afterEncrypt()
 	}
 	return m.manifest, nil
 }

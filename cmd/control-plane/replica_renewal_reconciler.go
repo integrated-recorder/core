@@ -209,18 +209,7 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 	if len(chain) == 0 || len(providerChain) == 0 {
 		return nil
 	}
-	expiresAt := now.Add(automaticReplicaOfferTTL)
-	if maximum := now.Add(lease.MaxLeaseDuration); expiresAt.After(maximum) {
-		expiresAt = maximum
-	}
-	for _, grants := range [][]authority.SignedGrant{chain, providerChain} {
-		for _, signed := range grants {
-			grantExpiry := parseReplicaExpiry(signed.Grant.ExpiresAt)
-			if !grantExpiry.IsZero() && grantExpiry.Before(expiresAt) {
-				expiresAt = grantExpiry
-			}
-		}
-	}
+	expiresAt := replicaTermDeadline(now, chain, providerChain)
 	if !expiresAt.After(replicaLeaseEffectiveExpiry(item)) {
 		return nil
 	}
@@ -240,6 +229,23 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 		return errors.New("replica renewal request persistence failed")
 	}
 	return nil
+}
+
+// Neither initial placement nor an extension can outlive either grant chain.
+func replicaTermDeadline(now time.Time, chain, providerChain []authority.SignedGrant) time.Time {
+	expiresAt := now.Add(automaticReplicaOfferTTL)
+	if maximum := now.Add(lease.MaxLeaseDuration); expiresAt.After(maximum) {
+		expiresAt = maximum
+	}
+	for _, grants := range [][]authority.SignedGrant{chain, providerChain} {
+		for _, signed := range grants {
+			grantExpiry := parseReplicaExpiry(signed.Grant.ExpiresAt)
+			if grantExpiry.Before(expiresAt) {
+				expiresAt = grantExpiry
+			}
+		}
+	}
+	return expiresAt
 }
 
 func replicaRenewalGrant(owner authority.AuthoritySnapshot, nodeID, archiveID, snapshotID string,

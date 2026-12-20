@@ -23,6 +23,7 @@ import tempfile
 import time
 import unittest
 import uuid
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -158,13 +159,17 @@ def bootstrap_and_capture_session(port: int) -> str:
         cookie_headers = response.headers.get_all("Set-Cookie") or []
     if payload.get("authenticated") is not True:
         raise AssertionError("RC12 first Owner bootstrap did not create an authenticated session")
+    return session_cookies(cookie_headers)
+
+
+def session_cookies(cookie_headers: list[str]) -> str:
     jar = http.cookies.SimpleCookie()
     for header in cookie_headers:
         jar.load(header)
     session = jar.get("ir_session")
     csrf = jar.get("ir_csrf")
     if session is None or csrf is None:
-        raise AssertionError("RC12 bootstrap did not issue both session and CSRF cookies")
+        raise AssertionError("RC12 authentication did not issue both session and CSRF cookies")
     return f"ir_session={session.value}; ir_csrf={csrf.value}"
 
 
@@ -177,6 +182,81 @@ def assert_authenticated_session(port: int, cookie_header: str) -> None:
         session = json.loads(response.read())
     if session.get("authenticated") is not True or session.get("needs_bootstrap") is True:
         raise AssertionError("persisted RC12 Owner session did not survive image upgrade or restart")
+
+
+def installed_api(port: int, cookie: str, path: str, method="GET", payload=None) -> dict:
+    origin = f"http://127.0.0.1:{port}"
+    headers = {"Cookie": cookie, "Origin": origin}
+    if payload is not None:
+        headers["X-CSRF-Token"] = http.cookies.SimpleCookie(cookie)["ir_csrf"].value
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        origin + path, headers=headers, method=method,
+        data=None if payload is None else json.dumps(payload).encode(),
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        return json.loads(response.read())
+
+
+def prepare_installed_accounts(port: int, owner: str) -> tuple[str, dict]:
+    """Exercise completed setup and independent local RBAC on the published baseline."""
+    installed_api(port, owner, "/api/setup/begin", "POST", {})
+    probe = installed_api(port, owner, "/api/setup/storage-test", "POST", {})
+    if probe.get("write_test") != "passed" or probe.get("durability_test") != "passed":
+        raise AssertionError("RC12 setup storage probe did not verify durability")
+    if installed_api(port, owner, "/api/setup/complete", "POST", {}).get("state") != "ready":
+        raise AssertionError("RC12 installation did not reach ready")
+    viewer = {"login": "migration-viewer", "password": uuid.uuid4().hex}
+    installed_api(port, owner, "/api/users", "POST", {**viewer, "roles": ["viewer"]})
+    origin = f"http://127.0.0.1:{port}"
+    request = urllib.request.Request(
+        origin + "/api/auth/login", data=json.dumps(viewer).encode(), method="POST",
+        headers={"Content-Type": "application/json", "Origin": origin},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        viewer_cookie = session_cookies(response.headers.get_all("Set-Cookie") or [])
+    for cookie, preferences in (
+        (owner, {"locale": "ko-KR", "theme": "dark", "timezone": "Asia/Seoul"}),
+        (viewer_cookie, {"locale": "en-US", "theme": "light", "timezone": "America/Los_Angeles"}),
+    ):
+        if installed_api(port, cookie, "/api/user/preferences", "PUT", preferences) != preferences:
+            raise AssertionError("RC12 user preferences were not persisted")
+    return viewer_cookie, installed_accounts(port, owner, viewer_cookie)
+
+
+def installed_accounts(port: int, owner: str, viewer: str) -> dict:
+    if installed_api(port, owner, "/api/setup/status").get("state") != "ready":
+        raise AssertionError("installed Recorder re-entered setup")
+    accounts = {}
+    for cookie, role in ((owner, "owner"), (viewer, "viewer")):
+        assert_authenticated_session(port, cookie)
+        account = installed_api(port, cookie, "/api/user")
+        if not account.get("user_id") or account.get("roles") != [role] or account.get("status") != "active":
+            raise AssertionError("invalid migrated account or role")
+        preferences = installed_api(port, cookie, "/api/user/preferences")
+        # The original RC12 CSRF credential must still authorize this user only.
+        if installed_api(port, cookie, "/api/user/preferences", "PUT", preferences) != preferences:
+            raise AssertionError("migrated session preferences changed")
+        accounts[role] = (account["user_id"], account["login"], preferences)
+    if len(installed_api(port, owner, "/api/users")["items"]) != 2:
+        raise AssertionError("unexpected local account count")
+    try:
+        installed_api(port, viewer, "/api/users")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 403:
+            raise
+    else:
+        raise AssertionError("viewer gained user administration access")
+    # A cookie for one account must not authorize the other session's CSRF token.
+    mixed = owner.split(";", 1)[0] + ";" + viewer.split(";", 1)[1]
+    try:
+        installed_api(port, mixed, "/api/user/preferences", "PUT", accounts["owner"][2])
+    except urllib.error.HTTPError as exc:
+        if exc.code != 403:
+            raise
+    else:
+        raise AssertionError("CSRF token accepted across independent sessions")
+    return accounts
 
 
 def build_diagnostic_image() -> tuple[str, str, str]:
@@ -1139,7 +1219,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         f"printf state-preserved > /data/{state_marker}; printf archive-preserved > /data/recordings/{archive_marker}",
                     ])
                     owner_cookie = bootstrap_and_capture_session(int(baseline_metadata["port"]))
-                    assert_authenticated_session(int(baseline_metadata["port"]), owner_cookie)
+                    viewer_cookie, accounts = prepare_installed_accounts(int(baseline_metadata["port"]), owner_cookie)
                     run_upgrade_archive_fixture(self, baseline_container, "create", baseline_pins[1])
                     before_release_dirs = release_directories(baseline_container)
 
@@ -1162,7 +1242,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     activated = assert_running_identity(self, pending_container, tag, candidate_commit)
                     activated_id = activated["registry"]["active_generation_id"]
                     self.assertNotEqual(activated_id, baseline_generation_id)
-                    assert_authenticated_session(int(baseline_metadata["port"]), owner_cookie)
+                    self.assertEqual(installed_accounts(int(baseline_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     run_upgrade_archive_fixture(self, pending_container, "verify", baseline_pins[1])
 
                     # Forward recovery must adopt the already-active generation.
@@ -1194,7 +1274,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         int(candidate_metadata["port"]), candidate_metadata["release"], timeout=30,
                         bind=candidate_metadata["bind"],
                     )["version"], version)
-                    assert_authenticated_session(int(candidate_metadata["port"]), owner_cookie)
+                    self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     docker([
                         "exec", "--user", f"{install.CONTAINER_UID}:{install.CONTAINER_GID}", candidate_container,
                         "/bin/sh", "-ec",
@@ -1222,7 +1302,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         )), migrated_pins,
                     )
                     run_upgrade_archive_fixture(self, restarted, "verify", baseline_pins[1])
-                    assert_authenticated_session(int(candidate_metadata["port"]), owner_cookie)
+                    self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
                     print(
                         "RC12 -> v0.2 candidate Docker acceptance PASS: "

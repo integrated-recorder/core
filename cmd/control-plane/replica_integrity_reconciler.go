@@ -207,33 +207,17 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 				firstErr = replicaIntegrityReconcileError{stage: "readback"}
 			}
 		} else if !matches {
-			// A content-addressed object is published atomically, but a large
-			// read spans multiple range requests. A second complete read reduces
-			// false positives during replacement, but is not a stable-inode proof.
-			rechecked, recheckErr := verifyRemoteReplicaObjects(checkCtx, r.peers, session, r.resolve, r.node, identity.IdentityID,
-				identityState.HeadHash, info.NodeID, offer, item.Offer.GrantChain, clock)
-			if recheckErr != nil {
+			// Relocation grace starts at confirmation, not at the start of
+			// a potentially long multi-lease scan. Leave expired leases to
+			// expiry reconciliation and do not backdate after clock rollback.
+			observed := clock().UTC().Truncate(time.Second)
+			if observed.Before(now) || !replicaLeaseCommittedExpiry(item).After(observed) || checkCtx.Err() != nil {
 				if firstErr == nil {
 					firstErr = replicaIntegrityReconcileError{stage: "readback"}
 				}
-			} else if !rechecked {
-				// Relocation grace starts at confirmation, not at the start of
-				// a potentially long multi-lease scan. Leave expired leases to
-				// expiry reconciliation and do not backdate after clock rollback.
-				observed := clock().UTC().Truncate(time.Second)
-				if observed.Before(now) || !replicaLeaseCommittedExpiry(item).After(observed) || checkCtx.Err() != nil {
-					if firstErr == nil {
-						firstErr = replicaIntegrityReconcileError{stage: "readback"}
-					}
-				} else if _, failErr := r.leases.FailReadbackMismatch(checkCtx, offer.LeaseID, item.OfferHash, item.Revision, observed); failErr != nil &&
-					!errors.Is(failErr, lease.ErrConflict) && !errors.Is(failErr, lease.ErrTransition) && firstErr == nil {
-					firstErr = replicaIntegrityReconcileError{stage: "failure_persist"}
-				}
-			} else {
-				// A second complete, matching read indicates the first mismatch may
-				// have crossed an atomic replacement. Do not fail the lease; schedule
-				// the next routine confirmation on the normal interval.
-				r.last[offer.LeaseID] = replicaIntegrityCheck{offerHash: item.OfferHash, attempted: now, retryAfter: interval}
+			} else if _, failErr := r.leases.FailReadbackMismatch(checkCtx, offer.LeaseID, item.OfferHash, item.Revision, observed); failErr != nil &&
+				!errors.Is(failErr, lease.ErrConflict) && !errors.Is(failErr, lease.ErrTransition) && firstErr == nil {
+				firstErr = replicaIntegrityReconcileError{stage: "failure_persist"}
 			}
 		} else {
 			r.last[offer.LeaseID] = replicaIntegrityCheck{offerHash: item.OfferHash, attempted: now, retryAfter: interval}
@@ -299,29 +283,36 @@ func verifyRemoteReplicaObjects(ctx context.Context, peers replicaIntegrityPeerS
 		if decodeErr != nil || len(expectedDigest) != sha256.Size {
 			return false, errors.New("replica object digest is invalid")
 		}
-		hasher := sha256.New()
-		for offset := int64(0); offset < size; {
-			if err := ctx.Err(); err != nil {
-				return false, err
+		// A range scan can span an atomic replacement. Confirm the same
+		// object twice, never two unrelated mismatches in separate scans.
+		for attempt := 0; attempt < 2; attempt++ {
+			hasher := sha256.New()
+			for offset := int64(0); offset < size; {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				length := int64(replication.MaxCiphertextChunkBytes)
+				if remaining := size - offset; remaining < length {
+					length = remaining
+				}
+				reader, openErr := peers.OpenCiphertextRange(ctx, session.NodeID, scope, offer.SnapshotID, object.ObjectID,
+					keyEpoch, offset, length)
+				if openErr != nil {
+					return false, openErr
+				}
+				written, copyErr := io.CopyN(hasher, reader, length)
+				closeErr := reader.Close()
+				if copyErr != nil || closeErr != nil || written != length {
+					return false, errors.New("replica object readback incomplete")
+				}
+				offset += length
 			}
-			length := int64(replication.MaxCiphertextChunkBytes)
-			if remaining := size - offset; remaining < length {
-				length = remaining
+			if equalDigest(hasher.Sum(nil), expectedDigest) {
+				break
 			}
-			reader, openErr := peers.OpenCiphertextRange(ctx, session.NodeID, scope, offer.SnapshotID, object.ObjectID,
-				keyEpoch, offset, length)
-			if openErr != nil {
-				return false, openErr
+			if attempt == 1 {
+				return false, nil
 			}
-			written, copyErr := io.CopyN(hasher, reader, length)
-			closeErr := reader.Close()
-			if copyErr != nil || closeErr != nil || written != length {
-				return false, errors.New("replica object readback incomplete")
-			}
-			offset += length
-		}
-		if !equalDigest(hasher.Sum(nil), expectedDigest) {
-			return false, nil
 		}
 	}
 	return true, nil

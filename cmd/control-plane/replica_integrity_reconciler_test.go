@@ -108,7 +108,7 @@ func (f *replicaIntegrityRangeFixture) OpenCiphertextRange(_ context.Context, no
 	}
 	if nodeID != expectedNode || scope.Action != "archive.replicate" || scope.NodeID != expectedSource ||
 		snapshotID != "snap_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ||
-		objectID != "ob_aaaaaaaaaaaaaaaa" || keyEpoch != 1 || offset < 0 || length <= 0 || offset+length > int64(len(data)) {
+		(objectID != "ob_aaaaaaaaaaaaaaaa" && objectID != "ob_bbbbbbbbbbbbbbbb") || keyEpoch != 1 || offset < 0 || length <= 0 || offset+length > int64(len(data)) {
 		return nil, peerapi.ErrInvalidRequest
 	}
 	return io.NopCloser(bytes.NewReader(data[offset : offset+length])), nil
@@ -286,6 +286,17 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 	if leaseStore.failures != 0 || leaseStore.items[0].Status != lease.StatusActive {
 		t.Fatalf("single inconsistent read across atomic replacement was treated as damage: failures=%d lease=%+v", leaseStore.failures, leaseStore.items[0])
 	}
+	// Two transient mismatches on different objects are not a confirmed
+	// failure of either one. Check each object again before advancing.
+	second := object
+	second.ObjectID = "ob_bbbbbbbbbbbbbbbb"
+	leaseStore.items[0].Offer.Offer.EncryptedObjectSet = []lease.EncryptedObject{object, second}
+	peers.calls = 0
+	peers.responses = [][]byte{data, expected, data, expected}
+	if err := buildReconciler().Reconcile(context.Background(), now); err != nil || leaseStore.failures != 0 || peers.calls != 4 {
+		t.Fatalf("unrelated transient mismatches: failures=%d calls=%d err=%v", leaseStore.failures, peers.calls, err)
+	}
+	leaseStore.items[0] = item
 	peers.calls = 0
 	peers.responses = [][]byte{data, data}
 	observed := now

@@ -84,7 +84,7 @@ async function nodePage(browser: Browser, url: string): Promise<{ context: Brows
   return { context, page }
 }
 
-test('same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → tombstone', async ({ browser }) => {
+test('same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone', async ({ browser }) => {
   test.setTimeout(240_000)
   const dataDir = process.env.IR_E2E_DATA_DIR
   if (!dataDir) throw new Error('isolated E2E data directory is missing')
@@ -305,6 +305,36 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
       await anonymous.close()
     }
     expect(restoredHashes.sort()).toEqual(expectedHashes.sort())
+
+    // Revoke only the restore grant through the controller UI. Synchronize
+    // signed history explicitly before checking the recipient's local decision.
+    await b.page.goto(`${nodeBURL}/account/security`)
+    await b.page.getByLabel('24개 복구 단어').fill(source.phrase)
+    const grantRow = b.page.locator('div').filter({
+      has: b.page.locator(':scope > span').filter({ hasText: authority.restoreGrantHash }),
+    })
+    b.page.once('dialog', dialog => dialog.accept())
+    await grantRow.getByRole('button', { name: '권한 폐기', exact: true }).click()
+    await expect(b.page.getByText('Capability를 폐기했습니다.', { exact: true })).toBeVisible()
+    await c.page.goto(`${nodeCURL}/account/security`)
+    await c.page.getByLabel('동기화할 OwnerSubject ID').fill(authority.ownerSubjectID)
+    await c.page.getByRole('button', { name: '서명 이력 동기화' }).click()
+    await expect(c.page.getByText('모든 Discovery 제공자가 동의한 서명 OwnerSubject 이력을 가져왔습니다.', { exact: true })).toBeVisible()
+    const refreshed = await c.page.request.get(capabilityResponse.url())
+    expect(refreshed.status()).toBe(200)
+    const grants = await refreshed.json() as typeof capabilityState
+    expect(grants.capabilities.some(item => item.archive_id === archiveID)).toBe(true)
+    expect(grants.restore_capabilities.some(item => item.grant_hash === authority.restoreGrantHash)).toBe(false)
+
+    // An idempotent retry for the existing copy must still pass current
+    // authorization. Use only this isolated browser fixture's session.
+    const rejected = await c.page.request.post(restoreResponse.url(), {
+      headers: { 'X-CSRF-Token': restoreResponse.request().headers()['x-csrf-token']!, Origin: new URL(nodeCURL).origin },
+      data: requestBody,
+    })
+    expect(rejected.status()).toBe(403)
+    expect((await rejected.text()).includes('replica_restore_capability_invalid')).toBe(true)
+    expect((await c.page.request.get(masterURL.href)).status()).toBe(200)
 
     // Only the source has the signed delete grant. A receipt ends remote
     // replication authority without recalling an explicitly published copy.

@@ -182,7 +182,7 @@ func TestReplicaTombstoneRoutePersistsAndRetriesExactDecision(t *testing.T) {
 	}
 	tombstoneStore := replicaTombstoneStoreFixture{
 		Store: leases,
-		providerLeases: []lease.Lease{{Offer: lease.SignedOffer{Offer: lease.Offer{
+		providerLeases: []lease.Lease{{Status: lease.StatusFailed, FailureCode: "tombstoned_before_acceptance", Offer: lease.SignedOffer{Offer: lease.Offer{
 			ArchiveID: archiveID, ProviderNodeID: remoteNode.NodeID,
 		}}}},
 	}
@@ -223,9 +223,19 @@ func TestReplicaTombstoneRoutePersistsAndRetriesExactDecision(t *testing.T) {
 	firstHash := firstTombstones[0].Hash
 	firstSignature := peers.tombstone.Signature
 	peers.err = nil
+	// A decision ACK without the provider's signed report cannot end retry.
+	tombstoneStore.providerLeases[0].Status = lease.StatusTerminating
+	tombstoneStore.providerLeases[0].FailureCode = ""
+	incomplete := request()
+	_, unconfirmed, err := leases.Snapshot(context.Background())
+	if err != nil || incomplete.Code != http.StatusOK || !strings.Contains(incomplete.Body.String(), `"status":"pending"`) || len(unconfirmed) != 1 || len(unconfirmed[0].Deliveries) != 0 {
+		t.Fatal("incomplete deletion response suppressed retry")
+	}
+	tombstoneStore.providerLeases[0].Status = lease.StatusFailed
+	tombstoneStore.providerLeases[0].FailureCode = "tombstoned_before_acceptance"
 	second := request()
 	_, secondTombstones, err := leases.Snapshot(context.Background())
-	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"status":"durable_receipt"`) || err != nil || len(secondTombstones) != 1 || secondTombstones[0].Hash != firstHash || len(secondTombstones[0].Deliveries) != 1 || secondTombstones[0].Deliveries[0].NodeID != remoteNode.NodeID || peers.calls != 2 || peers.tombstone.Signature != firstSignature {
+	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"status":"durable_receipt"`) || err != nil || len(secondTombstones) != 1 || secondTombstones[0].Hash != firstHash || len(secondTombstones[0].Deliveries) != 1 || secondTombstones[0].Deliveries[0].NodeID != remoteNode.NodeID || peers.calls != 3 || peers.tombstone.Signature != firstSignature {
 		t.Fatalf("retry status=%d tombstones=%+v calls=%d err=%v body=%s", second.Code, secondTombstones, peers.calls, err, second.Body.String())
 	}
 	if strings.Contains(first.Body.String(), peers.tombstone.Signature) || peers.tombstone.Actor != (authority.Principal{Kind: authority.PrincipalNode, ID: localNode.NodeID}) {

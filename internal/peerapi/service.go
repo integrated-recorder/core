@@ -667,7 +667,9 @@ func (s *Service) executeOnSession(ctx context.Context, command peerprotocol.Com
 				now = s.Now().UTC()
 			}
 			for _, item := range leaseState {
-				if item.Offer.Offer.ArchiveID != tombstone.ArchiveID {
+				// A node can also be an outbound source. Its signature only
+				// attests to its own storage, never another provider's leases.
+				if item.Offer.Offer.ProviderNodeID != s.NodeID || item.Offer.Offer.ArchiveID != tombstone.ArchiveID {
 					continue
 				}
 				if item.DeletionReport != nil && item.DeletionReport.Report.TombstoneHash == stored.Hash {

@@ -582,6 +582,29 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity bool) {
 	}, bytes.NewReader(durableCiphertext.Bytes()), &durableRestore); err != nil || !bytes.Equal(durableRestore.Bytes(), canonicalBytes) {
 		t.Fatalf("durable replica failed exact source-side recovery check: restored=%q err=%v", durableRestore.Bytes(), err)
 	}
+	// This provider also offered the same snapshot to another Node.
+	// It must not report deletion on behalf of that other provider.
+	reverse := offer.Offer
+	reverse.LeaseID = "rl_" + strings.Repeat("B", 22)
+	reverse.ProviderNodeID = sourceInfo.NodeID
+	reverse.AuthorizedEvidence = ""
+	outbound, err := targetNode.SignReplicaOffer(reverse, []authority.SignedGrant{targetGrant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outgoing, err := localLeases.IssueOffer(ctx, outbound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptanceBack, err := sourceNode.SignReplicaAcceptance(lease.Acceptance{
+		Version: lease.ProtocolVersion, LeaseID: reverse.LeaseID, OfferHash: outgoing.OfferHash, ProviderNodeID: sourceInfo.NodeID, ReservedBytes: reverse.ReservedBytes, AcceptedAt: time.Now().UTC().Truncate(time.Second).Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localLeases.Accept(ctx, acceptanceBack); err != nil {
+		t.Fatal(err)
+	}
 	// Exercise the complete deletion path over the authenticated peer session.
 	// The owner Node signs a durable source tombstone, the provider records it,
 	// erases only its replica files, and the source persists the provider's
@@ -616,13 +639,12 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity bool) {
 		len(tombstoneReceipt.DeletionReports) != 1 {
 		t.Fatalf("provider tombstone receipt did not report completed scoped erasure: %+v", tombstoneReceipt)
 	}
-	for _, report := range tombstoneReceipt.DeletionReports {
-		if _, err := sourceLeases.ReportDeletion(ctx, report); err != nil {
-			t.Fatalf("persist provider-signed deletion report at source: %v", err)
-		}
+	if err := RecordTombstoneReceipt(ctx, sourceLeases, tombstoneRecord, targetInfo.NodeID, tombstoneReceipt, time.Now().UTC()); err != nil {
+		t.Fatal(err)
 	}
-	if err := sourceLeases.MarkTombstoneDelivered(ctx, snapshot.Content.ArchiveID, targetInfo.NodeID, tombstoneRecord.Hash, time.Now().UTC()); err != nil {
-		t.Fatalf("persist exact provider tombstone delivery acknowledgement: %v", err)
+	other, err := localLeases.Get(ctx, reverse.LeaseID)
+	if err != nil || other.Status != lease.StatusTerminating || other.DeletionReport != nil {
+		t.Fatalf("foreign deletion report: %s %v", other.Status, err)
 	}
 	providerDeleted, err := localLeases.Get(ctx, offer.Offer.LeaseID)
 	if err != nil || providerDeleted.Status != lease.StatusDeleted || providerDeleted.DeletionReport == nil || providerDeleted.DeletionReport.Report.TombstoneHash != tombstoneRecord.Hash {

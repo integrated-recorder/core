@@ -122,13 +122,24 @@ func (r *replicaTombstoneDeliveryReconciler) Reconcile(ctx context.Context, now 
 		leases, local.IdentityID, nodeInfo.NodeID, identityState, registered, resolve, now,
 	)
 	acknowledged := make(map[string]map[string]struct{}, len(tombstones))
+	hashByArchive := make(map[string]string, len(tombstones))
 	for _, tombstone := range tombstones {
+		hashByArchive[tombstone.Signed.Tombstone.ArchiveID] = tombstone.Hash
 		for _, delivery := range tombstone.Deliveries {
 			if acknowledged[tombstone.Hash] == nil {
 				acknowledged[tombstone.Hash] = make(map[string]struct{})
 			}
 			acknowledged[tombstone.Hash][delivery.NodeID] = struct{}{}
 		}
+	}
+	// Earlier HTTP delivery could persist an ACK without saving the
+	// provider report. Retry that decision if any local lease still needs one.
+	for _, item := range leases {
+		if !peerapi.NeedsDeletionReport(item) {
+			continue
+		}
+		o := item.Offer.Offer
+		delete(acknowledged[hashByArchive[o.ArchiveID]], o.ProviderNodeID)
 	}
 	pending := false
 	work := make([]replicaTombstoneDeliveryTarget, 0)
@@ -213,44 +224,7 @@ func (r *replicaTombstoneDeliveryReconciler) Reconcile(ctx context.Context, now 
 			}
 			receipt, deliveryErr := r.peers.SubmitTombstoneWithReceipt(passCtx, target.targetNodeID, scope, tombstone.Signed)
 			cancel()
-			if deliveryErr != nil || receipt.Erasure == nil || receipt.Erasure.ArchiveID != decision.ArchiveID || receipt.Erasure.TombstoneHash != tombstone.Hash {
-				pending = true
-				continue
-			}
-			reported := make(map[string]struct{}, len(receipt.DeletionReports))
-			receiptPending := false
-			for _, report := range receipt.DeletionReports {
-				if report.Report.ProviderNodeID != target.targetNodeID || report.Report.TombstoneHash != tombstone.Hash || report.Report.Status != string(lease.StatusDeleted) {
-					receiptPending = true
-					break
-				}
-				if _, err := r.leases.ReportDeletion(ctx, report); err != nil {
-					receiptPending = true
-					break
-				}
-				reported[report.Report.LeaseID] = struct{}{}
-			}
-			if receiptPending {
-				pending = true
-				continue
-			}
-			completeReports := true
-			for _, item := range leases {
-				if item.Offer.Offer.ArchiveID != decision.ArchiveID || item.Offer.Offer.ProviderNodeID != target.targetNodeID ||
-					(item.Status != lease.StatusTerminating && item.Status != lease.StatusExpired && item.Status != lease.StatusUnconfirmed &&
-						!(item.Status == lease.StatusFailed && item.FailureCode != "tombstoned_before_acceptance")) {
-					continue
-				}
-				if _, ok := reported[item.Offer.Offer.LeaseID]; !ok {
-					completeReports = false
-					break
-				}
-			}
-			if !completeReports {
-				pending = true
-				continue
-			}
-			if err := r.leases.MarkTombstoneDelivered(ctx, decision.ArchiveID, target.targetNodeID, tombstone.Hash, now); err != nil {
+			if deliveryErr != nil || peerapi.RecordTombstoneReceipt(ctx, r.leases, tombstone, target.targetNodeID, receipt, now) != nil {
 				pending = true
 				continue
 			}

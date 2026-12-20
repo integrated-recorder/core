@@ -294,6 +294,14 @@ func TestReplicaTombstoneProviderTargetsFailClosedForStaleOrAmbiguousIdentity(t 
 }
 
 func TestReplicaTombstoneDeliveryRetriesAfterAckPersistenceFailure(t *testing.T) {
+	testTombstoneDeliveryRecovery(t, false)
+}
+func TestReplicaTombstoneDeliveryRepairsLegacyAckWithoutReport(t *testing.T) {
+	testTombstoneDeliveryRecovery(t, true)
+}
+
+func testTombstoneDeliveryRecovery(t *testing.T, legacyAck bool) {
+	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	root := t.TempDir()
@@ -398,6 +406,23 @@ func TestReplicaTombstoneDeliveryRetriesAfterAckPersistenceFailure(t *testing.T)
 		leases: failingAcks, identity: identity, registry: registry, authority: ownerStore,
 		node: localNode.Store, peers: peers,
 		resolve: authority.IdentityStateResolverFromStores(map[string]*globalidentity.Store{identityID: identity}),
+	}
+	if legacyAck {
+		// Model the older HTTP handler storing the delivery before the report.
+		requireTombstoneRetry(t, sourceStore.MarkTombstoneDelivered(ctx, archiveID, providerNode.NodeID, tombstone.Hash, now.Add(2*time.Second)))
+		reopened, err := lease.Open(leaseOptions(sourcePath))
+		requireTombstoneRetry(t, err)
+		reconciler.leases = reopened
+		requireTombstoneRetry(t, reconciler.Reconcile(ctx, now.Add(3*time.Second)))
+		item, err := reopened.Get(ctx, leaseID)
+		if err != nil || item.Status != lease.StatusDeleted || item.DeletionReport == nil || !reflect.DeepEqual(*item.DeletionReport, report) {
+			t.Fatalf("legacy ack masked missing report: %s %v", item.Status, err)
+		}
+		requireTombstoneRetry(t, reconciler.Reconcile(ctx, now.Add(4*time.Second)))
+		if len(peers.seen) != 1 {
+			t.Fatalf("completed delivery replay count: %d", len(peers.seen))
+		}
+		return
 	}
 	if err := reconciler.Reconcile(ctx, now.Add(3*time.Second)); err == nil {
 		t.Fatal("first pass succeeded despite injected durable ACK write failure")

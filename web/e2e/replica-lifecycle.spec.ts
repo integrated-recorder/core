@@ -1,6 +1,6 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import type { OwnerAuthoritySubject } from '../src/types/api'
 
@@ -212,6 +212,11 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     expect((await inboxPromise).status()).toBe(200)
     await expect(c.page.getByText(offer.lease.lease_id, { exact: true })).toBeVisible()
     await c.page.getByRole('button', { name: '이 Offer 사용' }).click()
+    // Selecting an offer in the inbox is not storage consent.
+    const preview = await c.page.request.get(new URL('/api/replica-leases', nodeCURL).href)
+    expect(preview.status()).toBe(200)
+    const previewState = await preview.json() as typeof before
+    expect(previewState.leases.some(item => item.lease_id === offer.lease.lease_id)).toBe(false)
     const importPromise = c.page.waitForResponse(response => response.url().endsWith('/api/replica-imports') && response.request().method() === 'POST')
     await c.page.getByRole('button', { name: '서명 Offer 확인 및 암호문 가져오기' }).click()
     const importedResponse = await importPromise
@@ -222,6 +227,16 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     expect(imported.objects).toBe(offer.manifest.objects.length)
     const targetLeases = await (await c.page.request.get(new URL('/api/replica-leases', nodeCURL).href)).json() as { leases: Array<{ lease_id: string; status: string; object_count: number; completed_objects: number }> }
     expect(targetLeases.leases.find(item => item.lease_id === offer.lease.lease_id)).toMatchObject({ status: 'active', object_count: offer.manifest.objects.length, completed_objects: offer.manifest.objects.length })
+
+    // Both parties must have committed the same active contract.
+    const confirmed = await b.page.request.get(new URL('/api/replica-leases', nodeBURL).href)
+    expect(confirmed.status()).toBe(200)
+    const confirmedState = await confirmed.json() as typeof sourceLeases
+    expect(confirmedState.leases.find(item => item.lease_id === offer.lease.lease_id)?.status).toBe('active')
+
+    const providerObjects = resolve(dataDir, 'identity-peer-c', 'cross-replica', 'ciphertexts', 'objects')
+    const storedObjects = (await readdir(providerObjects)).filter(name => name.endsWith('.irac'))
+    expect(storedObjects).toHaveLength(offer.manifest.objects.length)
 
     const leasePanel = c.page.getByRole('region', { name: '복제 계약 현황' })
     await expect(leasePanel.getByText('활성', { exact: true })).toBeVisible()
@@ -388,6 +403,16 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
       const state = await response.json() as { tombstones: Array<{ archive_id: string; frozen: boolean }> }
       return state.tombstones.some(item => item.archive_id === archiveID && !item.frozen)
     }).toBe(true)
+    for (const [page, base] of [[b.page, nodeBURL], [c.page, nodeCURL]] as const) {
+      const report = await page.request.get(new URL('/api/replica-leases', base).href)
+      expect(report.status()).toBe(200)
+      const state = await report.json() as typeof sourceLeases
+      expect(state.leases.find(item => item.lease_id === offer.lease.lease_id)?.status).toBe('deleted')
+    }
+    // Inspect the isolated provider filesystem separately from its signed
+    // observation. This checks unlink, not secure erasure on arbitrary peers.
+    const remaining = await readdir(providerObjects)
+    expect(storedObjects.some(name => remaining.includes(name))).toBe(false)
     expect((await c.page.request.get(masterURL.href)).status()).toBe(200)
   } finally {
     await c.context.close()

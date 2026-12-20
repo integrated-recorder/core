@@ -235,3 +235,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 ### M6/M7 수동 복제 및 읽기 검증의 권한 경계
 - 신선한 게시 관측이 거부되어도 수동 Offer와 제공자 예약이 저장되며 읽기 도중 권한을 잃어도 active가 되는 경로를 재현했다. 제품의 federated 저장소에서는 읽기 종료 후 동기화하고 lease와 OwnerSubject 잠금 아래 현재 권한·기한·Tombstone을 확인한 뒤 저장한다.
 - Lease fault injection race 25회, lease/replication/peerapi/control-plane race, vet, build 통과. 교차 신원 서버 시험은 기존에 키 생성부터 두 HTTP 요청까지 합산 20초를 초과해 504를 관찰했다. 요청별 20초로 분리한 뒤 race 통과. 두 갱신 쓰기 직전 Witness 만료를 주입하고 재개 후 양측 서명이 일치하는 시험 2회 통과. 서명한 Node와 실제 파일 저장소, 메모리 전송 및 시험용 Witness를 사용했다.
+
+### 2026-12-21 M7/M8 복제 계약, 삭제 수신 및 실제 파일 관찰
+- 00868c7d [CI 5개 작업](https://github.com/integrated-recorder/core/actions/runs/50644871920) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50644871925) 성공. 이후 변경은 별도 검증 대상이다.
+- 03c782b1 자동 Offer·갱신은 암호문 저장소 → lease → 권한 순으로 잠금을 획득한다. TestKeyEpochsReturnsOnlyValidatedSnapshotBundlesNewestFirst race 15회로 이전 키, 손상된 최신 키, 겹치는 파일 잠금 및 재획득을 검사했다. 교차 신원 서버 통합 race 2회 통과.
+- Chrome 시험에서 즉시 전달 이후 원본 계약은 terminating, 제공자 계약은 deleted였다. HTTP가 보고서를 버리고 ACK만 기록하던 경로를 복구 루프와 통합했다. ACK만 저장된 구형 상태도 재조회한다. Tombstone 관련 Go race 3회 통과. 한 노드가 제공자·송신자를 겸할 때 상대의 계약까지 보고해 실패한 문제도 같은 신원·교차 신원 Pion 시험으로 재현하고 수정 후 일반 및 race 3회 통과.
+- 확장한 Chrome 제품 시험에서 Offer 선택만으로 예약되지 않음, 명시 동의 후 양쪽 active, 제공자 객체 4개, 삭제 후 양쪽 deleted와 제공자 파일 이름 소멸, 기존 평문 복원본 VOD 응답을 확인했다. 같은 호스트의 격리된 프로세스이며 원격 완전 삭제 증명이 아니다. WebKit 데스크톱 3건·모바일 에뮬레이션 2건 통과. 이 로컬 브라우저 실행은 양방향 계약 추가 수정 및 번역 변경 전의 격리 복사본이다. 프런트엔드 단위 316건·typecheck·lint·build 통과.

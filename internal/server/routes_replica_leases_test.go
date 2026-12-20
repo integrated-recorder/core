@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/peerapi"
+	"github.com/integrated-recorder/core/internal/replication"
 )
 
 type replicaLeaseSnapshotFixture struct {
@@ -193,14 +196,19 @@ func (f *replicaPeerSessionFixture) List() []peerapi.SessionInfo {
 }
 func (f *replicaPeerSessionFixture) Connect(context.Context, string, string) error { return nil }
 func (f *replicaPeerSessionFixture) Disconnect(string) error                       { return nil }
-func (f *replicaPeerSessionFixture) SubmitTombstone(_ context.Context, nodeID string, scope peerapi.RequestScope, signed lease.SignedTombstone) error {
+func (f *replicaPeerSessionFixture) SubmitTombstoneWithReceipt(_ context.Context, nodeID string, scope peerapi.RequestScope, signed lease.SignedTombstone) (peerapi.TombstoneReceipt, error) {
 	f.calls++
 	f.requested = nodeID
 	f.tombstone = signed
 	if scope.TargetNodeID != nodeID || scope.Action != "archive.replicate" || scope.SnapshotID != "" {
-		return peerapi.ErrInvalidRequest
+		return peerapi.TombstoneReceipt{}, peerapi.ErrInvalidRequest
 	}
-	return f.err
+	canonical, err := lease.CanonicalTombstone(signed.Tombstone)
+	if err != nil {
+		return peerapi.TombstoneReceipt{}, err
+	}
+	hash := fmt.Sprintf("sha256:%x", sha256.Sum256(append([]byte("IR/archive-tombstone/v1/hash\x00"), canonical...)))
+	return peerapi.TombstoneReceipt{Version: "ir.archive-tombstone-receipt/1", ArchiveID: signed.Tombstone.ArchiveID, OwnerSubjectID: signed.Tombstone.OwnerSubjectID, DeletionEpoch: signed.Tombstone.DeletionEpoch, TombstoneHash: hash, Erasure: &replication.ReplicaErasure{ArchiveID: signed.Tombstone.ArchiveID, TombstoneHash: hash}}, f.err
 }
 func (f *replicaPeerSessionFixture) OpenCiphertextRange(context.Context, string, peerapi.RequestScope, string, string, uint64, int64, int64) (io.ReadCloser, error) {
 	return nil, errors.New("unexpected peer read")

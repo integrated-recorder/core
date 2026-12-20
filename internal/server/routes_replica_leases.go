@@ -81,13 +81,12 @@ type replicaTombstoneResponse struct {
 }
 
 type replicaTombstoneSubmitter interface {
-	SubmitTombstone(context.Context, string, peerapi.RequestScope, lease.SignedTombstone) error
+	SubmitTombstoneWithReceipt(context.Context, string, peerapi.RequestScope, lease.SignedTombstone) (peerapi.TombstoneReceipt, error)
 }
 
 type replicaTombstoneStore interface {
-	replicaLeaseStore
 	CreateTombstone(context.Context, string, string, string, time.Time, func(lease.Tombstone) (lease.SignedTombstone, error)) (lease.TombstoneRecord, error)
-	MarkTombstoneDelivered(context.Context, string, string, string, time.Time) error
+	peerapi.TombstoneDeliveryStore
 }
 
 // replicaTombstoneSubmit records an Owner-authorized archive deletion
@@ -165,9 +164,9 @@ func (s *Server) replicaTombstoneSubmit(w http.ResponseWriter, r *http.Request) 
 				Resolve: peerprotocol.IdentityResolver(resolver), Signer: s.nodeIdentity,
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-			err := submitter.SubmitTombstone(ctx, target, scope, record.Signed)
+			receipt, err := submitter.SubmitTombstoneWithReceipt(ctx, target, scope, record.Signed)
 			cancel()
-			if err == nil && store.MarkTombstoneDelivered(r.Context(), request.ArchiveID, target, record.Hash, time.Now().UTC()) == nil {
+			if err == nil && peerapi.RecordTombstoneReceipt(r.Context(), store, record, target, receipt, time.Now().UTC()) == nil {
 				result.Status = "durable_receipt"
 			}
 		}

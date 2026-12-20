@@ -319,3 +319,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `99effff2` [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50664758027)에서 RC12 업그레이드 작업 성공. 다른 버전의 네 작업은 조건부 제외다. 다음 Viewer 검사는 이 실행에 포함되지 않는다.
 - `9f1466ea` **LOCALLY VERIFIED**. 수정 전 복원본의 bytes=2-7 요청이 200과 전체 49바이트를 반환했다. macOS에서 `go test -run '^TestReplicaRestoreHTTP' ./internal/server` 일반 1회 및 race 2회 통과. 206, suffix, 범위 초과·다중 범위 416, 선택 범위 밖 손상 404 확인. 전송 전 전체 객체 digest 검증은 유지된다. 프런트엔드 typecheck, lint, 316 tests, build와 `IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 1건 통과. 동일 호스트의 여러 프로세스에서 복원한 init 및 미디어 3개의 전체 SHA-256과 6바이트 부분 응답을 대조했다. Playwright 요청은 물리 iPhone 디코더의 시킹 시험이 아니다.
 - `0a52efcc`에 추가한 `check_upgrade_vod`는 Linux Docker에서 RC12 Viewer 쿠키로 설치 전환 전후, pending, 재시작 및 오프라인 복원의 플레이리스트·init·미디어 순서·전체 및 부분 바이트를 검사한다. 합성 V2 데이터로 운영 NFS와 실사용자 이전을 대체하지 않는다. 로컬 installer unittest 56건 중 55건 통과, Docker 1건 제외.
+
+### M5·M8·M9 — 로컬 복원본 재생과 실제 설치 HTTP 검사
+
+- `bc50ad815aa422ccfd859c0f54acbbb2ac6a5881`의 [격리 Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50666183679) RC12→후보 작업 통과. Viewer 세션으로 초기 설치, 활성화 후 pending, forward recovery, 재기동, 별도 상태 볼륨 및 archive bind 복원에서 각각 Installed VOD PASS를 확인했다. 다른 4개 작업은 조건부 제외다. macOS에서 go vet/build 및 go test -short -count=1 ./... 일반·race 각각 71개 패키지 통과.
+- `f087cb749af9bee8e533835369d38c805cb13059` **LOCALLY VERIFIED**. web에서 npm run typecheck, lint, test (62개 파일, 317건) 및 임시 출력 디렉터리 build 통과. 재생목록은 응답의 로컬 복원 ID에 대응하는 정확한 경로만 허용한다. 다른 ID·외부 URL·재생 불가능한 복원본은 플레이어를 열지 않는다.
+- `IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle`을 `IR_E2E_REKEY_TRANSFER=1`과 `IR_E2E_RELAY_ONLY=1`로 각각 실행했다. 전자는 재키잉과 소유권 이전, 후자는 loopback TURN과 복원 권한 폐기를 포함한다. 새 복원 거부(403) 후 기존 복원본의 로컬 재생 시간 증가, 2.25초 시킹 완료, 플레이어 닫기를 확인했다. 같은 호스트의 별도 프로세스 및 테스트 인증 환경이다. 로그의 추가 연결 대기 만료는 연결 장기 안정성을 입증하지 않는다. 외부망·실기기 검증은 남아 있다.

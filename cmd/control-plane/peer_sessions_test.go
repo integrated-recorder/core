@@ -75,23 +75,23 @@ func TestAuthorizePeerSessionPreservesSameIdentityNodePolicy(t *testing.T) {
 		}
 		return part, nil
 	}
-	if err := authorizePeerSession(identityID, localNodeID, identityID, nodeID, split, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityID, localNodeID, identityID, nodeID, split, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatal("accepted non-overlapping delegations")
 	}
-	if err := authorizePeerSession(identityID, localNodeID, identityID, nodeID, resolve, nil, state.FreshUntil); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityID, localNodeID, identityID, nodeID, resolve, nil, state.FreshUntil); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatal("accepted expired witness deadline")
 	}
-	if err := authorizePeerSession(identityID, localNodeID, identityID, nodeID, resolve, nil, now); err != nil {
+	if err := peerapi.AuthorizeSession(identityID, localNodeID, identityID, nodeID, resolve, nil, now); err != nil {
 		t.Fatalf("currently delegated peer was rejected: %v", err)
 	}
-	if err := authorizePeerSession(identityID, localNodeID, "gi_bbbbbbbbbbbbbbbbbbbbbb", nodeID, resolve, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityID, localNodeID, "gi_bbbbbbbbbbbbbbbbbbbbbb", nodeID, resolve, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatalf("different identity was accepted: %v", err)
 	}
-	if err := authorizePeerSession(identityID, localNodeID, identityID, "nd_eeeeeeeeeeeeeeeeeeeeee", resolve, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityID, localNodeID, identityID, "nd_eeeeeeeeeeeeeeeeeeeeee", resolve, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatalf("undelegated node was accepted: %v", err)
 	}
 	state.Frozen = true
-	if err := authorizePeerSession(identityID, localNodeID, identityID, nodeID, resolve, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityID, localNodeID, identityID, nodeID, resolve, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatalf("frozen identity was accepted: %v", err)
 	}
 }
@@ -206,10 +206,10 @@ func TestAuthorizePeerSessionAllowsCrossIdentityOnlyWithCurrentCapability(t *tes
 	}
 	issueHash := apply("3", claimHash, authority.AuthorityIssueGrant, authority.GrantIssuePayload{Chain: []authority.SignedGrant{signedGrant}})
 
-	if err := authorizePeerSession(identityA, nodeA, identityB, nodeB, resolve, store, now); err != nil {
+	if err := peerapi.AuthorizeSession(identityA, nodeA, identityB, nodeB, resolve, store, now); err != nil {
 		t.Fatalf("owner-authorized cross-identity connection was rejected: %v", err)
 	}
-	if err := authorizePeerSession(identityB, nodeB, identityA, nodeA, resolve, store, now); err != nil {
+	if err := peerapi.AuthorizeSession(identityB, nodeB, identityA, nodeA, resolve, store, now); err != nil {
 		t.Fatalf("recipient could not authorize the source using its synced subject grant: %v", err)
 	}
 	peers := &fakePeerConnectionManager{
@@ -234,7 +234,7 @@ func TestAuthorizePeerSessionAllowsCrossIdentityOnlyWithCurrentCapability(t *tes
 	// This is unit/reconciler coverage of the authorization and desired-session
 	// boundary. It does not exercise a real Pion transport or manager restart.
 	delete(stateB.CurrentKeys, authority.PrincipalNode+":"+nodeB)
-	if err := authorizePeerSession(identityA, nodeA, identityB, nodeB, resolve, store, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityA, nodeA, identityB, nodeB, resolve, store, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatalf("cross-identity session remained authorized after remote Node revocation: %v", err)
 	}
 	if err := reconciler.Reconcile(t.Context()); err != nil {
@@ -257,17 +257,17 @@ func TestAuthorizePeerSessionAllowsCrossIdentityOnlyWithCurrentCapability(t *tes
 		t.Fatalf("revoked cross-identity Node was reconnected: connects=%v disconnects=%v", connects, disconnects)
 	}
 
-	if err := authorizePeerSession(identityA, nodeA, identityB, deniedNode, resolve, store, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityA, nodeA, identityB, deniedNode, resolve, store, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatalf("undelegated target Node was accepted: %v", err)
 	}
-	if err := authorizePeerSession(identityA, nodeA, identityB, nodeB, resolve, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityA, nodeA, identityB, nodeB, resolve, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatalf("cross-identity connection without an authority store was accepted: %v", err)
 	}
 	apply("4", issueHash, authority.AuthorityRevokeGrant, authority.GrantRevokePayload{GrantHash: grantHash})
-	if err := authorizePeerSession(identityA, nodeA, identityB, nodeB, resolve, store, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityA, nodeA, identityB, nodeB, resolve, store, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatalf("cross-identity connection retained a revoked capability: %v", err)
 	}
-	if err := authorizePeerSession(identityB, nodeB, identityA, nodeA, resolve, store, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityB, nodeB, identityA, nodeA, resolve, store, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatalf("recipient retained access after capability revocation: %v", err)
 	}
 	if err := reconciler.Reconcile(t.Context()); err != nil {
@@ -278,7 +278,7 @@ func TestAuthorizePeerSessionAllowsCrossIdentityOnlyWithCurrentCapability(t *tes
 		t.Fatalf("reconciler did not disconnect the revoked cross-identity session: %v", disconnects)
 	}
 	stateB.Frozen = true
-	if err := authorizePeerSession(identityA, nodeA, identityB, nodeB, resolve, store, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+	if err := peerapi.AuthorizeSession(identityA, nodeA, identityB, nodeB, resolve, store, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
 		t.Fatalf("frozen target identity was accepted: %v", err)
 	}
 }

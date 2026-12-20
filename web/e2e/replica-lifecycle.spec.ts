@@ -109,7 +109,7 @@ async function nodePage(browser: Browser, url: string): Promise<{ context: Brows
   return { context, page }
 }
 
-test('same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone', async ({ browser }) => {
+test('same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone → node restart', async ({ browser, request }) => {
   test.setTimeout(240_000)
   const dataDir = process.env.IR_E2E_DATA_DIR
   if (!dataDir) throw new Error('isolated E2E data directory is missing')
@@ -447,6 +447,36 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     await c.page.getByRole('button', { name: '서명된 이력 동기화' }).click()
     await expect(c.page.getByText('서명과 Node 위임을 검증한 신원 이력을 가져왔습니다.', { exact: false })).toBeVisible()
     expect((await c.page.request.get(masterURL.href)).status()).toBe(200)
+
+    const restart = await request.post('/__e2e/replica-peer/restart')
+    expect(restart.status()).toBe(204)
+    const nextPID = Number((await readFile(resolve(dataDir, 'e2e-node-c-pid'), 'utf8')).trim())
+    expect(nextPID).toBeGreaterThan(0)
+    expect(nextPID).not.toBe(cPID)
+    const nextURL = (await readFile(resolve(dataDir, 'e2e-node-c-https-url'), 'utf8')).trim()
+    const reopened = await nodePage(browser, nextURL)
+    try {
+      const get = (path: string) => reopened.page.request.get(new URL(path, nextURL).href)
+      const identity = await get('/api/global-identity/status')
+      expect(identity.status()).toBe(200)
+      expect((await identity.json()).identity.node_ids).not.toContain(cNode.node.node_id)
+      const key = await get('/api/node-identity/status')
+      expect((await key.json()).node.node_id).toBe(cNode.node.node_id)
+      const peers = await get('/api/peer-sessions')
+      expect(peers.status()).toBe(503)
+      expect(await peers.text()).toContain('peer_sessions_unavailable')
+      await connectSameIdentityPeer(reopened.page, source.identityID, source.nodeID, 503)
+      expect(await connections(b.page, nodeBURL)).not.toContain(cNode.node.node_id)
+      expect((await get(masterURL.pathname)).status()).toBe(200)
+      const reopenedHashes = await Promise.all(objectNames.map(async name => {
+        const object = await get(new URL(`../objects/${name}`, trackURL).pathname)
+        expect(object.status()).toBe(200)
+        return createHash('sha256').update(await object.body()).digest('hex')
+      }))
+      expect(reopenedHashes.sort()).toEqual(expectedHashes.sort())
+    } finally {
+      await reopened.context.close()
+    }
   } finally {
     await c.context.close()
     await b.context.close()

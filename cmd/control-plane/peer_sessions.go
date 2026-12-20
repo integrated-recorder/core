@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -109,7 +108,7 @@ func newPeerSessionSlot(dataDir string, identity *globalidentity.Store, registry
 				IdentityID: local.IdentityID, IdentityHead: current.HeadHash, NodeID: info.NodeID,
 				ICE: ice,
 				AuthorizePeer: func(targetIdentityID, targetNodeID string, checkAt time.Time) error {
-					return authorizePeerSession(local.IdentityID, info.NodeID, targetIdentityID, targetNodeID, resolveAuthority, authorityStore, checkAt)
+					return peerapi.AuthorizeSession(local.IdentityID, info.NodeID, targetIdentityID, targetNodeID, resolveAuthority, authorityStore, checkAt)
 				},
 			}, nil
 		}}
@@ -253,81 +252,6 @@ func openReplicaLeaseStore(dataDir string, identity *globalidentity.Store, regis
 		},
 		LocalProviderNodeID: localProviderNodeID,
 	})
-}
-
-// authorizePeerSession preserves automatic same-identity node links and also
-// permits an explicitly delegated cross-identity transport when a current,
-// unforked OwnerSubject capability grants archive access to the other Node.
-// The connection itself conveys no authority: every peer command still
-// revalidates its exact current capability against the durable authority log.
-func authorizePeerSession(localIdentityID, localNodeID, targetIdentityID, targetNodeID string, resolve authority.AuthorityIdentityResolver, authorities *authority.Store, now time.Time) error {
-	if resolve == nil || now.IsZero() || localIdentityID == "" || localNodeID == "" ||
-		targetIdentityID == "" || targetNodeID == "" || targetNodeID == localNodeID {
-		return peerprotocol.ErrCommandDenied
-	}
-	local, err := resolve(localIdentityID, "", now)
-	if err != nil || !identityHeadFresh(local, localIdentityID, now) || !peerIdentityHasNode(local, localNodeID) {
-		return peerprotocol.ErrCommandDenied
-	}
-	// Both keys must be delegated simultaneously. Separate lookups could
-	// splice our previous delegation with a later grant to the peer.
-	if targetIdentityID == localIdentityID {
-		if !peerIdentityHasNode(local, targetNodeID) {
-			return peerprotocol.ErrCommandDenied
-		}
-		return nil
-	}
-	target, err := resolve(targetIdentityID, "", now)
-	if err != nil || !identityHeadFresh(target, targetIdentityID, now) || !peerIdentityHasNode(target, targetNodeID) {
-		return peerprotocol.ErrCommandDenied
-	}
-
-	if authorities == nil {
-		return peerprotocol.ErrCommandDenied
-	}
-	// The caller must either control a subject that grants the target Node
-	// access, or have imported a subject controlled by that target identity
-	// that grants this local Node access. This symmetric rule lets both peers
-	// independently authorize the same connection without trusting Discovery
-	// or TURN as an authority source.
-	subjects, err := authorities.List(resolve, now)
-	if err != nil {
-		return peerprotocol.ErrCommandDenied
-	}
-	localNode := authority.Principal{Kind: authority.PrincipalNode, ID: localNodeID}
-	targetNode := authority.Principal{Kind: authority.PrincipalNode, ID: targetNodeID}
-	for _, subject := range subjects {
-		if subject.Frozen {
-			continue
-		}
-		var audience authority.Principal
-		switch subject.Subject.Controller {
-		case authority.Principal{Kind: authority.PrincipalIdentity, ID: localIdentityID}:
-			audience = targetNode
-		case authority.Principal{Kind: authority.PrincipalIdentity, ID: targetIdentityID}:
-			audience = localNode
-		default:
-			continue
-		}
-		for _, chain := range subject.Grants {
-			if len(chain) == 0 || chain[len(chain)-1].Grant.Audience != audience {
-				continue
-			}
-			grant := chain[len(chain)-1].Grant
-			for _, action := range []string{"archive.view", "archive.replicate", "archive.delete"} {
-				if err := authorities.AuthorizeChain(subject.Subject.ID, chain, resolve, now, audience, grant.ArchiveID, grant.SnapshotID, action); err == nil {
-					return nil
-				}
-			}
-		}
-	}
-	return peerprotocol.ErrCommandDenied
-}
-
-func peerIdentityHasNode(state authority.IdentityState, nodeID string) bool {
-	key := ed25519.PublicKey(state.CurrentKeys[authority.PrincipalNode+":"+nodeID])
-	derived, err := identityprotocol.NodeID(key)
-	return err == nil && derived == nodeID
 }
 
 func equalPublicKey(a, b []byte) bool {

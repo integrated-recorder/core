@@ -1050,7 +1050,7 @@ func newE2ECrossPeerSlot(side string, identity *globalidentity.Store, registry *
 				HelloSigner: node, PeerIdentityResolver: e2eDiagnosticPeerResolver(side, resolvePeer), PeerReplay: e2eDiagnosticPeerReplay{side: side, inner: nodeidentity.PeerReplayConsumer{NodeStore: node}},
 				IdentityID: local.IdentityID, IdentityHead: current.HeadHash, NodeID: info.NodeID, ICE: ice,
 				AuthorizePeer: func(targetIdentityID, targetNodeID string, checkAt time.Time) error {
-					return e2eAuthorizePeer(local.IdentityID, info.NodeID, targetIdentityID, targetNodeID, resolveAuthority, authorities, checkAt)
+					return peerapi.AuthorizeSession(local.IdentityID, info.NodeID, targetIdentityID, targetNodeID, resolveAuthority, authorities, checkAt)
 				},
 			}, nil
 		}}
@@ -1098,61 +1098,6 @@ func crossIdentityHasNode(state authority.IdentityState, nodeID string) bool {
 	key := ed25519.PublicKey(state.CurrentKeys[authority.PrincipalNode+":"+nodeID])
 	derived, err := identityprotocol.NodeID(key)
 	return err == nil && derived == nodeID
-}
-
-func e2eAuthorizePeer(localIdentityID, localNodeID, targetIdentityID, targetNodeID string, resolve authority.AuthorityIdentityResolver, store *authority.Store, now time.Time) error {
-	if resolve == nil || store == nil || now.IsZero() {
-		return fmt.Errorf("peer authorization configuration: %w", peerprotocol.ErrCommandDenied)
-	}
-	local, err := resolve(localIdentityID, "", now)
-	if err != nil {
-		return fmt.Errorf("peer authorization local identity resolution: %w", peerprotocol.ErrCommandDenied)
-	}
-	if !crossIdentityHasNode(local, localNodeID) {
-		return fmt.Errorf("peer authorization local node delegation: %w", peerprotocol.ErrCommandDenied)
-	}
-	target, err := resolve(targetIdentityID, "", now)
-	if err != nil {
-		return fmt.Errorf("peer authorization target identity resolution: %w", peerprotocol.ErrCommandDenied)
-	}
-	if !crossIdentityHasNode(target, targetNodeID) {
-		return fmt.Errorf("peer authorization target node delegation: %w", peerprotocol.ErrCommandDenied)
-	}
-	if targetIdentityID == localIdentityID {
-		return nil
-	}
-	subjects, err := store.List(resolve, now)
-	if err != nil {
-		return fmt.Errorf("peer authorization owner authority resolution: %w", peerprotocol.ErrCommandDenied)
-	}
-	localNode := authority.Principal{Kind: authority.PrincipalNode, ID: localNodeID}
-	targetNode := authority.Principal{Kind: authority.PrincipalNode, ID: targetNodeID}
-	for _, subject := range subjects {
-		if subject.Frozen {
-			continue
-		}
-		var audience authority.Principal
-		switch subject.Subject.Controller {
-		case authority.Principal{Kind: authority.PrincipalIdentity, ID: localIdentityID}:
-			audience = targetNode
-		case authority.Principal{Kind: authority.PrincipalIdentity, ID: targetIdentityID}:
-			audience = localNode
-		default:
-			continue
-		}
-		for _, chain := range subject.Grants {
-			if len(chain) == 0 || chain[len(chain)-1].Grant.Audience != audience {
-				continue
-			}
-			grant := chain[len(chain)-1].Grant
-			for _, action := range []string{"archive.view", "archive.replicate", "archive.delete"} {
-				if store.AuthorizeChain(subject.Subject.ID, chain, resolve, now, audience, grant.ArchiveID, grant.SnapshotID, action) == nil {
-					return nil
-				}
-			}
-		}
-	}
-	return fmt.Errorf("peer authorization capability absent: %w", peerprotocol.ErrCommandDenied)
 }
 
 func e2eCrossIdentityConfigPath(root string) string {

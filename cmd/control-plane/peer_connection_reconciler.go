@@ -88,7 +88,7 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 		return errors.Join(authority.ErrStaleIdentity, r.disconnectAll())
 	}
 	state, err := r.resolve(snapshot.IdentityID, "", time.Now().UTC())
-	if err != nil || state.HeadHash != snapshot.HeadHash || !identityHeadFresh(state, snapshot.IdentityID, time.Now().UTC()) {
+	if err != nil || state.HeadHash != snapshot.HeadHash || !peerapi.IdentityHeadFresh(state, snapshot.IdentityID, time.Now().UTC()) {
 		return errors.Join(authority.ErrStaleIdentity, r.disconnectAll())
 	}
 
@@ -115,7 +115,7 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 			continue
 		}
 		if session.IdentityID != snapshot.IdentityID && r.resolve != nil && r.owners != nil &&
-			authorizePeerSession(snapshot.IdentityID, local.NodeID, session.IdentityID, session.NodeID, r.resolve, r.owners, time.Now().UTC()) == nil {
+			peerapi.AuthorizeSession(snapshot.IdentityID, local.NodeID, session.IdentityID, session.NodeID, r.resolve, r.owners, time.Now().UTC()) == nil {
 			// Cross-identity sessions are always explicit. Preserve an established
 			// session only while the current signed OwnerSubject capability still
 			// authorizes this pair; the session does not authorize any command.

@@ -413,7 +413,7 @@ func run() error {
 	if addr == "" {
 		addr = "127.0.0.1:4173"
 	}
-	web := &http.Server{Addr: addr, Handler: identityPeerTestControl(publicHandler, identityPeer, playbackPeer), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	web := &http.Server{Addr: addr, Handler: identityPeerTestControl(publicHandler, identityPeer, replicaPeer, playbackPeer), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- web.ListenAndServe() }()
 	log.Printf("browser e2e API listening on %s", addr)
@@ -520,7 +520,7 @@ func (m *identityPeerManager) Close() {
 	m.process = nil
 }
 
-func identityPeerTestControl(next http.Handler, peer *identityPeerManager, playback *e2ePlaybackPeer) http.Handler {
+func identityPeerTestControl(next http.Handler, peer, replica *identityPeerManager, playback *e2ePlaybackPeer) http.Handler {
 	if peer == nil && playback == nil {
 		return next
 	}
@@ -542,7 +542,14 @@ func identityPeerTestControl(next http.Handler, peer *identityPeerManager, playb
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if r.URL.Path != "/__e2e/identity-peer/restart" || peer == nil {
+		target := peer
+		if r.URL.Path == "/__e2e/replica-peer/restart" {
+			target = replica
+		} else if r.URL.Path != "/__e2e/identity-peer/restart" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if target == nil {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -551,7 +558,7 @@ func identityPeerTestControl(next http.Handler, peer *identityPeerManager, playb
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if err := peer.Restart(); err != nil {
+		if err := target.Restart(); err != nil {
 			http.Error(w, "identity peer restart failed", http.StatusServiceUnavailable)
 			return
 		}

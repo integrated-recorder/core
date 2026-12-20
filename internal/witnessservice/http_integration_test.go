@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ import (
 // witness has a distinct key, hostname, HTTPS endpoint, and state directory.
 func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	genesis, _, _, identityID := testIdentityHistory(t, 0x61, 0x71, now)
+	genesis, successor, _, identityID := testIdentityHistory(t, 0x61, 0x71, now)
 	genesisSummary, err := globalidentity.SummarizeHistoryBundle(genesis)
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +49,8 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 		}
 	})
 
+	var nodes [3]atomic.Pointer[Service]
+	var rejectWrites [3]atomic.Bool
 	for i := 0; i < 3; i++ {
 		_, witnessPrivate, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -65,11 +68,14 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		server := httptest.NewUnstartedServer(witness.Handler())
-		server.Listener, err = net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
+		nodes[i].Store(witness)
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if rejectWrites[i].Load() && r.Method == http.MethodPut {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			nodes[i].Load().Handler().ServeHTTP(w, r)
+		}))
 		hostname := "witness-" + strconv.Itoa(i) + ".example.test"
 		certificate, err := testWitnessTLSCertificate(hostname)
 		if err != nil {
@@ -80,7 +86,7 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 		servers = append(servers, server)
 		roots.AddCert(certificate.Leaf)
 		port := server.Listener.Addr().(*net.TCPAddr).Port
-		addresses[hostname] = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		addresses[hostname] = server.Listener.Addr().String()
 		keys = append(keys, identitywitness.WitnessKey{ID: witnessID, PublicKey: witnessPrivate.Public().(ed25519.PublicKey)})
 		endpoints = append(endpoints, identitywitness.Endpoint{URL: "https://" + net.JoinHostPort(hostname, strconv.Itoa(port)), WitnessID: witnessID})
 	}
@@ -125,10 +131,59 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 		t.Fatalf("witness client accepted a non-witnessed head: %v", err)
 	}
 
+	// Preserve an old durable state under the same signing key to simulate
+	// one operator restoring a backup after the quorum has advanced.
+	oldRoot := t.TempDir()
+	if err := os.Chmod(oldRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old, err := Open(oldRoot, nodes[2].Load().private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.PublishIdentityHistory(genesis); err != nil {
+		t.Fatal(err)
+	}
+	nextBody, err := json.Marshal(successor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextHead := historyHead(t, successor)
+	advance := func() error {
+		_, err := client.PublishHistory(context.Background(), identitywitness.GlobalIdentity, identityID, "1", nextHead, nextBody, time.Now().UTC())
+		return err
+	}
+	rejectWrites[1].Store(true)
+	rejectWrites[2].Store(true)
+	if err := advance(); !errors.Is(err, identitywitness.ErrQuorum) {
+		t.Fatalf("partial publication: %v", err)
+	}
+	first := nodes[0].Load()
+	reopened, err := Open(first.dataRoot, first.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes[0].Store(reopened)
+	if err := client.VerifyFreshness(context.Background(), identitywitness.GlobalIdentity, identityID, genesisSummary.Sequence, genesisSummary.HeadHash, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
+		t.Fatalf("two stale witnesses outvoted restarted successor: %v", err)
+	}
+	rejectWrites[1].Store(false)
+	rejectWrites[2].Store(false)
+	if err := advance(); err != nil {
+		t.Fatalf("retry partial publication: %v", err)
+	}
+	nodes[2].Store(old)
+	if err := client.VerifyFreshness(context.Background(), identitywitness.GlobalIdentity, identityID, "1", nextHead, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
+		t.Fatalf("rolled-back witness did not veto quorum: %v", err)
+	}
+	if err := advance(); err != nil {
+		t.Fatalf("resynchronize restored witness: %v", err)
+	}
+
 	// One healthy witness cannot satisfy the configured 2-of-3 threshold.
 	servers[1].Close()
 	servers[2].Close()
-	if err := client.VerifyFreshness(context.Background(), identitywitness.GlobalIdentity, identityID, genesisSummary.Sequence, genesisSummary.HeadHash, time.Now().UTC().Truncate(time.Second)); !errors.Is(err, identitywitness.ErrQuorum) {
+	if err := client.VerifyFreshness(context.Background(), identitywitness.GlobalIdentity, identityID, "1", nextHead, time.Now().UTC().Truncate(time.Second)); !errors.Is(err, identitywitness.ErrQuorum) {
 		t.Fatalf("freshness passed below the configured witness threshold: %v", err)
 	}
 }

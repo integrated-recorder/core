@@ -155,7 +155,7 @@ func (r *replicaRenewalReconciler) Reconcile(ctx context.Context, at time.Time) 
 }
 
 func replicaRenewalDue(item lease.Lease, now time.Time) bool {
-	expires := replicaLeaseEffectiveExpiry(item)
+	expires := item.ReservationExpiry()
 	return !expires.IsZero() && expires.After(now) && !expires.After(now.Add(replicaRenewalLeadTime))
 }
 
@@ -210,7 +210,7 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 		return nil
 	}
 	expiresAt := replicaTermDeadline(now, chain, providerChain)
-	if !expiresAt.After(replicaLeaseEffectiveExpiry(item)) {
+	if !expiresAt.After(item.ReservationExpiry()) {
 		return nil
 	}
 	renewal := lease.Renewal{

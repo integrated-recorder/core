@@ -170,7 +170,7 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 			return ctx.Err()
 		}
 		offer := item.Offer.Offer
-		if !replicaLeaseCommittedExpiry(item).After(now) {
+		if !item.CommittedExpiry().After(now) {
 			continue
 		}
 		if _, tombstoned := blocked[offer.ArchiveID]; tombstoned {
@@ -225,7 +225,7 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 			// a potentially long multi-lease scan. Leave expired leases to
 			// expiry reconciliation and do not backdate after clock rollback.
 			observed := clock().UTC().Truncate(time.Second)
-			if observed.Before(now) || !replicaLeaseCommittedExpiry(item).After(observed) || checkCtx.Err() != nil {
+			if observed.Before(now) || !item.CommittedExpiry().After(observed) || checkCtx.Err() != nil {
 				if firstErr == nil {
 					firstErr = replicaIntegrityReconcileError{stage: "readback"}
 				}

@@ -208,7 +208,7 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 			if _, rekeyPending := owner.RekeyRequiredArchives[archiveID]; rekeyPending {
 				continue
 			}
-			if replicaArchiveTombstoned(archiveID, tombstones) {
+			if lease.ArchiveTombstoned(archiveID, tombstones) {
 				continue
 			}
 			recordingID := recordingsByArchive[archiveID]
@@ -244,7 +244,7 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 			// Preflight with one byte prevents expensive encryption when the target
 			// is already met, all providers have pending offers, or no capacity is
 			// available. The exact manifest size is checked again before signing.
-			if plan, planErr := planAutomaticReplicaOffers(owner.ReplicationPolicy, owner.Subject.ID, archiveID,
+			if plan, planErr := lease.PlanReplicaOffers(owner.ReplicationPolicy, owner.Subject.ID, archiveID,
 				snapshot.SnapshotID, localNode.NodeID, epoch, leaseItems, tombstones, eligibleProviders, now, 1, 1); planErr != nil {
 				markFailed("policy_plan")
 				continue
@@ -265,7 +265,7 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 				markFailed("manifest_validation")
 				continue
 			}
-			plan, planErr := planAutomaticReplicaOffers(owner.ReplicationPolicy, owner.Subject.ID, archiveID,
+			plan, planErr := lease.PlanReplicaOffers(owner.ReplicationPolicy, owner.Subject.ID, archiveID,
 				snapshot.SnapshotID, localNode.NodeID, epoch, leaseItems, tombstones, eligibleProviders, now,
 				maxPerPass-created, reservedBytes)
 			if planErr != nil {
@@ -321,7 +321,7 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 				superseded := errors.New("replica placement no longer needed")
 				issued, issueErr := r.leases.IssuePlannedOffer(ctx, signed, owner.HeadHash, func(current []lease.Lease, commitAt time.Time) error {
 					// IssuePlannedOffer checks tombstones in this same transaction.
-					selected, err := planAutomaticReplicaOffers(owner.ReplicationPolicy, owner.Subject.ID, archiveID,
+					selected, err := lease.PlanReplicaOffers(owner.ReplicationPolicy, owner.Subject.ID, archiveID,
 						snapshot.SnapshotID, localNode.NodeID, epoch, current, nil, []string{providerID}, commitAt, 1, reservedBytes)
 					if err != nil {
 						return err
@@ -395,15 +395,6 @@ func replicaOfferIdentityUsable(state authority.IdentityState, identityID string
 	rootPublic := state.CurrentKeys[authority.PrincipalIdentity+":"+identityID]
 	derivedIdentity, err := identityprotocol.IdentityID(rootPublic)
 	return err == nil && derivedIdentity == identityID
-}
-
-func replicaArchiveTombstoned(archiveID string, tombstones []lease.TombstoneRecord) bool {
-	for _, record := range tombstones {
-		if record.Signed.Tombstone.ArchiveID == archiveID {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *replicaOfferReconciler) authorizedReplicaOfferChain(owner authority.AuthoritySnapshot, now time.Time, localNodeID, archiveID, snapshotID string) []authority.SignedGrant {
@@ -537,204 +528,6 @@ func automaticReplicaProviders(localNodeID string, sourceState authority.Identit
 		result = result[:maxAutomaticReplicaProviders]
 	}
 	return result
-}
-
-func planAutomaticReplicaOffers(policy authority.ReplicationPolicy, ownerSubjectID, archiveID, snapshotID, sourceNodeID string, epoch uint64,
-	leases []lease.Lease, tombstones []lease.TombstoneRecord, providers []string, now time.Time, limit int, newOfferBytes uint64) ([]string, error) {
-	if !authority.ValidReplicationPolicy(policy) || ownerSubjectID == "" || archiveID == "" || snapshotID == "" || sourceNodeID == "" ||
-		epoch == 0 || now.IsZero() || limit <= 0 || newOfferBytes == 0 || replicaArchiveTombstoned(archiveID, tombstones) {
-		return nil, nil
-	}
-	minimum, _ := strconv.ParseUint(policy.MinimumReplicas, 10, 64)
-	capacityLimit, _ := strconv.ParseUint(policy.CapacityLimitBytes, 10, 64)
-	graceSeconds, _ := strconv.ParseUint(policy.GracePeriodSeconds, 10, 64)
-	if minimum == 0 {
-		return nil, nil
-	}
-	if graceSeconds > uint64((1<<63-1)/int64(time.Second)) {
-		return nil, errors.New("replica policy grace period is invalid")
-	}
-	grace := time.Duration(graceSeconds) * time.Second
-	activeProviders := make(map[string]struct{})
-	pendingProviders := make(map[string]struct{})
-	occupiedProviders := make(map[string]struct{})
-	damagedProviders := make(map[string]struct{})
-	var capacityUsed uint64
-	var latestTerminal time.Time
-	hasTerminal := false
-	for _, item := range leases {
-		offer := item.Offer.Offer
-		if offer.OwnerSubjectID != ownerSubjectID {
-			continue
-		}
-		if replicaLeaseReservesCapacity(item) {
-			reserved, err := strconv.ParseUint(offer.ReservedBytes, 10, 64)
-			if err != nil || reserved > math.MaxUint64-capacityUsed {
-				return nil, errors.New("replica lease capacity is invalid")
-			}
-			capacityUsed += reserved
-		}
-		if offer.ArchiveID != archiveID {
-			continue
-		}
-		// Replication targets and relocation grace are evaluated for the exact
-		// immutable snapshot and key epoch being planned. A terminal lease for an older (or
-		// otherwise different) snapshot must not delay a newly sealed snapshot;
-		// capacity accounting above intentionally remains OwnerSubject-wide.
-		if offer.SnapshotID != snapshotID || offer.KeyEpoch != strconv.FormatUint(epoch, 10) {
-			continue
-		}
-		if replicaLeaseTerminal(item.Status) {
-			if item.Status == lease.StatusFailed && item.FailureCode == "ciphertext_readback_mismatch" {
-				// Do not immediately place another copy on a provider whose exact
-				// ciphertext failed a complete source-side digest readback. A later
-				// explicit owner/provider action can restore trust; until then choose
-				// another authorized provider or leave the target unmet.
-				damagedProviders[offer.ProviderNodeID] = struct{}{}
-			}
-			if terminalAt := replicaLeaseTerminalTime(item); terminalAt.After(latestTerminal) {
-				latestTerminal = terminalAt
-				hasTerminal = true
-			}
-			continue
-		}
-		provider := offer.ProviderNodeID
-		if item.Status == lease.StatusTerminating {
-			occupiedProviders[provider] = struct{}{}
-			continue
-		}
-		// A signed renewal request reserves capacity while awaiting the
-		// provider's receipt. Only the last committed deadline proves coverage.
-		// Also honor relocation policy before the expiry worker catches up.
-		if !replicaLeaseReservesCapacity(item) {
-			continue
-		}
-		occupiedProviders[provider] = struct{}{}
-		deadline := replicaLeaseCommittedExpiry(item)
-		if deadline.IsZero() {
-			return nil, errors.New("replica lease deadline is invalid")
-		}
-		if !deadline.After(now) {
-			if deadline.After(latestTerminal) {
-				latestTerminal = deadline
-			}
-			hasTerminal = true
-			continue
-		}
-		switch item.Status {
-		case lease.StatusActive, lease.StatusRenewing:
-			activeProviders[provider] = struct{}{}
-		case lease.StatusOffered, lease.StatusAccepted, lease.StatusTransferring, lease.StatusVerifying:
-			pendingProviders[provider] = struct{}{}
-		}
-	}
-	coveredOrPending := make(map[string]struct{}, len(activeProviders)+len(pendingProviders))
-	for provider := range activeProviders {
-		coveredOrPending[provider] = struct{}{}
-	}
-	for provider := range pendingProviders {
-		coveredOrPending[provider] = struct{}{}
-	}
-	for provider := range damagedProviders {
-		occupiedProviders[provider] = struct{}{}
-	}
-	if uint64(len(coveredOrPending)) >= minimum {
-		return nil, nil
-	}
-	if hasTerminal {
-		if !policy.RelocateAfterGrace {
-			return nil, nil
-		}
-		if now.Before(latestTerminal.Add(grace)) {
-			return nil, nil
-		}
-	}
-	if capacityLimit > 0 {
-		if capacityUsed >= capacityLimit {
-			return nil, nil
-		}
-		remainingCopies := (capacityLimit - capacityUsed) / newOfferBytes
-		if remainingCopies == 0 {
-			return nil, nil
-		}
-		if uint64(limit) > remainingCopies {
-			limit = int(remainingCopies)
-		}
-	}
-
-	needed := int(minimum - uint64(len(coveredOrPending)))
-	if needed > limit {
-		needed = limit
-	}
-	result := make([]string, 0, needed)
-	for _, provider := range providers {
-		if provider == "" || provider == sourceNodeID {
-			continue
-		}
-		if _, exists := occupiedProviders[provider]; exists {
-			continue
-		}
-		result = append(result, provider)
-		if len(result) == needed {
-			break
-		}
-	}
-	return result, nil
-}
-
-func replicaLeaseReservesCapacity(item lease.Lease) bool {
-	switch item.Status {
-	case lease.StatusOffered, lease.StatusAccepted, lease.StatusTransferring, lease.StatusVerifying,
-		lease.StatusActive, lease.StatusRenewing, lease.StatusTerminating, lease.StatusUnconfirmed:
-		return true
-	default:
-		return false
-	}
-}
-
-func replicaLeaseTerminal(status lease.Status) bool {
-	switch status {
-	case lease.StatusExpired, lease.StatusFailed, lease.StatusDeleted, lease.StatusUnconfirmed:
-		return true
-	default:
-		return false
-	}
-}
-
-func replicaLeaseTerminalTime(item lease.Lease) time.Time {
-	if item.Status == lease.StatusFailed && item.FailureCode == "ciphertext_readback_mismatch" {
-		if failedAt := parseReplicaExpiry(item.FailureAt); !failedAt.IsZero() {
-			return failedAt
-		}
-	}
-	latest := replicaLeaseEffectiveExpiry(item)
-	if item.DeletionReport != nil {
-		if reported := parseReplicaExpiry(item.DeletionReport.Report.ReportedAt); reported.After(latest) {
-			latest = reported
-		}
-	}
-	if requested := parseReplicaExpiry(item.TerminationRequestedAt); requested.After(latest) {
-		latest = requested
-	}
-	return latest
-}
-
-func replicaLeaseEffectiveExpiry(item lease.Lease) time.Time {
-	if item.PendingRenewal != nil {
-		if pending := parseReplicaExpiry(item.PendingRenewal.Renewal.ExpiresAt); pending.After(replicaLeaseCommittedExpiry(item)) {
-			return pending
-		}
-	}
-	return replicaLeaseCommittedExpiry(item)
-}
-
-func replicaLeaseCommittedExpiry(item lease.Lease) time.Time {
-	if len(item.Renewals) > 0 {
-		if renewed := parseReplicaExpiry(item.Renewals[len(item.Renewals)-1].Renewal.ExpiresAt); !renewed.IsZero() {
-			return renewed
-		}
-	}
-	return parseReplicaExpiry(item.Offer.Offer.ExpiresAt)
 }
 
 func replicaManifestReservedBytes(manifest replication.ReplicaManifest) (uint64, error) {

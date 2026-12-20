@@ -278,7 +278,7 @@ func TestReplicaLeaseEffectiveExpiryHonorsPendingRenewal(t *testing.T) {
 			ExpiresAt: pendingExpiry.Format(time.RFC3339),
 		}},
 	}
-	if got := replicaLeaseEffectiveExpiry(item); !got.Equal(pendingExpiry) {
+	if got := item.ReservationExpiry(); !got.Equal(pendingExpiry) {
 		t.Fatalf("pending renewal effective expiry=%s, want %s", got, pendingExpiry)
 	}
 }

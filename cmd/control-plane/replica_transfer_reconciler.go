@@ -105,7 +105,7 @@ func (r *replicaTransferReconciler) Reconcile(ctx context.Context, now time.Time
 			// renewal (or the original Offer) is committed. A pending renewal is
 			// not durable proof that the other side accepted the extended lease.
 			if _, tombstoned := blockedArchives[current.Offer.Offer.ArchiveID]; !tombstoned &&
-				replicaLeaseCommittedExpiry(current).After(now) {
+				current.CommittedExpiry().After(now) {
 				activeOffers[current.Offer.Offer.LeaseID] = current.OfferHash
 			}
 		}
@@ -122,7 +122,7 @@ func (r *replicaTransferReconciler) Reconcile(ctx context.Context, now time.Time
 			continue
 		}
 		if offer.Actor.Kind != authority.PrincipalNode || offer.Actor.ID == "" || offer.Actor.ID == nodeInfo.NodeID ||
-			offer.Offer.ProviderNodeID != nodeInfo.NodeID || !replicaLeaseCommittedExpiry(current).After(now) {
+			offer.Offer.ProviderNodeID != nodeInfo.NodeID || !current.CommittedExpiry().After(now) {
 			continue
 		}
 		if _, blocked := blockedArchives[offer.Offer.ArchiveID]; blocked {

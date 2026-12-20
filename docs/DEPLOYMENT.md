@@ -137,3 +137,9 @@ Local recording needs no network configuration. On a compatible installation pas
 Replace all origins and placeholders. Supply distinct HTTPS hosts for 2–8 Discovery services and 2–16 witnesses. Verify each 32-byte Ed25519 public key out of band with its independent operator and use unpadded base64url. Different hostnames cannot establish operator independence. Two of three receipts do not prove global consensus. Keep credentials and private keys out of this file because the public configuration persists in Compose and installation metadata.
 
 Omit the option to reuse pinned values. Complete any pending installation with unchanged pins first. Use `--disable-identity-network` to remove both service settings while retaining local data and key history. Remote operations requiring fresh authority fail closed without the configuration or a quorum.
+
+### Optional peer relay (v0.2 development builds)
+
+For a coturn REST deployment under your control, add `--peer-turn-urls 'turns:relay.example.org:5349?transport=tcp' --peer-turn-secret-file /absolute/private/turn-secret` to the installer. Replace the example with your actual address. Use a dedicated regular file readable by container UID 10001, owner access only (0400 or 0600), no symlink, at most 1024 bytes including line endings and at least 32 bytes after trimming whitespace. Only enroll nodes trusted to hold the shared secret. Never put its contents in URLs, network JSON, logs or shell arguments.
+
+To rotate after installation, explicitly select a new private file path, even if the old file is gone. Retries without a replacement still require the saved file. Use `--peer-ice-relay-only` for a relay test. Confirm an actual relayed peer connection and data transfer before counting the test. Return to direct negotiation with `--no-peer-ice-relay-only`. Use `--disable-peer-ice` to remove all configured ICE servers.

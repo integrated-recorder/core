@@ -55,6 +55,15 @@ import (
 )
 
 func main() {
+	// Installer preflight runs as the service UID before starting or opening
+	// any management state. Never print configuration, paths or credentials.
+	if len(os.Args) == 2 && os.Args[1] == "--check-peer-turn" {
+		if err := checkPeerTURN(); err != nil {
+			os.Exit(1)
+		}
+		fmt.Println("peer-turn-ok")
+		return
+	}
 	if err := run(); err != nil {
 		log.Printf("control-plane: %v", err)
 		os.Exit(1)

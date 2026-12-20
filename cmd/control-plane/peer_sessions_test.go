@@ -361,3 +361,19 @@ func TestLoadPeerTURNAuthConfigRejectsSymlinkAndMissingSecret(t *testing.T) {
 		t.Fatal("missing TURN shared secret was accepted")
 	}
 }
+
+func TestPeerTURNFileSizeIncludesLineEnding(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "turn")
+	for _, size := range []int{1024, 1025} {
+		if err := os.WriteFile(path, []byte(strings.Repeat("x", size-1)+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		secret, err := readPrivatePeerTURNSecret(path)
+		if size == 1024 && (err != nil || len(secret) != 1023) {
+			t.Fatal("valid file at byte limit was rejected")
+		}
+		if size == 1025 && (!errors.Is(err, peertransport.ErrConfig) || secret != nil) {
+			t.Fatal("oversized raw file was accepted")
+		}
+	}
+}

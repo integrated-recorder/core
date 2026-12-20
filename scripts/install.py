@@ -258,17 +258,21 @@ def parse_ice_urls(value: str | None, allowed_schemes: tuple[str, ...], label: s
     return entries
 
 
-def validate_private_turn_secret(path: Path) -> None:
+def validate_private_turn_secret(path: Path) -> Path:
+    # Resolve parent aliases (e.g. /var on macOS), but never follow the
+    # secret file itself. Match the Control Plane's regular-file requirement.
+    if not path.is_absolute():
+        raise InstallError("TURN shared-secret file requires an absolute path.")
     try:
+        path = path.parent.resolve(strict=True) / path.name
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
             raise InstallError("TURN shared-secret file must be a regular file with owner-only permissions (for example mode 0600).")
-        with path.open("rb") as source:
-            if not os.path.samestat(info, os.fstat(source.fileno())):
-                raise InstallError("TURN shared-secret file changed during validation.")
-            content = source.read(MAX_TURN_SECRET_BYTES + 1).strip()
-        if len(content) < 32 or len(content) > MAX_TURN_SECRET_BYTES:
-            raise InstallError("TURN shared-secret file must contain 32 to 1024 bytes of secret material.")
+        # The host installer may not be UID 10001. Do not read the secret:
+        # the mounted file is validated by the actual candidate Control Plane.
+        if not 32 <= info.st_size <= MAX_TURN_SECRET_BYTES:
+            raise InstallError("TURN shared-secret file must be 32 to 1024 bytes including line endings.")
+        return path
     except InstallError:
         raise
     except OSError:
@@ -373,10 +377,8 @@ def peer_ice_settings(args: argparse.Namespace, existing: dict[str, Any] | None)
         "credential_ttl": prior_ttl,
         "relay_only": prior_relay,
     }
-    if result["turn_secret_file"]:
-        existing_secret = absolute_path(result["turn_secret_file"], "stored TURN shared-secret file")
-        validate_private_turn_secret(existing_secret)
-        result["turn_secret_file"] = str(existing_secret)
+    if result["turn_secret_file"] and args.peer_turn_secret_file is None:
+        result["turn_secret_file"] = str(validate_private_turn_secret(Path(result["turn_secret_file"])))
     if result["credential_ttl"] and not re.fullmatch(r"(?:[1-9]|10)m", result["credential_ttl"]):
         raise InstallError("Stored TURN credential TTL is invalid.")
     if args.peer_stun_urls is not None:
@@ -387,9 +389,7 @@ def peer_ice_settings(args: argparse.Namespace, existing: dict[str, Any] | None)
         if not args.peer_turn_secret_file.strip():
             result["turn_secret_file"] = ""
         else:
-            secret_path = absolute_path(args.peer_turn_secret_file, "TURN shared-secret file")
-            validate_private_turn_secret(secret_path)
-            result["turn_secret_file"] = str(secret_path)
+            result["turn_secret_file"] = str(validate_private_turn_secret(Path(args.peer_turn_secret_file)))
     if args.peer_turn_credential_ttl is not None:
         ttl = args.peer_turn_credential_ttl.strip()
         if not re.fullmatch(r"(?:[1-9]|10)m", ttl):
@@ -1139,13 +1139,13 @@ def verify_peer_ice_secret_access(compose_file: Path, deployment: dict[str, Any]
     if not peer_ice.get("turn_urls"):
         return
     result = run(compose_command(
-        compose_file, "run", "--rm", "--no-deps", "--entrypoint", "/bin/sh",
-        "archiver", "-c", f"test -r {CONTAINER_TURN_SECRET_FILE}",
+        compose_file, "run", "--rm", "--no-deps", "-T", "--entrypoint",
+        "/opt/integrated-recorder/initial/control-plane", "archiver", "--check-peer-turn",
     ), check=False)
-    if result.returncode != 0:
+    if result.returncode != 0 or result.stdout.strip() != "peer-turn-ok":
         raise InstallError(
-            f"The TURN shared-secret file is not readable by container UID:GID {CONTAINER_UID}:{CONTAINER_GID}. "
-            "The installer did not change its permissions. Set ownership/mode on this dedicated secret file, "
+            f"TURN configuration validation failed for container UID:GID {CONTAINER_UID}:{CONTAINER_GID}. "
+            "Check candidate TURN support, URLs, and the private file ownership, mode and content, "
             "then rerun the same install command."
         )
 

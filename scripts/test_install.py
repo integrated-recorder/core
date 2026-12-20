@@ -496,14 +496,51 @@ class ReleaseSelectionTests(unittest.TestCase):
                 with self.assertRaises(install.InstallError):
                     install.peer_ice_settings(args, None)
 
+    def test_turn_file_limit_before_trimming_and_explicit_rotation(self):
+        with tempfile.TemporaryDirectory() as root:
+            secret = Path(root) / "turn-secret"
+            secret.write_bytes(b"x" * 1023 + b"\n")
+            secret.chmod(0o600)
+            base = ["--recordings-dir", "/tmp/records"]
+            args = install.cli_parser().parse_args(base + [
+                "--peer-turn-urls", "turn:relay.example.test:3478",
+                "--peer-turn-secret-file", str(secret),
+            ])
+            prior = {"peer_ice": install.peer_ice_settings(args, None)}
+            retry = install.cli_parser().parse_args(base)
+            for content in (b"x" * 1024 + b"\n", b"x" * 32 + b" " * 1024 + b"y"):
+                secret.write_bytes(content)
+                with self.subTest(length=len(content)), self.assertRaises(install.InstallError):
+                    install.peer_ice_settings(retry, prior)
+            secret.unlink()
+            with self.assertRaises(install.InstallError):
+                install.peer_ice_settings(retry, prior)
+            replacement = Path(root) / "rotated"
+            replacement.write_bytes(b"y" * 32)
+            replacement.chmod(0o600)
+            alias = Path(root) / "secret-link"
+            alias.symlink_to(replacement)
+            with self.assertRaises(install.InstallError):
+                install.peer_ice_settings(install.cli_parser().parse_args(
+                    base + ["--peer-turn-secret-file", str(alias)]), prior)
+            rotate = install.cli_parser().parse_args(base + ["--peer-turn-secret-file", str(replacement)])
+            updated = install.peer_ice_settings(rotate, prior)
+            self.assertEqual(updated["turn_secret_file"], str(replacement.resolve()))
+            self.assertEqual(updated["turn_urls"], prior["peer_ice"]["turn_urls"])
+            self.assertEqual(prior["peer_ice"]["turn_secret_file"], str(secret.resolve()))
+
     def test_turn_secret_readability_is_checked_as_the_compose_service_user(self):
         config = deployment_config()
         config["peer_ice"] = {"turn_urls": ["turn:turn.example.test:3478"], "turn_secret_file": "/tmp/private-turn-secret"}
-        with mock.patch.object(install, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+        with mock.patch.object(install, "run", return_value=subprocess.CompletedProcess([], 0, "peer-turn-ok\n", "")) as run:
             install.verify_peer_ice_secret_access(Path("compose.yaml"), config)
         command = run.call_args.args[0]
         self.assertIn("--no-deps", command)
-        self.assertIn("test -r /run/secrets/ir-peer-turn-secret", command)
+        self.assertIn("/opt/integrated-recorder/initial/control-plane", command)
+        self.assertIn("--check-peer-turn", command)
+        with mock.patch.object(install, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            with self.assertRaises(install.InstallError):
+                install.verify_peer_ice_secret_access(Path("compose.yaml"), config)
         with mock.patch.object(install, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
             with self.assertRaisesRegex(install.InstallError, "container UID:GID 10001:10001"):
                 install.verify_peer_ice_secret_access(Path("compose.yaml"), config)

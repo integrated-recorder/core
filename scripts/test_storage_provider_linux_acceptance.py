@@ -1244,8 +1244,23 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
             config_path.write_text(json.dumps(network), encoding="utf-8")
             args_candidate.identity_network_config = str(config_path)
 
+            # A non-root installer must not need access to the contents of
+            # the service UID's secret. Only this temporary file is mounted.
+            secret_path = root / "relay fixture"
+            secret_path.write_bytes(os.urandom(32).hex().encode())
+            secret_path.chmod(0o400)
+            args_candidate.peer_turn_urls = "turn:relay.invalid:3478?transport=udp"
+            args_candidate.peer_turn_secret_file = str(secret_path)
+
             def check_network(container_id, deployment):
                 self.assertEqual(deployment.get("identity_network"), network)
+                self.assertEqual(deployment["peer_ice"]["turn_secret_file"], str(secret_path.resolve()))
+                mounts = json.loads(docker(["inspect", "--format", "{{json .Mounts}}", container_id]).stdout)
+                secret_mounts = [mount for mount in mounts if mount["Destination"] == install.CONTAINER_TURN_SECRET_FILE]
+                self.assertEqual(len(secret_mounts), 1)
+                self.assertFalse(secret_mounts[0]["RW"])
+                self.assertEqual(secret_mounts[0]["Source"], str(secret_path.resolve()))
+                docker(["exec", container_id, "/opt/integrated-recorder/initial/control-plane", "--check-peer-turn"])
                 for key, expected in (
                     ("IR_DISCOVERY_PROVIDERS", ",".join(network["discovery"])),
                     ("IR_IDENTITY_WITNESS_CONFIG", {k: network[k] for k in ("threshold", "witnesses")}),
@@ -1272,6 +1287,11 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertEqual(baseline_metadata["release"]["commit"], RC12_COMMIT)
                     baseline_container = compose_container(install_dir)
                     baseline = assert_running_identity(self, baseline_container, RC12_TAG, RC12_COMMIT)
+                    image = docker(["inspect", "--format", "{{.Image}}", baseline_container]).stdout.strip()
+                    docker(["run", "--rm", "--network", "none", "--user", "0:0", "--entrypoint", "/bin/chown",
+                            "--volume", f"{secret_path}:/fixture", image, "10001:10001", "/fixture"])
+                    self.assertEqual(secret_path.stat().st_uid, 10001)
+                    self.assertEqual(secret_path.stat().st_mode & 0o777, 0o400)
                     baseline_generation_id = baseline["registry"]["active_generation_id"]
                     baseline_pins = tuple(
                         baseline["generation"].get(key)
@@ -1372,6 +1392,8 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     check_network(pending_container, pending)
                     config_path.unlink()
                     args_candidate.identity_network_config = None
+                    args_candidate.peer_turn_urls = None
+                    args_candidate.peer_turn_secret_file = None
                     activated_id = activated["registry"]["active_generation_id"]
                     self.assertNotEqual(activated_id, baseline_generation_id)
                     self.assertEqual(installed_accounts(int(baseline_metadata["port"]), owner_cookie, viewer_cookie), accounts)

@@ -127,6 +127,16 @@ func newPeerSessionSlot(dataDir string, identity *globalidentity.Store, registry
 
 const maxPeerTURNSecretBytes = 1024
 
+func checkPeerTURN() error {
+	if strings.TrimSpace(os.Getenv("IR_PEER_TURN_URLS")) == "" || strings.TrimSpace(os.Getenv("IR_PEER_TURN_SHARED_SECRET_FILE")) == "" {
+		return peertransport.ErrConfig
+	}
+	if config, err := loadPeerTURNAuthConfig(); err != nil || config == nil {
+		return peertransport.ErrConfig
+	}
+	return nil
+}
+
 // loadPeerTURNAuthConfig reads optional ICE configuration. TURN shared-secret
 // material is accepted only from a private regular file; malformed settings
 // disable peer networking but do not prevent local recording from starting.
@@ -163,6 +173,7 @@ func loadPeerTURNAuthConfig() (*peertransport.TURNAuthConfig, error) {
 	var secret []byte
 	if secretPath != "" {
 		secret, err = readPrivatePeerTURNSecret(secretPath)
+		defer clear(secret)
 		if err != nil {
 			return nil, peertransport.ErrConfig
 		}
@@ -210,6 +221,7 @@ func readPrivatePeerTURNSecret(path string) ([]byte, error) {
 		return nil, peertransport.ErrConfig
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxPeerTURNSecretBytes+1))
+	defer clear(data)
 	if err != nil || len(data) > maxPeerTURNSecretBytes {
 		return nil, peertransport.ErrConfig
 	}

@@ -1190,7 +1190,17 @@ class CandidateImageBundleUpgradeDockerTests(unittest.TestCase):
 class RC12ToV020CandidateDockerTests(unittest.TestCase):
     """Exercise an installed RC12 data volume across a v0.2 candidate image."""
 
-    def assert_offline_restore(self, original, metadata, generation_id, pins, accounts, owner, viewer):
+    def check_node_key(self, container, port, owner, expected):
+        # Never read the private key out of the container, even in a fixture.
+        status = installed_api(int(port), owner, "/api/node-identity/status")
+        self.assertTrue(status.get("created"))
+        self.assertEqual(set(status["node"]), {"node_id", "public_key"})
+        self.assertEqual(status["node"], expected)
+        docker(["exec", container, "sh", "-ec",
+                'key=/data/security/node-key-v1.json; test -f "$key" && test ! -L "$key" && '
+                'test "$(stat -c %u:%g:%a "$key")" = 10001:10001:600'])
+
+    def assert_offline_restore(self, original, metadata, generation_id, pins, accounts, owner, viewer, node):
         """Restore a stopped disposable fixture into independent state and media storage."""
         source_project = install.COMPOSE_PROJECT
         self.assertRegex(source_project, r"^ir-rc12-v020-[0-9a-f]{12}$")
@@ -1250,6 +1260,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 self.assertEqual(status["registry"]["active_generation_id"], generation_id)
                 self.assertEqual(generation_pins(status["generation"]), pins)
                 self.assertEqual(installed_accounts(int(restored["port"]), owner, viewer), accounts)
+                self.check_node_key(container, restored["port"], owner, node)
                 docker(["exec", container, "sh", "-ec",
                         'test "$(id -u):$(id -g)" = 10001:10001 && '
                         'test "$(cat /data/rc12-v020-state-marker)" = state-preserved && '
@@ -1511,6 +1522,15 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         migrated["generation"].get(key)
                         for key in ("adapter_set_id", "storage_provider_set_id", "storage_instance_id")
                     )
+                    # The Control Plane was started without a Node Key. Create it
+                    # through the migrated RC12 session while witnesses are offline.
+                    port = int(candidate_metadata["port"])
+                    self.assertEqual(installed_api(port, owner_cookie, "/api/node-identity/status"),
+                                     {"created": False, "node": None})
+                    created = installed_api(port, owner_cookie, "/api/node-identity/create", "POST", {})
+                    self.assertTrue(created["created"] and created["audit_recorded"])
+                    node = created["node"]
+                    self.check_node_key(candidate_container, port, owner_cookie, node)
                     # Re-running the same pinned upgrade and recreating the
                     # container must not stage duplicate generations or rotate pins.
                     install_candidate()
@@ -1530,8 +1550,9 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     run_upgrade_archive_fixture(self, restarted, "verify", baseline_pins[1])
                     self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
+                    self.check_node_key(restarted, port, owner_cookie, node)
                     self.assert_offline_restore(install_dir, candidate_metadata, active_id, migrated_pins,
-                                                accounts, owner_cookie, viewer_cookie)
+                                                accounts, owner_cookie, viewer_cookie, node)
                     print(
                         "RC12 -> v0.2 candidate Docker acceptance PASS: "
                         f"RC12={RC12_COMMIT}; candidate={candidate_commit}; active_generation={active_id}; "

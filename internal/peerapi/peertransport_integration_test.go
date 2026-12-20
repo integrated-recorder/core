@@ -439,6 +439,20 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if err != nil || sourceActive.Status != lease.StatusActive {
 		t.Fatalf("source readback verification did not activate its lease projection: status=%q err=%v", sourceActive.Status, err)
 	}
+	if err := providerClient.SubmitReplicaCheckpoint(ctx, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID, imported.Lease.Checkpoints[0]); !errors.Is(err, ErrResponseInvalid) {
+		t.Fatalf("ordinary transfer accepted an active receipt: %v", err)
+	}
+	// A provider restart loses the process-local source verification cache.
+	// Replaying a fully committed import must use the same durable acceptance
+	// without reopening transfer or changing either revision.
+	replay, replayErr := providerClient.ImportReplicaFromPeer(ctx, localLeases, providerReplicaStore, targetNode, targetNode,
+		snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+	if replayErr != nil || replay.Lease.Status != lease.StatusActive || replay.Lease.Revision != imported.Lease.Revision || replay.Lease.OfferHash != imported.Lease.OfferHash {
+		t.Fatalf("active import replay status=%q revision=%v err=%v", replay.Lease.Status, replay.Lease.Revision, replayErr)
+	}
+	if after, err := sourceLeases.Get(ctx, offer.Offer.LeaseID); err != nil || after.Status != lease.StatusActive || after.Revision != sourceActive.Revision {
+		t.Fatalf("source changed during replay: status=%q revision=%v err=%v", after.Status, after.Revision, err)
+	}
 	sourceAccepted := sourceActive
 	if sourceAccepted.Acceptance.Acceptance.ProviderNodeID != targetInfo.NodeID {
 		t.Fatalf("source did not durably receive provider acceptance: provider=%q", sourceAccepted.Acceptance.Acceptance.ProviderNodeID)

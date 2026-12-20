@@ -684,7 +684,7 @@ func (s *Store) Checkpoint(ctx context.Context, signed SignedCheckpoint) (Lease,
 		if c.OfferHash != lease.OfferHash || c.ProviderNodeID != lease.Offer.Offer.ProviderNodeID {
 			return ErrTransition
 		}
-		if !parseTime(lease.Offer.Offer.ExpiresAt).After(s.now().UTC()) {
+		if !leaseCommittedExpiry(*lease).After(s.now().UTC()) {
 			return ErrTransition
 		}
 		if lease.Status != StatusTransferring {

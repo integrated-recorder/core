@@ -1723,12 +1723,14 @@ func (c *Client) AcceptReplicaOffer(ctx context.Context, destination *lease.Stor
 	// Transition both durable lease records into transfer only after the source
 	// has acknowledged the provider's exact persisted acceptance. Both calls are
 	// idempotent, so a lost receipt response can safely retry from local state.
-	current, err = destination.BeginTransfer(ctx, leaseID)
+	// BeginTransfer returns a zero Lease on transition failure. Keep the
+	// accepted offer as the comparison anchor when checking a later state.
+	transferring, err := destination.BeginTransfer(ctx, leaseID)
 	if errors.Is(err, lease.ErrTransition) {
 		// A repeated acceptance request may arrive after this provider already
 		// advanced the same durable lease beyond transfer. Do not rewind it.
 		latest, getErr := destination.Get(ctx, leaseID)
-		if getErr != nil || latest.OfferHash != current.OfferHash ||
+		if getErr != nil || latest.OfferHash != current.OfferHash || latest.Acceptance != signed ||
 			(latest.Status != lease.StatusVerifying && latest.Status != lease.StatusActive && latest.Status != lease.StatusRenewing) {
 			return current, err
 		}
@@ -1737,6 +1739,7 @@ func (c *Client) AcceptReplicaOffer(ctx context.Context, destination *lease.Stor
 	if err != nil {
 		return current, err
 	}
+	current = transferring
 	if err := c.BeginReplicaTransfer(ctx, archiveID, snapshotID, leaseID); err != nil {
 		return current, err
 	}
@@ -1811,6 +1814,12 @@ func (c *Client) BeginReplicaTransfer(ctx context.Context, archiveID, snapshotID
 // signed ciphertext offset to the source lease. The source independently
 // verifies the signature and monotonic offset before advancing its projection.
 func (c *Client) SubmitReplicaCheckpoint(ctx context.Context, archiveID, snapshotID, leaseID string, signed lease.SignedCheckpoint) error {
+	return c.submitReplicaCheckpoint(ctx, archiveID, snapshotID, leaseID, signed, false)
+}
+
+// Only a replay of an already active local import may acknowledge an
+// active source. Never treat that receipt as a new transfer or activation.
+func (c *Client) submitReplicaCheckpoint(ctx context.Context, archiveID, snapshotID, leaseID string, signed lease.SignedCheckpoint, activeReplay bool) error {
 	checkpoint := signed.Checkpoint
 	if c == nil || c.scope == nil || ctx == nil || c.scope.Action != "archive.replicate" ||
 		archiveID == "" || archiveID != c.scope.ArchiveID || snapshotID == "" ||
@@ -1835,7 +1844,8 @@ func (c *Client) SubmitReplicaCheckpoint(ctx context.Context, archiveID, snapsho
 	if decoder.Decode(&receipt) != nil || decoder.Decode(&struct{}{}) != io.EOF ||
 		receipt.Version != "ir.replica-lease-receipt/1" || receipt.LeaseID != leaseID ||
 		receipt.OfferHash != checkpoint.OfferHash ||
-		(receipt.Status != string(lease.StatusTransferring) && receipt.Status != string(lease.StatusVerifying)) {
+		(receipt.Status != string(lease.StatusTransferring) && receipt.Status != string(lease.StatusVerifying) &&
+			!(activeReplay && receipt.Status == string(lease.StatusActive))) {
 		return ErrResponseInvalid
 	}
 	return nil
@@ -1924,7 +1934,7 @@ func (c *Client) ImportReplicaFromPeer(
 	importAuthorization := replication.LeaseImportAuthorizer{
 		LeaseID: leaseID, ProviderNodeID: c.scope.NodeID, Leases: leases,
 		ForwardCheckpoint: func(checkpointCtx context.Context, checkpoint lease.SignedCheckpoint) error {
-			return c.SubmitReplicaCheckpoint(checkpointCtx, archiveID, snapshotID, leaseID, checkpoint)
+			return c.submitReplicaCheckpoint(checkpointCtx, archiveID, snapshotID, leaseID, checkpoint, current.Status == lease.StatusActive)
 		},
 	}
 	bundle, err := store.ImportReplicaFromPeer(ctx, importAuthorization, snapshot, manifest, c, checkpointSigner)

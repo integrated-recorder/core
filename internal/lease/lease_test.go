@@ -313,6 +313,20 @@ func TestReplicaLeaseTransferReadbackRestartRenewAndExpiry(t *testing.T) {
 	if err != nil || completedRetry.Revision != renewed.Revision || completedRetry.Status != StatusActive {
 		t.Fatalf("replayed owner request after provider completion changed state: %+v err=%v", completedRetry, err)
 	}
+	// A process restart can replay a final checkpoint after the original
+	// expiry. Only the exact signed checkpoint inside the committed lifetime
+	// is a no-op, even before the expiry worker updates the stored status.
+	reopenedAgain.now = func() time.Time { return f.now.Add(25 * time.Hour) }
+	if replay, err := reopenedAgain.Checkpoint(ctx, finalCheckpoint); err != nil || replay.Revision != renewed.Revision || replay.Status != StatusActive {
+		t.Fatalf("renewed checkpoint replay revision=%s err=%v", replay.Revision, err)
+	}
+	if _, err := reopenedAgain.Checkpoint(ctx, checkpoint(object.CiphertextSize, f.now.Add(6*time.Second))); !errors.Is(err, ErrTransition) {
+		t.Fatalf("changed checkpoint on active lease: %v", err)
+	}
+	reopenedAgain.now = func() time.Time { return parseTime(newExpiry) }
+	if _, err := reopenedAgain.Checkpoint(ctx, finalCheckpoint); !errors.Is(err, ErrTransition) {
+		t.Fatalf("expired checkpoint replay: %v", err)
+	}
 	expired, err := reopened.Expire(ctx, f.now.Add(25*time.Hour))
 	if err != nil || len(expired) != 0 {
 		t.Fatalf("lease expired before renewed deadline: %v %v", expired, err)

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ type replicaIntegrityRangeFixture struct {
 	advance   time.Duration
 	issued    []time.Time
 	wantGrant string
+	objects   []string
 }
 
 func (f *replicaIntegrityRangeFixture) List() []peerapi.SessionInfo {
@@ -89,6 +91,7 @@ func (f *replicaIntegrityLeaseFixture) FailReadbackMismatch(_ context.Context, l
 func (f *replicaIntegrityRangeFixture) OpenCiphertextRange(_ context.Context, nodeID string, scope peerapi.RequestScope,
 	snapshotID, objectID string, keyEpoch uint64, offset, length int64) (io.ReadCloser, error) {
 	f.calls++
+	f.objects = append(f.objects, objectID)
 	if f.wantGrant != "" && (len(scope.GrantChain) != 1 || string(scope.GrantChain[0].Signature) != f.wantGrant) {
 		return nil, peerapi.ErrInvalidRequest
 	}
@@ -135,7 +138,7 @@ func TestVerifyRemoteReplicaObjectsReadsBoundedExactRanges(t *testing.T) {
 		OwnerSubjectID:     "os_aaaaaaaaaaaaaaaaaaaaaa",
 		EncryptedObjectSet: []lease.EncryptedObject{{ObjectID: "ob_aaaaaaaaaaaaaaaa", CiphertextSize: strconv.FormatInt(int64(len(data)), 10), CiphertextSHA256: "sha256:" + hex.EncodeToString(digest[:])}},
 	}
-	matched, err := verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
+	matched, err := new(replicaIntegrityCheck).verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
 		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, []authority.SignedGrant{{}}, func() time.Time { return time.Now() })
 	if err != nil || !matched {
 		t.Fatalf("matching remote objects: matched=%t err=%v", matched, err)
@@ -156,13 +159,13 @@ func TestVerifyRemoteReplicaObjectsDistinguishesMismatchFromUnavailable(t *testi
 		EncryptedObjectSet: []lease.EncryptedObject{{ObjectID: "ob_aaaaaaaaaaaaaaaa", CiphertextSize: strconv.FormatInt(int64(len(data)), 10), CiphertextSHA256: "sha256:" + hex.EncodeToString(digest[:])}},
 	}
 	peers := &replicaIntegrityRangeFixture{data: data}
-	matched, err := verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
+	matched, err := new(replicaIntegrityCheck).verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
 		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, nil, func() time.Time { return time.Now() })
 	if err != nil || matched {
 		t.Fatalf("digest mismatch should be explicit: matched=%t err=%v", matched, err)
 	}
 	peers.err = io.ErrUnexpectedEOF
-	matched, err = verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
+	matched, err = new(replicaIntegrityCheck).verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
 		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, nil, func() time.Time { return time.Now() })
 	if err == nil || matched {
 		t.Fatalf("incomplete readback must remain unknown, not corruption: matched=%t err=%v", matched, err)
@@ -180,7 +183,7 @@ func TestVerifyRemoteReplicaObjectsUsesFreshClockAcrossLongScan(t *testing.T) {
 		KeyEpoch: "1", ProviderNodeID: provider.NodeID, OwnerSubjectID: "os_aaaaaaaaaaaaaaaaaaaaaa",
 		EncryptedObjectSet: []lease.EncryptedObject{{ObjectID: "ob_aaaaaaaaaaaaaaaa", CiphertextSize: strconv.Itoa(len(data)), CiphertextSHA256: "sha256:" + hex.EncodeToString(digest[:])}},
 	}
-	matched, err := verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
+	matched, err := new(replicaIntegrityCheck).verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
 		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, nil, func() time.Time { return *peers.clock })
 	if err != nil || !matched {
 		t.Fatalf("long readback with refreshed command time: matched=%t err=%v", matched, err)
@@ -335,6 +338,43 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 	peers.responses = [][]byte{data, expected, data, expected}
 	if err := buildReconciler().Reconcile(context.Background(), now); err != nil || leaseStore.failures != 0 || peers.calls != 4 {
 		t.Fatalf("unrelated transient mismatches: failures=%d calls=%d err=%v", leaseStore.failures, peers.calls, err)
+	}
+	// A bounded scan can repeatedly exhaust its time budget on large
+	// archives. Retry at the interrupted object, never inside it or past it.
+	for _, change := range []string{"none", "revision", "offer", "restart"} {
+		scan := buildReconciler()
+		peers.calls = 0
+		peers.responses = [][]byte{expected, nil, expected, expected}
+		if err := scan.Reconcile(t.Context(), now); err == nil || peers.calls != 2 || leaseStore.failures != 0 {
+			t.Fatalf("partial read: %v calls=%d", err, peers.calls)
+		}
+		switch change {
+		case "revision":
+			leaseStore.items[0].Revision = "2"
+		case "offer":
+			leaseStore.items[0].OfferHash = "sha256:" + stringsRepeat("b", 64)
+		case "restart":
+			scan = buildReconciler()
+		}
+		peers.objects = nil
+		if err := scan.Reconcile(t.Context(), now.Add(replicaIntegrityRetryInterval)); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{second.ObjectID}
+		if change != "none" {
+			want = []string{object.ObjectID, second.ObjectID}
+		}
+		if !slices.Equal(peers.objects, want) {
+			t.Fatalf("change=%s resumed %v want %v", change, peers.objects, want)
+		}
+		peers.objects = nil
+		peers.calls = 0
+		peers.responses = [][]byte{expected, expected}
+		if err := scan.Reconcile(t.Context(), now.Add(2*time.Hour)); err != nil || !slices.Equal(peers.objects, []string{object.ObjectID, second.ObjectID}) {
+			t.Fatalf("next full scan: %v err=%v", peers.objects, err)
+		}
+		leaseStore.items[0].Revision = item.Revision
+		leaseStore.items[0].OfferHash = item.OfferHash
 	}
 	leaseStore.items[0] = item
 	peers.calls = 0

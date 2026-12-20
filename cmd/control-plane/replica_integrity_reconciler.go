@@ -42,6 +42,8 @@ type replicaIntegrityPeerSessions interface {
 
 type replicaIntegrityCheck struct {
 	offerHash  string
+	revision   string
+	nextObject int
 	attempted  time.Time
 	retryAfter time.Duration
 }
@@ -177,7 +179,10 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 		if _, tombstoned := blocked[offer.ArchiveID]; tombstoned {
 			continue
 		}
-		if previous, ok := r.last[offer.LeaseID]; ok && previous.offerHash == item.OfferHash && now.Before(previous.attempted.Add(previous.retryAfter)) {
+		progress := r.last[offer.LeaseID]
+		if progress.offerHash != item.OfferHash || progress.revision != item.Revision {
+			progress = replicaIntegrityCheck{offerHash: item.OfferHash, revision: item.Revision}
+		} else if now.Before(progress.attempted.Add(progress.retryAfter)) {
 			continue
 		}
 		// Use the authority of the committed term for both authorization
@@ -206,11 +211,12 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 		if !peerSessionConnected(sessions, session.IdentityID, session.NodeID) {
 			continue
 		}
-		r.last[offer.LeaseID] = replicaIntegrityCheck{offerHash: item.OfferHash, attempted: now, retryAfter: replicaIntegrityRetryInterval}
+		progress.attempted, progress.retryAfter = now, replicaIntegrityRetryInterval
 		r.cursorID = offer.LeaseID
 		checkCtx, cancel := context.WithTimeout(ctx, replicaIntegrityCheckTimeout)
-		matches, checkErr := verifyRemoteReplicaObjects(checkCtx, r.peers, session, r.resolve, r.node, identity.IdentityID,
+		matches, checkErr := progress.verifyRemoteReplicaObjects(checkCtx, r.peers, session, r.resolve, r.node, identity.IdentityID,
 			identityState.HeadHash, info.NodeID, offer, chain, clock)
+		r.last[offer.LeaseID] = progress
 		checked++
 		if checkErr != nil {
 			// A failed or incomplete readback is not evidence that bytes are bad.
@@ -231,7 +237,8 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 				firstErr = replicaIntegrityReconcileError{stage: "failure_persist"}
 			}
 		} else {
-			r.last[offer.LeaseID] = replicaIntegrityCheck{offerHash: item.OfferHash, attempted: now, retryAfter: interval}
+			progress.nextObject, progress.retryAfter = 0, interval
+			r.last[offer.LeaseID] = progress
 		}
 		cancel()
 		if checked >= limit {
@@ -266,7 +273,10 @@ func replicaIntegritySession(sessions []peerapi.SessionInfo, providerNodeID stri
 	return selected
 }
 
-func verifyRemoteReplicaObjects(ctx context.Context, peers replicaIntegrityPeerSessions, session *peerapi.SessionInfo,
+// The cursor is a scheduling hint in this Control process only. No hashes,
+// authorizations, or partial reads carry over across passes. Restarting or
+// changing the signed offer or lease revision always restarts at object zero.
+func (progress *replicaIntegrityCheck) verifyRemoteReplicaObjects(ctx context.Context, peers replicaIntegrityPeerSessions, session *peerapi.SessionInfo,
 	resolve authority.AuthorityIdentityResolver, signer peerapi.PeerCommandSigner, identityID, identityHead, sourceNodeID string,
 	offer lease.Offer, grantChain []authority.SignedGrant, clock func() time.Time) (bool, error) {
 	if ctx == nil || peers == nil || session == nil || signer == nil || identityID == "" || identityHead == "" || sourceNodeID == "" ||
@@ -285,7 +295,11 @@ func verifyRemoteReplicaObjects(ctx context.Context, peers replicaIntegrityPeerS
 		Resolve: peerprotocol.IdentityResolver(resolve), Signer: signer,
 		Now: func() time.Time { return clock().UTC() },
 	}
-	for _, object := range offer.EncryptedObjectSet {
+	if progress.nextObject < 0 || progress.nextObject >= len(offer.EncryptedObjectSet) {
+		return false, errors.New("invalid replica scan position")
+	}
+	for ; progress.nextObject < len(offer.EncryptedObjectSet); progress.nextObject++ {
+		object := offer.EncryptedObjectSet[progress.nextObject]
 		size, parseErr := strconv.ParseInt(object.CiphertextSize, 10, 64)
 		if parseErr != nil || size <= 0 || size > lease.MaxCiphertextObjectBytes || !strings.HasPrefix(object.CiphertextSHA256, "sha256:") {
 			return false, errors.New("replica object descriptor is invalid")

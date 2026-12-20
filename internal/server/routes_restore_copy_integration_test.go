@@ -116,13 +116,6 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	cipherStore, err := replication.Open(filepath.Join(root, "replication", "ciphertext"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cipherStore.PersistSnapshot(snapshot); err != nil {
-		t.Fatalf("persist snapshot descriptor: %v", err)
-	}
 	dataKey := bytes.Repeat([]byte{0x4c}, 32)
 	dek, err := cryptoarchive.DEKFromBytes(dataKey)
 	if err != nil {
@@ -130,13 +123,25 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	}
 	defer dek.Destroy()
 	actor := authority.Principal{Kind: authority.PrincipalNode, ID: "nd_AAAAAAAAAAAAAAAAAAAAAA"}
-	bundle, err := cipherStore.EncryptSnapshot(ctx, snapshot, restoreRouteSource{coordinate: coordinate, payload: payload}, dek, 1, replication.Authorization{
-		SubjectID: "os_AAAAAAAAAAAAAAAAAAAAAA", Actor: actor,
-		Chain: []authority.SignedGrant{{Grant: authority.Grant{SubjectID: "os_AAAAAAAAAAAAAAAAAAAAAA"}}}, Verifier: restoreRouteEncryptAuthorizer{},
-	})
-	if err != nil {
-		t.Fatalf("prepare locally imported ciphertext fixture: %v", err)
+	prepareReplica := func(t *testing.T) (*replication.Store, replication.Bundle) {
+		t.Helper()
+		cipherStore, err := replication.Open(filepath.Join(t.TempDir(), "ciphertext"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cipherStore.PersistSnapshot(snapshot); err != nil {
+			t.Fatalf("persist snapshot descriptor: %v", err)
+		}
+		bundle, err := cipherStore.EncryptSnapshot(ctx, snapshot, restoreRouteSource{coordinate: coordinate, payload: payload}, dek, 1, replication.Authorization{
+			SubjectID: "os_AAAAAAAAAAAAAAAAAAAAAA", Actor: actor,
+			Chain: []authority.SignedGrant{{Grant: authority.Grant{SubjectID: "os_AAAAAAAAAAAAAAAAAAAAAA"}}}, Verifier: restoreRouteEncryptAuthorizer{},
+		})
+		if err != nil {
+			t.Fatalf("prepare locally imported ciphertext fixture: %v", err)
+		}
+		return cipherStore, bundle
 	}
+	cipherStore, bundle := prepareReplica(t)
 
 	users, err := openRestoreTestAuth(t, root)
 	if err != nil {
@@ -209,7 +214,7 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 		Version: authority.ProfileVersion, SubjectID: ownerSubject.ID,
 		Issuer:    authority.Principal{Kind: authority.PrincipalIdentity, ID: identityID},
 		Audience:  authority.Principal{Kind: authority.PrincipalNode, ID: localNode.NodeID},
-		ArchiveID: archiveID, Actions: []string{"archive.restore"},
+		ArchiveID: archiveID, Actions: []string{"archive.delete", "archive.restore"},
 		NotBefore: now.Add(-time.Minute).Format(time.RFC3339), ExpiresAt: now.Add(time.Hour).Format(time.RFC3339),
 		DelegationDepth: "0", Nonce: base64.RawURLEncoding.EncodeToString(nonce[:]), PolicyEpoch: ownerSubject.PolicyEpoch, IssuerKeyID: rootKeyID,
 	}
@@ -329,58 +334,161 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	if entries, err := os.ReadDir(witness.copiesDir); err != nil || len(entries) != 0 {
 		t.Fatalf("plaintext after witness failure: entries=%d err=%v", len(entries), err)
 	}
-	// Keep the success case independent. Replay the same signed history in
-	// another target store, then revoke through a second handle at the final
-	// freshness check. The remote directories still serve the older head.
-	t.Run("local revocation after plaintext staging", func(t *testing.T) {
-		dir := t.TempDir()
-		target, err := authority.Open(dir)
+	t.Run("signed tombstone commits after staging before publication", func(t *testing.T) {
+		options := lease.Options{
+			Root: filepath.Join(t.TempDir(), "leases"), Keys: replicaTombstoneKeys{identityID: identityID, resolve: resolve},
+			Authorizer: lease.DurableAuthority{Store: owners, Resolve: resolve},
+		}
+		reader, err := lease.Open(options)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, event := range []authority.SignedAuthorityEvent{createSigned, grantEventSigned} {
-			if err := target.Apply(event, resolve, now); err != nil {
-				t.Fatal(err)
-			}
-		}
-		writer, err := authority.Open(dir)
+		writer, err := lease.Open(options)
 		if err != nil {
 			t.Fatal(err)
 		}
-		head, err := writer.Snapshot(ownerSubject.ID, resolve, now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		revoke, err := authority.NewAuthorityEvent(ownerSubject.ID, "3", head.HeadHash, authority.AuthorityRevokeGrant, authority.GrantRevokePayload{GrantHash: grantHash}, identityState, time.Now().UTC())
-		if err != nil {
-			t.Fatal(err)
-		}
-		decision, err := authority.SignAuthorityEvent(revoke, rootKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		handler.ownerAuthority = target
-		defer func() { handler.ownerAuthority = owners; witness.onStaged = nil }()
-		committed := false
+		isolated, _ := prepareReplica(t)
+		handler.replicaCiphertexts = isolated
+		defer func() { handler.replicaCiphertexts = cipherStore }()
+		var erased replication.ReplicaErasure
+		previous := handler.replicaLeases
+		handler.replicaLeases = reader
+		defer func() { handler.replicaLeases = previous; witness.onStaged = nil }()
 		witness.onStaged = func() error {
-			if !committed {
-				if err := writer.Apply(decision, resolve, time.Now().UTC()); err != nil {
-					return err
-				}
-				committed = true
+			decision, err := writer.CreateTombstone(context.Background(), ownerSubject.ID, archiveID, "owner_requested", time.Now().UTC(),
+				func(decision lease.Tombstone) (lease.SignedTombstone, error) {
+					return nodes.SignReplicaTombstone(decision, []authority.SignedGrant{signedGrant})
+				})
+			if err == nil && erased.CiphertextRemoved == 0 {
+				cleanup, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				erased, err = isolated.EraseTombstonedArchive(cleanup, archiveID, decision.Hash, writer)
 			}
-			return nil
+			return err
 		}
 		reply := httptest.NewRecorder()
 		handler.ServeHTTP(reply, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
-		files, err := os.ReadDir(witness.copiesDir)
-		if !committed || reply.Code != http.StatusForbidden || err != nil || len(files) != 0 {
-			t.Fatalf("revocation committed=%t status=%d entries=%d err=%v", committed, reply.Code, len(files), err)
+		if erased.CiphertextRemoved != 1 || erased.BundleFilesRemoved != 1 {
+			t.Fatalf("replica cleanup did not complete during staging: objects=%d bundles=%d", erased.CiphertextRemoved, erased.BundleFilesRemoved)
 		}
-		if err := target.AuthorizeChain(ownerSubject.ID, []authority.SignedGrant{signedGrant}, resolve, time.Now().UTC(), grant.Audience, archiveID, snapshot.SnapshotID, "archive.restore"); !errors.Is(err, authority.ErrRevoked) {
-			t.Fatalf("stale directory erased revocation: %v", err)
+		reopened, err := lease.Open(options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, decisions, err := reopened.Snapshot(context.Background())
+		if err != nil || len(decisions) != 1 || decisions[0].Signed.Tombstone.ArchiveID != archiveID {
+			t.Fatalf("durable tombstone missing: count=%d err=%v", len(decisions), err)
+		}
+		files, err := os.ReadDir(witness.copiesDir)
+		if reply.Code != http.StatusConflict || !strings.Contains(reply.Body.String(), "replica_restore_tombstoned") || err != nil || len(files) != 0 {
+			t.Fatalf("late tombstone: status=%d files=%d err=%v", reply.Code, len(files), err)
 		}
 	})
+	// Keep the success case independent. Replay the same signed history in
+	// another target store, then mutate through a second handle at the final
+	// freshness check. The remote directories still serve the older head.
+	for _, operation := range []string{authority.AuthorityRevokeGrant, authority.AuthorityTransfer} {
+		t.Run(operation+" after plaintext staging", func(t *testing.T) {
+			dir := t.TempDir()
+			target, err := authority.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, event := range []authority.SignedAuthorityEvent{createSigned, grantEventSigned} {
+				if err := target.Apply(event, resolve, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writer, err := authority.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head, err := writer.Snapshot(ownerSubject.ID, resolve, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload any = authority.GrantRevokePayload{GrantHash: grantHash}
+			writeResolve := resolve
+			var recipient authority.Principal
+			if operation == authority.AuthorityTransfer {
+				key, genesis, signature, handle, credential, challenge, id := signedTestGenesis(t)
+				recipientStore, err := globalidentity.Open(filepath.Join(t.TempDir(), "recipient"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := recipientStore.CreateGenesis(genesis, signature, handle, credential, challenge); err != nil {
+					t.Fatal(err)
+				}
+				recipientResolve := resolverForGlobalIdentity(recipientStore)
+				writeResolve = func(candidate, hash string, at time.Time) (authority.IdentityState, error) {
+					if candidate == id {
+						return recipientResolve(candidate, hash, at)
+					}
+					return resolve(candidate, hash, at)
+				}
+				at := time.Now().UTC()
+				recipientState, err := recipientResolve(id, "", at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recipient = authority.Principal{Kind: authority.PrincipalIdentity, ID: id}
+				offer, err := authority.NewTransferOffer(authority.VerificationContext{Subject: ownerSubject, SubjectPolicyEpoch: "1", Identity: identityState, Now: at}, recipient, at.Add(time.Hour), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				offer, err = authority.BindRecipientHead(offer, recipientState, at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				signed, err := authority.SignTransferOffer(offer, rootKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				accepted, err := authority.AcceptTransferOffer(signed, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload = authority.TransferPayload{Accepted: accepted}
+			}
+			event, err := authority.NewAuthorityEvent(ownerSubject.ID, "3", head.HeadHash, operation, payload, identityState, time.Now().UTC())
+			if err != nil {
+				t.Fatal(err)
+			}
+			decision, err := authority.SignAuthorityEvent(event, rootKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler.ownerAuthority = target
+			defer func() { handler.ownerAuthority = owners; witness.onStaged = nil }()
+			committed := false
+			witness.onStaged = func() error {
+				if !committed {
+					if err := writer.Apply(decision, writeResolve, time.Now().UTC()); err != nil {
+						return err
+					}
+					committed = true
+				}
+				return nil
+			}
+			reply := httptest.NewRecorder()
+			handler.ServeHTTP(reply, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
+			files, err := os.ReadDir(witness.copiesDir)
+			if !committed || reply.Code != http.StatusForbidden || err != nil || len(files) != 0 {
+				t.Fatalf("authority change committed=%t status=%d entries=%d err=%v", committed, reply.Code, len(files), err)
+			}
+			if operation == authority.AuthorityTransfer {
+				latest, err := target.Snapshot(ownerSubject.ID, writeResolve, time.Now().UTC())
+				_, pending := latest.RekeyRequiredArchives[archiveID]
+				if err != nil || latest.Subject.Controller != recipient || !pending || len(latest.Grants) != 0 {
+					t.Fatalf("transfer not preserved: pending=%t grants=%d err=%v", pending, len(latest.Grants), err)
+				}
+				return
+			}
+			if err := target.AuthorizeChain(ownerSubject.ID, []authority.SignedGrant{signedGrant}, resolve, time.Now().UTC(), grant.Audience, archiveID, snapshot.SnapshotID, "archive.restore"); !errors.Is(err, authority.ErrRevoked) {
+				t.Fatalf("stale directory erased revocation: %v", err)
+			}
+		})
+	}
 	// End this separate session after plaintext staging, before publication.
 	revoked, err := users.LoginAs("restore-owner", "restore-owner-secure-password")
 	if err != nil {

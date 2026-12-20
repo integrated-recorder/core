@@ -148,3 +148,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - M5/M6 — `fced4ba0`에서 로컬 tombstone·권한 변경과 직렬화한 게시 콜백 직전의 권한 검사에 새 시각을 사용한다. 잠금 대기 이전의 시각을 재사용하지 않는다. `go test -race -run 'AuthorizeChain|Restore|Publication'` (authority, lease, server, replication) 통과. 원격 미관측 폐기나 이미 공개된 평문 회수는 보장하지 않는다.
 - M7 — `9adc738a`에서 실제 staging 디렉터리 statfs와 미전송 suffix 길이를 비교한다. replication, witnessservice, identitywitness, authority, lease race 통과. 공간 부족 주입 및 부분 쓰기 중 ENOSPC는 검증했으나 물리 디스크 예약이나 NFS quota 검증은 아니다.
 - M9 — `38df22c7` [50621639746](https://github.com/integrated-recorder/core/actions/runs/50621639746)에서 설치 전 토큰 형식 검사 실패. `3a71f07a` 수정 후 installer 53 통과, 1 skip. `3ebc9554` [50621967950](https://github.com/integrated-recorder/core/actions/runs/50621967950) Linux Docker 통과. 이 결과에는 `9b038e89`의 활성화 이후 검증 실패 주입·동일 generation 재시도 검사가 포함되지 않는다.
+
+### M5/M6/M8/M9 — 복원 권한과 원격 검증
+
+- `e0d6c52` [CI 50623562312](https://github.com/integrated-recorder/core/actions/runs/50623562312) 5개 작업과 [Linux Docker 50623562285](https://github.com/integrated-recorder/core/actions/runs/50623562285) 통과. RC12 신규 설치, 합성 archive, 활성화 후 실패 주입, pending 재시도와 재생성 검증이다. 실제 운영 데이터 이전이나 이후 커밋의 검증으로 승계하지 않는다.
+- `a1e38935` — 기존 로컬 권한 이력만 남기고 Discovery/Witness를 제거한 HTTP 회귀시험에서 수정 전 200 및 평문 1개를 재현했다. 수정 후 503 및 0개다. 완전한 임시 복사본을 만든 직후 OwnerSubject quorum만 거절하는 대역으로 최종 게시 거부와 임시 평문 정리를 확인했다. `go test -race -count=3 -run TestReplicaRestoreHTTPCreates ./internal/server` 대상 통과. 기존 복사본은 로컬 읽기 권한으로 접근하며 복제 정책 변경으로 회수되지 않는다.
+- `83bf9636` — `web/e2e/replica-lifecycle.spec.ts`에 원본 UI의 복원 권한 폐기, 수신 노드 서명 이력 동기화, view 권한 유지, 기존 복원 요청의 403 거부, 이후 Tombstone 전달을 연결했다. 브라우저 fixture의 초기 권한 부여는 시험 전용 서명 도우미를 쓴다. 같은 호스트의 독립 프로세스이며 외부 네트워크, 실기기, 장기 재조정 검증은 별도다.

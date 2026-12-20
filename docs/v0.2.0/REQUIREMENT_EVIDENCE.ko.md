@@ -140,3 +140,11 @@ M7 Offer reconciler 취소/재시도 경계 (`2026-11-29`, 동일 dirty worktree
 M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/Chrome): `IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:cross-identity` 1/1 통과했다. 서로 다른 test identity의 두 Core process, 실제 2-of-3 local witness service, discovery/signaling, encrypted browser VOD playback 및 revoke denial 경로가 유지됐다. 실행 중 UI build가 생성한 embedded asset 변경은 원복했다. 이 시험은 same-host synthetic fixture이며 independent-node/WAN/external TURN/Docker/physical iPhone acceptance가 아니다.
 
 2026-12-01 E2E runner 분리: 기본 production-process `npm run test:e2e`에서 다중 프로세스 marker 파일을 요구하는 replica lifecycle spec을 분리하고 `npm run test:e2e:replica-lifecycle` 전용 명령을 추가했다. 변경 후 기본 Chrome suite 23/23 통과, 전용 3-process replica Offer→explicit import→ciphertext readback/active lease suite 1/1 통과했다. 전체 frontend Vitest 60 files / 302 tests, typecheck, lint도 통과했다. 실행 환경에 Playwright Chromium이 없어 전용 시험은 설치된 system Chrome(`IR_E2E_BROWSER_CHANNEL=chrome`)에서 실행했다. 이는 same-host multi-process 통합이며 independent-node/WAN/TURN/Docker acceptance는 아니다.
+
+### 2026-12-20 개발 브랜치 검증 범위
+
+- M0/M4 — `745126d3`에서 Snapshot 필드 대소문자 별칭을 거부한다. 저장한 fuzz 입력 재생 및 15초 fuzz 584,317회 통과. 독립 구현 상호운용성 검증은 별도다.
+- M2/M6 — `3ebc9554`의 `TestProductionHTTPClientAgainstIndependentWitnessServices`는 로컬 HTTPS 3개로 부분 PUT 실패, 재시작, 복원된 과거 체크포인트의 veto, 재동기화 및 quorum 상실을 race 3회 검증했다. 응답하지 않는 노드의 상충 이력이나 모든 witness의 동시 rollback은 검출을 보장하지 않는다.
+- M5/M6 — `fced4ba0`에서 로컬 tombstone·권한 변경과 직렬화한 게시 콜백 직전의 권한 검사에 새 시각을 사용한다. 잠금 대기 이전의 시각을 재사용하지 않는다. `go test -race -run 'AuthorizeChain|Restore|Publication'` (authority, lease, server, replication) 통과. 원격 미관측 폐기나 이미 공개된 평문 회수는 보장하지 않는다.
+- M7 — `9adc738a`에서 실제 staging 디렉터리 statfs와 미전송 suffix 길이를 비교한다. replication, witnessservice, identitywitness, authority, lease race 통과. 공간 부족 주입 및 부분 쓰기 중 ENOSPC는 검증했으나 물리 디스크 예약이나 NFS quota 검증은 아니다.
+- M9 — `38df22c7` [50621639746](https://github.com/integrated-recorder/core/actions/runs/50621639746)에서 설치 전 토큰 형식 검사 실패. `3a71f07a` 수정 후 installer 53 통과, 1 skip. `3ebc9554` [50621967950](https://github.com/integrated-recorder/core/actions/runs/50621967950) Linux Docker 통과. 이 결과에는 `9b038e89`의 활성화 이후 검증 실패 주입·동일 generation 재시도 검사가 포함되지 않는다.

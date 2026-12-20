@@ -349,3 +349,10 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `a5ac9f44`에서 같은 호스트 Chrome TURN 전용 경로의 암호화 VOD 및 복원본 모두 진행과 2.25초 탐색을 확인했다. `73e16bc3`은 갱신 재시도 시 저장된 Offer의 발행 노드와 세션 상대를 대조한다. 수정 전 잘못 지정한 모의 세션에서 서명 함수 호출을 3개 시나리오로 확인했다. 실제 외부 전송 증거는 없다. 수정 후 peerapi 일반 1회·race 3회 통과.
 - `95b76f2b`에서 이력 재검증 한 번의 고정 신원 머리값 조회를 7회에서 2회로 줄였다. 현재 머리값은 별도로 확인하고 다음 검증에 조회 결과를 재사용하지 않는다. 기한 경과·동결·과거 Witness 조회 실패 거부 포함 대상 race 5회, 프런트엔드 타입·lint·317개 단위시험·빌드 통과. E2E 실패 시 제한된 오류 코드만 출력한다.
 - `3b4c81a5`에서 같은 IP의 OwnerSubject 조회 120회 뒤 signaling이 429로 거부되던 문제를 수정했다. 로컬 Chrome의 양쪽 Discovery 429와 연결 종료, 별도 HTTP 회귀시험의 429를 확인했다. 기존 원격 재키잉 실패와 동일한 원인인지는 확인되지 않았다. Discovery 일반·race 및 Witness 서비스 race 통과.
+
+### M0·M2·M5·M7·M8·M9 — 복원 장애 및 설정의 실제 적용 시점
+
+- `de1b90928bc0e55316f70b30fc661277b4db0330` [CI 50674855525](https://github.com/integrated-recorder/core/actions/runs/50674855525) 5개 작업 통과. Chrome 직접 연결·loopback TURN·재키잉 및 이전·Passkey 복구와 노드 폐기·교차 신원 재생 포함. 이전 재키잉 실패는 재발하지 않았지만 원인의 소급 확정은 불가능하다.
+- 같은 SHA의 [Linux Docker 50674855463](https://github.com/integrated-recorder/core/actions/runs/50674855463) RC12 전환, 독립 볼륨 복원, Viewer VOD 및 제한된 tmpfs에서 ENOSPC 발생 후 암호문 재개와 평문 복원 재시도 통과. 다른 조건의 4개 작업은 제외됐다. 실제 사용자 백업·NFS·물리 노드가 아니다.
+- 같은 SHA에서 macOS arm64 Playwright WebKit 데스크톱 3건·모바일 에뮬레이션 2건과 setup 3건, installer 55건(로컬 Docker 1건 제외), RC12 계정·아카이브·설정 회귀 race 통과. `FuzzParseSignedGrant`, `FuzzParseAuthorityEvent`, `FuzzWitnessFieldNames`, `FuzzParseSnapshotCanonicalRoundTrip` 각각 30초씩 통과했다. 실제 iPhone과 독립 보안 검토는 남아 있다.
+- `57f9187c`는 실행 중 Control Plane이 읽은 한도와 다음 시작에 적용할 한도를 분리한다. 저장 가능 범위는 0~2^50 바이트의 정규 십진 문자열이다. 0은 계약상 상한만 없애며 디스크 여유 검사와 명시적 동의는 유지된다. 설정 API와 UI 회귀시험, 프런트엔드 317건·빌드·lint·타입 검사, Go vet·빌드·관련 race 통과. `21776fb8`의 Docker 검사는 RC12에서 넘어온 Viewer 쓰기 거부, 관리자 저장 전후와 재기동·오프라인 복원 후의 설정값을 구분한다. 실제 복제 수락에서의 용량 차감은 별도의 lease 시험 범위다.

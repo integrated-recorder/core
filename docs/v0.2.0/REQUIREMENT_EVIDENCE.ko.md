@@ -374,3 +374,8 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `55e18dcb2b9e1b4d4a2e7e77553a837b3e5f61c8` [CI](https://github.com/integrated-recorder/core/actions/runs/50679650784) 5개 작업과 [Linux RC12 전환](https://github.com/integrated-recorder/core/actions/runs/50679650855) 통과. 활성화 후 버전 없는 재시도, 재시작 및 tmpfs ENOSPC 검증을 포함한다. 로컬 Go short 일반·race 각각 71개 패키지 통과.
 - `694e7e03` (LOCALLY VERIFIED). 페이지를 숨긴 뒤 도착한 성공 응답이 정리된 세션에 표시되는 현상을 재현했다. 화면 이탈과 컴포넌트 제거 시 복원 POST 중단을 요청하고 늦은 응답을 무시한다. 이미 공개된 평문은 취소나 삭제를 보장하지 않는다. 웹 320건·typecheck·lint·build 통과. 로컬 Chrome 중계 전용 복제·재생·복원·폐기·재시작 통과. 외부 TURN이나 실기기 증거는 아니다.
 - `2183fd23` (LOCALLY VERIFIED). 복사본의 디렉터리와 ID를 함께 바꾼 경우 및 재시도 시 다른 순번을 수용하던 문제를 재현했다. 결정적 ID, 원본 이력, 재생목록 해시와 V1의 원본 좌표·길이·해시를 검증한다. 로컬 메타데이터 일관성 검사는 악의적인 로컬 관리자의 모든 파일 재작성에 대한 진본성 증명이 아니다. Go vet/build와 `go test -race -count=1 ./internal/replication ./internal/server -run 'Restore|Replica'` 통과. 최초 제한 환경에서 Engine IPC 소켓 bind가 거부되어 임시 로컬 IPC 허용 환경에서 다시 실행했다.
+
+### M0·M3·M9 — 프로세스 경계 및 Linux 네트워크 격리
+
+- 이전 후보 `cd43fcbaec24dacfb8c52fcd329cef8964bb80b1`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50680897460) 5개 작업과 [RC12 Docker](https://github.com/integrated-recorder/core/actions/runs/50680897487) 통과. 이후 변경에는 별도 검증이 필요하다.
+- `TestPeerTransportSeparateProcessRelay`는 임시 TURN 서버와 노드별 단기 자격 증명으로 두 프로세스의 양측 UDP relay 후보, 인증된 메시지 송수신, 크기 제한, 재시작 후 Node ID를 검사한다. `TestPeerTransportDockerNetworks`는 Linux Actions에서 같은 내부 브리지의 직접 연결과 분리된 두 내부 브리지의 릴레이 연결을 구분한다. Discovery 저장소와 TURN은 runner에 있으며 신원 조회는 고정된 시험용 이력을 사용한다. 독립 운영 노드의 최신성 합의, 인터넷 NAT, 외부 TURN 장애 전환은 이 시험으로 입증하지 않는다.

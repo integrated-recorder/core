@@ -43,6 +43,17 @@ func TestPeerTransportSeparateProcessAcceptance(t *testing.T) {
 		return
 	}
 
+	runProcessPair(t, processNetwork{}, processNetwork{})
+}
+
+type processNetwork struct {
+	gateway   string
+	networkID string
+	turn      *TURNAuthConfig
+}
+
+func runProcessPair(t *testing.T, a, b processNetwork) {
+	t.Helper()
 	rootPublic, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -61,14 +72,22 @@ func TestPeerTransportSeparateProcessAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, ca, caPrivate := newTestDiscoveryCA(t)
-	_, firstTarget := startTestDiscoveryTLSServer(t, "one.example", firstDir, ca, caPrivate)
-	_, secondTarget := startTestDiscoveryTLSServer(t, "two.example", secondDir, ca, caPrivate)
+	targets := func(gateway string) map[string]string {
+		_, first := startDiscoveryOn(t, gateway, "one.example", firstDir, ca, caPrivate)
+		_, second := startDiscoveryOn(t, gateway, "two.example", secondDir, ca, caPrivate)
+		return map[string]string{"one.example": first, "two.example": second}
+	}
+	leftTargets := targets(a.gateway)
+	rightTargets := leftTargets
+	if a.gateway != b.gateway {
+		rightTargets = targets(b.gateway)
+	}
 	caPEM := encodeTestCertificate(ca.Raw)
 
 	leftDir := filepath.Join(t.TempDir(), "node-left")
 	rightDir := filepath.Join(t.TempDir(), "node-right")
-	left := startPeerTransportProcess(t, leftDir)
-	right := startPeerTransportProcess(t, rightDir)
+	left := a.start(t, leftDir)
+	right := b.start(t, rightDir)
 	leftInfo := left.ready
 	rightInfo := right.ready
 	if leftInfo.NodeID == rightInfo.NodeID || leftInfo.PublicKey == rightInfo.PublicKey {
@@ -80,19 +99,29 @@ func TestPeerTransportSeparateProcessAcceptance(t *testing.T) {
 	keys["node:"+rightInfo.NodeID] = rightInfo.PublicKey
 	leftConfig := peerProcessConfig{
 		IdentityID: identityID, IdentityHead: head, LocalNodeID: leftInfo.NodeID, RemoteNodeID: rightInfo.NodeID,
-		CurrentKeys: keys, DiscoveryCA: caPEM, DiscoveryTargets: map[string]string{"one.example": firstTarget, "two.example": secondTarget},
+		CurrentKeys: keys, DiscoveryCA: caPEM, DiscoveryTargets: leftTargets,
 	}
 	rightConfig := peerProcessConfig{
 		IdentityID: identityID, IdentityHead: head, LocalNodeID: rightInfo.NodeID, RemoteNodeID: leftInfo.NodeID,
-		CurrentKeys: keys, DiscoveryCA: caPEM, DiscoveryTargets: map[string]string{"one.example": firstTarget, "two.example": secondTarget},
+		CurrentKeys: keys, DiscoveryCA: caPEM, DiscoveryTargets: rightTargets,
 	}
 
 	for attempt := 1; attempt <= 2; attempt++ {
 		if attempt == 2 {
-			left = startPeerTransportProcess(t, leftDir)
-			right = startPeerTransportProcess(t, rightDir)
+			left = a.start(t, leftDir)
+			right = b.start(t, rightDir)
 			if left.ready != leftInfo || right.ready != rightInfo {
 				t.Fatalf("node identity changed after process restart: left=%+v right=%+v", left.ready, right.ready)
+			}
+		}
+		if a.turn != nil && b.turn != nil {
+			leftConfig.ICE, err = a.turn.ICE(leftInfo.NodeID, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			rightConfig.ICE, err = b.turn.ICE(rightInfo.NodeID, time.Now())
+			if err != nil {
+				t.Fatal(err)
 			}
 		}
 		left.configure(t, leftConfig)
@@ -126,6 +155,7 @@ type peerProcessNodeInfo struct {
 }
 
 type peerProcessConfig struct {
+	ICE              ICEConfig         `json:"ice"`
 	IdentityID       string            `json:"identity_id"`
 	IdentityHead     string            `json:"identity_head"`
 	LocalNodeID      string            `json:"local_node_id"`
@@ -197,10 +227,16 @@ func (b *synchronizedBuffer) String() string {
 	return string(append([]byte(nil), b.b...))
 }
 
-func startPeerTransportProcess(t *testing.T, nodeDir string) *peerTransportProcess {
+func (n processNetwork) start(t *testing.T, nodeDir string) *peerTransportProcess {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestPeerTransportSeparateProcessAcceptance$")
-	cmd.Env = append(os.Environ(), "IR_PEER_PROCESS_HELPER=1", "IR_PEER_NODE_DIR="+nodeDir)
+	const run = "-test.run=^TestPeerTransportSeparateProcessAcceptance$"
+	var cmd *exec.Cmd
+	if n.networkID != "" {
+		cmd = n.containerCommand(t, nodeDir, run)
+	} else {
+		cmd = exec.Command(os.Args[0], run)
+		cmd.Env = append(os.Environ(), "IR_PEER_PROCESS_HELPER=1", "IR_PEER_NODE_DIR="+nodeDir)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -224,8 +260,11 @@ func startPeerTransportProcess(t *testing.T, nodeDir string) *peerTransportProce
 			}
 			process.events <- event
 		}
+		// Drain stdout before Wait closes the pipe. A child may exit
+		// immediately after sending its final acknowledgement.
+		process.wait <- cmd.Wait()
+		close(process.events)
 	}()
-	go func() { process.wait <- cmd.Wait() }()
 	t.Cleanup(func() {
 		select {
 		case <-process.wait:
@@ -266,13 +305,15 @@ func (p *peerTransportProcess) next(t *testing.T, kind string, timeout time.Dura
 	defer timer.Stop()
 	for {
 		select {
-		case event := <-p.events:
+		case event, ok := <-p.events:
+			if !ok {
+				err := <-p.wait
+				p.wait <- err
+				t.Fatalf("peer subprocess exited before %q (err=%v stderr=%s)", kind, err, p.stderr.String())
+			}
 			if event.Kind == kind {
 				return event
 			}
-		case err := <-p.wait:
-			p.wait <- err
-			t.Fatalf("peer subprocess exited before %q (err=%v stderr=%s)", kind, err, p.stderr.String())
 		case <-timer.C:
 			t.Fatalf("timed out waiting for peer subprocess event %q (stderr=%s)", kind, p.stderr.String())
 		}
@@ -383,7 +424,7 @@ func runPeerTransportProcessHelper(t *testing.T) {
 			}
 			return nil
 		},
-		ICE: ICEConfig{},
+		ICE: config.ICE,
 	}
 
 	if !input.Scan() {
@@ -408,13 +449,13 @@ func runPeerTransportProcessHelper(t *testing.T) {
 	if peer.Data.Remote().ID != config.RemoteNodeID {
 		t.Fatal("authenticated peer Node ID does not match configured remote")
 	}
-	if relay, known := peer.SelectedRelay(); !known || relay {
-		t.Fatal("direct connection not reported")
+	if relay, known := peer.SelectedRelay(); !known || relay != config.ICE.RelayOnly {
+		t.Fatal("unexpected selected transport")
 	}
 	pair, err := peer.PeerConnection.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
-	if err != nil || pair == nil || pair.Local.Typ == webrtc.ICECandidateTypeRelay || pair.Remote.Typ == webrtc.ICECandidateTypeRelay ||
+	if err != nil || pair == nil || (pair.Local.Typ == webrtc.ICECandidateTypeRelay) != config.ICE.RelayOnly || (pair.Remote.Typ == webrtc.ICECandidateTypeRelay) != config.ICE.RelayOnly ||
 		pair.Local.Protocol != webrtc.ICEProtocolUDP || pair.Remote.Protocol != webrtc.ICEProtocolUDP {
-		t.Fatalf("process acceptance selected a relayed or non-UDP path: pair=%+v err=%v", pair, err)
+		t.Fatal("unexpected selected ICE candidate types or protocol")
 	}
 	writePeerProcessEvent(peerProcessEvent{Kind: "connected", RemoteNodeID: peer.Data.Remote().ID})
 	go func() {

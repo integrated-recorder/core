@@ -180,3 +180,26 @@ jobs:
         env:
           IR_RUN_STORAGE_DIAGNOSTIC_DOCKER_E2E: '1'
         run: python3 scripts/test_storage_provider_linux_acceptance.py DiagnosticImageLinuxDockerTests.test_diagnostic_image_normal_provider_and_safe_failure_codes -v
+
+  peer-network-namespaces:
+    name: Direct and relayed peers in isolated Docker networks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.2-m0-foundation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Exchange authenticated frames and restart both nodes
+        run: |
+          set -eu
+          context=$(mktemp -d)
+          CGO_ENABLED=0 go test -c -o "$context/peer.test" ./internal/peertransport
+          printf '%s\n' 'FROM scratch' 'COPY peer.test /peer.test' 'ENTRYPOINT ["/peer.test"]' > "$context/Dockerfile"
+          docker --host unix:///var/run/docker.sock build --iidfile "$RUNNER_TEMP/peer-image" "$context"
+          image=$(cat "$RUNNER_TEMP/peer-image")
+          test -n "$image"
+          IR_PEER_TEST_IMAGE="$image" "$context/peer.test" -test.v -test.run '^TestPeerTransportDockerNetworks$' -test.timeout 3m

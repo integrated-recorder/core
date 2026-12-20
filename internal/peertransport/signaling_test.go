@@ -377,6 +377,11 @@ func newTestDiscoveryCA(t *testing.T) (*x509.CertPool, *x509.Certificate, ed2551
 
 func startTestDiscoveryTLSServer(t *testing.T, hostname string, directory *discovery.Directory, ca *x509.Certificate, caPrivate ed25519.PrivateKey) (*httptest.Server, string) {
 	t.Helper()
+	return startDiscoveryOn(t, "", hostname, directory, ca, caPrivate)
+}
+
+func startDiscoveryOn(t *testing.T, gateway, hostname string, directory *discovery.Directory, ca *x509.Certificate, caPrivate ed25519.PrivateKey) (*httptest.Server, string) {
+	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -391,6 +396,13 @@ func startTestDiscoveryTLSServer(t *testing.T, hostname string, directory *disco
 		t.Fatal(err)
 	}
 	server := httptest.NewUnstartedServer(discovery.HTTPHandler(directory))
+	if gateway != "" {
+		server.Listener.Close()
+		server.Listener, err = net.Listen("tcp4", net.JoinHostPort(gateway, "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	server.TLS = &tls.Config{
 		Certificates: []tls.Certificate{{Certificate: [][]byte{der, ca.Raw}, PrivateKey: private}},
 		MinVersion:   tls.VersionTLS12,

@@ -46,7 +46,7 @@ jobs:
         run: node --test ../protocol/discovery-v1/vector.test.mjs
       - name: Cross-language archive snapshot vector
         working-directory: web
-        run: node --test ../protocol/archive-snapshot-v1/vector.test.mjs
+        run: node --test ../protocol/archive-snapshot-v1/vector.test.mjs ../protocol/archive-snapshot-v2/vector.test.mjs
       - name: Cross-language recovery key vector
         working-directory: web
         run: node --test scripts/recovery-vector.test.mjs

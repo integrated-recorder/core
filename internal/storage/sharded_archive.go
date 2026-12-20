@@ -515,31 +515,53 @@ func (b *ObjectStoreArchiveBackend) RecordingFormatVersion(ctx context.Context, 
 		}
 		return 0, err
 	}
-	if info.Size == 0 {
-		return 0, ErrShardedArchiveInvalid
+	// Stat and OpenRange are separate provider requests. A live writer can
+	// atomically replace recording.json between them. Discard the raced
+	// read and retry once only after confirming a different root size.
+	version, changed, err := b.probeRecordingFormat(ctx, key, info.Size)
+	if !changed || ctx.Err() != nil {
+		return version, err
 	}
-	length := int64(4096)
-	if info.Size < length {
-		length = info.Size
+	current, statErr := b.stat(ctx, key)
+	if statErr != nil {
+		return 0, statErr
 	}
+	if current.Size == info.Size {
+		return 0, err
+	}
+	version, _, err = b.probeRecordingFormat(ctx, key, current.Size)
+	return version, err
+}
+
+// The second result indicates a possible change in root size. Keep the
+// prefix bounded even for very large legacy archives and never mix reads.
+func (b *ObjectStoreArchiveBackend) probeRecordingFormat(ctx context.Context, key string, size int64) (int, bool, error) {
+	if size <= 0 || size > maxRecordingJSONBytes {
+		return 0, false, ErrShardedArchiveInvalid
+	}
+	length := min(int64(4096), size)
 	callCtx, cancel := objectContext(ctx)
 	defer cancel()
 	reader, ranged, err := b.objects.OpenRange(callCtx, key, 0, length)
+	if reader != nil {
+		defer reader.Close()
+	}
 	if err != nil {
-		return 0, err
+		// A shorter replacement can make the requested range unsatisfiable.
+		return 0, true, err
 	}
-	if reader == nil || ranged.Key != key || ranged.Size != info.Size {
-		if reader != nil {
-			_ = reader.Close()
-		}
-		return 0, ErrShardedArchiveInvalid
+	if reader == nil || ranged.Key != key || ranged.Size < length || ranged.Size > maxRecordingJSONBytes || ranged.SHA256 != "" && !validLowerDigest(ranged.SHA256) {
+		return 0, false, ErrShardedArchiveInvalid
 	}
-	defer reader.Close()
+	if ranged.Size != size {
+		return 0, true, ErrShardedArchiveInvalid
+	}
 	prefix, err := io.ReadAll(io.LimitReader(contextReader{ctx: callCtx, reader: reader}, length))
 	if err != nil || int64(len(prefix)) != length {
-		return 0, ErrShardedArchiveInvalid
+		return 0, false, ErrShardedArchiveInvalid
 	}
-	return parseRecordingFormatPrefix(prefix)
+	version, err := parseRecordingFormatPrefix(prefix)
+	return version, false, err
 }
 
 func (b *ObjectStoreArchiveBackend) SaveRecordingContext(ctx context.Context, recording *domain.Recording) error {

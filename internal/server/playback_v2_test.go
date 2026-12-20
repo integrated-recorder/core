@@ -531,6 +531,11 @@ func newShardedVODFixture(t *testing.T, count int) (*storage.Store, string, map[
 	if err != nil {
 		t.Fatal(err)
 	}
+	return populateShardedVODFixture(t, store, count)
+}
+
+func populateShardedVODFixture(t *testing.T, store *storage.Store, count int) (*storage.Store, string, map[uint64][]byte) {
+	t.Helper()
 	const id = "c123456789abcdef0123456789abcdef"
 	sessionID := "session-" + strings.Repeat("a", 64)
 	now := time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC)
@@ -625,4 +630,42 @@ func newShardedVODFixture(t *testing.T, count int) (*storage.Store, string, map[
 		}
 	}
 	return store, id, payloads
+}
+
+// Publish an equivalent root with different serialized length after the
+// provider observed its metadata. The media page and payload never change.
+type playbackReplacingRoot struct {
+	*rangeTrackingObjects
+	armed bool
+}
+
+func (s *playbackReplacingRoot) Stat(ctx context.Context, key string) (storage.PhysicalObjectInfo, error) {
+	info, err := s.rangeTrackingObjects.Stat(ctx, key)
+	if err == nil && strings.HasSuffix(key, "/recording.json") {
+		s.mu.Lock()
+		if s.armed {
+			s.armed = false
+			s.objects[key] = append(bytes.Clone(s.objects[key]), ' ')
+		}
+		s.mu.Unlock()
+	}
+	return info, err
+}
+
+func TestShardedRangeDuringProviderRootPublication(t *testing.T) {
+	objects := &playbackReplacingRoot{rangeTrackingObjects: newRangeTrackingObjects()}
+	store, err := storage.NewWithObjectStore(t.TempDir(), objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, id, payloads := populateShardedVODFixture(t, store, 20)
+	handler := NewWithOptions(nil, nil, nil, Options{Storage: store})
+	objects.armed = true
+	req := httptest.NewRequest(http.MethodGet, "/api/recordings/"+id+"/play/segments/seg-00000000000000000001", nil)
+	req.Header.Set("Range", "bytes=2-5")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if objects.armed || response.Code != http.StatusPartialContent || !bytes.Equal(response.Body.Bytes(), payloads[1][2:6]) || response.Header().Get("Content-Range") != fmt.Sprintf("bytes 2-5/%d", len(payloads[1])) {
+		t.Fatalf("provider replacement triggered=%t status=%d body=%q", !objects.armed, response.Code, response.Body.Bytes())
+	}
 }

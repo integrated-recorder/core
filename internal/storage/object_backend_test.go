@@ -1028,3 +1028,60 @@ func TestObjectStoreRecoveryResumesStaleRecordingAndTimeline(t *testing.T) {
 		t.Fatalf("generic recovery=%#v err=%v", loaded, err)
 	}
 }
+
+// Replace the root after Stat and before OpenRange, as a concurrent writer
+// publishing a new live revision would. Both objects are complete.
+type replacingFormatRoot struct {
+	*memoryPhysicalObjects
+	next   [][]byte
+	probes int
+}
+
+func (s *replacingFormatRoot) OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, PhysicalObjectInfo, error) {
+	s.probes++
+	if len(s.next) > 0 {
+		s.replace(key, s.next[0])
+		s.next = s.next[1:]
+	}
+	return s.memoryPhysicalObjects.OpenRange(ctx, key, offset, length)
+}
+
+func TestObjectFormatProbeAcrossRootPublication(t *testing.T) {
+	root := func(size int) []byte {
+		return []byte(`{"format_version":2,"id":"` + futureFormatRecordingID + `","title":"` + strings.Repeat("a", size) + `"}`)
+	}
+	for _, tc := range []struct {
+		name    string
+		old     []byte
+		next    [][]byte
+		wantErr error
+	}{
+		{"grow", root(1), [][]byte{root(10)}, nil},
+		{"shrink", root(30), [][]byte{root(1)}, nil},
+		{"large", root(4200), [][]byte{root(4300)}, nil},
+		{"unsupported", root(2), [][]byte{[]byte(`{"format_version":999}`)}, ErrUnsupportedRecordingFormat},
+		{"invalid", root(3), [][]byte{[]byte(`{}`)}, ErrShardedArchiveInvalid},
+		{"continued churn", root(4), [][]byte{root(5), root(6)}, ErrShardedArchiveInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := &replacingFormatRoot{memoryPhysicalObjects: newMemoryPhysicalObjects(), next: tc.next}
+			store, err := NewWithObjectStore(t.TempDir(), objects)
+			if err != nil {
+				t.Fatal(err)
+			}
+			objects.replace(recordingObjectKey(futureFormatRecordingID, "recording.json"), tc.old)
+			got, err := store.RecordingFormatVersion(context.Background(), futureFormatRecordingID)
+			if !errors.Is(err, tc.wantErr) || (err == nil && got != ShardedArchiveFormatVersion) {
+				t.Fatalf("replacement: version=%d err=%v want error=%v", got, err, tc.wantErr)
+			}
+			if objects.probes != 2 || objects.openCalls != 0 {
+				t.Fatalf("probes=%d full opens=%d", objects.probes, objects.openCalls)
+			}
+			for _, call := range objects.rangeCalls {
+				if call.offset != 0 || call.length > 4096 {
+					t.Fatal("unbounded root probe")
+				}
+			}
+		})
+	}
+}

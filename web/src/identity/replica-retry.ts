@@ -63,6 +63,26 @@ export function resumableReplicaRetryIntents(
   leases: readonly DurableReplicaRetryLease[],
   now = Date.now(),
 ): ReplicaRetryIntent[] {
+  return matchingIntents(scope, leases, now, ['offered'])
+}
+
+// A failed readback must not rewind an active contract. For each still-live
+// key epoch allow one new Offer only if no matching Offer is already pending.
+// The caller mints a fresh lease ID. The recipient still has to consent.
+export function replicaRepairEpochs(
+  scope: ReplicaRetryScope,
+  leases: readonly DurableReplicaRetryLease[],
+  now = Date.now(),
+): number[] {
+  const inflight = matchingIntents(scope, leases, now, ['offered', 'accepted', 'transferring', 'verifying'])
+  const pending = new Set(inflight.map(item => item.keyEpoch))
+  const active = matchingIntents(scope, leases, now, ['active']).map(item => item.keyEpoch)
+  return [...new Set(active)].filter(epoch => !pending.has(epoch))
+}
+
+function matchingIntents(
+  scope: ReplicaRetryScope, leases: readonly DurableReplicaRetryLease[], now: number, statuses: readonly string[],
+): ReplicaRetryIntent[] {
   return leases
     .filter(lease => {
       const keyEpoch = Number(lease.key_epoch)
@@ -71,7 +91,8 @@ export function resumableReplicaRetryIntents(
         && lease.owner_subject_id === scope.ownerSubjectID
         && lease.grant_hash === scope.grantHash
         && lease.provider_node_id === scope.providerNodeID
-        && lease.status === 'offered'
+        && statuses.includes(lease.status)
+        && String(keyEpoch) === lease.key_epoch
         && Number.isSafeInteger(keyEpoch)
         && keyEpoch > 0
         && Number.isFinite(Date.parse(lease.expires_at))

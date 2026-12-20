@@ -14,7 +14,7 @@ import { errorMessage } from '@/lib/errors'
 import { acceptOwnerSubjectTransferOffer, createCapabilityNonce, createSignedOwnerSubjectTransferOffer, formatAuthorityTimestamp, signArchiveRekeyCompleteEvent, signCapabilityGrant, signOwnerAuthorityEvent, validOwnerSubjectReplicationPolicy, verifyAcceptedOwnerSubjectTransfer, type AcceptedOwnerSubjectTransfer, type CapabilityGrant, type SignedOwnerSubjectTransferOffer } from '@/identity/authority'
 import { wrapArchiveDEK, type KeyEnvelope } from '@/identity/cryptoarchive'
 import { verifyRecipientRekeyHistory, type RecipientRekeyEvidence, type RekeyHistoryVerification } from '@/identity/rekey-verification'
-import { matchesReplicaRetryScope, resumableReplicaRetryIntents, storedKeyReplicaRetryRequest, type ReplicaRetryIntent } from '@/identity/replica-retry'
+import { matchesReplicaRetryScope, replicaRepairEpochs, resumableReplicaRetryIntents, storedKeyReplicaRetryRequest, type ReplicaRetryIntent } from '@/identity/replica-retry'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -1055,7 +1055,7 @@ export function GlobalIdentityPanel() {
     setMessage(t('identity.replicaSnapshotResolved', { count: resolved.object_count }))
   })
 
-  const prepareEncryptedReplica = () => run(async () => {
+  const prepareEncryptedReplica = (repairEpoch?: number) => run(async () => {
     const identity = status.data?.identity
     const nodeID = localNodeID
     const providerNodeID = replicaProviderNodeID
@@ -1082,10 +1082,20 @@ export function GlobalIdentityPanel() {
       grantHash: grant.grant_hash,
       providerNodeID,
     }
-    if (matchesReplicaRetryScope(replicaRetryIntent, retryScope)) {
+    let retry = replicaRetryIntent
+    if (repairEpoch !== undefined) {
+      if (!replicaState.isSuccess || !replicaRepairEpochs(retryScope, replicaState.data.leases).includes(repairEpoch)) {
+        throw new Error(t('identity.replicaPrerequisites'))
+      }
+      retry = { ...retryScope, leaseID: createReplicaLeaseID(), keyEpoch: repairEpoch }
+      setReplicaRetryIntent(retry)
+      setReplicaLease(null)
+      setReplicaManifest(null)
+    }
+    if (matchesReplicaRetryScope(retry, retryScope)) {
       let result
       try {
-        result = await recordingsAPI.createReplicaOffer(recordingID, storedKeyReplicaRetryRequest(replicaRetryIntent))
+        result = await recordingsAPI.createReplicaOffer(recordingID, storedKeyReplicaRetryRequest(retry))
       } catch (cause) {
         await client.invalidateQueries({ queryKey: qk.replicaLeases })
         throw cause
@@ -1561,6 +1571,9 @@ export function GlobalIdentityPanel() {
   const durableReplicaRetryIntents = currentReplicaRetryScope
     ? resumableReplicaRetryIntents(currentReplicaRetryScope, replicaState.data?.leases ?? [])
     : []
+  const repairEpochs = currentReplicaRetryScope && replicaState.isSuccess
+    ? replicaRepairEpochs(currentReplicaRetryScope, replicaState.data.leases)
+    : []
   const durableRetryLeaseExists = Boolean(replicaRetryIntent && replicaState.data?.leases.some(item => item.lease_id === replicaRetryIntent.leaseID))
   const incomingReplicaSubjects = ownerAuthority.data?.subjects.filter(item => !item.frozen && item.subject.controller.kind === 'identity' &&
     item.archive_ids.length > 0 && item.grants.some(grant => !grant.revoked && Date.parse(grant.expires_at) > Date.now() &&
@@ -1692,6 +1705,13 @@ export function GlobalIdentityPanel() {
           {controlledSubjects.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.capabilitySubject')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={replicaSubjectID || controlledSubjects[0].subject.subject_id} onChange={event => { setReplicaSubjectID(event.target.value); setReplicaGrantHash(''); setReplicaManifest(null); setReplicaLease(null); setReplicaRetryIntent(null) }}>{controlledSubjects.map(item => <option key={item.subject.subject_id} value={item.subject.subject_id}>{item.subject.subject_id}</option>)}</select></label>}
           {usableReplicaGrants.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.replicaGrant')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={replicaGrantHash || usableReplicaGrants[0].grant_hash} onChange={event => { setReplicaGrantHash(event.target.value); setReplicaManifest(null); setReplicaLease(null); setReplicaRetryIntent(null) }}>{usableReplicaGrants.map(item => <option key={item.grant_hash} value={item.grant_hash}>{item.grant_hash}</option>)}</select></label>}
           <Button type="button" variant="outline" disabled={pending || !replicaSnapshot || !replicaProviderNodeID || usableReplicaGrants.length === 0 || (!canRetryReplicaWithStoredKey && !recoveryFile && !recoveryPhrase.trim()) || window.location.protocol !== 'https:'} onClick={() => void prepareEncryptedReplica()}>{canRetryReplicaWithStoredKey ? t('identity.replicaRetry') : t('identity.replicaOffer')}</Button>
+          {repairEpochs.length > 0 && (!canRetryReplicaWithStoredKey || durableRetryLeaseExists) && <div className="space-y-2 rounded-md border border-border p-3">
+            <p className="text-xs text-muted-foreground">{t('identity.replicaRepairHelp')}</p>
+            {repairEpochs.map(epoch => <Button key={epoch} type="button" variant="outline" size="sm"
+              disabled={pending || window.location.protocol !== 'https:'} onClick={() => void prepareEncryptedReplica(epoch)}>
+              {t('identity.replicaRepair', { epoch })}
+            </Button>)}
+          </div>}
           {!canRetryReplicaWithStoredKey && durableReplicaRetryIntents.length > 0 && <div className="space-y-2 rounded-md border border-border p-3">
             <p className="text-xs text-muted-foreground">{t('identity.replicaRetryAfterReload')}</p>
             {durableReplicaRetryIntents.map(intent => <div key={intent.leaseID} className="flex flex-wrap items-center justify-between gap-2 text-xs">

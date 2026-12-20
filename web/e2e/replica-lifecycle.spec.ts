@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Browser, type BrowserContext, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
-import { readFile, readdir } from 'node:fs/promises'
+import { open, readFile, readdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import type { OwnerAuthoritySubject } from '../src/types/api'
 
@@ -409,9 +409,74 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     const storedObjects = (await readdir(providerObjects)).filter(name => name.endsWith('.irac'))
     expect(storedObjects).toHaveLength(offer.manifest.objects.length)
 
+    // An acknowledged import can be retried after a lost response. An
+    // active lease cannot silently reopen the transfer of a damaged file.
+    let repairLease = ''
+    if (!transferScenario && process.env.IR_E2E_RELAY_ONLY !== '1') {
+      const repeatImport = async () => {
+        const retry = c.page.waitForResponse(response => response.url().endsWith('/api/replica-imports') && response.request().method() === 'POST')
+        await c.page.getByRole('button', { name: '서명 Offer 확인 및 암호문 가져오기' }).click()
+        return retry
+      }
+      const replay = await repeatImport()
+      expect(replay.status()).toBe(200)
+      expect(await replay.json()).toMatchObject({ lease: { lease_id: offer.lease.lease_id, status: 'active' } })
+      expect(storedObjects.length).toBeGreaterThan(0)
+      const target = resolve(providerObjects, storedObjects[0])
+      const digest = async () => createHash('sha256').update(await readFile(target)).digest('hex')
+      const original = await digest()
+      const file = await open(target, 'r+')
+      try {
+        const offset = (await file.stat()).size - 1
+        const byte = Buffer.alloc(1)
+        expect((await file.read(byte, 0, 1, offset)).bytesRead).toBe(1)
+        byte[0] ^= 1
+        expect((await file.write(byte, 0, 1, offset)).bytesWritten).toBe(1)
+        await file.sync()
+      } finally {
+        await file.close()
+      }
+      const damaged = await digest()
+      expect(damaged).not.toBe(original)
+      const rejected = await repeatImport()
+      expect(rejected.status()).toBe(502)
+      expect(await digest()).toBe(damaged)
+
+      // The owner explicitly issues a new lease with the same durable key
+      // epoch. No key material is extracted from the initial HTTPS request.
+      await b.page.reload()
+      await b.page.getByLabel('암호화할 녹화 ID').fill(recordingID)
+      await b.page.getByRole('button', { name: '봉인된 스냅샷 확인' }).click()
+      await b.page.getByLabel('복제본을 보관할 위임 Node').selectOption(cNode.node.node_id)
+      const repairOffer = b.page.waitForResponse(response => response.url().endsWith(`/api/recordings/${recordingID}/replicas/offers`) && response.request().method() === 'POST')
+      await b.page.getByRole('button', { name: `손상 복구용 새 Offer 만들기 · 키 세대 ${selected?.key_epoch}` }).click()
+      const repair = await repairOffer
+      expect(repair.status()).toBe(200)
+      expect(Object.keys(repair.request().postDataJSON()).sort()).toEqual(['grant_hash', 'key_epoch', 'lease_id', 'owner_subject_id', 'provider_node_id'])
+      const replacement = await repair.json() as typeof offer
+      expect(replacement.lease.snapshot_id).toBe(offer.lease.snapshot_id)
+      expect(replacement.lease.key_epoch).toBe(offer.lease.key_epoch)
+      repairLease = replacement.lease.lease_id
+      expect(repairLease).not.toBe(offer.lease.lease_id)
+      expect(await digest()).toBe(damaged)
+      await c.page.getByRole('button', { name: '선택한 Node에서 대기 중인 Offer 찾기' }).click()
+      await expect(c.page.getByText(repairLease, { exact: true })).toBeVisible()
+      await c.page.getByRole('button', { name: '이 Offer 사용' }).click()
+      const repaired = await repeatImport()
+      expect(repaired.status()).toBe(200)
+      expect(await repaired.json()).toMatchObject({
+        lease: { lease_id: repairLease, status: 'active' }, snapshot_id: offer.lease.snapshot_id,
+      })
+      expect(await digest()).toBe(original)
+      expect((await readdir(providerObjects)).filter(name => name.endsWith('.irac')).sort()).toEqual(storedObjects.sort())
+    }
+
     const leasePanel = c.page.getByRole('region', { name: '복제 계약 현황' })
-    await expect(leasePanel.getByText('활성', { exact: true })).toBeVisible()
-    await expect(leasePanel.getByText('전송 완료 객체 4 / 4')).toBeVisible()
+    for (const label of ['활성', '전송 완료 객체 4 / 4']) {
+      const matches = leasePanel.getByText(label, { exact: true })
+      await expect(matches).toHaveCount(repairLease ? 2 : 1)
+      for (const item of await matches.all()) await expect(item).toBeVisible()
+    }
     await expect(leasePanel).toContainText(offer.lease.lease_id)
 
     // Exercise the actual recipient product UI. The archive.view grant above
@@ -606,6 +671,7 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
       expect(report.status()).toBe(200)
       const state = await report.json() as typeof sourceLeases
       expect(state.leases.find(item => item.lease_id === offer.lease.lease_id)?.status).toBe('deleted')
+      if (repairLease) expect(state.leases.find(item => item.lease_id === repairLease)?.status).toBe('deleted')
     }
     // Inspect the isolated provider filesystem separately from its signed
     // observation. This checks unlink, not secure erasure on arbitrary peers.

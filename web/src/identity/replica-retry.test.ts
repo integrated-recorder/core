@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { matchesReplicaRetryScope, resumableReplicaRetryIntents, storedKeyReplicaRetryRequest, type DurableReplicaRetryLease, type ReplicaRetryIntent, type ReplicaRetryScope } from './replica-retry'
+import { matchesReplicaRetryScope, replicaRepairEpochs, resumableReplicaRetryIntents, storedKeyReplicaRetryRequest, type DurableReplicaRetryLease, type ReplicaRetryIntent, type ReplicaRetryScope } from './replica-retry'
 
 const scope: ReplicaRetryScope = {
   identityID: 'gi_AAAAAAAAAAAAAAAAAAAAAA',
@@ -63,6 +63,17 @@ describe('replica retry scope', () => {
       expires_at: '2026-11-05T00:00:00Z',
     }
 
+    const active = { ...candidate, status: 'active' }
+    expect(replicaRepairEpochs(scope, [active, active], now)).toEqual([intent.keyEpoch])
+    for (const status of ['offered', 'accepted', 'transferring', 'verifying']) {
+      expect(replicaRepairEpochs(scope, [active, { ...candidate, status }], now)).toEqual([])
+    }
+    expect(replicaRepairEpochs(scope, [
+      { ...active, status: 'deleted' }, { ...active, status: 'failed' },
+      { ...active, grant_hash: 'other' }, { ...active, provider_node_id: 'other' },
+      { ...active, snapshot_id: 'other' }, { ...active, key_epoch: '01' },
+      { ...active, expires_at: new Date(now).toISOString() },
+    ], now)).toEqual([])
     expect(resumableReplicaRetryIntents(scope, [candidate], now)).toEqual([intent])
     expect(resumableReplicaRetryIntents(scope, [
       { ...candidate, owner_subject_id: 'os_BBBBBBBBBBBBBBBBBBBBBB' },

@@ -304,7 +304,13 @@ func Parse(data []byte) (Snapshot, error) {
 	var snapshot Snapshot
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&snapshot) != nil || decoder.Decode(&struct{}{}) != io.EOF || Verify(snapshot) != nil {
+	if decoder.Decode(&snapshot) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		return Snapshot{}, ErrInvalidSnapshot
+	}
+	// encoding/json accepts case-insensitive field aliases and omitted zero
+	// values. Only the exact verified schema encoding is a valid wire snapshot.
+	wire, err := Marshal(snapshot)
+	if err != nil || !bytes.Equal(wire, data) {
 		return Snapshot{}, ErrInvalidSnapshot
 	}
 	return snapshot, nil

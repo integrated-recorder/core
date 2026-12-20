@@ -33,6 +33,7 @@ const (
 // A nil authorizer is allowed for read-only recovery, but all mutations fail
 // closed. Key resolution must use verified identity history, not Discovery.
 type Store struct {
+	lockSourceEpoch        SourceEpochLock
 	root                   string
 	authorizer             Authorizer
 	keys                   KeyResolver
@@ -55,7 +56,8 @@ func Open(options Options) (*Store, error) {
 		return nil, err
 	}
 	store := &Store{
-		root: options.Root, authorizer: options.Authorizer, keys: options.Keys, now: options.Now,
+		lockSourceEpoch: options.LockSourceEpoch,
+		root:            options.Root, authorizer: options.Authorizer, keys: options.Keys, now: options.Now,
 		providerCapacityBytes:  options.ProviderCapacityBytes,
 		providerSpaceAvailable: options.ProviderSpaceAvailable,
 		localProviderNodeID:    options.LocalProviderNodeID,
@@ -321,6 +323,13 @@ func (s *Store) issueOffer(ctx context.Context, signed SignedOffer, head string,
 	hash, err := OfferHash(signed.Offer)
 	if err != nil {
 		return Lease{}, err
+	}
+	if head != "" {
+		unlock, err := s.pinSource(ctx, signed.Offer)
+		if err != nil {
+			return Lease{}, err
+		}
+		defer unlock()
 	}
 	var result Lease
 	err = s.withLocked(ctx, func(state *snapshot) (bool, error) {
@@ -1229,7 +1238,25 @@ func (s *Store) mutateAuthorizedLease(ctx context.Context, o Offer, actor author
 	if err != nil {
 		return Lease{}, err
 	}
+	if head != "" {
+		unlock, err := s.pinSource(ctx, o)
+		if err != nil {
+			return Lease{}, err
+		}
+		defer unlock()
+	}
 	return s.mutateLeaseGuarded(ctx, o.LeaseID, mutate, guard)
+}
+
+func (s *Store) pinSource(ctx context.Context, o Offer) (func(), error) {
+	if s.lockSourceEpoch == nil {
+		return nil, ErrDenied
+	}
+	unlock, err := s.lockSourceEpoch(ctx, o)
+	if err != nil || unlock == nil {
+		return nil, ErrDenied
+	}
+	return unlock, nil
 }
 
 func (s *Store) replicationGuard(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string) (authority.PublicationGuard, error) {

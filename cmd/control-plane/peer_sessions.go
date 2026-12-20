@@ -232,7 +232,7 @@ func readPrivatePeerTURNSecret(path string) ([]byte, error) {
 	return append([]byte(nil), secret...), nil
 }
 
-func openReplicaLeaseStore(dataDir string, identity *globalidentity.Store, registry *globalidentity.HistoryRegistry, federation *discovery.FederationClient, witness identitywitness.FreshnessVerifier, authorities *authority.Store, providerCapacity, localProviderNodeID string) (*lease.Store, error) {
+func openReplicaLeaseStore(dataDir string, identity *globalidentity.Store, registry *globalidentity.HistoryRegistry, federation *discovery.FederationClient, witness identitywitness.FreshnessVerifier, authorities *authority.Store, providerCapacity, localProviderNodeID string, lockEpoch lease.SourceEpochLock) (*lease.Store, error) {
 	if dataDir == "" || identity == nil || authorities == nil || federation == nil || witness == nil {
 		return nil, errors.New("replica lease prerequisites are unavailable")
 	}
@@ -243,6 +243,7 @@ func openReplicaLeaseStore(dataDir string, identity *globalidentity.Store, regis
 	remote := authority.NewFederatedIdentityResolver(registry, federation, witness)
 	resolve := authority.IdentityStateResolverFromFederated(identity, remote)
 	return lease.Open(lease.Options{
+		LockSourceEpoch:       lockEpoch,
 		Root:                  filepath.Join(dataDir, "replication", "leases"),
 		Authorizer:            lease.FederatedAuthority{Store: authorities, Federation: federation, Witness: witness, Resolve: resolve},
 		Keys:                  localLeaseKeyResolver{Identity: identity, Registry: registry},

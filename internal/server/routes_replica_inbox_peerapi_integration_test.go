@@ -495,6 +495,9 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		}
 		clock := now
 		planned, err := lease.Open(lease.Options{
+			LockSourceEpoch: func(ctx context.Context, o lease.Offer) (func(), error) {
+				return sourceCiphertexts.LockSourceEpoch(ctx, snapshot, o.KeyEpoch)
+			},
 			Root: filepath.Join(t.TempDir(), "leases"), Keys: keys, Now: func() time.Time { return clock },
 			Authorizer: lease.FederatedAuthority{Store: ownerStore, Federation: federation, Witness: allowServerIdentityWitness{}, Resolve: resolve},
 		})

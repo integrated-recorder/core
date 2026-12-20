@@ -747,6 +747,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 			identityWitnessClient = nil
 		}
 	}
+	var replicaCiphertexts *replication.Store
 	var replicaLeaseStore *lease.Store
 	if globalIdentityStore != nil && ownerAuthorityStore != nil {
 		localNodeID := ""
@@ -755,7 +756,16 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 				localNodeID = info.NodeID
 			}
 		}
-		replicaLeaseStore, err = openReplicaLeaseStore(config.dataDir, globalIdentityStore, globalIdentityRegistry, identityFederation, identityWitnessClient, ownerAuthorityStore, settings.Current().Replication.ProviderCapacityBytes, localNodeID)
+		replicaLeaseStore, err = openReplicaLeaseStore(config.dataDir, globalIdentityStore, globalIdentityRegistry, identityFederation, identityWitnessClient, ownerAuthorityStore, settings.Current().Replication.ProviderCapacityBytes, localNodeID, func(ctx context.Context, o lease.Offer) (func(), error) {
+			if archiveCatalogStore == nil || replicaCiphertexts == nil {
+				return nil, lease.ErrDenied
+			}
+			snap, err := archiveCatalogStore.Snapshot(ctx, o.ArchiveID, o.SnapshotID)
+			if err != nil {
+				return nil, err
+			}
+			return replicaCiphertexts.LockSourceEpoch(ctx, snap, o.KeyEpoch)
+		})
 		if err != nil {
 			// Invalid replica-retention state disables only the distributed
 			// lease surface; local acquisition and archive access remain usable.
@@ -763,7 +773,6 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 			replicaLeaseStore = nil
 		}
 	}
-	var replicaCiphertexts *replication.Store
 	var restoreCopies *replication.RestoreCopyStore
 	if replicaLeaseStore != nil {
 		replicaCiphertexts, err = replication.Open(filepath.Join(config.dataDir, "replication", "ciphertext"))

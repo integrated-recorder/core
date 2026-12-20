@@ -1259,6 +1259,25 @@ func (s *Store) KeyEpochs(snapshot archivesnapshot.Snapshot) ([]uint64, error) {
 	return epochs, nil
 }
 
+// LockSourceEpoch serializes a local scheduling decision with publication
+// of newer immutable bundles. Acquire before lease and authority locks, never
+// from an importer already holding the ciphertext store lock.
+func (s *Store) LockSourceEpoch(ctx context.Context, snapshot archivesnapshot.Snapshot, epoch string) (func(), error) {
+	if s == nil || ctx == nil || epoch == "" {
+		return nil, ErrInvalid
+	}
+	release, err := s.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	current, err := s.LatestBundleEpoch(snapshot)
+	if err != nil || current == 0 || strconv.FormatUint(current, 10) != epoch {
+		release()
+		return nil, ErrInvalid
+	}
+	return release, nil
+}
+
 // LatestBundleEpoch is for automatic replication. Unlike the playback
 // candidate list, it must not skip a damaged newest bundle and select a
 // retired encryption epoch. Zero denotes no published bundle.

@@ -282,7 +282,12 @@ type ObjectReader interface {
 	OpenCiphertext(context.Context, string, string, string) (io.ReadCloser, error)
 }
 
+// SourceEpochLock pins the exact local bundle while committing a scheduled
+// offer or renewal. Providers must not acquire this source-only lock.
+type SourceEpochLock func(context.Context, Offer) (func(), error)
+
 type Options struct {
+	LockSourceEpoch       SourceEpochLock
 	Root                  string
 	Authorizer            Authorizer
 	Keys                  KeyResolver

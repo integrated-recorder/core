@@ -1871,11 +1871,39 @@ func TestKeyEpochsReturnsOnlyValidatedSnapshotBundlesNewestFirst(t *testing.T) {
 	if epoch, err := store.LatestBundleEpoch(snapshot); err != nil || epoch != 3 {
 		t.Fatalf("newest valid bundle: epoch=%d err=%v", epoch, err)
 	}
+	if release, err := store.LockSourceEpoch(ctx, snapshot, "1"); err == nil {
+		release()
+		t.Fatal("retired epoch pinned")
+	}
+	release, err := store.LockSourceEpoch(ctx, snapshot, "3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer release()
+		competing, err := os.OpenFile(filepath.Join(store.root, ".replication.lock"), os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer competing.Close()
+		if err := replicationFlock(competing); err == nil || !replicationLockWouldBlock(err) {
+			t.Fatalf("bundle writer was not excluded: %v", err)
+		}
+	}()
+	release, err = store.LockSourceEpoch(ctx, snapshot, "3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
 	if err := os.WriteFile(store.bundlePath(snapshot.Content.ArchiveID, snapshot.SnapshotID, 4), []byte("corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if epoch, err := store.LatestBundleEpoch(snapshot); err == nil || epoch != 0 {
 		t.Fatalf("corrupt latest bundle permitted epoch fallback: epoch=%d err=%v", epoch, err)
+	}
+	if release, err := store.LockSourceEpoch(ctx, snapshot, "3"); err == nil {
+		release()
+		t.Fatal("corrupt newer epoch allowed stale plan")
 	}
 	previous, err := os.ReadFile(store.bundlePath(snapshot.Content.ArchiveID, snapshot.SnapshotID, 1))
 	if err != nil {

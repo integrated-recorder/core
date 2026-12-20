@@ -1546,3 +1546,60 @@ func TestProviderConsentRejectsDifferentConfiguredNode(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderSpaceIncludesPendingWritesAcrossRestart(t *testing.T) {
+	f := newLeaseFixture(t)
+	ctx := context.Background()
+	size, err := strconv.ParseUint(f.offer.ReservedBytes, 10, 64)
+	if err != nil || size < 2 {
+		t.Fatal("fixture reservation")
+	}
+	free := size
+	var measured []uint64
+	opts := Options{Root: f.root, Authorizer: allowAuthority{}, Keys: f.store.keys, Now: f.store.now, LocalProviderNodeID: f.providerID, ProviderSpaceAvailable: func(n uint64) bool { measured = append(measured, n); return n <= free }}
+	first := f.signedOffer(t, f.offer.LeaseID)
+	second := f.signedOffer(t, "rl_bbbbbbbbbbbbbbbbbbbbbb")
+	for _, offer := range []SignedOffer{first, second} {
+		if _, err := f.store.IssueOffer(ctx, offer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := f.signedAcceptance(t, first)
+	active, err := store.AcceptProvider(ctx, receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	free = 0
+	if _, err := reopened.AcceptProvider(ctx, receipt); err != nil {
+		t.Fatal(err)
+	}
+	free = 2*size - 1
+	secondReceipt := f.signedAcceptance(t, second)
+	if _, err := reopened.AcceptProvider(ctx, secondReceipt); !errors.Is(err, ErrCapacityExceeded) {
+		t.Fatalf("overcommit: %v", err)
+	}
+	if item, err := reopened.Get(ctx, second.Offer.LeaseID); err != nil || item.Status != StatusOffered {
+		t.Fatal("failed consent was persisted")
+	}
+	free++
+	if _, err := reopened.AcceptProvider(ctx, secondReceipt); err != nil {
+		t.Fatal(err)
+	}
+	if len(measured) != 3 || measured[0] != size || measured[1] != 2*size || measured[2] != 2*size {
+		t.Fatalf("measurements: %v", measured)
+	}
+	active.Status = StatusTransferring
+	active.Progress[0].CommittedOffset = "1"
+	active.Progress[0].UpdatedAt = f.now.Format(time.RFC3339)
+	if n, err := outstandingProviderBytes([]Lease{active}, f.providerID, f.offer.ReservedBytes); err != nil || n != 2*size-1 {
+		t.Fatalf("remaining after checkpoint: %d, %v", n, err)
+	}
+}

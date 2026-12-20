@@ -2166,3 +2166,16 @@ func TestCiphertextObjectIDIsDigestBound(t *testing.T) {
 		t.Fatalf("accepted modified object id %q", changed)
 	}
 }
+
+func TestProviderSpaceAvailableUsesCiphertextStaging(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "ciphertext")
+	if ProviderSpaceAvailable(root, 1) {
+		t.Fatal("missing staging directory admitted transfer")
+	}
+	if _, err := Open(root); err != nil {
+		t.Fatal(err)
+	}
+	if !ProviderSpaceAvailable(root, 1) || ProviderSpaceAvailable(root, 0) || ProviderSpaceAvailable(root, ^uint64(0)) {
+		t.Fatal("invalid staging space admission")
+	}
+}

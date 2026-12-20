@@ -235,7 +235,10 @@ func openReplicaLeaseStore(dataDir string, identity *globalidentity.Store, regis
 		Authorizer:            lease.FederatedAuthority{Store: authorities, Federation: federation, Witness: witness, Resolve: resolve},
 		Keys:                  localLeaseKeyResolver{Identity: identity, Registry: registry},
 		ProviderCapacityBytes: capacityBytes,
-		LocalProviderNodeID:   localProviderNodeID,
+		ProviderSpaceAvailable: func(needed uint64) bool {
+			return replication.ProviderSpaceAvailable(filepath.Join(dataDir, "replication", "ciphertext"), needed)
+		},
+		LocalProviderNodeID: localProviderNodeID,
 	})
 }
 

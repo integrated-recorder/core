@@ -368,6 +368,12 @@ func Open(root string) (*Store, error) {
 	return &Store{root: root, openPartial: openTransferPartial, hasSpace: transferSpaceAvailable}, nil
 }
 
+// ProviderSpaceAvailable probes the same staging filesystem used for
+// resumable ciphertext imports. Failure to measure it denies new consent.
+func ProviderSpaceAvailable(root string, needed uint64) bool {
+	return filepath.IsAbs(root) && needed <= 1<<63-1 && transferSpaceAvailable(filepath.Join(root, stageDir), int64(needed))
+}
+
 // This is admission backpressure, not a reservation. Other processes or
 // quotas can still exhaust capacity, so writes and fsync must still succeed.
 func transferSpaceAvailable(dir string, remaining int64) bool {

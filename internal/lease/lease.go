@@ -288,7 +288,10 @@ type Options struct {
 	Keys                  KeyResolver
 	Now                   func() time.Time
 	ProviderCapacityBytes uint64
-	LocalProviderNodeID   string
+	// ProviderSpaceAvailable checks the local ciphertext filesystem for
+	// outstanding inbound bytes. Called under the lease lock, never on receipt replay.
+	ProviderSpaceAvailable func(uint64) bool
+	LocalProviderNodeID    string
 	// Diagnostic reports bounded durable-state validation stage identifiers.
 	// It must not be used to emit lease contents, identities, keys or paths.
 	Diagnostic func(stage string)

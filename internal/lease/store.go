@@ -33,13 +33,14 @@ const (
 // A nil authorizer is allowed for read-only recovery, but all mutations fail
 // closed. Key resolution must use verified identity history, not Discovery.
 type Store struct {
-	root                  string
-	authorizer            Authorizer
-	keys                  KeyResolver
-	now                   func() time.Time
-	providerCapacityBytes uint64
-	localProviderNodeID   string
-	diagnostic            func(string)
+	root                   string
+	authorizer             Authorizer
+	keys                   KeyResolver
+	now                    func() time.Time
+	providerCapacityBytes  uint64
+	providerSpaceAvailable func(uint64) bool
+	localProviderNodeID    string
+	diagnostic             func(string)
 }
 
 func Open(options Options) (*Store, error) {
@@ -55,9 +56,10 @@ func Open(options Options) (*Store, error) {
 	}
 	store := &Store{
 		root: options.Root, authorizer: options.Authorizer, keys: options.Keys, now: options.Now,
-		providerCapacityBytes: options.ProviderCapacityBytes,
-		localProviderNodeID:   options.LocalProviderNodeID,
-		diagnostic:            options.Diagnostic,
+		providerCapacityBytes:  options.ProviderCapacityBytes,
+		providerSpaceAvailable: options.ProviderSpaceAvailable,
+		localProviderNodeID:    options.LocalProviderNodeID,
+		diagnostic:             options.Diagnostic,
 	}
 	if err := store.withLocked(context.Background(), func(state *snapshot) (bool, error) { return false, nil }); err != nil {
 		return nil, err
@@ -345,7 +347,7 @@ func (s *Store) AcceptProvider(ctx context.Context, signed SignedAcceptance) (Le
 func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProviderCapacity bool) (Lease, error) {
 	a := signed.Acceptance
 	// Match the configured reservation owner even on idempotent retries.
-	if enforceProviderCapacity && (s.localProviderNodeID != "" || s.providerCapacityBytes != 0) &&
+	if enforceProviderCapacity && (s.localProviderNodeID != "" || s.providerCapacityBytes != 0 || s.providerSpaceAvailable != nil) &&
 		(!identityprotocol.IsNodeID(s.localProviderNodeID) || a.ProviderNodeID != s.localProviderNodeID) {
 		return Lease{}, ErrProviderIdentity
 	}
@@ -393,6 +395,15 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 				return false, ErrCapacityExceeded
 			}
 		}
+		if enforceProviderCapacity && s.providerSpaceAvailable != nil {
+			needed, err := outstandingProviderBytes(state.Leases, s.localProviderNodeID, a.ReservedBytes)
+			if err != nil {
+				return false, err
+			}
+			if !s.providerSpaceAvailable(needed) {
+				return false, ErrCapacityExceeded
+			}
+		}
 		acceptedAt := parseTime(a.AcceptedAt)
 		if acceptedAt.Before(parseTime(lease.Offer.Offer.IssuedAt)) || acceptedAt.After(s.now().UTC().Add(2*time.Minute)) || !acceptedAt.Before(parseTime(lease.Offer.Offer.ExpiresAt)) {
 			return false, ErrDenied
@@ -407,6 +418,39 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 		return true, nil
 	})
 	return result, err
+}
+
+// Filesystem free space already excludes committed chunks. Count only
+// remaining inbound transfers, separately from the logical lease cap.
+func outstandingProviderBytes(items []Lease, nodeID, requested string) (uint64, error) {
+	total, err := strconv.ParseUint(requested, 10, 64)
+	if err != nil || total == 0 {
+		return 0, ErrInvalid
+	}
+	for _, item := range items {
+		offer := item.Offer.Offer
+		if offer.ProviderNodeID != nodeID || (item.Status != StatusAccepted && item.Status != StatusTransferring) {
+			continue
+		}
+		if !validateProgress(item) {
+			return 0, ErrInvalid
+		}
+		for i, progress := range item.Progress {
+			size, err := strconv.ParseUint(offer.EncryptedObjectSet[i].CiphertextSize, 10, 64)
+			if err != nil {
+				return 0, ErrInvalid
+			}
+			offset, err := strconv.ParseUint(progress.CommittedOffset, 10, 64)
+			if err != nil || offset > size {
+				return 0, ErrInvalid
+			}
+			if size-offset > ^uint64(0)-total {
+				return 0, ErrCapacityOverflow
+			}
+			total += size - offset
+		}
+	}
+	return total, nil
 }
 
 // An offer starts at revision 1. Expiry or a tombstone can end it at

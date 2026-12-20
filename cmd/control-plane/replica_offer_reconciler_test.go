@@ -329,6 +329,35 @@ func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetry
 		ciphertext: replicaOfferTestCiphertext{envelope: envelope},
 		manager:    manager,
 	}
+	for name, wrongBinding := range map[string]bool{"catalog error": false, "archive mismatch": true} {
+		t.Run("bounded pass preserves "+name, func(t *testing.T) {
+			bad, err := domain.NewArchiveID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			unvisited, err := domain.NewArchiveID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := owner
+			plan.ArchiveIDs = []string{bad, archiveID, unvisited}
+			source := *manager
+			source.recordings = append([]*domain.Recording{{ID: "other", ArchiveID: bad, ArchiveSealed: true, State: domain.StateStopped}}, manager.recordings...)
+			work := &replicaOfferTestLeaseStore{}
+			bounded := &replicaOfferReconciler{
+				identity: reconciler.identity, resolve: reconciler.resolve, node: reconciler.node,
+				peers: reconciler.peers, ciphertext: reconciler.ciphertext, clock: reconciler.clock,
+				manager: &source, leases: work, maxPerPass: 1,
+				catalog:   replicaOfferTestCatalog{snapshot: snapshot, failedArchive: bad, wrongBinding: wrongBinding},
+				authority: replicaOfferTestAuthority{owner: plan},
+			}
+			err = bounded.Reconcile(context.Background(), now)
+			var failure replicaOfferReconcileError
+			if !errors.As(err, &failure) || failure.DiagnosticStage() != "snapshot_lookup" || len(work.issued) != 1 || work.issued[0].Offer.Offer.ArchiveID != archiveID {
+				t.Fatalf("wrongBinding=%t issued=%d failure=%v", wrongBinding, len(work.issued), err)
+			}
+		})
+	}
 	// Encryption can run long enough for a different process to change
 	// policy, rotate the DEK or establish coverage. No preflight decision
 	// is itself permission to publish.
@@ -499,9 +528,19 @@ func (n replicaOfferTestNode) SignReplicaOffer(offer lease.Offer, chain []author
 	return lease.SignOffer(offer, authority.Principal{Kind: authority.PrincipalNode, ID: n.info.NodeID}, chain, n.private)
 }
 
-type replicaOfferTestCatalog struct{ snapshot archivesnapshot.Snapshot }
+type replicaOfferTestCatalog struct {
+	snapshot      archivesnapshot.Snapshot
+	failedArchive string
+	wrongBinding  bool
+}
 
 func (c replicaOfferTestCatalog) Head(_ context.Context, archiveID string) (archivesnapshot.Snapshot, error) {
+	if archiveID == c.failedArchive {
+		if c.wrongBinding {
+			return c.snapshot, nil
+		}
+		return archivesnapshot.Snapshot{}, errors.New("catalog unavailable")
+	}
 	if archiveID != c.snapshot.Content.ArchiveID {
 		return archivesnapshot.Snapshot{}, archivecatalog.ErrNotFound
 	}

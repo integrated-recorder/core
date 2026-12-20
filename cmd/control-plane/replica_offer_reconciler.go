@@ -189,6 +189,7 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 			failureStage = stage
 		}
 	}
+owners:
 	for _, owner := range ownerSnapshots {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -203,7 +204,7 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 		}
 		for _, archiveID := range owner.ArchiveIDs {
 			if created >= maxPerPass {
-				return nil
+				break owners
 			}
 			if _, rekeyPending := owner.RekeyRequiredArchives[archiveID]; rekeyPending {
 				continue
@@ -216,11 +217,17 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 				continue
 			}
 			snapshot, snapshotErr := r.catalog.Head(ctx, archiveID)
-			if snapshotErr != nil || archivesnapshot.Verify(snapshot) != nil || snapshot.Content.ArchiveID != archiveID ||
-				snapshot.Content.Archive != archiveindex.ArchiveSealed {
-				if snapshotErr != nil && !errors.Is(snapshotErr, archivecatalog.ErrNotFound) {
+			if snapshotErr != nil {
+				if !errors.Is(snapshotErr, archivecatalog.ErrNotFound) {
 					markFailed("snapshot_lookup")
 				}
+				continue
+			}
+			if archivesnapshot.Verify(snapshot) != nil || snapshot.Content.ArchiveID != archiveID {
+				markFailed("snapshot_lookup")
+				continue
+			}
+			if snapshot.Content.Archive != archiveindex.ArchiveSealed {
 				continue
 			}
 

@@ -1190,6 +1190,81 @@ class CandidateImageBundleUpgradeDockerTests(unittest.TestCase):
 class RC12ToV020CandidateDockerTests(unittest.TestCase):
     """Exercise an installed RC12 data volume across a v0.2 candidate image."""
 
+    def assert_offline_restore(self, original, metadata, generation_id, pins, accounts, owner, viewer):
+        """Restore a stopped disposable fixture into independent state and media storage."""
+        source_project = install.COMPOSE_PROJECT
+        self.assertRegex(source_project, r"^ir-rc12-v020-[0-9a-f]{12}$")
+        self.assertEqual(install.STATE_VOLUME, source_project + "-state")
+        self.assertEqual(metadata["state_volume"], install.STATE_VOLUME)
+        source = Path(metadata["recordings_dir"])
+        self.assertEqual(source, original.parent / "recordings with spaces")
+        self.assertEqual(Path(metadata["peer_ice"]["turn_secret_file"]), original.parent / "relay fixture")
+        self.assertEqual(metadata["compose_project"], source_project)
+        self.assertNotIn("bundle_upgrade_from", metadata)
+        project = "ir-restore-" + uuid.uuid4().hex
+        volume = project + "-state"
+        target = original.parent / project
+        target.mkdir(mode=0o700)
+        archive = target / "restored recordings"
+        archive.mkdir(mode=0o700)
+        secret = target / "restored relay secret"
+        secret.touch(mode=0o600)
+        compose = target / "compose.yaml"
+        restored = dict(metadata, recordings_dir=str(archive), compose_project=project, state_volume=volume,
+                        peer_ice=dict(metadata["peer_ice"], turn_secret_file=str(secret)))
+
+        # Never let two copies of the same Node identity run concurrently.
+        source_id = compose_container(original)
+        install.run(install.compose_command(original / "compose.yaml", "stop", "archiver"))
+        self.assertEqual(docker(["inspect", "--format={{.State.Status}}", source_id]).stdout.strip(), "exited")
+        docker(["volume", "create", "--label", f"com.docker.compose.project={project}",
+                "--label", "com.docker.compose.volume=application-state", volume])
+        try:
+            # Preserve numeric owners, private modes, dotfiles and provider markers.
+            # The source mounts are read-only. No archive or secrets leave this runner.
+            docker([
+                "run", "--rm", "--network", "none", "--user", "0:0",
+                "-v", f"{install.STATE_VOLUME}:/state:ro", "-v", f"{source}:/media-src:ro",
+                "-v", f"{metadata['peer_ice']['turn_secret_file']}:/relay-src:ro",
+                "-v", f"{volume}:/restored", "-v", f"{archive}:/media-dst", "-v", f"{secret}:/relay-dst",
+                "alpine:3.21", "sh", "-ec",
+                "set -o pipefail; "
+                "tar -C /state -cf - . | tar -C /restored -xpf -; "
+                "tar -C /media-src -cf - . | tar -C /media-dst -xpf -; "
+                "cat /relay-src >/relay-dst; chown 10001:10001 /relay-dst; chmod 400 /relay-dst; "
+                "cmp /relay-src /relay-dst",
+            ])
+            with mock.patch.object(install, "COMPOSE_PROJECT", project), mock.patch.object(install, "STATE_VOLUME", volume):
+                install.write_compose(compose, restored)
+                install.run(install.compose_command(compose, "up", "-d", "--no-build", "--wait",
+                                                    "--wait-timeout", "180", "archiver"))
+                container = compose_container(target)
+                mounts = {item["Destination"]: item for item in json.loads(
+                    docker(["inspect", "--format", "{{json .Mounts}}", container]).stdout)}
+                self.assertEqual(mounts["/data"]["Name"], volume)
+                self.assertEqual(mounts["/data/recordings"]["Source"], str(archive))
+                self.assertEqual(mounts[install.CONTAINER_TURN_SECRET_FILE]["Source"], str(secret))
+                self.assertFalse(mounts[install.CONTAINER_TURN_SECRET_FILE]["RW"])
+                release = restored["release"]
+                status = assert_running_identity(self, container, release["tag"], release["commit"])
+                self.assertEqual(status["registry"]["active_generation_id"], generation_id)
+                self.assertEqual(generation_pins(status["generation"]), pins)
+                self.assertEqual(installed_accounts(int(restored["port"]), owner, viewer), accounts)
+                docker(["exec", container, "sh", "-ec",
+                        'test "$(id -u):$(id -g)" = 10001:10001 && '
+                        'test "$(cat /data/rc12-v020-state-marker)" = state-preserved && '
+                        'test "$(cat /data/recordings/rc12-v020-archive-marker)" = archive-preserved'])
+                assert_storage_pin(self, container, pins[1])
+                run_upgrade_archive_fixture(self, container, "verify", pins[1])
+                docker(["exec", container, "/opt/integrated-recorder/initial/control-plane", "--check-peer-turn"])
+                print("Offline restore PASS: independent volume, archive bind, provider pins, sessions and relay file")
+        finally:
+            if compose.exists():
+                docker(["compose", "--project-name", project, "--file", str(compose), "down"])
+            docker(["volume", "rm", volume])
+            docker(["run", "--rm", "--network", "none", "-v", f"{archive}:/copy", "alpine:3.21",
+                    "sh", "-ec", f"chown -R {os.getuid()}:{os.getgid()} /copy && chmod -R u+rwX /copy"])
+
     @unittest.skipUnless(
         os.environ.get("IR_RUN_RC12_V020_DOCKER_E2E") == "1",
         "requires an isolated Linux Docker runner; set IR_RUN_RC12_V020_DOCKER_E2E=1",
@@ -1455,6 +1530,8 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     run_upgrade_archive_fixture(self, restarted, "verify", baseline_pins[1])
                     self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
+                    self.assert_offline_restore(install_dir, candidate_metadata, active_id, migrated_pins,
+                                                accounts, owner_cookie, viewer_cookie)
                     print(
                         "RC12 -> v0.2 candidate Docker acceptance PASS: "
                         f"RC12={RC12_COMMIT}; candidate={candidate_commit}; active_generation={active_id}; "

@@ -251,3 +251,11 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - 기준 01fbb668 [CI 전체 5개 작업](https://github.com/integrated-recorder/core/actions/runs/50646820139) 및 로컬 vet/build, short 일반·race 각 71개 패키지 통과.
 - 36fa4f0a 기반 변경에서 별도 Chrome 시험을 실행했다. 격리 checkout의 web에서 `IR_E2E_RELAY_ONLY=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 1건 통과(2.9분). 기본 직접 연결 시험을 유지한다. 임시 TURN 서버는 루프백만 허용하고 실행마다 별도 자격 증명을 만든다. 양쪽 ICE에서 직접 연결을 금지하고 할당된 중계 소켓의 누적 전송 16 KiB 이상을 요구했다. 자격 증명 누락 및 외부 중계 주소 거부 포함 backend race 5회 통과.
 - 3개 시험 프로세스, 격리 녹화 fixture, 가상 인증기, 실제 Pion 및 Chrome의 복제 동의·암호문 전송·재생·복원·복원 권한 폐기·삭제 보고 경로 증거다. 외부 TURN 운영, NAT 직접 연결 실패 후 자동 대체, 독립 장비, 실시간 녹화와 장기 갱신·소유권 이전을 묶은 실증은 별도다.
+
+### M2/M6/M7 · OwnerSubject Witness 복구
+- `457d9a97`의 TestProductionHTTPClientAgainstIndependentWitnessServices에서 임시 HTTPS 서비스 3개와 서로 다른 키·상태 디렉터리를 사용했다. 복제 중지 정책을 한 곳만 수신하면 게시 정족수가 부족하고, 남은 두 곳이 예전 이력에 동의해도 관측된 최신 응답이 이를 거부한다. 과거 정책 백업을 연 한 곳의 불일치도 거부하며 정확한 후속 이력을 다시 게시한 뒤 수렴한다. 유효한 동일 순번의 다른 정책이 생기면 재시작과 다수 이력 재게시 뒤에도 동결한다. identitywitness, witnessservice, authority의 race 시험 통과.
+- 이는 도달 가능한 상충 응답에 대한 거부다. 새 이력을 가진 모든 Witness가 단절되거나 다수가 함께 과거 상태로 복원되는 경우의 전역 최신성을 증명하지 않는다.
+
+### M9 · 격리 오프라인 복원 게이트
+- `82a89fbd`의 [Linux 시험](https://github.com/integrated-recorder/core/actions/runs/50648452569)은 기존 업그레이드·재시작 경로에 한정된다. 후속 RC12ToV020CandidateDockerTests에서는 마지막에 원본 시험 서비스를 정지하고, 소스 볼륨·녹화 bind·릴레이 파일을 읽기 전용으로 연결해 새 Compose 프로젝트의 독립 저장소에 복원한다. 기존 세션과 RBAC, UID/GID, provider pin, active generation, canonical fixture, TURN 설정을 다시 검사한다. 이 추가 게이트의 결과는 해당 커밋의 Linux 작업에서 판정한다.
+- 임시 Linux 로컬 디스크와 합성 데이터만 사용한다. 실제 운영 백업·NFS·외부 Witness 동시 복구 및 과거 신원 상태의 재사용 안전성을 증명하지 않는다.

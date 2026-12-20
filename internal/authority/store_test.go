@@ -80,6 +80,7 @@ func TestAuthorityStorePersistsGrantRevocationAndRevalidatesOnRestart(t *testing
 }
 
 func TestAuthorizeChainAndRunSerializesRevocationWithPublication(t *testing.T) {
+	guard := func(check func() error) error { return check() }
 	f := newAuthorityFixture(t)
 	root := t.TempDir()
 	store, err := Open(root)
@@ -108,7 +109,7 @@ func TestAuthorizeChainAndRunSerializesRevocationWithPublication(t *testing.T) {
 		}
 		return f.now.Add(2 * time.Hour)
 	}
-	if err := store.AuthorizeChainAndRun(f.subject.ID, chain, resolve, clock, f.delegate, f.archiveID, "", "archive.restore", func() error {
+	if err := store.AuthorizeChainAndRun(f.subject.ID, chain, resolve, clock, f.delegate, f.archiveID, "", "archive.restore", guard, func() error {
 		t.Fatal("published after authorization expired")
 		return nil
 	}); err == nil || calls < 2 {
@@ -120,10 +121,24 @@ func TestAuthorizeChainAndRunSerializesRevocationWithPublication(t *testing.T) {
 	}
 	revoke := signedAuthorityEvent(t, f, f.subject.ID, "3", mustHead(t, store, f.subject.ID, resolve, f.now.Add(time.Minute)), AuthorityRevokeGrant, GrantRevokePayload{GrantHash: grantHash}, f.now.Add(2*time.Minute))
 
+	// Waiting for a local session mutation can consume the remaining grant lifetime.
+	delayed := f.now.Add(time.Minute)
+	waited := false
+	waitForLocal := func(check func() error) error {
+		waited = true
+		delayed = f.now.Add(2 * time.Hour)
+		return check()
+	}
+	if err := store.AuthorizeChainAndRun(f.subject.ID, chain, resolve, func() time.Time { return delayed }, f.delegate, f.archiveID, "", "archive.restore", waitForLocal, func() error {
+		t.Fatal("published after local lock wait exhausted authorization")
+		return nil
+	}); err == nil || !waited {
+		t.Fatalf("delayed guard err=%v waited=%t", err, waited)
+	}
 	entered, release := make(chan struct{}), make(chan struct{})
 	published := make(chan error, 1)
 	go func() {
-		published <- store.AuthorizeChainAndRun(f.subject.ID, chain, resolve, func() time.Time { return f.now.Add(time.Minute) }, f.delegate, f.archiveID, "", "archive.restore", func() error {
+		published <- store.AuthorizeChainAndRun(f.subject.ID, chain, resolve, func() time.Time { return f.now.Add(time.Minute) }, f.delegate, f.archiveID, "", "archive.restore", guard, func() error {
 			close(entered)
 			<-release
 			return nil
@@ -148,7 +163,7 @@ func TestAuthorizeChainAndRunSerializesRevocationWithPublication(t *testing.T) {
 	}
 
 	called := false
-	if err := other.AuthorizeChainAndRun(f.subject.ID, chain, resolve, func() time.Time { return f.now.Add(3 * time.Minute) }, f.delegate, f.archiveID, "", "archive.restore", func() error {
+	if err := other.AuthorizeChainAndRun(f.subject.ID, chain, resolve, func() time.Time { return f.now.Add(3 * time.Minute) }, f.delegate, f.archiveID, "", "archive.restore", guard, func() error {
 		called = true
 		return nil
 	}); !errors.Is(err, ErrRevoked) || called {

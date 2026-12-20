@@ -567,6 +567,11 @@ func (s *Store) AuthorizeChain(subjectID string, chain []SignedGrant, resolve Au
 	return VerifyGrantChain(context, chain, audience, archiveID, snapshotID, action)
 }
 
+// PublicationGuard takes the final local authorization lock after external
+// identity resolution. It must run the supplied check synchronously under
+// that lock or return an error without calling it.
+type PublicationGuard func(func() error) error
+
 // AuthorizeChainAndRun verifies the exact current grant chain and runs a short
 // publication callback while holding the same cross-process lock used by
 // Apply. A revoke, transfer, or policy mutation accepted by this Store is
@@ -575,8 +580,8 @@ func (s *Store) AuthorizeChain(subjectID string, chain []SignedGrant, resolve Au
 // External identity/witness changes not yet committed to this Store remain
 // subject to the freshness of the supplied resolver observation; this is not
 // a distributed consensus primitive.
-func (s *Store) AuthorizeChainAndRun(subjectID string, chain []SignedGrant, resolve AuthorityIdentityResolver, clock func() time.Time, audience Principal, archiveID, snapshotID, action string, publish func() error) error {
-	if s == nil || resolve == nil || clock == nil || len(chain) == 0 || publish == nil {
+func (s *Store) AuthorizeChainAndRun(subjectID string, chain []SignedGrant, resolve AuthorityIdentityResolver, clock func() time.Time, audience Principal, archiveID, snapshotID, action string, guard PublicationGuard, publish func() error) error {
+	if s == nil || resolve == nil || clock == nil || len(chain) == 0 || guard == nil || publish == nil {
 		return ErrDenied
 	}
 	s.mu.Lock()
@@ -620,19 +625,21 @@ func (s *Store) AuthorizeChainAndRun(subjectID string, chain []SignedGrant, reso
 	if err != nil || identity.Frozen || validateIdentityState(identity, now) != nil {
 		return ErrStaleIdentity
 	}
-	// Resolution and lock acquisition can outlive a grant or identity observation.
-	checked := clock().UTC()
-	if checked.Before(now) || validateIdentityState(identity, checked) != nil {
-		return ErrStaleIdentity
-	}
-	verification := VerificationContext{
-		Subject: state.Subject, SubjectPolicyEpoch: state.Subject.PolicyEpoch,
-		RevokedGrantHashes: state.RevokedHashes, Identity: identity, Now: checked,
-	}
-	if err := VerifyGrantChain(verification, chain, audience, archiveID, snapshotID, action); err != nil {
-		return err
-	}
-	return publish()
+	return guard(func() error {
+		// Resolution and lock acquisition can outlive a grant or identity observation.
+		checked := clock().UTC()
+		if checked.Before(now) || validateIdentityState(identity, checked) != nil {
+			return ErrStaleIdentity
+		}
+		verification := VerificationContext{
+			Subject: state.Subject, SubjectPolicyEpoch: state.Subject.PolicyEpoch,
+			RevokedGrantHashes: state.RevokedHashes, Identity: identity, Now: checked,
+		}
+		if err := VerifyGrantChain(verification, chain, audience, archiveID, snapshotID, action); err != nil {
+			return err
+		}
+		return publish()
+	})
 }
 
 func (s *Store) Export(subjectID string) ([]SignedAuthorityEvent, error) {

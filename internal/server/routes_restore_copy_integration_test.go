@@ -38,6 +38,7 @@ type restorePublicationWitness struct {
 	allowServerIdentityWitness
 	copiesDir string
 	rejected  bool
+	onStaged  func() error
 }
 
 func (w *restorePublicationWitness) VerifyFreshness(_ context.Context, kind identitywitness.SubjectKind, _, _, _ string, _ time.Time) error {
@@ -48,6 +49,9 @@ func (w *restorePublicationWitness) VerifyFreshness(_ context.Context, kind iden
 		}
 		for _, entry := range entries {
 			if _, err := os.Stat(filepath.Join(w.copiesDir, entry.Name(), "copy.json")); err == nil {
+				if w.onStaged != nil {
+					return w.onStaged()
+				}
 				w.rejected = true
 				return identitywitness.ErrQuorum
 			}
@@ -309,6 +313,52 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	}
 	if entries, err := os.ReadDir(witness.copiesDir); err != nil || len(entries) != 0 {
 		t.Fatalf("plaintext after witness failure: entries=%d err=%v", len(entries), err)
+	}
+	// End this separate session after plaintext staging, before publication.
+	revoked, err := users.LoginAs("restore-owner", "restore-owner-secure-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherProcess, err := authn.Open(filepath.Join(root, "auth"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loggedOut := false
+	witness.onStaged = func() error {
+		if err := otherProcess.Logout(revoked.Token); err != nil {
+			return err
+		}
+		loggedOut = true
+		return nil
+	}
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), revoked))
+	entries, listErr := os.ReadDir(witness.copiesDir)
+	if !loggedOut || response.Code != http.StatusForbidden || listErr != nil || len(entries) != 0 {
+		t.Fatalf("post-staging logout: loggedOut=%t status=%d entries=%d err=%v", loggedOut, response.Code, len(entries), listErr)
+	}
+	role, err := users.CreateCustomRole("restore exporter", []authn.Permission{authn.PermissionRecordingRead, authn.PermissionRecordingExport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := users.CreateUserWithRolesAs(login.UserID, "exporter", "replica-exporter-passphrase", []string{role.ID}); err != nil {
+		t.Fatal(err)
+	}
+	exporter, err := users.LoginAs("exporter", "replica-exporter-passphrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	permissionRemoved := false
+	witness.onStaged = func() error {
+		_, err := otherProcess.UpdateCustomRole(role.ID, role.Name, []authn.Permission{authn.PermissionRecordingRead})
+		permissionRemoved = err == nil
+		return err
+	}
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), exporter))
+	entries, listErr = os.ReadDir(witness.copiesDir)
+	if !permissionRemoved || response.Code != http.StatusForbidden || listErr != nil || len(entries) != 0 {
+		t.Fatalf("post-staging role change: removed=%t status=%d entries=%d err=%v", permissionRemoved, response.Code, len(entries), listErr)
 	}
 	handler.identityWitness = allowServerIdentityWitness{}
 	response = httptest.NewRecorder()

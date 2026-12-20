@@ -462,31 +462,52 @@ func (s *Service) Authenticate(token string) (Session, error) {
 	}
 	var session Session
 	err := s.withAuthLock(func() error {
-		record, readErr := s.readSession(token)
-		if readErr != nil {
-			return ErrUnauthenticated
-		}
-		if !s.now().Before(record.expiresAt) || !validUserID(record.userID) {
-			_ = s.removeSession(token)
-			return ErrUnauthenticated
-		}
-		user, userErr := findUserRecordByID(filepath.Join(s.securityDir, usersFilename), record.userID)
-		if userErr != nil || user.Status != UserStatusActive || record.credentialEpoch != user.CredentialEpoch {
-			_ = s.removeSession(token)
-			return ErrUnauthenticated
-		}
-		store, storeErr := readUserStore(filepath.Join(s.securityDir, usersFilename))
-		if storeErr != nil {
-			return storeErr
-		}
-		session = Session{ID: record.id, ExpiresAt: record.expiresAt, UserID: user.ID, Login: user.Login,
-			Roles: append([]string(nil), user.Roles...), Permissions: permissionsForRoles(user.Roles, store.CustomRoles), Role: primaryRole(user.Roles)}
-		return nil
+		var err error
+		session, err = s.authenticateLocked(token)
+		return err
 	})
 	if err != nil {
 		return Session{}, ErrUnauthenticated
 	}
 	return session, nil
+}
+
+func (s *Service) authenticateLocked(token string) (Session, error) {
+	record, readErr := s.readSession(token)
+	if readErr != nil {
+		return Session{}, ErrUnauthenticated
+	}
+	if !s.now().Before(record.expiresAt) || !validUserID(record.userID) {
+		_ = s.removeSession(token)
+		return Session{}, ErrUnauthenticated
+	}
+	user, userErr := findUserRecordByID(filepath.Join(s.securityDir, usersFilename), record.userID)
+	if userErr != nil || user.Status != UserStatusActive || record.credentialEpoch != user.CredentialEpoch {
+		_ = s.removeSession(token)
+		return Session{}, ErrUnauthenticated
+	}
+	store, storeErr := readUserStore(filepath.Join(s.securityDir, usersFilename))
+	if storeErr != nil {
+		return Session{}, storeErr
+	}
+	return Session{ID: record.id, ExpiresAt: record.expiresAt, UserID: user.ID, Login: user.Login,
+		Roles: append([]string(nil), user.Roles...), Permissions: permissionsForRoles(user.Roles, store.CustomRoles), Role: primaryRole(user.Roles)}, nil
+}
+
+// WithSessionPermission serializes a short local commit with logout, role
+// changes and credential rotation. The callback must not perform network
+// operations or re-enter the auth service.
+func (s *Service) WithSessionPermission(token, userID string, permission Permission, commit func() error) error {
+	if token == "" || !validUserID(userID) || commit == nil {
+		return ErrUnauthenticated
+	}
+	return s.withAuthLock(func() error {
+		session, err := s.authenticateLocked(token)
+		if err != nil || session.UserID != userID || !HasPermission(Principal{UserID: session.UserID, Login: session.Login, Permissions: session.Permissions}, permission) || !s.now().Before(session.ExpiresAt) {
+			return ErrUnauthenticated
+		}
+		return commit()
+	})
 }
 
 // Logout durably revokes a session. Unknown and empty tokens are harmless.

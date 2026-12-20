@@ -134,7 +134,11 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	copy, err := s.restoreCopies.Restore(ctx, s.replicaCiphertexts, snapshot, bundle, dek, replication.Authorization{
 		SubjectID: request.OwnerSubjectID, Actor: actor, Chain: chain, Verifier: verifier,
-		PublishIfAllowed: replicaRestorePublisher(s.replicaLeases, request.ArchiveID, request.OwnerSubjectID, request.SnapshotID, actor, chain, verifier),
+		PublishIfAllowed: replicaRestorePublisher(s.replicaLeases, request.ArchiveID, request.OwnerSubjectID, request.SnapshotID, actor, chain, verifier, func(check func() error) error {
+			// Lock order: tombstone, OwnerSubject, local authentication.
+			// The last grant expiry check and visibility rename run under all three.
+			return s.auth.WithSessionPermission(authn.SessionToken(r), principal.UserID, authn.PermissionRecordingExport, check)
+		}),
 	})
 	if err != nil {
 		switch {
@@ -193,10 +197,10 @@ type replicaRestorePublicationStore interface {
 }
 
 type replicaRestorePublicationAuthorizer interface {
-	AuthorizeAndRun(context.Context, string, string, string, string, authority.Principal, []authority.SignedGrant, func() time.Time, func() error) error
+	AuthorizeAndRun(context.Context, string, string, string, string, authority.Principal, []authority.SignedGrant, func() time.Time, authority.PublicationGuard, func() error) error
 }
 
-func replicaRestorePublisher(store replicaLeaseStore, archiveID, subjectID, snapshotID string, actor authority.Principal, chain []authority.SignedGrant, verifier lease.Authorizer) func(context.Context, func() error) error {
+func replicaRestorePublisher(store replicaLeaseStore, archiveID, subjectID, snapshotID string, actor authority.Principal, chain []authority.SignedGrant, verifier lease.Authorizer, guard authority.PublicationGuard) func(context.Context, func() error) error {
 	return func(ctx context.Context, publish func() error) error {
 		publisher, ok := store.(replicaRestorePublicationStore)
 		if !ok {
@@ -208,7 +212,7 @@ func replicaRestorePublisher(store replicaLeaseStore, archiveID, subjectID, snap
 		}
 		err = publisher.PublishRestoreIfNotTombstoned(ctx, archiveID, func() error {
 			publicationStarted := false
-			err := authorizer.AuthorizeAndRun(ctx, subjectID, archiveID, snapshotID, "archive.restore", actor, chain, time.Now, func() error {
+			err := authorizer.AuthorizeAndRun(ctx, subjectID, archiveID, snapshotID, "archive.restore", actor, chain, time.Now, guard, func() error {
 				publicationStarted = true
 				return publish()
 			})

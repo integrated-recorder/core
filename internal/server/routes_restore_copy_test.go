@@ -71,7 +71,7 @@ func TestReplicaRestorePublicationGuardRechecksTombstoneAtCommitBoundary(t *test
 		t.Fatalf("initial state should allow restore staging: blocked=%t err=%v", blocked, err)
 	}
 	store.tombstones = []lease.TombstoneRecord{{Signed: lease.SignedTombstone{Tombstone: lease.Tombstone{ArchiveID: archiveID}}}}
-	publish := replicaRestorePublisher(store, archiveID, "os_AAAAAAAAAAAAAAAAAAAAAA", "snap_"+strings.Repeat("b", 64), authority.Principal{Kind: authority.PrincipalNode, ID: "nd_AAAAAAAAAAAAAAAAAAAAAA"}, nil, restorePublicationAuthFixture{})
+	publish := replicaRestorePublisher(store, archiveID, "os_AAAAAAAAAAAAAAAAAAAAAA", "snap_"+strings.Repeat("b", 64), authority.Principal{Kind: authority.PrincipalNode, ID: "nd_AAAAAAAAAAAAAAAAAAAAAA"}, nil, restorePublicationAuthFixture{}, func(check func() error) error { return check() })
 	if err := publish(context.Background(), func() error { return nil }); !errors.Is(err, replication.ErrRestoreTombstoned) {
 		t.Fatalf("newly committed tombstone was not enforced at final publication: %v", err)
 	}
@@ -87,8 +87,8 @@ func (restorePublicationAuthFixture) Authorize(context.Context, string, string, 
 	return nil
 }
 
-func (restorePublicationAuthFixture) AuthorizeAndRun(_ context.Context, _, _, _, _ string, _ authority.Principal, _ []authority.SignedGrant, _ func() time.Time, publish func() error) error {
-	return publish()
+func (restorePublicationAuthFixture) AuthorizeAndRun(_ context.Context, _, _, _, _ string, _ authority.Principal, _ []authority.SignedGrant, _ func() time.Time, guard authority.PublicationGuard, publish func() error) error {
+	return guard(publish)
 }
 
 func TestDecodeRestoreDataKeyRequiresCanonicalJSONBase64URL(t *testing.T) {

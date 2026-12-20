@@ -50,7 +50,7 @@ func (a FederatedAuthority) PreparePublication(ctx context.Context, subjectID st
 // publication. Witness freshness is the latest successfully verified local
 // observation; this method does not claim global consensus or prevent an
 // unseen remote change from arriving after this operation.
-func (a FederatedAuthority) AuthorizeAndRun(ctx context.Context, subjectID, archiveID, snapshotID, action string, audience authority.Principal, chain []authority.SignedGrant, clock func() time.Time, publish func() error) error {
+func (a FederatedAuthority) AuthorizeAndRun(ctx context.Context, subjectID, archiveID, snapshotID, action string, audience authority.Principal, chain []authority.SignedGrant, clock func() time.Time, guard authority.PublicationGuard, publish func() error) error {
 	if clock == nil || len(chain) == 0 || publish == nil {
 		return ErrDenied
 	}
@@ -58,5 +58,5 @@ func (a FederatedAuthority) AuthorizeAndRun(ctx context.Context, subjectID, arch
 	if err != nil {
 		return err
 	}
-	return prepared.AuthorizeAndRun(ctx, subjectID, archiveID, snapshotID, action, audience, chain, clock, publish)
+	return prepared.AuthorizeAndRun(ctx, subjectID, archiveID, snapshotID, action, audience, chain, clock, guard, publish)
 }

@@ -133,6 +133,19 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: go test -c -o "${RUNNER_TEMP}/storageprocess-upgrade-fixture.test" ./internal/storageprocess
+      - name: Resume ciphertext transfer after kernel ENOSPC on a private tmpfs
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          fixture=$(mktemp -d "${RUNNER_TEMP}/replica-quota.XXXXXXXX")
+          go test -c -o "$fixture/replication.test" ./internal/replication
+          printf '%s\n' 'FROM scratch' 'COPY replication.test /replication.test' > "$fixture/Dockerfile"
+          image=$(docker build --quiet "$fixture")
+          docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777 \
+            --tmpfs /quota:rw,nosuid,nodev,noexec,size=1m,mode=1777 \
+            -e IR_TEST_PRIVATE_TMPFS=1 "$image" /replication.test \
+            -test.v -test.run '^TestCiphertextResumeOnFullTmpfs$' -test.timeout 1m
       - name: Install published RC12 and upgrade to exact v0.2 development image
         env:
           IR_RUN_RC12_V020_DOCKER_E2E: '1'

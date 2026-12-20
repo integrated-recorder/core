@@ -1002,6 +1002,11 @@ func TestCiphertextImportRechecksLeaseAndTombstoneBeforePublication(t *testing.T
 }
 
 func TestCiphertextImportResumesFromDurableProviderCheckpoint(t *testing.T) {
+	checkCiphertextResume(t, t.TempDir(), nil)
+}
+
+func checkCiphertextResume(t *testing.T, dir string, pressure func(*Store) func()) {
+	t.Helper()
 	ctx := context.Background()
 	sourceStore, err := Open(filepath.Join(t.TempDir(), "source"))
 	if err != nil {
@@ -1047,7 +1052,7 @@ func TestCiphertextImportResumesFromDurableProviderCheckpoint(t *testing.T) {
 	for _, encrypted := range state.current.Offer.Offer.EncryptedObjectSet {
 		state.current.Progress = append(state.current.Progress, lease.Progress{ObjectID: encrypted.ObjectID, CommittedOffset: "0"})
 	}
-	importer, err := Open(filepath.Join(t.TempDir(), "replica"))
+	importer, err := Open(filepath.Join(dir, "replica"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1113,6 +1118,22 @@ func TestCiphertextImportResumesFromDurableProviderCheckpoint(t *testing.T) {
 	}
 	if info, err := os.Stat(state.checkpointPath); err != nil || info.Size() != int64(split) || len(state.current.Checkpoints) != 1 {
 		t.Fatalf("disk-full write changed committed prefix: size=%v checkpoints=%d err=%v", info, len(state.current.Checkpoints), err)
+	}
+	if pressure != nil {
+		release := pressure(importer)
+		_, writeErr := importer.ImportCiphertextChunk(ctx, authorization, snapshot, manifest, object, strconv.Itoa(split), bytes.NewReader(ciphertext[split:]), provider)
+		release()
+		if !errors.Is(writeErr, ErrObjectUnavailable) || len(state.current.Checkpoints) != 1 {
+			t.Fatalf("quota failure advanced checkpoint or returned unexpected error: %v", writeErr)
+		}
+		prefix, err := os.ReadFile(state.checkpointPath)
+		if err != nil || !bytes.Equal(prefix, ciphertext[:split]) {
+			t.Fatal("quota failure changed the committed prefix")
+		}
+		importer, err = Open(importer.root)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	partialInfo, err := os.Lstat(state.checkpointPath)
 	if err != nil || partialInfo.Mode().Perm() != 0600 || !partialInfo.Mode().IsRegular() || partialInfo.Mode()&os.ModeSymlink != 0 {

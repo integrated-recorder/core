@@ -640,11 +640,24 @@ class GitHub:
     def __init__(self) -> None:
         # Respect the operator's ordinary HTTPS proxy configuration for GitHub.
         self.opener = urllib.request.build_opener()
+        self.api_token = os.environ.get("IR_INSTALL_GITHUB_API_TOKEN", "").strip()
+        if self.api_token and not re.fullmatch(r"[A-Za-z0-9_-]+", self.api_token):
+            raise InstallError("IR_INSTALL_GITHUB_API_TOKEN has an invalid format.")
+        # A credentialed API request must never follow a redirect to a release
+        # asset host. Release downloads continue to use the anonymous opener.
+        self.api_opener = (
+            urllib.request.build_opener(_NoRedirectHandler()) if self.api_token else self.opener
+        )
 
     def read(self, url: str, accept: str = "application/vnd.github+json", limit: int = 2 * 1024 * 1024) -> bytes:
-        request = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "integrated-recorder-installer/1"})
+        headers = {"Accept": accept, "User-Agent": "integrated-recorder-installer/1"}
+        credentialed_api = bool(self.api_token) and is_official_repository_api_url(url)
+        if credentialed_api:
+            headers["Authorization"] = f"Bearer {self.api_token}"
+        request = urllib.request.Request(url, headers=headers)
         try:
-            with self.opener.open(request, timeout=25) as response:
+            opener = self.api_opener if credentialed_api else self.opener
+            with opener.open(request, timeout=25) as response:
                 data = response.read(limit + 1)
         except urllib.error.HTTPError as exc:
             code = exc.code
@@ -715,10 +728,38 @@ class GitHub:
         )
 
 
+def is_official_repository_api_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+        decoded_path = urllib.parse.unquote(parsed.path, errors="strict")
+    except (TypeError, ValueError):
+        return False
+    path_parts = decoded_path.split("/")
+    path_prefix = ["", "repos", "integrated-recorder", "core"]
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname == "api.github.com"
+        and port in (None, 443)
+        and parsed.username is None
+        and parsed.password is None
+        and path_parts[:4] == path_prefix
+        and all(part not in (".", "..") for part in path_parts)
+        and "\\" not in decoded_path
+        and urllib.parse.quote(decoded_path, safe="/-._~") == parsed.path
+    )
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def run(args: list[str], *, capture: bool = True, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     try:
         completed = subprocess.run(
             args,
+            env={k: v for k, v in os.environ.items() if k != "IR_INSTALL_GITHUB_API_TOKEN"},
             check=False,
             text=True,
             stdout=subprocess.PIPE if capture else None,

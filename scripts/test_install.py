@@ -94,6 +94,54 @@ class ReleaseSelectionTests(unittest.TestCase):
         with self.assertRaises(install.InstallError):
             install.select_release([release("v0.1.0-rc.8", True, draft=True)], "v0.1.0-rc.8")
 
+    def test_optional_api_token_is_scoped_to_official_api_and_never_sent_to_asset_host(self):
+        api_response = mock.MagicMock()
+        api_response.__enter__.return_value.read.return_value = b"{}"
+        anonymous_response = mock.MagicMock()
+        anonymous_response.__enter__.return_value.read.return_value = b"asset"
+        api_opener = mock.MagicMock()
+        api_opener.open.return_value = api_response
+        anonymous_opener = mock.MagicMock()
+        anonymous_opener.open.return_value = anonymous_response
+
+        with mock.patch.dict(os.environ, {"IR_INSTALL_GITHUB_API_TOKEN": "github-actions-token_123"}), \
+             mock.patch.object(install.urllib.request, "build_opener", side_effect=[anonymous_opener, api_opener]):
+            api = install.GitHub()
+            api.read(install.API_ROOT + "/releases")
+            api.read("https://github.com/integrated-recorder/core/releases/download/v1.2.3/release.json")
+            api.read("https://api.github.com.evil.example/repos/integrated-recorder/core/releases")
+            api.read("https://api.github.com/repos/integrated-recorder/core-evil/releases")
+            api.read("https://api.github.com/repos/integrated-recorder/core/../other/repository/releases")
+
+        api_request = api_opener.open.call_args_list[0].args[0]
+        self.assertEqual(api_request.get_header("Authorization"), "Bearer github-actions-token_123")
+        self.assertIsNone(install._NoRedirectHandler().redirect_request(
+            api_request, None, 302, "Found", {},
+            "https://github.com/integrated-recorder/core/releases/download/v1.2.3/release.json",
+        ))
+        self.assertEqual(anonymous_opener.open.call_count, 4)
+        for call in anonymous_opener.open.call_args_list:
+            request = call.args[0]
+            self.assertIsNone(request.get_header("Authorization"))
+
+    def test_api_token_is_not_inherited_by_build_or_git_commands(self):
+        with mock.patch.dict(os.environ, {"IR_INSTALL_GITHUB_API_TOKEN": "sentinel"}), \
+             mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            install.run(["docker", "compose", "build"])
+            self.assertNotIn("IR_INSTALL_GITHUB_API_TOKEN", run.call_args.kwargs["env"])
+
+    def test_public_installer_api_requests_remain_anonymous_without_optional_token(self):
+        response = mock.MagicMock()
+        response.read.return_value = b"{}"
+        opener = mock.MagicMock()
+        opener.open.return_value.__enter__.return_value = response
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(install.urllib.request, "build_opener", return_value=opener):
+            api = install.GitHub()
+            api.read(install.API_ROOT + "/releases")
+        request = opener.open.call_args.args[0]
+        self.assertIsNone(request.get_header("Authorization"))
+
     def test_existing_install_is_pinned_unless_upgrade_is_explicit(self):
         pinned = {"tag": "v1.0.0", "commit": COMMIT, "channel": "stable"}
         self.assertEqual(install.pinned_release_decision(pinned, None, None, False), ("preserve-current", pinned))

@@ -1967,7 +1967,7 @@ func (c *Client) RenewReplicaLease(ctx context.Context, destination *lease.Store
 	}
 	offer := current.Offer.Offer
 	if offer.LeaseID != leaseID || offer.ArchiveID != archiveID || offer.SnapshotID != snapshotID ||
-		offer.OwnerSubjectID != c.scope.OwnerSubjectID || offer.ProviderNodeID != c.scope.NodeID || current.OfferHash == "" {
+		offer.OwnerSubjectID != c.scope.OwnerSubjectID || offer.ProviderNodeID != c.scope.NodeID || !c.matchesReplicaSource(current.Offer, current.OfferHash) {
 		return lease.Lease{}, ErrInvalidRequest
 	}
 	// Replay the durable outbox first. Fetching the source's newest

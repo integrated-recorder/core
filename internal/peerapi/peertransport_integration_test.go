@@ -488,6 +488,20 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if err != nil || providerPending.Status != lease.StatusRenewing || providerPending.PendingRenewal == nil {
 		t.Fatalf("provider renewal was not left restartable after source acknowledgment: status=%q pending=%t err=%v", providerPending.Status, providerPending.PendingRenewal != nil, err)
 	}
+	// After restart the durable pending request must never be signed for
+	// another authenticated Node, even one selected by the caller's scope.
+	_, otherInfo := newPeerAPINode(t)
+	otherScope := *providerClient.scope
+	otherScope.TargetNodeID = otherInfo.NodeID
+	otherSession := &memorySession{sessionID: "other-peer", remote: authority.Principal{Kind: authority.PrincipalNode, ID: otherInfo.NodeID}}
+	misrouted, err := NewScopedClient(otherSession, MaxPeerResponseBytes, otherScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := &renewalSigningProbe{}
+	if _, err := misrouted.RenewReplicaLease(ctx, localLeases, probe, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID); !errors.Is(err, ErrInvalidRequest) || probe.called {
+		t.Fatalf("wrong source replay reached signer=%t error=%v", probe.called, err)
+	}
 	renewedProvider, err := providerClient.RenewReplicaLease(ctx, localLeases, targetNode, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
 	if err != nil || renewedProvider.Status != lease.StatusActive || len(renewedProvider.Renewals) != 1 {
 		t.Fatalf("peer renewal transport at provider: status=%q renewals=%d err=%v", renewedProvider.Status, len(renewedProvider.Renewals), err)
@@ -1543,4 +1557,11 @@ func relocateDamagedCopy(t *testing.T, ctx context.Context, source Service, node
 			t.Fatal("replacement deletion not reconciled")
 		}
 	}
+}
+
+type renewalSigningProbe struct{ called bool }
+
+func (s *renewalSigningProbe) SignReplicaRenewalReceipt(lease.SignedRenewalRequest) (lease.SignedRenewal, error) {
+	s.called = true
+	return lease.SignedRenewal{}, errors.New("receipt signing attempted")
 }

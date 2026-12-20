@@ -173,3 +173,8 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - M9 — `57483e570ebc63efa2387ca60529b1557d5d3e0b` [Linux Docker 50632166168](https://github.com/integrated-recorder/core/actions/runs/50632166168) 통과. 설치 완료 RC12의 세대 aae846ec → 후보 ef2138d0(기존 세 핀 일치) → 번들 HLS 변경 후 7d316849(두 이미지 HLS 해시와 각 catalog 일치, storage set·instance 동일)를 구분했다. 최종 검증 실패 후 pending 재개·재생성, Owner/Viewer 세션·CSRF, 격리 archive fixture와 공개 network config 보존을 검증했다. 실제 고객 설치와 외부 witness 통신은 검증하지 않았다.
 - M7 — `17bbaa0a` 수락 없이 종료된 제안이 재개 후에도 24바이트를 차지하던 회귀 및 외부 노드의 영수증을 로컬 수락으로 처리하던 Store 경계를 수정했다. `6fb33955` 실제 staging 가용 블록과 미완료 수신량을 비교한다. macOS에서 ProviderSpace/Capacity 관련 race 10회, lease·replication·peerapi·control-plane 일반 및 race, 전체 vet/build 통과. 파일시스템 조회와 가용량 주입 시험이며 실제 NFS 고갈 시험은 남아 있다.
 - M6/M8 — [50632166358](https://github.com/integrated-recorder/core/actions/runs/50632166358)의 Frontend에서 권한 부여/폐기와 Offer 재개 두 테스트가 5초를 넘겼다. 버튼 검색 범위를 좁히고 역할·표시·접근성 이름을 검증한다. 시간 제한은 유지했다. 로컬 typecheck·lint·306 tests·build 통과. 해당 실행의 same-host 브라우저 통과는 물리 모바일 증거가 아니다.
+
+### 2026-12-20 복원 요청과 손상된 원격 객체
+
+- M5/M6 — `0d01a3fa` 이전에는 중복 확인·epoch·이스케이프된 키·대소문자 별칭이 복원 요청 구조 검사를 통과했다(저장소 없는 fixture에서 503). 변경 후 400으로 거부한다. `70f8cad6`의 실제 HTTP handler 회귀시험에서 복원 준비 후 두 번째 로컬 Store 핸들이 서명된 폐기 결정을 반영한 경우, Discovery 두 곳이 이전 이력을 제공해도 게시 거부(403)·평문 잔여 0·폐기 지속을 확인했다. macOS server 대상 race 2회. 아직 도착하지 않은 원격 변경에 대한 보장은 없다.
+- M2/M7 — `f7d129d0`의 macOS loopback Pion 통합 시험은 격리 Provider 파일의 같은 크기 바이트 변조를 두 번 읽고 복호화 거부·평문 출력 0을 확인했다. 잘린 파일은 온전한 범위 요청에 실패했다. peerapi·witnessservice·identitywitness·control-plane 대상 race 3회 통과. 세 개의 HTTPS Witness 서비스에서 부분 게시·재시작·구 이력 복원·재동기화·정족수 미달을 검증했다. 단일 프로세스 안의 독립 저장소 시험이다. 손상 판정 및 재배치 planner 시험과 실제 peer를 거친 재배치 완료 검증은 구별한다.

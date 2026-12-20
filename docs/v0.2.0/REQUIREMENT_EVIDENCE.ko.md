@@ -277,3 +277,12 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `f1ae949067e724226928623480b4f194f8db5786`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50653520037) 5개 작업과 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50653520114)가 성공했다. 이 후보에서 신규 Node Key의 재생성 없는 보존과 격리된 RC12 설치의 복원 시험을 확인했다. 운영 백업, 독립 노드와 실제 NFS는 검증하지 않았다.
 - `68390971`의 설치기 단위시험은 활성화 전 실패에서만 이전 Compose 재기동을 허용하고 활성화 후 또는 상태 불명 시 금지한다. 세 경우 모두 동일한 pending 대상 재시도를 검증했다. macOS에서 `python3 -B -m unittest discover -s scripts -p 'test_install*.py'` 56개 중 55개 성공, Docker 1개 생략.
 - `57337ef1`의 `TestCheckpointBeforeAcceptanceCannotCorruptStore`는 서명된 체크포인트가 수락보다 이르면 저장을 거부하고 기존 상태를 재조회하며 동일한 초는 허용한다. 기존 구현에서는 잘못된 기록이 수락됐다. macOS arm64에서 해당 시험 race 25회와 `go test -race -count=1 ./internal/lease` 성공. 이미 손상된 상태를 임의 복구하지 않는다.
+
+### M0·M2·M5·M6·M8 — 재키잉과 소유권 이전의 제품 경로
+
+- `970994fbd9a6cce183bb04fd0e7666eda09ebc8e` [CI](https://github.com/integrated-recorder/core/actions/runs/50655047461)와 [격리 Docker](https://github.com/integrated-recorder/core/actions/runs/50655047415) 통과. 아래 변경 전 기준이다.
+- `6710fc36`에서 Engine IPC의 대문자 필드를 그대로 내보내 HTTP 200 이후 브라우저가 검증 결과를 거절하던 문제를 수정했다. 실제 Engine IPC와 재개방한 저장소를 브라우저 응답 9개 필드와 독립 대조했다. 수정 전 실패, 수정 후 일반 및 관련 race 3회 통과.
+- `fc511607`은 Witness 설정·응답에서 Go JSON의 대소문자 및 유니코드 별칭을 거부한다. 수정 전 혼합 표기를 수락했다. 클라이언트·서버 일반 및 race 통과, macOS에서 `FuzzWitnessFieldNames` 15초 303,608회 통과. Quorum 응답은 전역 최신성 증명이 아니다.
+- `5d0368a5`는 이전 전의 서명자가 새 제어자와 다르다는 이유로 정상 이력 게시·가져오기가 실패하던 경로와, 잘못된 최종 제어자 표기를 허용하던 오류를 수정했다. Discovery·authority·witnessservice·identitywitness 일반 및 race, 이전 이력 가져오기 race 10회 통과. 기존 제어자의 유효한 외부 서명만으로 수신자 동의를 대체할 수 없다.
+- `e54c2f79`에서 인증 채널에 동시에 대기하던 3개 조회의 HTTP 504를 재현하고, 순차 조회와 이미 확인한 헤드 봉투 재사용으로 수정했다. HTTP 20초 제한은 그대로 유지했다. macOS arm64에서 `cd web && IR_E2E_BROWSER_CHANNEL=chrome IR_E2E_REKEY_TRANSFER=1 npm run test:e2e:replica-lifecycle` 통과(2.4분). Chrome 가상 인증기, 로컬 HTTPS와 별도 프로세스, HLS fixture의 실제 수집·봉인, 소스의 암호화 Offer, 다른 신원으로 접속, 두 epoch 매니페스트와 수신자 측 객체 검증, 양측 서명, 기존 권한 제거, 이전 해시 기반 잠금, 완료 서명과 이전 제어자의 재동기화를 확인했다. 타입 검사·lint·316개 단위시험·빌드 통과.
+- 이 시험은 암호화 Offer에서 분기한다. 기존 복제·재생·복원·폐기와 갱신 검증, 이번 이전 시험을 한 Lease의 연속 수명주기라고 간주하지 않는다. 다중 스냅샷의 실제 네트워크 전송, 외부 NAT/TURN, 물리 iPhone과 독립 검토는 여전히 별도 게이트다.

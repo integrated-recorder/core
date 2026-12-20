@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -569,6 +570,41 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	handler.ServeHTTP(objectResponse, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+objectPath, "", login))
 	if objectResponse.Code != http.StatusOK || !bytes.Equal(objectResponse.Body.Bytes(), payload) {
 		t.Fatalf("restored object status=%d bytes=%d body=%q", objectResponse.Code, objectResponse.Body.Len(), objectResponse.Body.String())
+	}
+	for _, test := range []struct {
+		header       string
+		status       int
+		contentRange string
+		body         []byte
+	}{
+		{"bytes=2-7", 206, fmt.Sprintf("bytes 2-7/%d", len(payload)), payload[2:8]},
+		{"bytes=-3", 206, fmt.Sprintf("bytes %d-%d/%d", len(payload)-3, len(payload)-1, len(payload)), payload[len(payload)-3:]},
+		{"bytes=9999-", 416, fmt.Sprintf("bytes */%d", len(payload)), nil},
+		{"bytes=0-1,5-6", 416, fmt.Sprintf("bytes */%d", len(payload)), nil},
+	} {
+		req := authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+objectPath, "", login)
+		req.Header.Set("Range", test.header)
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != test.status || res.Header().Get("Content-Range") != test.contentRange || res.Header().Get("Content-Length") != fmt.Sprint(len(test.body)) || res.Header().Get("Accept-Ranges") != "bytes" || res.Header().Get("Cache-Control") != "private, no-store" || !bytes.Equal(res.Body.Bytes(), test.body) {
+			t.Fatalf("restored range %s: status=%d range=%q bytes=%d", test.header, res.Code, res.Header().Get("Content-Range"), res.Body.Len())
+		}
+	}
+	manifest, err := restoreCopies.Get(context.Background(), restored.RecordingID)
+	if err != nil || len(manifest.Objects) != 1 {
+		t.Fatalf("read restored manifest: %v", err)
+	}
+	damaged := bytes.Clone(payload)
+	damaged[len(damaged)-1] ^= 1
+	if err := os.WriteFile(filepath.Join(witness.copiesDir, restored.RecordingID, "content", manifest.Objects[0].Path), damaged, 0600); err != nil {
+		t.Fatal(err)
+	}
+	req := authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+objectPath, "", login)
+	req.Header.Set("Range", "bytes=9-24")
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusNotFound || bytes.Contains(res.Body.Bytes(), payload[9:25]) {
+		t.Fatalf("corruption outside requested range was not rejected: %d", res.Code)
 	}
 }
 

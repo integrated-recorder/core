@@ -478,7 +478,13 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
       const objectResponse = await c.page.request.get(objectURL.href)
       expect(objectResponse.headers()['cache-control']).toContain('no-store')
       expect(objectResponse.status()).toBe(200)
-      restoredHashes.push(createHash('sha256').update(await objectResponse.body()).digest('hex'))
+      const whole = await objectResponse.body()
+      restoredHashes.push(createHash('sha256').update(whole).digest('hex'))
+      const part = await c.page.request.get(objectURL.href, { headers: { Range: 'bytes=2-7' } })
+      expect(part.status()).toBe(206)
+      expect(part.headers()['content-range']).toBe(`bytes 2-7/${whole.length}`)
+      expect(part.headers()['cache-control']).toContain('no-store')
+      expect((await part.body()).equals(whole.subarray(2, 8))).toBe(true)
     }
     const expectedHashes = await Promise.all(['init.mp4', 'segment00.m4s', 'segment01.m4s', 'segment02.m4s'].map(async name =>
       createHash('sha256').update(await readFile(new URL(`./fixtures/peer-playback/${name}`, import.meta.url))).digest('hex'),

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path"
@@ -439,11 +440,31 @@ func (s *Server) restoredCopyObject(w http.ResponseWriter, r *http.Request) {
 	}
 	defer reader.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(object.Size, 10))
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if _, err := io.Copy(w, reader); err != nil {
-		return
+	w.Header().Set("Accept-Ranges", "bytes")
+	// OpenObject verified the complete payload. Seek on that same descriptor,
+	// never reopen the path or verify only the requested slice.
+	status, length := http.StatusOK, object.Size
+	if ranges := r.Header.Values("Range"); len(ranges) != 0 && r.Header.Get("If-Range") == "" {
+		offset, count, valid := parseSingleByteRange(ranges[0], object.Size)
+		if len(ranges) != 1 || !valid {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", object.Size))
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if _, err := reader.Seek(offset, io.SeekStart); err != nil {
+			writeCodedError(w, http.StatusNotFound, "restored_archive_not_found", "Restored archive playback asset was not found.")
+			return
+		}
+		status, length = http.StatusPartialContent, count
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+count-1, object.Size))
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = io.CopyN(w, reader, length)
 	}
 }
 

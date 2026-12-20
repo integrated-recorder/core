@@ -380,7 +380,7 @@ func (s *RestoreCopyStore) ReadPlaylist(ctx context.Context, recordingID, relati
 // OpenObject returns a fully digest-verified object stream. The path is
 // resolved only from the persisted restore manifest; no caller-supplied path
 // is joined to the store root.
-func (s *RestoreCopyStore) OpenObject(ctx context.Context, recordingID, objectID string) (io.ReadCloser, RestoredObject, error) {
+func (s *RestoreCopyStore) OpenObject(ctx context.Context, recordingID, objectID string) (io.ReadSeekCloser, RestoredObject, error) {
 	copy, err := s.Get(ctx, recordingID)
 	if err != nil {
 		return nil, RestoredObject{}, err

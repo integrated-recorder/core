@@ -449,13 +449,26 @@ func runPeerTransportProcessHelper(t *testing.T) {
 	if peer.Data.Remote().ID != config.RemoteNodeID {
 		t.Fatal("authenticated peer Node ID does not match configured remote")
 	}
-	if relay, known := peer.SelectedRelay(); !known || relay != config.ICE.RelayOnly {
+	// Every TURN-equipped scenario has either disjoint internal bridges
+	// or a relay-only policy. In automatic mode, prove that host candidates
+	// were also gathered; success must not come from silently forcing relay.
+	wantRelay := len(config.ICE.Servers) > 0
+	if wantRelay && !config.ICE.RelayOnly {
+		local := peer.PeerConnection.LocalDescription()
+		if local == nil || !strings.Contains(local.SDP, " typ host") || !strings.Contains(local.SDP, " typ relay") {
+			t.Fatal("expected both direct and TURN candidates in automatic mode")
+		}
+	}
+	if relay, known := peer.SelectedRelay(); !known || relay != wantRelay {
 		t.Fatal("unexpected selected transport")
 	}
 	pair, err := peer.PeerConnection.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
-	if err != nil || pair == nil || (pair.Local.Typ == webrtc.ICECandidateTypeRelay) != config.ICE.RelayOnly || (pair.Remote.Typ == webrtc.ICECandidateTypeRelay) != config.ICE.RelayOnly ||
-		pair.Local.Protocol != webrtc.ICEProtocolUDP || pair.Remote.Protocol != webrtc.ICEProtocolUDP {
-		t.Fatal("unexpected selected ICE candidate types or protocol")
+	if err != nil || pair == nil || pair.Local.Protocol != webrtc.ICEProtocolUDP || pair.Remote.Protocol != webrtc.ICEProtocolUDP {
+		t.Fatal("expected a selected UDP candidate pair")
+	}
+	localRelay, remoteRelay := pair.Local.Typ == webrtc.ICECandidateTypeRelay, pair.Remote.Typ == webrtc.ICECandidateTypeRelay
+	if (localRelay || remoteRelay) != wantRelay || (config.ICE.RelayOnly && !(localRelay && remoteRelay)) {
+		t.Fatalf("unexpected candidate pair types: local=%v remote=%v", pair.Local.Typ, pair.Remote.Typ)
 	}
 	writePeerProcessEvent(peerProcessEvent{Kind: "connected", RemoteNodeID: peer.Data.Remote().ID})
 	go func() {

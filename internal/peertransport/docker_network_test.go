@@ -17,7 +17,7 @@ import (
 
 // The REST secret stays in the parent. Only short-lived, node-specific
 // credentials travel over the child stdin pipe.
-func (n processNetwork) withRelay(t *testing.T) processNetwork {
+func (n processNetwork) withRelay(t *testing.T, relayOnly bool) processNetwork {
 	t.Helper()
 	var key [32]byte
 	if _, err := rand.Read(key[:]); err != nil {
@@ -42,7 +42,7 @@ func (n processNetwork) withRelay(t *testing.T) processNetwork {
 			t.Error(err)
 		}
 	})
-	n.turn, err = NewTURNAuthConfig([]string{"turn:" + socket.LocalAddr().String() + "?transport=udp"}, nil, []byte(secret), 2*time.Minute, true)
+	n.turn, err = NewTURNAuthConfig([]string{"turn:" + socket.LocalAddr().String() + "?transport=udp"}, nil, []byte(secret), 2*time.Minute, relayOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func (n processNetwork) withRelay(t *testing.T) processNetwork {
 
 func TestPeerTransportSeparateProcessRelay(t *testing.T) {
 	n := processNetwork{gateway: "127.0.0.1"}
-	runProcessPair(t, n.withRelay(t), n.withRelay(t))
+	runProcessPair(t, n.withRelay(t, true), n.withRelay(t, true))
 }
 
 func runnerDocker(args ...string) *exec.Cmd {
@@ -110,5 +110,8 @@ func TestPeerTransportDockerNetworks(t *testing.T) {
 		t.Fatal("expected distinct bridges")
 	}
 	t.Run("direct-shared-bridge", func(t *testing.T) { runProcessPair(t, a, a) })
-	t.Run("relay-separate-bridges", func(t *testing.T) { runProcessPair(t, a.withRelay(t), b.withRelay(t)) })
+	t.Run("relay-separate-bridges", func(t *testing.T) { runProcessPair(t, a.withRelay(t, true), b.withRelay(t, true)) })
+	t.Run("automatic-fallback-separate-bridges", func(t *testing.T) {
+		runProcessPair(t, a.withRelay(t, false), b.withRelay(t, false))
+	})
 }

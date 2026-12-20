@@ -300,3 +300,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `63f8249c`에서 관리자 세션 목록에만 현재 선택된 ICE 쌍의 직접 연결·TURN 중계 구분을 추가했다. 신뢰 결정, 권한 및 자동 복제는 이 값에 의존하지 않는다. 후보 주소와 포트는 전달하지 않는다. 미확인 상태는 직접 연결로 간주하지 않는다.
 - macOS arm64에서 `go vet ./...`, `go build ./...`, peertransport·peerapi·web/e2e/backend race, server PeerSession race 3회, 프런트엔드 타입 검사·lint·316개 단위시험·빌드 통과. `cd web && IR_E2E_RELAY_ONLY=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 통과(2.4분). 별도 프로세스 양쪽의 실제 선택 쌍, 관리자 화면, 로컬 TURN 전송 관측, 복제·재생·복원·폐기·재시작을 함께 검사한다. 외부 NAT 및 물리 장비는 미검증이다.
 - 선행 `6b389203`의 [전체 CI](https://github.com/integrated-recorder/core/actions/runs/50658248325)와 [RC12→후보 및 tmpfs ENOSPC](https://github.com/integrated-recorder/core/actions/runs/50658248323)는 성공했다. 격리 Linux Docker에서 UID 10001의 실제 커널 공간 부족과 재개를 확인했다. 구버전 진단용 작업 4개는 브랜치 조건으로 제외됐다. 실제 NFS 또는 사용자 백업 복구 증거로 사용하지 않는다.
+
+### M0·M4·M9 — 라이브 V2 루트 교체와 재생 범위 조회
+
+- `a6d83eee`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50660143258)는 브라우저 작업(직접·중계·이전 포함)과 Go 일반·race, 프런트엔드는 성공했지만 서명 업데이트 3차 반복의 업데이트 전 첫 미디어 범위 요청에서 HTTP 500으로 실패했다. [격리 Docker](https://github.com/integrated-recorder/core/actions/runs/50660143057)는 통과했다. CI의 오류 본문은 13바이트로 잘려 실제 내부 오류까지 확정할 수 없다.
+- `cebb13e4`의 `TestShardedRangeDuringProviderRootPublication`은 20개 미디어를 가진 V2 저장소에서 Stat 직후 유효한 루트로 교체한다. Go overlay로 이전 sharded_archive.go를 사용하면 500 recording storage operation failed, 변경 후 206과 정확한 원본 범위 및 Content-Range를 확인했다. 크기 변경이 재확인된 경우에만 4 KiB 이내의 독립된 새 조회를 한 번 허용한다. 연속 변경 및 비정상 형식은 실패한다. 쓰기·세대·아카이브 포맷은 변경하지 않았다.
+- macOS arm64에서 관련 storage/server 범위 및 형식 시험 race 15회, 두 패키지 short, `go test -count=1 -timeout=30m -run '^TestProductionSignedUpdateAcceptanceE2E$' ./internal/runtimehost/bootstrap` 실제 프로세스 서명 업데이트 3회 반복 통과(238초). 로컬 제어 시험은 원격 실패와 같은 증상의 재현이며 원래 실행의 개별 요청에 대한 추적 증거는 아니다.

@@ -750,13 +750,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 	var replicaCiphertexts *replication.Store
 	var replicaLeaseStore *lease.Store
 	if globalIdentityStore != nil && ownerAuthorityStore != nil {
-		localNodeID := ""
-		if nodeIdentityStore != nil {
-			if info, infoErr := nodeIdentityStore.Info(); infoErr == nil {
-				localNodeID = info.NodeID
-			}
-		}
-		replicaLeaseStore, err = openReplicaLeaseStore(config.dataDir, globalIdentityStore, globalIdentityRegistry, identityFederation, identityWitnessClient, ownerAuthorityStore, settings.Current().Replication.ProviderCapacityBytes, localNodeID, func(ctx context.Context, o lease.Offer) (func(), error) {
+		replicaLeaseStore, err = openReplicaLeaseStore(config.dataDir, globalIdentityStore, globalIdentityRegistry, identityFederation, identityWitnessClient, ownerAuthorityStore, settings.Current().Replication.ProviderCapacityBytes, nodeIdentityStore, func(ctx context.Context, o lease.Offer) (func(), error) {
 			if archiveCatalogStore == nil || replicaCiphertexts == nil {
 				return nil, lease.ErrDenied
 			}

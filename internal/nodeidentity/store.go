@@ -201,6 +201,19 @@ func (s *Store) Info() (Info, error) {
 	return Info{NodeID: key.NodeID, PublicKey: key.PublicKey}, nil
 }
 
+// LocalProviderID resolves the current key for lease admission. The empty
+// result disables local provider work without affecting recording.
+func (s *Store) LocalProviderID() string {
+	if s == nil {
+		return ""
+	}
+	info, err := s.Info()
+	if err != nil {
+		return ""
+	}
+	return info.NodeID
+}
+
 // SignReplicaCheckpoint signs a durable ciphertext-prefix receipt with this
 // installation's Node Key. The caller cannot select another provider Node ID
 // and the private key never leaves this package.

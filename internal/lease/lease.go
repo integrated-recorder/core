@@ -297,6 +297,9 @@ type Options struct {
 	// outstanding inbound bytes. Called under the lease lock, never on receipt replay.
 	ProviderSpaceAvailable func(uint64) bool
 	LocalProviderNodeID    string
+	// ReadLocalProviderID reads only the local durable Node Key, never an
+	// incoming offer. Empty means unavailable, including before key creation.
+	ReadLocalProviderID func() string
 	// Diagnostic reports bounded durable-state validation stage identifiers.
 	// It must not be used to emit lease contents, identities, keys or paths.
 	Diagnostic func(stage string)

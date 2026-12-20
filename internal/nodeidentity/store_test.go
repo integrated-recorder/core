@@ -943,12 +943,20 @@ func TestNodeKeyCorruptionFailsClosedWithoutReplacingKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Create(); err != nil {
-		t.Fatal(err)
+	read := store.LocalProviderID
+	if read() != "" {
+		t.Fatal("unexpected provider before key creation")
+	}
+	info, err := store.Create()
+	if err != nil || info.NodeID == "" || read() != info.NodeID {
+		t.Fatalf("provider key after creation: %v", err)
 	}
 	path := filepath.Join(root, "security", fileName)
 	if err := os.WriteFile(path, []byte(`{"schema_version":1}`), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if read() != "" {
+		t.Fatal("corrupt key exposed cached provider identity")
 	}
 	if _, err := Open(root); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("corrupt key state accepted: %v", err)

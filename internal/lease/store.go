@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/integrated-recorder/core/internal/authority"
@@ -40,6 +41,8 @@ type Store struct {
 	now                    func() time.Time
 	providerCapacityBytes  uint64
 	providerSpaceAvailable func(uint64) bool
+	providerMu             sync.Mutex
+	readLocalProviderID    func() string
 	localProviderNodeID    string
 	diagnostic             func(string)
 }
@@ -61,8 +64,12 @@ func Open(options Options) (*Store, error) {
 		providerCapacityBytes:  options.ProviderCapacityBytes,
 		providerSpaceAvailable: options.ProviderSpaceAvailable,
 		localProviderNodeID:    options.LocalProviderNodeID,
+		readLocalProviderID:    options.ReadLocalProviderID,
 		diagnostic:             options.Diagnostic,
 	}
+	// Capture an existing key at startup. A fresh installation may create
+	// its first key later, without rebuilding the Control generation.
+	store.providerID()
 	if err := store.withLocked(context.Background(), func(state *snapshot) (bool, error) { return false, nil }); err != nil {
 		return nil, err
 	}
@@ -151,6 +158,22 @@ func (s *Store) Get(ctx context.Context, leaseID string) (Lease, error) {
 	return result, err
 }
 
+// Pin the first valid local identity for this store lifetime. A missing,
+// damaged or replaced key cannot authorize work against the old binding.
+func (s *Store) providerID() string {
+	if s.readLocalProviderID == nil {
+		return s.localProviderNodeID
+	}
+	s.providerMu.Lock()
+	defer s.providerMu.Unlock()
+	id := s.readLocalProviderID()
+	if !identityprotocol.IsNodeID(id) || (s.localProviderNodeID != "" && id != s.localProviderNodeID) {
+		return ""
+	}
+	s.localProviderNodeID = id
+	return id
+}
+
 // FailReadbackMismatch marks an outbound replica lease failed
 // after the caller has independently observed an exact ciphertext size or
 // digest mismatch on source-side readback. This records that observation; it
@@ -179,7 +202,8 @@ func (s *Store) FailReadbackMismatch(ctx context.Context, leaseID, offerHash, ex
 			result = cloneLease(current)
 			return false, nil
 		}
-		if current.Status != StatusActive || s.localProviderNodeID == "" || current.Offer.Offer.ProviderNodeID == s.localProviderNodeID {
+		localID := s.providerID()
+		if current.Status != StatusActive || localID == "" || current.Offer.Offer.ProviderNodeID == localID {
 			return false, ErrTransition
 		}
 		current.Status = StatusFailed
@@ -393,10 +417,13 @@ func (s *Store) AcceptProvider(ctx context.Context, signed SignedAcceptance) (Le
 
 func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProviderCapacity bool) (Lease, error) {
 	a := signed.Acceptance
-	// Match the configured reservation owner even on idempotent retries.
-	if enforceProviderCapacity && (s.localProviderNodeID != "" || s.providerCapacityBytes != 0 || s.providerSpaceAvailable != nil) &&
-		(!identityprotocol.IsNodeID(s.localProviderNodeID) || a.ProviderNodeID != s.localProviderNodeID) {
-		return Lease{}, ErrProviderIdentity
+	localID := ""
+	if enforceProviderCapacity {
+		localID = s.providerID()
+		if (s.readLocalProviderID != nil || localID != "" || s.providerCapacityBytes != 0 || s.providerSpaceAvailable != nil) &&
+			(!identityprotocol.IsNodeID(localID) || a.ProviderNodeID != localID) {
+			return Lease{}, ErrProviderIdentity
+		}
 	}
 	canonical, err := CanonicalAcceptance(a)
 	if err != nil {
@@ -419,6 +446,10 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 	}
 	var result Lease
 	err = s.withLocked(ctx, func(state *snapshot) (bool, error) {
+		// Recheck after signature and federated authority resolution, including retries.
+		if enforceProviderCapacity && s.providerID() != localID {
+			return false, ErrProviderIdentity
+		}
 		lease, index := findLease(state.Leases, a.LeaseID)
 		if index < 0 {
 			return false, ErrNotFound
@@ -431,7 +462,7 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 			return false, ErrTransition
 		}
 		if enforceProviderCapacity && s.providerCapacityBytes != 0 {
-			used, capacityErr := providerReservedBytes(state.Leases, s.localProviderNodeID)
+			used, capacityErr := providerReservedBytes(state.Leases, localID)
 			if capacityErr != nil {
 				return false, capacityErr
 			}
@@ -444,7 +475,7 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 			}
 		}
 		if enforceProviderCapacity && s.providerSpaceAvailable != nil {
-			needed, err := outstandingProviderBytes(state.Leases, s.localProviderNodeID, a.ReservedBytes)
+			needed, err := outstandingProviderBytes(state.Leases, localID, a.ReservedBytes)
 			if err != nil {
 				return false, err
 			}

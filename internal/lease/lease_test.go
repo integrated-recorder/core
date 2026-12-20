@@ -1860,3 +1860,54 @@ func TestNoOfferOrReservationWithoutPublicationAuthority(t *testing.T) {
 		t.Fatalf("reservation changed: %v", err)
 	}
 }
+
+func TestProviderEnrollmentAfterStoreOpen(t *testing.T) {
+	f := newLeaseFixture(t)
+	ctx := t.Context()
+	current := ""
+	checks := 0
+	loseBinding := false
+	opts := Options{Root: f.root, Keys: f.store.keys, Authorizer: allowAuthority{}, Now: f.store.now,
+		ReadLocalProviderID: func() string {
+			id := current
+			if loseBinding {
+				current = ""
+			}
+			return id
+		},
+		ProviderSpaceAvailable: func(needed uint64) bool { checks++; return needed > 0 },
+	}
+	store, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := f.signedOffer(t, f.offer.LeaseID)
+	if _, err := store.IssueOffer(ctx, signed); err != nil {
+		t.Fatal(err)
+	}
+	acceptance := f.signedAcceptance(t, signed)
+	if _, err := store.AcceptProvider(ctx, acceptance); !errors.Is(err, ErrProviderIdentity) {
+		t.Fatalf("pre-enrollment: %v", err)
+	}
+	current = f.providerID
+	loseBinding = true
+	if _, err := store.AcceptProvider(ctx, acceptance); !errors.Is(err, ErrProviderIdentity) || checks != 0 {
+		t.Fatalf("binding lost during admission: %v checks=%d", err, checks)
+	}
+	current = f.providerID
+	loseBinding = false
+	accepted, err := store.AcceptProvider(ctx, acceptance)
+	if err != nil || accepted.Status != StatusAccepted || checks != 1 {
+		t.Fatalf("post-enrollment without restart: %v, checks=%d", err, checks)
+	}
+	for _, current = range []string{"", "nd_zzzzzzzzzzzzzzzzzzzzzz", "invalid"} {
+		if _, err := store.AcceptProvider(ctx, acceptance); !errors.Is(err, ErrProviderIdentity) {
+			t.Fatalf("stale provider binding: %v", err)
+		}
+	}
+	current = f.providerID
+	retry, err := store.AcceptProvider(ctx, acceptance)
+	if err != nil || retry.Revision != accepted.Revision || checks != 1 {
+		t.Fatalf("duplicate reservation or stale identity: %v", err)
+	}
+}

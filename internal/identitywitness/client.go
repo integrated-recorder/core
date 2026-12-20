@@ -75,6 +75,12 @@ type endpointResult struct {
 	conflict bool
 }
 
+// CheckpointLookup provides the exact head and signed expiry to consumers
+// that may retain an authorization decision beyond the instant of lookup.
+type CheckpointLookup interface {
+	Lookup(context.Context, SubjectKind, string, string, string, time.Time) (Checkpoint, []Status, error)
+}
+
 // NewClient validates endpoint uniqueness and public-key binding. It does not
 // establish that different keys or hosts have different human operators.
 func NewClient(trust *TrustSet, endpoints []Endpoint, client *http.Client) (*Client, error) {

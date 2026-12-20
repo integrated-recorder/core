@@ -32,12 +32,8 @@ func (a FederatedAuthority) Authorize(ctx context.Context, subjectID, archiveID,
 
 // The non-caching verifier alone does not carry a validity deadline
 // across the local locks. Require the actual signed lookup at publication.
-type checkpointLookup interface {
-	Lookup(context.Context, identitywitness.SubjectKind, string, string, string, time.Time) (identitywitness.Checkpoint, []identitywitness.Status, error)
-}
-
 type publicationWitness struct {
-	client      checkpointLookup
+	client      identitywitness.CheckpointLookup
 	observation *authority.PublicationObservation
 }
 
@@ -66,7 +62,7 @@ func (a FederatedAuthority) PreparePublication(ctx context.Context, subjectID st
 	if ctx == nil || ctx.Err() != nil || subjectID == "" || a.Store == nil || a.Federation == nil || a.Witness == nil || a.Resolve == nil || now.IsZero() {
 		return DurableAuthority{}, ErrDenied
 	}
-	client, ok := a.Witness.(checkpointLookup)
+	client, ok := a.Witness.(identitywitness.CheckpointLookup)
 	if !ok {
 		return DurableAuthority{}, ErrDenied
 	}

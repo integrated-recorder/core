@@ -7,10 +7,12 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"testing"
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
 )
@@ -110,8 +112,16 @@ func TestIdentityStateFromStoreTracksActiveNodeKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	revocation := signAuthorityHistoryEvent(t, rootPrivate, identityID, "2", hashPointer(delegationEvent.EventHash), "node_revoke", map[string]any{"node_id": nodeID}, now.Add(4*time.Second))
-	if err := store.ApplyNodeEvent(revocation.Canonical, revocation.Signature); err != nil {
-		t.Fatalf("revoke node: %v", err)
+	// The reply covers the delegated head. A revocation committed while the
+	// reply is in flight must not leave its old keys usable for a new decision.
+	localWitness := changingHeadWitness{change: func() {
+		if err := store.ApplyNodeEvent(revocation.Canonical, revocation.Signature); err != nil {
+			t.Fatalf("revoke node: %v", err)
+		}
+	}}
+	resolveLocal := IdentityStateResolverFromFederated(store, NewFederatedIdentityResolver(nil, nil, localWitness))
+	if _, err := resolveLocal(identityID, "", now.Add(time.Minute)); err != ErrStaleIdentity {
+		t.Fatalf("returned local authority across a concurrent revoke: %v", err)
 	}
 	state, err = IdentityStateFromStore(store, time.Now().UTC().Add(time.Minute))
 	if err != nil {
@@ -148,8 +158,25 @@ func TestIdentityStateFromStoreTracksActiveNodeKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.Import(publicHistory); err != nil {
-		t.Fatalf("advance registered history: %v", err)
+	// Independently advancing the registry must not lend a witness receipt
+	// for the old head to an unobserved successor, even a valid one.
+	first := newAuthorityHistoryDirectory(t, delegatedHistory)
+	second := newAuthorityHistoryDirectory(t, delegatedHistory)
+	transport := &authorityDirectoryTransport{handlers: map[string]http.Handler{"one.example": discovery.HTTPHandler(first), "two.example": discovery.HTTPHandler(second)}}
+	federation, err := discovery.NewFederationClient([]string{"https://one.example", "https://two.example"}, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	advanced := false
+	remoteWitness := changingHeadWitness{change: func() {
+		if err := registry.Import(publicHistory); err != nil {
+			t.Fatalf("advance registered history: %v", err)
+		}
+		advanced = true
+	}}
+	remote := NewFederatedIdentityResolver(registry, federation, remoteWitness)
+	if _, err := remote.Resolve(identityID, "", now.Add(time.Minute)); !advanced || err != ErrStaleIdentity {
+		t.Fatalf("remote authority changed during witness lookup: advanced=%t err=%v", advanced, err)
 	}
 	if _, err := resolver(identityID, "", time.Now().UTC()); err != ErrStaleIdentity {
 		t.Fatalf("manually advanced remote history was treated as freshness proof: %v", err)

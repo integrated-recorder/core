@@ -318,6 +318,9 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	}
 	handler.replicaLeases = replicaLeaseSnapshotFixture{}
 	witness := &restorePublicationWitness{copiesDir: filepath.Join(recordingsRoot, ".ir-restored-copies", "copies")}
+	handler.identityWitness = struct {
+		identitywitness.FreshnessVerifier
+	}{handler.identityWitness}
 	// A freshness-only verifier cannot supply the validity bound needed
 	// across the publication locks, even if it reports a fresh history.
 	response = httptest.NewRecorder()

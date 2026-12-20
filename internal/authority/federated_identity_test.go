@@ -45,6 +45,9 @@ func TestFederatedResolverRequiresAllProviderHistoriesOnEveryAuthorization(t *te
 	if state.VerifiedAt != now {
 		t.Fatalf("freshness timestamp is not the local observation time: got=%s want=%s", state.VerifiedAt, now)
 	}
+	if !state.FreshUntil.Equal(now.Add(15 * time.Second)) {
+		t.Fatalf("identity outlived signed witness deadline: %v", state.FreshUntil.Sub(now))
+	}
 	transport.failures["two.example"] = true
 	if _, err := resolver.Resolve(bundle.IdentityID, "", now.Add(time.Second)); !errors.Is(err, ErrStaleIdentity) {
 		t.Fatalf("cached provider agreement authorized while a provider was unavailable: %v", err)
@@ -108,6 +111,20 @@ type allowIdentityWitness struct{}
 
 func (allowIdentityWitness) VerifyFreshness(context.Context, identitywitness.SubjectKind, string, string, string, time.Time) error {
 	return nil
+}
+
+func (allowIdentityWitness) Lookup(_ context.Context, kind identitywitness.SubjectKind, subject, sequence, head string, now time.Time) (identitywitness.Checkpoint, []identitywitness.Status, error) {
+	return identitywitness.Checkpoint{SubjectKind: kind, SubjectID: subject, Sequence: sequence, HeadHash: head, ExpiresAt: now.Add(15 * time.Second).Format(time.RFC3339)}, nil, nil
+}
+
+type changingHeadWitness struct {
+	allowIdentityWitness
+	change func()
+}
+
+func (w changingHeadWitness) Lookup(ctx context.Context, kind identitywitness.SubjectKind, subject, sequence, head string, now time.Time) (identitywitness.Checkpoint, []identitywitness.Status, error) {
+	w.change()
+	return w.allowIdentityWitness.Lookup(ctx, kind, subject, sequence, head, now)
 }
 
 func TestFederatedResolverFailsClosedWithoutIndependentWitness(t *testing.T) {

@@ -31,8 +31,13 @@ func NewFederatedIdentityResolver(registry *globalidentity.HistoryRegistry, fede
 // mismatch. Provider agreement is operational freshness evidence only and
 // assumes the configured operators are not all colluding to replay stale data.
 func (r *FederatedIdentityResolver) Refresh(ctx context.Context, identityID string, now time.Time) error {
+	_, _, err := r.refreshHead(ctx, identityID, now)
+	return err
+}
+
+func (r *FederatedIdentityResolver) refreshHead(ctx context.Context, identityID string, now time.Time) (string, time.Time, error) {
 	if r == nil || r.registry == nil || r.federation == nil || r.witness == nil || ctx == nil || identityID == "" || now.IsZero() {
-		return ErrStaleIdentity
+		return "", time.Time{}, ErrStaleIdentity
 	}
 	lookup, lookupErr := r.federation.LookupIdentityHistory(ctx, identityID, now)
 	var importErr error
@@ -43,36 +48,51 @@ func (r *FederatedIdentityResolver) Refresh(ctx context.Context, identityID stri
 	}
 	if importErr != nil {
 		if projection, err := r.registry.AuthorityProjection(identityID); err == nil && projection.Frozen {
-			return ErrFrozenIdentity
+			return "", time.Time{}, ErrFrozenIdentity
 		}
 	}
 	if lookupErr != nil || importErr != nil || !lookup.Complete || !lookup.Agreed || lookup.Summary.IdentityID != identityID {
-		return ErrStaleIdentity
+		return "", time.Time{}, ErrStaleIdentity
 	}
 	projection, err := r.registry.AuthorityProjection(identityID)
 	if err != nil {
-		return ErrStaleIdentity
+		return "", time.Time{}, ErrStaleIdentity
 	}
 	if projection.Frozen {
-		return ErrFrozenIdentity
+		return "", time.Time{}, ErrFrozenIdentity
 	}
 	if projection.HeadHash != lookup.Summary.HeadHash {
-		return ErrStaleIdentity
+		return "", time.Time{}, ErrStaleIdentity
 	}
-	if err := r.witness.VerifyFreshness(ctx, identitywitness.GlobalIdentity, identityID, lookup.Summary.Sequence, lookup.Summary.HeadHash, now); err != nil {
-		return ErrStaleIdentity
-	}
-	return nil
+	until, err := r.witnessDeadline(ctx, identityID, lookup.Summary.Sequence, lookup.Summary.HeadHash, now)
+	return projection.HeadHash, until, err
 }
 
 func (r *FederatedIdentityResolver) VerifyLocalHead(ctx context.Context, identityID, sequence, headHash string, now time.Time) error {
-	if r == nil || r.witness == nil || ctx == nil || identityID == "" || now.IsZero() {
-		return ErrStaleIdentity
+	_, err := r.witnessDeadline(ctx, identityID, sequence, headHash, now)
+	return err
+}
+
+func (r *FederatedIdentityResolver) witnessDeadline(ctx context.Context, identityID, sequence, headHash string, now time.Time) (time.Time, error) {
+	if r == nil || ctx == nil || identityID == "" || now.IsZero() {
+		return time.Time{}, ErrStaleIdentity
 	}
-	if err := r.witness.VerifyFreshness(ctx, identitywitness.GlobalIdentity, identityID, sequence, headHash, now); err != nil {
-		return ErrStaleIdentity
+	client, ok := r.witness.(identitywitness.CheckpointLookup)
+	if !ok {
+		return time.Time{}, ErrStaleIdentity
 	}
-	return nil
+	cp, _, err := client.Lookup(ctx, identitywitness.GlobalIdentity, identityID, sequence, headHash, now)
+	if err != nil || cp.SubjectKind != identitywitness.GlobalIdentity || cp.SubjectID != identityID || cp.Sequence != sequence || cp.HeadHash != headHash {
+		return time.Time{}, ErrStaleIdentity
+	}
+	until, err := time.Parse(time.RFC3339, cp.ExpiresAt)
+	if err != nil || !until.After(now) {
+		return time.Time{}, ErrStaleIdentity
+	}
+	if limit := now.Add(maxIdentityFreshness); until.After(limit) {
+		until = limit
+	}
+	return until, nil
 }
 
 // Resolve implements AuthorityIdentityResolver for remote identities. Each
@@ -85,7 +105,8 @@ func (r *FederatedIdentityResolver) Resolve(identityID, headHash string, now tim
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), identityFederationRefreshTimeout)
 	defer cancel()
-	if err := r.Refresh(ctx, identityID, now); err != nil {
+	observedHead, until, err := r.refreshHead(ctx, identityID, now)
+	if err != nil {
 		return IdentityState{}, err
 	}
 	current, err := r.registry.AuthorityProjection(identityID)
@@ -94,6 +115,9 @@ func (r *FederatedIdentityResolver) Resolve(identityID, headHash string, now tim
 	}
 	if current.Frozen {
 		return IdentityState{}, ErrFrozenIdentity
+	}
+	if current.HeadHash != observedHead {
+		return IdentityState{}, ErrStaleIdentity
 	}
 	projection := current
 	if headHash != "" && headHash != current.HeadHash {
@@ -106,7 +130,12 @@ func (r *FederatedIdentityResolver) Resolve(identityID, headHash string, now tim
 		return IdentityState{}, ErrFrozenIdentity
 	}
 	projection.VerifiedAt = now.UTC()
-	return identityStateFromProjection(projection, now)
+	state, err := identityStateFromProjection(projection, now)
+	if err != nil {
+		return IdentityState{}, err
+	}
+	state.FreshUntil = until
+	return state, nil
 }
 
 func IdentityStateResolverFromFederated(local *globalidentity.Store, remote *FederatedIdentityResolver) AuthorityIdentityResolver {
@@ -133,11 +162,18 @@ func IdentityStateResolverFromFederated(local *globalidentity.Store, remote *Fed
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), identityFederationRefreshTimeout)
 				defer cancel()
-				if err := remote.VerifyLocalHead(ctx, identityID, snapshot.Sequence, snapshot.HeadHash, now); err != nil {
+				until, err := remote.witnessDeadline(ctx, identityID, snapshot.Sequence, snapshot.HeadHash, now)
+				if err != nil {
 					return IdentityState{}, err
 				}
+				// A concurrent import or local revocation while awaiting the
+				// witness must not lend its fresh deadline to a different head.
+				latest, present, err := local.Snapshot()
+				if err != nil || !present || latest.Frozen || latest.IdentityID != identityID || latest.HeadHash != snapshot.HeadHash || (headHash == "" && state.HeadHash != snapshot.HeadHash) {
+					return IdentityState{}, ErrStaleIdentity
+				}
 				state.VerifiedAt = now.UTC()
-				state.FreshUntil = state.VerifiedAt.Add(maxIdentityFreshness)
+				state.FreshUntil = until
 				return state, nil
 			}
 		}

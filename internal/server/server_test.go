@@ -39,6 +39,10 @@ func (allowServerIdentityWitness) VerifyFreshness(context.Context, identitywitne
 	return nil
 }
 
+func (allowServerIdentityWitness) Lookup(_ context.Context, kind identitywitness.SubjectKind, subject, sequence, head string, now time.Time) (identitywitness.Checkpoint, []identitywitness.Status, error) {
+	return identitywitness.Checkpoint{SubjectKind: kind, SubjectID: subject, Sequence: sequence, HeadHash: head, ExpiresAt: now.Add(time.Minute).Format(time.RFC3339)}, nil, nil
+}
+
 func (allowServerIdentityWitness) PublishHistory(context.Context, identitywitness.SubjectKind, string, string, string, []byte, time.Time) ([]identitywitness.Status, error) {
 	return nil, nil
 }

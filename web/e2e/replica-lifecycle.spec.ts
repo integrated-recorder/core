@@ -411,6 +411,9 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     }
     // Inspect the isolated provider filesystem separately from its signed
     // observation. This checks unlink, not secure erasure on arbitrary peers.
+    if (process.env.IR_E2E_RELAY_ONLY === '1') {
+      expect(await readFile(resolve(dataDir, 'relay-observed'), 'utf8')).toBe('relayed')
+    }
     const remaining = await readdir(providerObjects)
     expect(storedObjects.some(name => remaining.includes(name))).toBe(false)
     expect((await c.page.request.get(masterURL.href)).status()).toBe(200)

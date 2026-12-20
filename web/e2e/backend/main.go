@@ -269,6 +269,13 @@ func run() error {
 	}
 	crossIdentityEnabled := os.Getenv("IR_E2E_CROSS_IDENTITY") == "1"
 	if os.Getenv("IR_E2E_SECOND_NODE") == "1" || crossIdentityEnabled {
+		if os.Getenv("IR_E2E_RELAY_ONLY") == "1" {
+			relay, err := startBrowserRelay(dataDir)
+			if err != nil {
+				return err
+			}
+			defer relay.Close()
+		}
 		crossDiscovery, discoveryErr := startE2ECrossDiscovery(dataDir)
 		if discoveryErr != nil {
 			return fmt.Errorf("start isolated cross-identity Discovery mirrors: %w", discoveryErr)

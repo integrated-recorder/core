@@ -246,3 +246,8 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - 기준 01fbb6688ee35b3703c1f7336af08bde0ea965d6. 최초 Offer 권한을 거부하고 마지막 양측 서명 갱신의 권한만 허용하는 fixture에서 수정 전 읽기 0회로 실패했다. 이제 마지막 확정 기한과 같은 계약의 권한을 검사하고 동일 체인을 범위 읽기에 사용한다. 다른 서명 주체나 폐기된 갱신에는 이전 권한을 대신 사용하지 않는다.
 - TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch와 범위 검증 시험 race 25회, cmd/control-plane·internal/lease·internal/peerapi race 통과. 이 시험은 권한 교체를 모사한 스케줄러 시험이다. 같은 호스트의 Pion 시험은 별도로 전송과 양측 영수증을 검증하며 외부 네트워크 장기 갱신을 입증하지 않는다.
 - 기준 커밋 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50646820206) 성공. 격리된 RC12 설치 시험이며 후속 수정의 실증과 구분한다. 같은 기준의 로컬 WebKit desktop 3건, 모바일 에뮬레이션 2건, 설정 2건, 인증 이전 1건 통과. authority, archivesnapshot, cryptoarchive, signalingprotocol, identityprotocol의 fuzz 대상 8개 각각 12초 통과.
+
+### M3/M5/M7/M8 — 같은 호스트의 브라우저 및 TURN 중계
+- 기준 01fbb668 [CI 전체 5개 작업](https://github.com/integrated-recorder/core/actions/runs/50646820139) 및 로컬 vet/build, short 일반·race 각 71개 패키지 통과.
+- 36fa4f0a 기반 변경에서 별도 Chrome 시험을 실행했다. 격리 checkout의 web에서 `IR_E2E_RELAY_ONLY=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 1건 통과(2.9분). 기본 직접 연결 시험을 유지한다. 임시 TURN 서버는 루프백만 허용하고 실행마다 별도 자격 증명을 만든다. 양쪽 ICE에서 직접 연결을 금지하고 할당된 중계 소켓의 누적 전송 16 KiB 이상을 요구했다. 자격 증명 누락 및 외부 중계 주소 거부 포함 backend race 5회 통과.
+- 3개 시험 프로세스, 격리 녹화 fixture, 가상 인증기, 실제 Pion 및 Chrome의 복제 동의·암호문 전송·재생·복원·복원 권한 폐기·삭제 보고 경로 증거다. 외부 TURN 운영, NAT 직접 연결 실패 후 자동 대체, 독립 장비, 실시간 녹화와 장기 갱신·소유권 이전을 묶은 실증은 별도다.

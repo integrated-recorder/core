@@ -1041,10 +1041,14 @@ func newE2ECrossPeerSlot(side string, identity *globalidentity.Store, registry *
 			if err != nil || current.Frozen || !crossIdentityHasNode(current, info.NodeID) {
 				return peertransport.SignalingOptions{}, peerapi.ErrSessionNetworkingUnavailable
 			}
+			ice, err := browserICE(info.NodeID, at)
+			if err != nil {
+				return peertransport.SignalingOptions{}, peerapi.ErrSessionNetworkingUnavailable
+			}
 			return peertransport.SignalingOptions{
 				Broker: &e2eDiagnosticSignalBroker{side: side, inner: federation, localIdentityID: local.IdentityID, localNodeID: info.NodeID}, SignalSigner: node, SignalReplay: e2eDiagnosticSignalReplay{side: side, inner: nodeidentity.PeerSignalReplayConsumer{NodeStore: node}}, SignalIdentityResolver: resolveSignal,
 				HelloSigner: node, PeerIdentityResolver: e2eDiagnosticPeerResolver(side, resolvePeer), PeerReplay: e2eDiagnosticPeerReplay{side: side, inner: nodeidentity.PeerReplayConsumer{NodeStore: node}},
-				IdentityID: local.IdentityID, IdentityHead: current.HeadHash, NodeID: info.NodeID, ICE: peertransport.ICEConfig{},
+				IdentityID: local.IdentityID, IdentityHead: current.HeadHash, NodeID: info.NodeID, ICE: ice,
 				AuthorizePeer: func(targetIdentityID, targetNodeID string, checkAt time.Time) error {
 					return e2eAuthorizePeer(local.IdentityID, info.NodeID, targetIdentityID, targetNodeID, resolveAuthority, authorities, checkAt)
 				},

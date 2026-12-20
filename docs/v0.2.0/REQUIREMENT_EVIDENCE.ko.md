@@ -362,3 +362,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - 이전 후보 `99537346d1d5e0a667d36fe7508ef6268f38f437`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50676566251) 5개 작업 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50676566286) RC12 전환 작업 통과. Docker의 조건부 작업 4개는 제외됐다.
 - `f488795be4cef5aa5d50ea5db4f22848db101fc4` (LOCALLY VERIFIED, macOS). 수정 전 임시 디렉터리 1,025개에서 목록 오류와 재기동 뒤 잔여 24개를 재현했다. 수정 후 잠금 없는 식별 가능한 임시 작업만 전수 정리한다. 영구 복사본을 삭제하거나 활성 작업 및 구형 익명 작업을 정리하지 않는다. 1,003개 합성 ID에서 32개씩 정렬·누락·중복을 검증했다. 페이지 도중 앞쪽에 추가된 ID는 새 조회에서 보인다. 실제 1,003개 아카이브의 부하 시험은 아니다.
 - `go test -race -count=1 -run 'ReplicaRestore|Restored|Restore' ./internal/replication ./internal/server`, 복제 패키지 일반 시험, 전체 Go vet/build, 웹 typecheck/lint/318건/build 통과. 같은 호스트 Chrome의 `IR_E2E_REKEY_TRANSFER=1 npm run test:e2e:replica-lifecycle`은 수집·복제·재생·복원·재키잉·소유권 이전을 통과했다. 별도 장비, NFS 및 iPhone 시험은 포함하지 않는다.
+
+### M7·M9 — 객체 내부 재검사와 연속 설치 실패
+
+- `f2632a1069d6c026663cd98ea7d6602dde900433` [CI](https://github.com/integrated-recorder/core/actions/runs/50678360542) 및 [격리 RC12 Docker 전환](https://github.com/integrated-recorder/core/actions/runs/50678359973) 성공. 이 결과는 아래 후속 수정의 원격 검증과 구분한다.
+- `040d47f2dc816cd4aa26651c5cfb200e59379b3c` (LOCALLY VERIFIED). 중단된 2구간 객체를 재검사할 때 기존 4번의 요청이 3번으로 줄었다. 같은 프로세스·Lease revision·Offer 해시·객체에 한해 완료한 구간의 SHA-256 계산만 재개한다. 매번 권한을 재검증한다. 불일치 판정은 이월하지 않고 같은 호출에서 전체 재검사를 거쳐야 손상으로 판단한다. macOS에서 복제·Control Plane·Peer API 일반 및 race, vet/build, 대상 race 10회 통과. 단일 구간조차 끝나지 않는 회선과 실제 외부망 장애는 미검증이다.
+- `1929c27d348c8a0f0491e5546d9459734c49f0dd` (LOCALLY VERIFIED). 준비 확인 실패 후 이미지 사전검사까지 실패하면 Compose 시작 표시가 사라지던 문제와 버전 없는 업그레이드 재시도가 릴리스를 재선택하던 문제를 각각 재현했다. 설치기 단위 시험 55건 통과, 로컬 Docker 1건 제외. Linux RC12 전환 시험은 활성화 후 버전 없는 재시도에서 새 릴리스 조회를 금지한다.

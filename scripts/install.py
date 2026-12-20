@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import json
 import ipaddress
@@ -274,6 +275,77 @@ def validate_private_turn_secret(path: Path) -> None:
         raise InstallError("TURN shared-secret file could not be safely read.") from None
 
 
+def _unique_config_fields(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError
+        result[name] = value
+    return result
+
+
+def _identity_origin(raw: str) -> str:
+    # Only public configuration goes into Compose. Never accept userinfo,
+    # query credentials, ambiguous host spellings or environment expressions.
+    if not isinstance(raw, str) or not re.fullmatch(r"https://[a-zA-Z0-9.:-]+/?|https://\[[0-9a-fA-F:]+\](?::[0-9]+)?/?", raw):
+        raise ValueError
+    parsed = urllib.parse.urlsplit(raw)
+    host = parsed.hostname or ""
+    if not host or parsed.port == 0 or parsed.netloc.endswith(":"):
+        raise ValueError
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        if len(host) > 253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in host.split(".")):
+            raise ValueError
+        return host
+
+
+def identity_network_settings(args: argparse.Namespace, prior: dict[str, Any] | None) -> dict[str, Any]:
+    """Pin a single out-of-band public configuration, never a mutable file reference."""
+    if args.disable_identity_network:
+        return {}
+    config = (prior or {}).get("identity_network", {})
+    try:
+        if args.identity_network_config is not None:
+            path = Path(args.identity_network_config)
+            if not path.is_file():
+                raise ValueError
+            with path.open("rb") as source:
+                raw = source.read(49153)
+            if len(raw) > 49152:
+                raise ValueError
+            config = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_config_fields)
+        elif config == {}:
+            return {}
+        if not isinstance(config, dict) or set(config) != {"discovery", "threshold", "witnesses"}:
+            raise ValueError
+        providers, witnesses, threshold = config["discovery"], config["witnesses"], config["threshold"]
+        if not isinstance(providers, list) or not 2 <= len(providers) <= 8:
+            raise ValueError
+        if not isinstance(witnesses, list) or type(threshold) is not int or not 2 <= threshold <= len(witnesses) <= 16:
+            raise ValueError
+        hosts = {_identity_origin(provider) for provider in providers}
+        if len(hosts) != len(providers):
+            raise ValueError
+        keys = set()
+        for item in witnesses:
+            if not isinstance(item, dict) or set(item) != {"url", "public_key"}:
+                raise ValueError
+            host = _identity_origin(item["url"])
+            key = item["public_key"]
+            if host in hosts or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", key) or key in keys:
+                raise ValueError
+            decoded = base64.urlsafe_b64decode(key + "=")
+            if len(decoded) != 32 or base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != key:
+                raise ValueError
+            hosts.add(host)
+            keys.add(key)
+        return config
+    except (OSError, ValueError, RecursionError):
+        raise InstallError("Invalid identity network configuration. Supply distinct HTTPS Discovery and Witness origins, an explicit quorum and unique public Ed25519 pins.") from None
+
+
 def peer_ice_settings(args: argparse.Namespace, existing: dict[str, Any] | None) -> dict[str, Any]:
     prior = (existing or {}).get("peer_ice", {})
     if not isinstance(prior, dict):
@@ -431,6 +503,12 @@ def render_compose(config: dict[str, Any]) -> str:
                 f'      IR_IMAGE_BUNDLE_UPGRADE_FROM_VERSION: {quote_yaml(transition_version)}\n'
                 f'      IR_IMAGE_BUNDLE_UPGRADE_FROM_COMMIT: {quote_yaml(transition_commit)}\n'
             )
+    identity_env = ""
+    network = config.get("identity_network")
+    if network:
+        witnesses = json.dumps({"threshold": network["threshold"], "witnesses": network["witnesses"]}, separators=(",", ":"))
+        identity_env = f'      IR_DISCOVERY_PROVIDERS: {quote_yaml(",".join(network["discovery"]))}\n'
+        identity_env += f'      IR_IDENTITY_WITNESS_CONFIG: {quote_yaml(witnesses)}'
     peer_ice = config.get("peer_ice") or {}
     peer_ice_env = ""
     peer_secret_mount = ""
@@ -495,6 +573,7 @@ services:
       IR_PLUGIN_REGISTRY_URL: https://integrated-recorder.github.io/plugin-registry/catalog-v3.json
       IR_RELEASE_TRUSTED_KEYS_JSON: ""
 {transition_env.rstrip()}
+{identity_env}
 {peer_ice_env.rstrip()}
     volumes:
       - type: volume
@@ -1218,6 +1297,9 @@ def cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--https-port", type=int, help="host port mapped to Runtime Host HTTPS (default: 8443 if free)")
     parser.add_argument("--peer-stun-urls", help="optional comma-separated STUN ICE URLs")
     parser.add_argument("--peer-turn-urls", help="optional comma-separated TURN ICE URLs")
+    network = parser.add_mutually_exclusive_group()
+    network.add_argument("--identity-network-config", help="pin public Discovery origins and independent Witness keys from JSON")
+    network.add_argument("--disable-identity-network", action="store_true", help="remove optional Discovery/Witness configuration, keeping local recordings")
     parser.add_argument("--peer-turn-secret-file", help="private coturn REST shared-secret file mounted read-only for Control Plane")
     parser.add_argument("--peer-turn-credential-ttl", help="short-lived coturn credential TTL from 1m through 10m (default: 5m)")
     parser.add_argument("--peer-ice-relay-only", action=argparse.BooleanOptionalAction, default=None, help="require TURN relay candidates for peer sessions")
@@ -1258,6 +1340,9 @@ def install(args: argparse.Namespace) -> None:
     prior_deployment = pending or current
     selected_bind, selected_https_port = network_settings(args, prior_deployment, install_dir)
     selected_peer_ice = peer_ice_settings(args, prior_deployment)
+    selected_network = identity_network_settings(args, prior_deployment)
+    if pending and selected_network != pending.get("identity_network", {}):
+        raise InstallError("Finish the pending installation before changing identity trust settings.")
 
     policy, stored_release = pinned_release_decision(
         current.get("release") if current else None,
@@ -1367,6 +1452,7 @@ def install(args: argparse.Namespace) -> None:
         "container_uid": CONTAINER_UID,
         "container_gid": CONTAINER_GID,
         "peer_ice": selected_peer_ice,
+        "identity_network": selected_network,
     }
     if bundle_upgrade_from is not None:
         candidate["bundle_upgrade_from"] = bundle_upgrade_from

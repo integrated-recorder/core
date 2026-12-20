@@ -117,3 +117,23 @@ Do not routinely delete or recreate the application-state volume to troubleshoot
 The installer builds the Docker image from the selected official Git tag; it does not pull an application image and does not copy private signing material. `IR_RELEASE_TRUSTED_KEYS_JSON` is empty in the generated Compose file, so the bundled application is usable but future signed remote application-generation updates remain disabled until an authentic Ed25519 public trust root is configured. Obtain that public key through the project's trusted release/deployment process. Never copy a GitHub Actions private signing key to the host or invent a trust root.
 
 The official Plugin Registry catalog is configured separately and remains enabled for normal plugin discovery/update behavior. Plugin artifacts and desired state are stored under `/data`; plugin lifecycle updates are distinct from rebuilding or replacing the Docker image.
+
+### Distributed identity on v0.2 development builds
+
+Local recording needs no network configuration. On a compatible installation pass `--identity-network-config /absolute/public-network.json` to the installer, retaining the original `--install-dir` if non-default. This option does not upgrade the application.
+
+```json
+{
+  "discovery": ["https://d1.example.org", "https://d2.example.org"],
+  "threshold": 2,
+  "witnesses": [
+    {"url": "https://w1.example.org", "public_key": "<W1>"},
+    {"url": "https://w2.example.org", "public_key": "<W2>"},
+    {"url": "https://w3.example.org", "public_key": "<W3>"}
+  ]
+}
+```
+
+Replace all origins and placeholders. Supply distinct HTTPS hosts for 2–8 Discovery services and 2–16 witnesses. Verify each 32-byte Ed25519 public key out of band with its independent operator and use unpadded base64url. Different hostnames cannot establish operator independence. Two of three receipts do not prove global consensus. Keep credentials and private keys out of this file because the public configuration persists in Compose and installation metadata.
+
+Omit the option to reuse pinned values. Complete any pending installation with unchanged pins first. Use `--disable-identity-network` to remove both service settings while retaining local data and key history. Remote operations requiring fresh authority fail closed without the configuration or a quorum.

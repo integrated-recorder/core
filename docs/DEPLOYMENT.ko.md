@@ -117,3 +117,23 @@ Named `/data` volume과 host recording directory를 모두 백업하세요. Arch
 Installer는 선택한 공식 Git tag에서 Docker image를 build합니다. Application image를 pull하지 않고 private signing material을 복사하지 않습니다. 생성된 Compose 파일의 `IR_RELEASE_TRUSTED_KEYS_JSON`은 비어 있으므로 bundled application은 사용할 수 있지만, 진짜 Ed25519 public trust root를 추가하기 전에는 signed remote application-generation update가 비활성화됩니다. 공개 키는 프로젝트의 신뢰할 수 있는 release/deployment 절차를 통해 받으세요. GitHub Actions private key를 host에 복사하거나 trust root를 임의로 만들지 마세요.
 
 공식 Plugin Registry catalog는 application update trust와 별도로 설정되어 기본 plugin discovery/update behavior를 유지합니다. Plugin artifact와 desired state는 `/data` 아래에 저장됩니다. Plugin lifecycle update와 Docker image rebuild/replacement는 별개의 동작입니다.
+
+### v0.2 개발 빌드의 분산 신원 설정
+
+로컬 녹화에는 이 설정이 필요 없습니다. 분산 기능을 지원하는 버전을 설치한 뒤 기존 설치기에 `--identity-network-config /absolute/public-network.json`을 지정합니다. 설치 디렉터리가 기본값이 아니면 기존 `--install-dir`도 지정합니다. 이 옵션은 애플리케이션 버전을 바꾸지 않습니다.
+
+```json
+{
+  "discovery": ["https://d1.example.org", "https://d2.example.org"],
+  "threshold": 2,
+  "witnesses": [
+    {"url": "https://w1.example.org", "public_key": "<W1>"},
+    {"url": "https://w2.example.org", "public_key": "<W2>"},
+    {"url": "https://w3.example.org", "public_key": "<W3>"}
+  ]
+}
+```
+
+주소와 자리표시자를 모두 교체합니다. Discovery 2~8곳과 Witness 2~16곳의 서로 다른 HTTPS 호스트를 지정합니다. 공개키는 독립 운영자에게 별도 경로로 확인한 Ed25519 32바이트를 패딩 없이 base64url로 인코딩합니다. 호스트명 차이가 운영 독립성을 보장하지 않습니다. 2/3 응답은 전역 합의의 증명이 아닙니다. 키와 주소는 Compose와 설치 메타데이터에 남으므로 개인키나 인증정보를 넣지 마세요.
+
+재실행 시 파일 경로를 생략하면 저장된 값을 유지합니다. 중단된 설치는 같은 설정으로 먼저 완료합니다. `--disable-identity-network`는 로컬 데이터와 키 이력을 지우지 않고 두 서비스 설정을 제거합니다. 설정 제거 또는 quorum 상실 시 최신성 검사가 필요한 원격 작업은 거부됩니다.

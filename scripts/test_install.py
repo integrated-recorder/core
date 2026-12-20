@@ -1,3 +1,4 @@
+import base64
 import json
 import ipaddress
 import os
@@ -397,6 +398,56 @@ class ReleaseSelectionTests(unittest.TestCase):
         self.assertIn('IR_HTTP_PUBLIC_PORT: "18080"', rendered)
         self.assertNotIn("caddy:", rendered.lower())
         self.assertNotIn("COOKIE_SECURE: \"1\"", rendered)
+
+    def test_identity_network_pins_survive_source_removal_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "public network.json"
+            parser = install.cli_parser()
+            args = parser.parse_args(["--identity-network-config", str(path)])
+            config = {
+                "discovery": ["https://a.example.test", "https://b.example.test:443"],
+                "threshold": 2,
+                "witnesses": [
+                    {"url": f"https://w{index}.example.test",
+                     "public_key": base64.urlsafe_b64encode(bytes([index]) * 32).decode().rstrip("=")}
+                    for index in range(1, 4)
+                ],
+            }
+            path.write_text(json.dumps(config))
+            pinned = install.identity_network_settings(args, None)
+            path.unlink()
+            deployment = {**deployment_config(), "identity_network": pinned}
+            self.assertEqual(install.identity_network_settings(parser.parse_args([]), deployment), config)
+            compose = install.render_compose(deployment)
+            self.assertIn('IR_DISCOVERY_PROVIDERS: "https://a.example.test,https://b.example.test:443"', compose)
+            line = next(row for row in compose.splitlines() if "IR_IDENTITY_WITNESS_CONFIG:" in row)
+            self.assertEqual(json.loads(json.loads(line.split(": ", 1)[1])),
+                             {"threshold": 2, "witnesses": config["witnesses"]})
+            self.assertNotIn(str(path), compose)
+            self.assertNotIn("IR_IDENTITY_WITNESS_CONFIG", install.render_compose(deployment_config()))
+            self.assertEqual(install.identity_network_settings(parser.parse_args(["--disable-identity-network"]), deployment), {})
+            first, second, _ = config["witnesses"]
+            for invalid in (
+                {"threshold": 1}, {"threshold": True}, {"threshold": 4},
+                {"private_key": "not-for-compose"},
+                {"discovery": ["https://a.example.test", "https://A.example.test:8443"]},
+                {"discovery": ["http://a.example.test", "https://b.example.test"]},
+                {"discovery": ["https://a.example.test", "https://b.example.test?token=not-for-compose"]},
+                {"witnesses": [first, {**second, "public_key": first["public_key"]}]},
+                {"witnesses": [first, {**second, "url": "https://a.example.test"}]},
+                {"witnesses": [first, {**second, "public_key": second["public_key"] + "="}]},
+                {"witnesses": [first, {**second, "private_key": "not-for-compose"}]},
+            ):
+                value = {**config, **invalid}
+                path.write_text(json.dumps(value))
+                with self.assertRaises(install.InstallError) as failure:
+                    install.identity_network_settings(args, None)
+                self.assertNotIn("not-for-compose", str(failure.exception))
+                with self.assertRaises(install.InstallError):
+                    install.identity_network_settings(parser.parse_args([]), {"identity_network": value})
+            path.write_text('{"threshold":3,' + json.dumps(config)[1:])
+            with self.assertRaises(install.InstallError):
+                install.identity_network_settings(args, None)
 
     def test_optional_peer_ice_settings_are_persisted_and_secret_is_read_only_mounted(self):
         with tempfile.TemporaryDirectory() as root:

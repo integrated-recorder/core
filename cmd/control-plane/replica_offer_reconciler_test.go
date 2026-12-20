@@ -403,6 +403,36 @@ func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetry
 	if len(leases.issued) != 2 || manager.encryptCalls != 2 {
 		t.Fatalf("pending offers were duplicated: offers=%d encrypt calls=%d", len(leases.issued), manager.encryptCalls)
 	}
+	t.Run("damage relocates only after grace and still requires provider consent", func(t *testing.T) {
+		// Start with one failed copy and two other connected peers. Only one
+		// alternative holds an explicit grant. Do not fabricate its consent.
+		damaged := leases.issued[0]
+		damaged.Status = lease.StatusFailed
+		damaged.FailureCode = "ciphertext_readback_mismatch"
+		damaged.FailureAt = now.Add(3 * time.Second).Format(time.RFC3339)
+		replacement := leases.issued[1].Offer.Offer.ProviderNodeID
+		work := &replicaOfferTestLeaseStore{issued: []lease.Lease{damaged}}
+		prior, priorAuthority, priorClock := reconciler.leases, reconciler.authority, reconciler.clock
+		defer func() { reconciler.leases, reconciler.authority, reconciler.clock = prior, priorAuthority, priorClock }()
+		plan := owner
+		plan.ReplicationPolicy.MinimumReplicas = "1"
+		plan.ReplicationPolicy.GracePeriodSeconds = "60"
+		reconciler.authority = replicaOfferTestAuthority{owner: plan}
+		reconciler.leases = work
+		for _, step := range []struct{ second, count int }{{62, 1}, {63, 2}, {64, 2}} {
+			at := now.Add(time.Duration(step.second) * time.Second)
+			reconciler.clock = func() time.Time { return at }
+			if err := reconciler.Reconcile(context.Background(), at); err != nil || len(work.issued) != step.count {
+				t.Fatalf("at +%ds: leases=%d err=%v", step.second, len(work.issued), err)
+			}
+		}
+		got := work.issued[1]
+		if !reflect.DeepEqual(work.issued[0], damaged) || got.Status != lease.StatusOffered ||
+			got.Offer.Offer.ProviderNodeID != replacement || got.Offer.Offer.LeaseID == damaged.Offer.Offer.LeaseID ||
+			got.Offer.Offer.SnapshotID != snapshot.SnapshotID || got.Offer.Offer.KeyEpoch != "1" {
+			t.Fatal("lost damage evidence, reused a lease, or exceeded placement authority")
+		}
+	})
 	// A known newer epoch cannot be bypassed by falling back to a still
 	// readable older envelope when its replacement is missing.
 	localIdentity, _, _ := reconciler.identity.Snapshot()

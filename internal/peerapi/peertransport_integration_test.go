@@ -88,6 +88,12 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 			"node:" + targetInfo.NodeID:      nodePublicFromInfo(t, targetInfo),
 		},
 	}
+	var alternate *nodeidentity.Store
+	var alternateInfo nodeidentity.Info
+	if damage {
+		alternate, alternateInfo = newPeerAPINode(t)
+		providerState.CurrentKeys["node:"+alternateInfo.NodeID] = nodePublicFromInfo(t, alternateInfo)
+	}
 	states := map[string]authority.IdentityState{identityID: sourceState}
 	if crossIdentity {
 		states[providerIdentityID] = providerState
@@ -187,6 +193,9 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		"identity:" + providerIdentityID: providerIdentityPublic,
 		"node:" + sourceInfo.NodeID:      nodePublicFromInfo(t, sourceInfo),
 		"node:" + targetInfo.NodeID:      nodePublicFromInfo(t, targetInfo),
+	}
+	if damage {
+		keyResolver["node:"+alternateInfo.NodeID] = nodePublicFromInfo(t, alternateInfo)
 	}
 	localLeaseRoot := filepath.Join(t.TempDir(), "replica-leases")
 	localLeases, err := lease.Open(lease.Options{Root: localLeaseRoot, Keys: keyResolver, Authorizer: authorizer})
@@ -585,6 +594,7 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	}, bytes.NewReader(durableCiphertext.Bytes()), &durableRestore); err != nil || !bytes.Equal(durableRestore.Bytes(), canonicalBytes) {
 		t.Fatalf("durable replica failed exact source-side recovery check: restored=%q err=%v", durableRestore.Bytes(), err)
 	}
+	var replacementDelete func(lease.TombstoneRecord)
 	if damage {
 		// After a successful renewal and reopen, change only the isolated
 		// provider's persisted bytes. Use the production two-read verifier
@@ -620,6 +630,18 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 			t.Fatalf("confirmed damage was not preserved: %v", err)
 		}
 		sourceLeases = reopened
+		// The initial source service was stopped before the durable reopen.
+		// Reuse its real source bundle, not the corrupted provider's copy.
+		sourceService.Leases = reopened
+		alternateGrant := targetGrant.Grant
+		alternateGrant.Audience.ID = alternateInfo.NodeID
+		alternateGrant.Nonce = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x5d}, 32))
+		signedAlternate, err := authority.SignGrant(alternateGrant, identityPrivate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacementDelete = relocateDamagedCopy(t, ctx, sourceService, sourceNode, alternate, sourceState, providerState, failed, providerManifest, grant, signedAlternate, keyResolver, receivedCiphertext.Bytes())
+
 	}
 	// This provider also offered the same snapshot to another Node.
 	// It must not report deletion on behalf of that other provider.
@@ -681,6 +703,9 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if err := RecordTombstoneReceipt(ctx, sourceLeases, tombstoneRecord, targetInfo.NodeID, tombstoneReceipt, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
+	if replacementDelete != nil {
+		replacementDelete(tombstoneRecord)
+	}
 	other, err := localLeases.Get(ctx, reverse.LeaseID)
 	if err != nil || other.Status != lease.StatusTerminating || other.DeletionReport != nil {
 		t.Fatalf("foreign deletion report: %s %v", other.Status, err)
@@ -730,9 +755,21 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		t.Fatalf("source deletion report did not survive durable reopen: status=%q report=%+v err=%v", reopenedSourceLease.Status, reopenedSourceLease.DeletionReport, err)
 	}
 	_, reopenedSourceTombstones, err := reopenedSourceLeases.Snapshot(ctx)
-	if err != nil || len(reopenedSourceTombstones) != 1 || reopenedSourceTombstones[0].Hash != tombstoneRecord.Hash ||
-		len(reopenedSourceTombstones[0].Deliveries) != 1 || reopenedSourceTombstones[0].Deliveries[0].NodeID != targetInfo.NodeID {
-		t.Fatalf("source tombstone/delivery checkpoint did not survive durable reopen: tombstones=%+v err=%v", reopenedSourceTombstones, err)
+	if err != nil || len(reopenedSourceTombstones) != 1 || reopenedSourceTombstones[0].Hash != tombstoneRecord.Hash {
+		t.Fatalf("source tombstone not preserved: %v", err)
+	}
+	expectedProviders := map[string]bool{targetInfo.NodeID: true}
+	if damage {
+		expectedProviders[alternateInfo.NodeID] = true
+	}
+	for _, delivery := range reopenedSourceTombstones[0].Deliveries {
+		if !expectedProviders[delivery.NodeID] {
+			t.Fatal("duplicate or unexpected tombstone delivery")
+		}
+		delete(expectedProviders, delivery.NodeID)
+	}
+	if len(expectedProviders) != 0 {
+		t.Fatal("not all provider acknowledgments survived reopen")
 	}
 	reopenedProviderLeases, err := lease.Open(lease.Options{Root: localLeaseRoot, Keys: keyResolver, Authorizer: authorizer})
 	if err != nil {
@@ -1374,4 +1411,136 @@ func targetNodeInfo(t *testing.T, store *nodeidentity.Store) nodeidentity.Info {
 		t.Fatal(err)
 	}
 	return info
+}
+
+// relocateDamagedCopy uses the shared placement policy with the fixture's
+// signed grants and standalone lease stores. It deliberately does not assume
+// that an offer constitutes provider consent, or give the new provider a DEK.
+func relocateDamagedCopy(t *testing.T, ctx context.Context, source Service, node, alternate *nodeidentity.Store, origin, remote authority.IdentityState, failed lease.Lease, manifest replication.ReplicaManifest, grant, alternateGrant authority.SignedGrant, keys peerAPITestKeys, ciphertext []byte) func(lease.TombstoneRecord) {
+	src := source.Leases.(*lease.Store)
+	original := failed.Offer.Offer
+	archive, id := original.ArchiveID, original.SnapshotID
+	snapshot, err := source.Catalog.Snapshot(ctx, archive, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := targetNodeInfo(t, alternate).NodeID
+	actor := authority.Principal{Kind: authority.PrincipalNode, ID: provider}
+	if err := source.Authorizer.Authorize(ctx, original.OwnerSubjectID, archive, id, "archive.replicate", actor, []authority.SignedGrant{alternateGrant}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "0", CapacityLimitBytes: "0", RelocateAfterGrace: true}
+	plan := func() []string {
+		current, tombs, err := src.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		choices, err := lease.PlanReplicaOffers(policy, original.OwnerSubjectID, archive, id, source.NodeID, 1, current, tombs, []string{original.ProviderNodeID, provider}, time.Now().UTC(), 2, uint64(len(ciphertext)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return choices
+	}
+	choices := plan()
+	if len(choices) != 1 || choices[0] != provider {
+		t.Fatal("damaged provider not excluded from repair")
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	replacementID := "rl_" + strings.Repeat("C", 22)
+	offer, err := replication.BuildLeaseOffer(snapshot, manifest, replication.LeaseOfferSpec{LeaseID: replacementID, ProviderNodeID: choices[0], OwnerSubjectID: original.OwnerSubjectID, KeyEpoch: 1, IssuedAt: now, ExpiresAt: now.Add(30 * time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := node.SignReplicaOffer(offer, []authority.SignedGrant{grant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := src.IssueOffer(ctx, signed)
+	if err != nil || issued.Status != lease.StatusOffered || len(plan()) != 0 {
+		t.Fatalf("pending placement: %v", err)
+	}
+	left, right := authenticatedPionPair(t, ctx, node, alternate, origin.IdentityID, origin.HeadHash, remote.IdentityID, remote.HeadHash, source.Resolve)
+	t.Cleanup(func() { left.Close(); right.Close() })
+	serveCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	go source.Serve(serveCtx, left)
+	client, err := NewScopedClient(right, MaxPeerResponseBytes, RequestScope{
+		IdentityID: remote.IdentityID, IdentityHead: remote.HeadHash, NodeID: provider,
+		TargetIdentityID: origin.IdentityID, TargetNodeID: source.NodeID, OwnerSubjectID: original.OwnerSubjectID,
+		ArchiveID: archive, SnapshotID: id, Action: "archive.replicate", GrantChain: []authority.SignedGrant{alternateGrant}, Resolve: source.Resolve, Signer: alternate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := lease.Options{Root: filepath.Join(t.TempDir(), "leases"), LocalProviderNodeID: provider, Keys: keys, Authorizer: source.Authorizer, ProviderCapacityBytes: uint64(len(ciphertext) - 1)}
+	dest, err := lease.Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := t.TempDir()
+	store, err := replication.Open(filepath.Join(data, "replica"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := client.ReceiveReplicaOffer(ctx, dest, archive, id, replacementID)
+	if err != nil || pending.Status != lease.StatusOffered || pending.Acceptance.Signature != "" {
+		t.Fatalf("delivery implied consent: %v", err)
+	}
+	if _, err := client.AcceptReplicaOffer(ctx, dest, alternate, archive, id, replacementID); !errors.Is(err, lease.ErrCapacityExceeded) {
+		t.Fatalf("quota rejection: %v", err)
+	}
+	if current, err := src.Get(ctx, replacementID); err != nil || current.Status != lease.StatusOffered || current.Acceptance.Signature != "" {
+		t.Fatal("quota rejection advanced source")
+	}
+	opts.ProviderCapacityBytes++
+	dest, err = lease.Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readable := &peerAPISwitchableCiphertextStore{store: store}
+	target := Service{Catalog: source.Catalog, Ciphertexts: readable, Leases: dest, Authorizer: source.Authorizer, IdentityID: remote.IdentityID, NodeID: provider, Resolve: source.Resolve, Replay: nodeidentity.PeerCommandReplayConsumer{NodeStore: alternate}, Signer: alternate, Now: source.Now}
+	go target.Serve(serveCtx, right)
+	// The receiving operator explicitly approves this offer after reconfiguration.
+	imported, err := client.ImportReplicaFromPeer(ctx, dest, store, alternate, alternate, archive, id, replacementID)
+	if err != nil || imported.Lease.Status != lease.StatusActive || len(imported.Lease.Checkpoints) != 1 {
+		t.Fatalf("replacement transfer: %v", err)
+	}
+	if current, err := src.Get(ctx, replacementID); err != nil || current.Status != lease.StatusActive || current.Acceptance.Acceptance.ProviderNodeID != provider || len(plan()) != 0 {
+		t.Fatal("source did not confirm replacement readback")
+	}
+	if previous, err := src.Get(ctx, original.LeaseID); err != nil || previous.Status != lease.StatusFailed || previous.Revision != failed.Revision {
+		t.Fatal("replacement rewrote damage evidence")
+	}
+	store, err = replication.Open(filepath.Join(data, "replica"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(data, "replica", "objects", manifest.Objects[0].ObjectID+".irac")
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, ciphertext) {
+		t.Fatal("reopened replacement differs from original ciphertext")
+	}
+	readable.Set(store)
+	delivery, err := NewScopedClient(left, MaxPeerResponseBytes, RequestScope{
+		IdentityID: origin.IdentityID, IdentityHead: origin.HeadHash, NodeID: source.NodeID, TargetIdentityID: remote.IdentityID, TargetNodeID: provider,
+		OwnerSubjectID: original.OwnerSubjectID, ArchiveID: archive, Action: "archive.replicate", GrantChain: []authority.SignedGrant{grant}, Resolve: source.Resolve, Signer: node,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(tomb lease.TombstoneRecord) {
+		defer cancel()
+		receipt, err := delivery.SubmitTombstoneWithReceipt(ctx, tomb.Signed)
+		if err != nil || len(receipt.DeletionReports) != 1 {
+			t.Fatalf("replacement deletion receipt: %v", err)
+		}
+		if err := RecordTombstoneReceipt(ctx, src, tomb, provider, receipt, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("replacement ciphertext not unlinked")
+		}
+		if current, err := src.Get(ctx, replacementID); err != nil || current.Status != lease.StatusDeleted || len(plan()) != 0 {
+			t.Fatal("replacement deletion not reconciled")
+		}
+	}
 }

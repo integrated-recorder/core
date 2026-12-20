@@ -61,7 +61,7 @@ Authenticated Peer API의 `replica.tombstone` 명령은 비어 있는 `snapshot_
 - Control Plane의 bounded background pass는 sealed snapshot, 이미 준비된 암호화 manifest/Owner recovery envelope, 최신 OwnerSubject 복제 정책과 현재 capability를 확인해 연결·인가된 Provider 후보에 signed Offer를 생성한다. Provider의 명시적 저장 동의는 자동화하지 않으며, 수락된 Lease만 transfer reconciler가 재개·전송한다. 따라서 첫 snapshot encryption/recovery-key preparation을 제품 UI의 명시적 사용자 절차 없이 시작하거나, Provider consent를 대체하는 end-to-end 자동 enrollment은 미완료다. 현재 회귀시험은 `TestReplicaOfferReconcilerCreatesBoundedOwnerAuthorizedOffersAndIsIdempotent` 및 `TestReplicaTransferReconcilerResumesOnlyExplicitlyAcceptedLiveLeases`이며, 실제 독립 Node 수렴은 아래 acceptance gate에 남는다.
 - 서로 독립적인 실제 Node와 Discovery 환경에서 offer/accept/checkpoint/renewal/tombstone 전달 시 최신성·폐기·fork 반영을 end-to-end 검증하는 acceptance.
 - NFS/WAN partition, malicious provider receipt, node restart, quota/storage-full을 포함한 독립 Linux two-node chaos 시험.
-- 로컬 content-addressed digest dedup과 설정 가능한 Provider lease-capacity 예약/반납 회귀시험은 추가됐다. 동일 호스트의 인증된 Pion 채널에서 3회 갱신한 복제본의 암호문을 손상시켜 전체 읽기 두 번과 실패 상태 재개를 확인했다. 별도 Control Plane 시험은 유예 만료 후 인가된 대체 Provider에 새 Offer만 한 번 발행하는지 확인한다. 독립 Provider의 동의·재전송·재검증까지 연결한 재배치와 WAN/NFS·quota/full-disk 복구는 미검증이다.
+- 로컬 content-addressed digest dedup과 설정 가능한 Provider lease-capacity 예약/반납 회귀시험은 추가됐다. 동일 호스트의 인증된 Pion 채널에서 3회 갱신한 복제본의 암호문을 손상시켜 전체 읽기 두 번과 실패 상태 재개를 확인했다. 별도 Control Plane 시험은 유예 만료 후 인가된 대체 Provider에 새 Offer만 한 번 발행하는지 확인한다. 같은 프로세스의 Pion 시험은 공통 배치 함수로 손상 노드를 제외하고 대체 노드의 용량 거절, 명시적 수락, 암호문 전송과 역방향 검증, 두 노드의 삭제 보고까지 연결한다. 독립적으로 운영되는 노드의 자동 재배치, WAN/NFS·실제 quota/full-disk 복구는 미검증이다.
 - 권한 폐기와 fork 최신성 정책이 기존 lease 및 원격 key envelope에 미치는 효과를 end-to-end로 검증.
 
 따라서 이 계약은 M7 구현의 기반이며, full distributed replication을 제공하거나 v0.2.0 릴리스 게이트를 통과했다는 뜻은 아니다.

@@ -43,13 +43,15 @@ func TestControlBackgroundProducersStayStoppedUntilHostInstallationReady(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter := &installationGateAdapter{}
+	adapter := &installationGateAdapter{firstCheck: make(chan struct{})}
 	watchStore, err := watch.Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	watchID := "0123456789abcdef0123456789abcdef"
+	// This ID's startup stagger is 195 ms at MinIntervalSeconds. The
+	// gate test can observe the first scheduler tick even under -race.
+	watchID := "00000000000000000000000000000009"
 	dueAt := now.Add(-time.Second)
 	if err := watchStore.Create(watch.Definition{
 		ID: watchID, AdapterID: "fixture", Input: json.RawMessage(`{}`), Enabled: true,
@@ -143,11 +145,9 @@ func TestControlBackgroundProducersStayStoppedUntilHostInstallationReady(t *test
 	if err := app.installationReady(context.Background()); err != nil {
 		t.Fatalf("Control could not activate management services after ready transition: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for adapter.checks.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := adapter.checks.Load(); got == 0 {
+	select {
+	case <-adapter.firstCheck:
+	case <-time.After(3 * time.Second):
 		t.Fatal("Watch scheduler did not begin polling after Host installation-ready signal")
 	}
 	app.mu.Lock()
@@ -305,7 +305,10 @@ func (s *setupValidationObjects) infoLocked(key string) storage.PhysicalObjectIn
 	return storage.PhysicalObjectInfo{Key: key, Size: int64(len(data)), SHA256: hex.EncodeToString(digest[:]), ModifiedAt: time.Now().UTC()}
 }
 
-type installationGateAdapter struct{ checks atomic.Int32 }
+type installationGateAdapter struct {
+	checks     atomic.Int32
+	firstCheck chan struct{}
+}
 
 func (a *installationGateAdapter) Descriptor(string) (adapterproto.Descriptor, error) {
 	return adapterproto.Descriptor{ID: "fixture", Name: "Fixture", Version: "1", ProtocolVersion: adapterproto.Version, Capabilities: []string{adapterproto.CapabilityWatch}}, nil
@@ -315,7 +318,9 @@ func (*installationGateAdapter) ValidateWatchInput(string, json.RawMessage, map[
 	return nil
 }
 func (a *installationGateAdapter) WatchCheck(context.Context, string, json.RawMessage, map[string]string, *adapterproto.ResourceRef) (adapterproto.WatchCheckResult, error) {
-	a.checks.Add(1)
+	if a.checks.Add(1) == 1 {
+		close(a.firstCheck)
+	}
 	return adapterproto.WatchCheckResult{State: "offline"}, nil
 }
 func (*installationGateAdapter) ResolveLegacyWithInputSecrets(context.Context, string, json.RawMessage, map[string]string, *adapterproto.ResourceRef) (adapterproto.MediaSource, error) {

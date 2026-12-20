@@ -173,6 +173,11 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 	// tombstone store lock across the atomic visibility operation.
 	renamed := false
 	publish := func() error {
+		// Both durable guards may have blocked after staging. Honor cancellation
+		// up to the visibility boundary, then always finish syncing a successful rename.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := replicationRenameNoReplace(stage, final); err != nil {
 			return err
 		}

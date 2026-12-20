@@ -86,11 +86,13 @@ func TestRestoreCopyIsIdempotentDurableAndReadOnly(t *testing.T) {
 
 func TestRestoreCopyRechecksAuthorityAndFinalGuardBeforePublication(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		deny bool
+		name            string
+		deny            bool
+		cancelAtPublish bool
 	}{
 		{name: "capability revoked after inner staging publication", deny: true},
 		{name: "tombstone observed at final publish guard"},
+		{name: "request canceled while awaiting publication locks", cancelAtPublish: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -124,6 +126,16 @@ func TestRestoreCopyRechecksAuthorityAndFinalGuardBeforePublication(t *testing.T
 			wantErr := ErrUnauthorized
 			if !test.deny {
 				wantErr = ErrRestoreTombstoned
+			}
+			if test.cancelAtPublish {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				auth.PublishIfAllowed = func(_ context.Context, publish func() error) error {
+					cancel()
+					return publish()
+				}
+				wantErr = context.Canceled
 			}
 			if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, auth); !errors.Is(err, wantErr) {
 				t.Fatalf("restore crossed a failed final authorization guard: %v", err)

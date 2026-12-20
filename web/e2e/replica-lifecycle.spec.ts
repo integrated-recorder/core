@@ -16,7 +16,7 @@ async function grantReplicaAccess(page: Page, phrase: string, source: string, pr
       page.getByRole('button', { name: label, exact: true }).click(),
     ])
     expect(response.ok(), label).toBe(true)
-    await expect(recovery).toHaveValue('')
+    await expect.poll(async () => (await recovery.inputValue()).length).toBe(0)
     return response.json()
   }
 
@@ -98,7 +98,7 @@ async function connectSameIdentityPeer(page: Page, identityID: string, nodeID: s
     })
     return { status: response.status, body: await response.text() }
   }, { identityID, nodeID })
-  expect(result.status, `authenticated same-identity peer API: ${result.status} ${result.body}`).toBe(expected)
+  expect(result.status, `authenticated same-identity peer API: ${result.status}`).toBe(expected)
   if (expected === 502) expect(result.body).toContain('peer_connection_failed')
 }
 
@@ -109,7 +109,145 @@ async function nodePage(browser: Browser, url: string): Promise<{ context: Brows
   return { context, page }
 }
 
-test('same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone → node restart', async ({ browser, request }) => {
+const transferScenario = process.env.IR_E2E_REKEY_TRANSFER === '1'
+
+async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaited<ReturnType<typeof createIdentity>>,
+  subjectID: string, archiveID: string, previousEpoch: string, dataDir: string) {
+  const url = (await readFile(resolve(dataDir, 'e2e-https-url'), 'utf8')).trim()
+  const recipient = await nodePage(browser, url)
+  const destination = recipient.page
+  async function download(page: Page, label: string) {
+    const button = page.getByRole('button', { name: label, exact: true })
+    await expect(button).toBeEnabled()
+    const [file] = await Promise.all([
+      // Verification reads every object over the authenticated peer channel.
+      // Use the scenario deadline and fail immediately on a product alert.
+      Promise.race([
+        page.waitForEvent('download'),
+        page.getByRole('alert').first().waitFor().then(() => { throw new Error(`Product rejected ${label}`) }),
+      ]),
+      button.click(),
+    ])
+    const path = await file.path()
+    if (!path) throw new Error('signed file not downloaded')
+    return { name: file.suggestedFilename(), mimeType: 'application/json', buffer: await readFile(path) }
+  }
+  async function syncSubject(page: Page): Promise<OwnerAuthoritySubject> {
+    await page.goto(new URL('/account/security', page.url()).href)
+    await page.getByLabel('동기화할 OwnerSubject ID').fill(subjectID)
+    const [response] = await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === `/api/owner-authority/subjects/${subjectID}/sync` && r.request().method() === 'POST'),
+      page.getByRole('button', { name: '서명 이력 동기화' }).click(),
+    ])
+    expect(response.ok()).toBe(true)
+    await expect(page.getByText('모든 Discovery 제공자가 동의한 서명 OwnerSubject 이력을 가져왔습니다.', { exact: true })).toBeVisible()
+    return response.json()
+  }
+  try {
+    const next = await createIdentity(destination, recipient.context, url)
+    expect(next.identityID).not.toBe(source.identityID)
+    const original = sourcePage.getByLabel('24개 복구 단어')
+    const incoming = destination.getByLabel('24개 복구 단어')
+    const controls = sourcePage.getByRole('group', { name: '아카이브 Capability 발급', exact: true })
+    await original.fill(source.phrase)
+    await controls.getByLabel('녹화 ID', { exact: true }).fill(recordingID)
+    await controls.getByRole('button', { name: '봉인된 스냅샷 조회' }).click()
+    await expect(controls.getByLabel('Archive ID', { exact: true })).toHaveValue(archiveID)
+    for (const [nodeID, actions] of [[source.nodeID, ['복제', '아카이브 키 회전']], [next.nodeID, ['보기']]] as const) {
+      await original.fill(source.phrase)
+      await controls.getByLabel('대상 Identity 또는 Node ID').fill(nodeID)
+      await controls.getByLabel('선택적 Snapshot ID').clear()
+      for (const name of ['보기', '복제', '아카이브 키 회전']) {
+        await controls.getByRole('checkbox', { name, exact: true }).setChecked(actions.some(action => action === name))
+      }
+      const response = sourcePage.waitForResponse(r => new URL(r.url()).pathname === '/api/owner-authority/events' && r.request().method() === 'POST')
+      await controls.getByRole('button', { name: '아카이브 Capability 발급', exact: true }).click()
+      expect((await response).status()).toBe(200)
+      await expect.poll(async () => (await original.inputValue()).length).toBe(0)
+    }
+    const before = await syncSubject(destination)
+    expect(before.subject.controller.id).toBe(source.identityID)
+    expect(before.grants.length).toBeGreaterThan(0)
+    await destination.getByLabel('상대 Global Identity ID').fill(source.identityID)
+    await destination.getByLabel('상대 Node ID').fill(source.nodeID)
+    const [connection] = await Promise.all([
+      destination.waitForResponse(r => new URL(r.url()).pathname === '/api/peer-sessions' && r.request().method() === 'POST'),
+      destination.getByRole('button', { name: '다른 신원에 연결' }).click(),
+    ])
+    // An incoming authenticated attach may win a simultaneous outbound connect.
+    expect([204, 409]).toContain(connection.status())
+    async function connected(page: Page, remote: { identityID: string; nodeID: string }) {
+      const response = await page.request.get(new URL('/api/peer-sessions', page.url()).href)
+      if (!response.ok()) return false
+      const state = await response.json() as { sessions: Array<{ identity_id: string; node_id: string }> }
+      return state.sessions.some(s => s.identity_id === remote.identityID && s.node_id === remote.nodeID)
+    }
+    await expect.poll(() => Promise.all([connected(destination, source), connected(sourcePage, next)])).toEqual([true, true])
+    if (connection.status() === 409) await destination.reload()
+    const preparation = sourcePage.getByRole('region', { name: '소유권 이전 전 아카이브 재키잉' })
+    await preparation.getByLabel('재키잉할 녹화 ID').fill(recordingID)
+    await preparation.getByRole('button', { name: '봉인 Archive 조회' }).click()
+    await preparation.getByLabel('현재 저장된 키 epoch').fill(previousEpoch)
+    await preparation.getByLabel('수신 Global Identity ID').fill(next.identityID)
+    await preparation.getByLabel('수신자 위임 Node ID').fill(next.nodeID)
+    await original.fill(source.phrase)
+    const prepared = await download(sourcePage, '이 Archive 기록 재키잉 및 준비 파일 다운로드')
+    await destination.getByLabel('source가 만든 재키잉 준비 JSON').setInputFiles(prepared)
+    await incoming.fill(next.phrase)
+    // Record paths only. No query parameters, envelopes or key material.
+    const reads: string[] = []
+    function observeRead(raw: string, phase: string) {
+      const path = new URL(raw).pathname
+      if (path.startsWith('/api/peer-archives/') && /\/(manifest|key-envelope)$/u.test(path)) {
+        reads.push(`${phase} ${path.split('/').at(-1)}`)
+      }
+    }
+    destination.on('request', r => observeRead(r.url(), 'start'))
+    destination.on('response', r => observeRead(r.url(), 'reply'))
+    const evidence = await download(destination, '전체 Archive history 검증 후 evidence 다운로드')
+    expect(reads).toEqual([
+      'start key-envelope', 'reply key-envelope',
+      'start manifest', 'reply manifest',
+      'start manifest', 'reply manifest',
+    ])
+    const transfer = sourcePage.getByRole('region', { name: 'OwnerSubject 소유권 이전' })
+    await transfer.getByLabel('수신 Global Identity ID').fill(next.identityID)
+    await original.fill(source.phrase)
+    const offer = await download(sourcePage, '서명된 이전 제안 다운로드')
+    await destination.getByLabel('서명된 이전 제안 파일').setInputFiles(offer)
+    await incoming.fill(next.phrase)
+    const signed = await download(destination, '제안 검증 후 수락 서명 다운로드')
+    await transfer.getByLabel('수신자가 서명한 수락 파일').setInputFiles(signed)
+    await original.fill(source.phrase)
+    await transfer.getByRole('button', { name: '양측 동의 검증 후 소유권 이전 적용' }).click()
+    await expect(sourcePage.getByText(/양측 서명된 이전이 기록되었습니다/u)).toBeVisible()
+    const locked = await syncSubject(destination)
+    expect(locked.subject.controller.id).toBe(next.identityID)
+    expect(locked.grants).toEqual([])
+    expect(locked.rekey_required_archives).toEqual([archiveID])
+    expect(locked.rekey_required_since_event_hash).toBe(locked.head_hash)
+    await destination.getByLabel('검증된 Archive evidence JSON 파일들').setInputFiles(evidence)
+    await incoming.fill(next.phrase)
+    const result = destination.waitForResponse(r => new URL(r.url()).pathname === '/api/owner-authority/events' && r.request().method() === 'POST')
+    await destination.getByRole('button', { name: '모든 pending Archive 완료 서명' }).click()
+    const completed = await result
+    expect(completed.ok()).toBe(true)
+    const verified = await completed.json() as OwnerAuthoritySubject
+    expect(verified.subject.controller.id).toBe(next.identityID)
+    expect(verified.archive_ids).toContain(archiveID)
+    expect(verified.rekey_required_archives).toEqual([])
+    expect(verified.grants).toEqual([])
+    expect(verified.head_hash).not.toBe(locked.head_hash)
+    const former = await syncSubject(sourcePage)
+    expect(former.head_hash).toBe(verified.head_hash)
+    expect(former.subject.controller.id).toBe(next.identityID)
+    expect(former.grants).toEqual([])
+  } finally {
+    await recipient.context.close()
+  }
+}
+
+test(transferScenario ? 'real capture → rekey → recipient verification → transfer' : 'same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone → node restart', async ({ browser, request }) => {
   test.setTimeout(240_000)
   const dataDir = process.env.IR_E2E_DATA_DIR
   if (!dataDir) throw new Error('isolated E2E data directory is missing')
@@ -175,7 +313,7 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     // Global Identity and therefore needs the normal inventory API to do so.
     for (const [label, page, url] of [['B', b.page, nodeBURL], ['C', c.page, nodeCURL]] as const) {
       const sessions = await page.request.get(new URL('/api/peer-sessions', url).href)
-      expect(sessions.ok(), `Node ${label} peer manager readiness: ${sessions.status()} ${await sessions.text()}`).toBe(true)
+      expect(sessions.ok(), `Node ${label} peer manager readiness: ${sessions.status()}`).toBe(true)
     }
     await connectSameIdentityPeer(c.page, source.identityID, source.nodeID)
     await expect.poll(async () => {
@@ -201,12 +339,17 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     const offerPromise = b.page.waitForResponse(response => response.url().includes(`/api/recordings/${recordingID}/replicas/offers`) && response.request().method() === 'POST')
     await b.page.getByRole('button', { name: '암호화하고 서명된 복제 Offer 만들기' }).click()
     const offerResponse = await offerPromise
-    expect(offerResponse.status(), `Offer API: ${offerResponse.status()} ${await offerResponse.text()}`).toBe(200)
-    const offer = await offerResponse.json() as { lease: { lease_id: string; snapshot_id: string }; manifest: { objects: unknown[] } }
+    expect(offerResponse.status(), 'Offer API').toBe(200)
+    const offer = await offerResponse.json() as { lease: { lease_id: string; snapshot_id: string; key_epoch: string }; manifest: { objects: unknown[] } }
     expect(offer.lease.snapshot_id).toBe(snapshot.snapshot_id)
     expect(offer.manifest.objects).toHaveLength(4)
     const sourceLeases = await (await b.page.request.get(new URL('/api/replica-leases', nodeBURL).href)).json() as { leases: Array<{ lease_id: string; status: string }> }
     expect(sourceLeases.leases.find(item => item.lease_id === offer.lease.lease_id)?.status).toBe('offered')
+
+    if (transferScenario) {
+      await verifyTransfer(browser, b.page, source, authority.ownerSubjectID, archiveID, offer.lease.key_epoch, dataDir)
+      return
+    }
 
     await c.page.goto(`${nodeCURL}/account/security`)
     const before = await (await c.page.request.get(new URL('/api/replica-leases', nodeCURL).href)).json() as { leases: Array<{ lease_id: string }> }
@@ -226,7 +369,7 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     const importPromise = c.page.waitForResponse(response => response.url().endsWith('/api/replica-imports') && response.request().method() === 'POST')
     await c.page.getByRole('button', { name: '서명 Offer 확인 및 암호문 가져오기' }).click()
     const importedResponse = await importPromise
-    expect(importedResponse.status(), `Import API: ${importedResponse.status()} ${await importedResponse.text()}`).toBe(200)
+    expect(importedResponse.status(), `Import API: ${importedResponse.status()}`).toBe(200)
     const imported = await importedResponse.json() as { lease: { lease_id: string; status: string }; snapshot_id: string; objects: number }
     expect(imported.lease).toMatchObject({ lease_id: offer.lease.lease_id, status: 'active' })
     expect(imported.snapshot_id).toBe(offer.lease.snapshot_id)

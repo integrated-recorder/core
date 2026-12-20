@@ -691,12 +691,17 @@ export function GlobalIdentityPanel() {
           if (snapshotResponse.node_id !== preparation.source_node_id || snapshot.snapshot_id !== snapshotID || snapshot.sequence !== expectedSequence || snapshot.content.archive_id !== preparation.archive_id) {
             throw new TypeError('source archive snapshot does not match the committed predecessor chain')
           }
-          const [previousManifest, newManifest, envelopeForSnapshot] = await Promise.all([
-            peerArchivesAPI.manifest(preparation.source_node_id, preparation.owner_subject_id, preparation.archive_id, preparation.view_grant_hash, snapshotID, preparation.verification.previous_key_epoch),
-            peerArchivesAPI.manifest(preparation.source_node_id, preparation.owner_subject_id, preparation.archive_id, preparation.view_grant_hash, snapshotID, preparation.verification.new_key_epoch),
-            peerArchivesAPI.keyEnvelope(preparation.source_node_id, preparation.owner_subject_id, preparation.archive_id, preparation.view_grant_hash, snapshotID, preparation.verification.new_key_epoch),
-          ])
-          if (signal.aborted) throw signal.reason ?? new DOMException('rekey verification aborted', 'AbortError')
+          // The peer command channel serializes authenticated reads. Starting
+          // all reads together spends their individual deadlines in its queue.
+          const args = [preparation.source_node_id, preparation.owner_subject_id, preparation.archive_id, preparation.view_grant_hash, snapshotID] as const
+          signal.throwIfAborted()
+          const previousManifest = await peerArchivesAPI.manifest(...args, preparation.verification.previous_key_epoch)
+          signal.throwIfAborted()
+          const newManifest = await peerArchivesAPI.manifest(...args, preparation.verification.new_key_epoch)
+          signal.throwIfAborted()
+          const envelopeForSnapshot = index === 0 ? headEnvelope
+            : await peerArchivesAPI.keyEnvelope(...args, preparation.verification.new_key_epoch)
+          signal.throwIfAborted()
           return { snapshot, previousManifest, newManifest, envelope: envelopeForSnapshot }
         },
         fetchCiphertextRange: (snapshotID, keyEpoch, objectID, offset, length, signal) => peerArchivesAPI.ciphertextRange(

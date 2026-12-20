@@ -82,6 +82,12 @@ jobs:
           IR_E2E_BROWSER_CHANNEL: chrome
           IR_E2E_RELAY_ONLY: '1'
         run: npm run test:e2e:replica-lifecycle
+      - name: Chrome capture, recipient rekey verification and ownership transfer
+        working-directory: web
+        env:
+          IR_E2E_BROWSER_CHANNEL: chrome
+          IR_E2E_REKEY_TRANSFER: '1'
+        run: npm run test:e2e:replica-lifecycle
       - name: Chrome Passkey recovery and node revocation
         working-directory: web
         run: npm run test:e2e:identity

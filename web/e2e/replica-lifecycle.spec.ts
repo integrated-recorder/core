@@ -1,4 +1,4 @@
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Browser, type BrowserContext, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile, readdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
@@ -6,6 +6,19 @@ import type { OwnerAuthoritySubject } from '../src/types/api'
 
 const recordingID = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
 const password = 'browser-e2e-strong-password'
+
+async function verifyPlaybackAndSeek(video: Locator) {
+  await expect.poll(() => video.evaluate(element => (element as HTMLVideoElement).currentTime)).toBeGreaterThan(0.2)
+  await video.evaluate(element => {
+    const media = element as HTMLVideoElement
+    media.pause()
+    media.currentTime = 2.25
+  })
+  await expect.poll(() => video.evaluate(element => {
+    const media = element as HTMLVideoElement
+    return !media.seeking && !media.error && media.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && Math.abs(media.currentTime - 2.25) < 0.15
+  })).toBe(true)
+}
 
 async function grantReplicaAccess(page: Page, phrase: string, source: string, provider: string, archiveID: string) {
   const recovery = page.getByLabel('24개 복구 단어')
@@ -438,6 +451,7 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
       const media = document.querySelector('video')
       return Boolean(media && media.readyState >= HTMLMediaElement.HAVE_METADATA && media.duration > 2.5)
     }, undefined, { timeout: 20_000 })
+    await verifyPlaybackAndSeek(video)
     expect(encryptedObjects.length).toBeGreaterThan(0)
     expect(encryptedObjects.every(item => item.status === 200 && item.url.startsWith('https://'))).toBe(true)
 
@@ -555,16 +569,7 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
       media.muted = true
       void media.play().catch(() => undefined)
     })
-    await expect.poll(() => localVideo.evaluate(element => (element as HTMLVideoElement).currentTime)).toBeGreaterThan(0)
-    await localVideo.evaluate(element => {
-      const media = element as HTMLVideoElement
-      media.pause()
-      media.currentTime = 2.25
-    })
-    await expect.poll(() => localVideo.evaluate(element => {
-      const media = element as HTMLVideoElement
-      return !media.seeking && !media.error && media.readyState >= 2 && Math.abs(media.currentTime - 2.25) < 0.15
-    })).toBe(true)
+    await verifyPlaybackAndSeek(localVideo)
     await c.page.getByRole('button', { name: '복원본 플레이어 닫기', exact: true }).click()
     await expect(localVideo).toHaveCount(0)
     if (transferScenario) return

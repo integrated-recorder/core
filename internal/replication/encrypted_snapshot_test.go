@@ -1868,6 +1868,28 @@ func TestKeyEpochsReturnsOnlyValidatedSnapshotBundlesNewestFirst(t *testing.T) {
 	if len(epochs) != 2 || epochs[0] != 3 || epochs[1] != 1 {
 		t.Fatalf("validated key epochs=%v, want [3 1]", epochs)
 	}
+	if epoch, err := store.LatestBundleEpoch(snapshot); err != nil || epoch != 3 {
+		t.Fatalf("newest valid bundle: epoch=%d err=%v", epoch, err)
+	}
+	if err := os.WriteFile(store.bundlePath(snapshot.Content.ArchiveID, snapshot.SnapshotID, 4), []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if epoch, err := store.LatestBundleEpoch(snapshot); err == nil || epoch != 0 {
+		t.Fatalf("corrupt latest bundle permitted epoch fallback: epoch=%d err=%v", epoch, err)
+	}
+	previous, err := os.ReadFile(store.bundlePath(snapshot.Content.ArchiveID, snapshot.SnapshotID, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.bundlePath(snapshot.Content.ArchiveID, snapshot.SnapshotID, 4), previous, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadBundle(snapshot, 4); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("accepted a valid older bundle under the wrong epoch: %v", err)
+	}
+	if epochs, err := store.KeyEpochs(snapshot); err != nil || len(epochs) != 2 || epochs[0] != 3 || epochs[1] != 1 {
+		t.Fatalf("misplaced bundle advertised for playback: epochs=%v err=%v", epochs, err)
+	}
 }
 
 func TestBuildLeaseOfferBindsVerifiedSnapshotAndCiphertextManifest(t *testing.T) {

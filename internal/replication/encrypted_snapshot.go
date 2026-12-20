@@ -1241,6 +1241,43 @@ func (s *Store) LoadBundle(snapshot archivesnapshot.Snapshot, keyEpoch uint64) (
 // bounded so callers can offer a browser a small public candidate list.
 // Ciphertext and decryption keys are never returned by this method.
 func (s *Store) KeyEpochs(snapshot archivesnapshot.Snapshot) ([]uint64, error) {
+	candidates, err := s.bundleEpochs(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	epochs := make([]uint64, 0, len(candidates))
+	for _, epoch := range candidates {
+		bundle, loadErr := s.LoadBundle(snapshot, epoch)
+		if loadErr != nil {
+			continue
+		}
+		if _, manifestErr := PublicReplicaManifest(snapshot, bundle); manifestErr != nil {
+			continue
+		}
+		epochs = append(epochs, epoch)
+	}
+	return epochs, nil
+}
+
+// LatestBundleEpoch is for automatic replication. Unlike the playback
+// candidate list, it must not skip a damaged newest bundle and select a
+// retired encryption epoch. Zero denotes no published bundle.
+func (s *Store) LatestBundleEpoch(snapshot archivesnapshot.Snapshot) (uint64, error) {
+	epochs, err := s.bundleEpochs(snapshot)
+	if err != nil || len(epochs) == 0 {
+		return 0, err
+	}
+	bundle, err := s.LoadBundle(snapshot, epochs[0])
+	if err != nil {
+		return 0, err
+	}
+	if _, err := PublicReplicaManifest(snapshot, bundle); err != nil {
+		return 0, err
+	}
+	return epochs[0], nil
+}
+
+func (s *Store) bundleEpochs(snapshot archivesnapshot.Snapshot) ([]uint64, error) {
 	if s == nil || archivesnapshot.Verify(snapshot) != nil ||
 		!validReplicaArchiveID(snapshot.Content.ArchiveID) || !validReplicaSnapshotID(snapshot.SnapshotID) {
 		return nil, ErrInvalid
@@ -1271,7 +1308,7 @@ func (s *Store) KeyEpochs(snapshot archivesnapshot.Snapshot) ([]uint64, error) {
 	epochs := make([]uint64, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".json") {
+		if !strings.HasSuffix(name, ".json") {
 			continue
 		}
 		text := strings.TrimSuffix(name, ".json")
@@ -1279,19 +1316,9 @@ func (s *Store) KeyEpochs(snapshot archivesnapshot.Snapshot) ([]uint64, error) {
 		if parseErr != nil || epoch == 0 || strconv.FormatUint(epoch, 10) != text {
 			continue
 		}
-		bundle, loadErr := s.LoadBundle(snapshot, epoch)
-		if loadErr != nil {
-			continue
-		}
-		if _, manifestErr := PublicReplicaManifest(snapshot, bundle); manifestErr != nil {
-			continue
-		}
 		epochs = append(epochs, epoch)
 	}
 	sort.Slice(epochs, func(i, j int) bool { return epochs[i] > epochs[j] })
-	if len(epochs) > MaxSnapshotKeyEpochs {
-		epochs = epochs[:MaxSnapshotKeyEpochs]
-	}
 	return epochs, nil
 }
 
@@ -1926,6 +1953,13 @@ func (s *Store) replaceCorruptObject(staged string, binding ObjectBinding, obser
 }
 
 func (s *Store) readBundle(path string, snapshot archivesnapshot.Snapshot) (Bundle, error) {
+	before, err := os.Lstat(path)
+	if err != nil {
+		return Bundle{}, err
+	}
+	if !before.Mode().IsRegular() || before.Mode().Perm() != 0600 {
+		return Bundle{}, ErrInvalid
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return Bundle{}, err
@@ -1933,7 +1967,7 @@ func (s *Store) readBundle(path string, snapshot archivesnapshot.Snapshot) (Bund
 	defer file.Close()
 	info, statErr := os.Lstat(path)
 	opened, fileErr := file.Stat()
-	if statErr != nil || fileErr != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0600 || !os.SameFile(info, opened) || info.Size() <= 0 || info.Size() > maxBundleSize {
+	if statErr != nil || fileErr != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0600 || !os.SameFile(before, opened) || !os.SameFile(info, opened) || info.Size() <= 0 || info.Size() > maxBundleSize {
 		return Bundle{}, ErrInvalid
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxBundleSize+1))
@@ -1947,7 +1981,7 @@ func (s *Store) readBundle(path string, snapshot archivesnapshot.Snapshot) (Bund
 		return Bundle{}, ErrInvalid
 	}
 	bundle := bundleFromDisk(disk)
-	if validateBundle(snapshot, bundle) != nil {
+	if filepath.Base(path) != bundle.KeyEpoch+".json" || validateBundle(snapshot, bundle) != nil {
 		return Bundle{}, ErrInvalid
 	}
 	return bundle, nil

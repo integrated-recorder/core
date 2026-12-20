@@ -63,6 +63,24 @@ func TestAuthorizePeerSessionPreservesSameIdentityNodePolicy(t *testing.T) {
 		return state, nil
 	}
 	now := time.Now().UTC()
+	state.VerifiedAt, state.FreshUntil, state.HeadHash = now, now.Add(time.Minute), "head"
+	calls := 0
+	split := func(id, head string, at time.Time) (authority.IdentityState, error) {
+		calls++
+		part := state
+		part.CurrentKeys = map[string]ed25519.PublicKey{"node:" + localNodeID: localPublic}
+		if calls > 1 {
+			part.HeadHash = "next"
+			part.CurrentKeys = map[string]ed25519.PublicKey{"node:" + nodeID: public}
+		}
+		return part, nil
+	}
+	if err := authorizePeerSession(identityID, localNodeID, identityID, nodeID, split, nil, now); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+		t.Fatal("accepted non-overlapping delegations")
+	}
+	if err := authorizePeerSession(identityID, localNodeID, identityID, nodeID, resolve, nil, state.FreshUntil); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+		t.Fatal("accepted expired witness deadline")
+	}
 	if err := authorizePeerSession(identityID, localNodeID, identityID, nodeID, resolve, nil, now); err != nil {
 		t.Fatalf("currently delegated peer was rejected: %v", err)
 	}
@@ -199,7 +217,7 @@ func TestAuthorizePeerSessionAllowsCrossIdentityOnlyWithCurrentCapability(t *tes
 		connectErr: map[string]error{},
 	}
 	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityA, NodeIDs: []string{nodeA}}, found: true},
+		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityA, HeadHash: stateA.HeadHash, NodeIDs: []string{nodeA}}, found: true},
 		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: nodeA}},
 		peers:    peers,
 		resolve:  resolve,

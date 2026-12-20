@@ -31,7 +31,7 @@ const (
 	automaticReplicaOfferTTL      = 7 * 24 * time.Hour
 	maxAutomaticReplicaOffersPass = 2
 	maxAutomaticReplicaProviders  = 128
-	maxReplicaOfferIdentityAge    = 5 * time.Minute
+	maxPeerIdentityAge            = 5 * time.Minute
 )
 
 type replicaOfferReconcileError struct{ stage string }
@@ -389,10 +389,17 @@ func (r *replicaOfferReconciler) refreshOffer(ctx context.Context, owner authori
 	return r.authorizedReplicaOfferChain(fresh, now, providerID, archiveID, snapshot.SnapshotID), nil
 }
 
-func replicaOfferIdentityUsable(state authority.IdentityState, identityID string, now time.Time) bool {
+func identityHeadFresh(state authority.IdentityState, identityID string, now time.Time) bool {
 	if state.IdentityID != identityID || state.Frozen || state.HeadHash == "" || state.VerifiedAt.IsZero() ||
-		state.FreshUntil.IsZero() || now.Before(state.VerifiedAt) || now.Sub(state.VerifiedAt) > maxReplicaOfferIdentityAge ||
-		!state.FreshUntil.After(now) || state.FreshUntil.After(state.VerifiedAt.Add(maxReplicaOfferIdentityAge)) {
+		state.FreshUntil.IsZero() || now.Before(state.VerifiedAt) || now.Sub(state.VerifiedAt) > maxPeerIdentityAge ||
+		!state.FreshUntil.After(now) || state.FreshUntil.After(state.VerifiedAt.Add(maxPeerIdentityAge)) {
+		return false
+	}
+	return true
+}
+
+func replicaOfferIdentityUsable(state authority.IdentityState, identityID string, now time.Time) bool {
+	if !identityHeadFresh(state, identityID, now) {
 		return false
 	}
 	rootPublic := state.CurrentKeys[authority.PrincipalIdentity+":"+identityID]

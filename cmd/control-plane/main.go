@@ -811,17 +811,16 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 			// dialing only. Existing peer commands retain their normal authority
 			// checks, and local recording remains independent of peer networking.
 			log.Printf("peer connection scheduler unavailable: durable state invalid")
-		} else {
-			identityResolver := authority.IdentityStateResolverFromFederated(
-				globalIdentityStore,
-				authority.NewFederatedIdentityResolver(globalIdentityRegistry, identityFederation, identityWitnessClient),
-			)
-			peerReconciler := &peerConnectionReconciler{
-				identity: globalIdentityStore, node: nodeIdentityStore, peers: peerSessions,
-				resolve: identityResolver, owners: ownerAuthorityStore, cursorStore: cursorStore,
-			}
-			peerConnectionPass = peerReconciler.Reconcile
 		}
+		identityResolver := authority.IdentityStateResolverFromFederated(
+			globalIdentityStore,
+			authority.NewFederatedIdentityResolver(globalIdentityRegistry, identityFederation, identityWitnessClient),
+		)
+		peerReconciler := &peerConnectionReconciler{
+			identity: globalIdentityStore, node: nodeIdentityStore, peers: peerSessions,
+			resolve: identityResolver, owners: ownerAuthorityStore, cursorStore: cursorStore, disableDial: cursorErr != nil,
+		}
+		peerConnectionPass = peerReconciler.Reconcile
 	}
 	replicaImportGate := replication.NewImportGate()
 	var replicaTransferPass func(context.Context, time.Time) error

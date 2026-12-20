@@ -978,7 +978,8 @@ func TestNodeEnrollmentChallengeAndSignedHistoryImportAcrossIndependentStores(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerHandler := NewWithOptions(nil, nil, nil, Options{Auth: ownerAuth, GlobalIdentity: ownerIdentity, Management: ownerManagement})
+	ownerPeers := &peerSessionManagerFixture{}
+	ownerHandler := NewWithOptions(nil, nil, nil, Options{PeerSessions: ownerPeers, Auth: ownerAuth, GlobalIdentity: ownerIdentity, Management: ownerManagement})
 	rootKey, genesis, genesisSignature, userHandle, credential, challenge, identityID := signedTestGenesis(t)
 	if err := ownerIdentity.CreateGenesis(genesis, genesisSignature, userHandle, credential, challenge); err != nil {
 		t.Fatal(err)
@@ -1059,10 +1060,16 @@ func TestNodeEnrollmentChallengeAndSignedHistoryImportAcrossIndependentStores(t 
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := ownerPeers.Connect(t.Context(), identityID, proof.NodeID); err != nil {
+		t.Fatal(err)
+	}
 	revokeResponse := httptest.NewRecorder()
 	ownerHandler.ServeHTTP(revokeResponse, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/global-identity/nodes/"+proof.NodeID+"/revoke", string(revokeEnvelope), ownerSession))
 	if revokeResponse.Code != http.StatusOK {
 		t.Fatalf("owner API rejected the valid root-signed Node Key revocation: status=%d body=%s", revokeResponse.Code, revokeResponse.Body.String())
+	}
+	if len(ownerPeers.List()) != 0 {
+		t.Fatal("revocation retained the live peer")
 	}
 	ownerRevoked, initialized, err := ownerIdentity.Snapshot()
 	if err != nil || !initialized || ownerRevoked.HeadHash != revokedEvent.EventHash || containsIdentityNode(ownerRevoked.NodeIDs, proof.NodeID) {

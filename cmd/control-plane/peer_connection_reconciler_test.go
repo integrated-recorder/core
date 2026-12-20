@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
@@ -68,6 +69,48 @@ func (f *fakePeerConnectionManager) results() ([]peerapi.SessionInfo, []string) 
 	return append([]peerapi.SessionInfo(nil), f.connects...), append([]string(nil), f.disconnects...)
 }
 
+func currentPeerHead(id, _ string, now time.Time) (authority.IdentityState, error) {
+	return authority.IdentityState{IdentityID: id, HeadHash: "head", VerifiedAt: now, FreshUntil: now.Add(time.Minute)}, nil
+}
+
+func TestPeerConnectionReconcilerLosesWitness(t *testing.T) {
+	for _, fault := range []string{"quorum", "previous head", "expired", "frozen", "missing resolver", "identity read", "node read"} {
+		t.Run(fault, func(t *testing.T) {
+			peers := &fakePeerConnectionManager{sessions: []peerapi.SessionInfo{{IdentityID: "identity", NodeID: "b"}}}
+			identity := fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: "identity", HeadHash: "head", NodeIDs: []string{"a", "b", "c"}}, found: true}
+			node := fakeNodeInfoReader{info: nodeidentity.Info{NodeID: "a"}}
+			if fault == "identity read" {
+				identity.err = errors.New("read")
+			}
+			if fault == "node read" {
+				node.err = errors.New("read")
+			}
+			r := peerConnectionReconciler{identity: identity, node: node, peers: peers, resolve: func(id, head string, now time.Time) (authority.IdentityState, error) {
+				state, _ := currentPeerHead(id, head, now)
+				switch fault {
+				case "quorum":
+					return authority.IdentityState{}, authority.ErrStaleIdentity
+				case "previous head":
+					state.HeadHash = "other"
+				case "expired":
+					state.FreshUntil = now
+				case "frozen":
+					state.Frozen = true
+				}
+				return state, nil
+			}}
+			if fault == "missing resolver" {
+				r.resolve = nil
+			}
+			err := r.Reconcile(t.Context())
+			connects, disconnects := peers.results()
+			if err == nil || len(connects) != 0 || !reflect.DeepEqual(disconnects, []string{"b"}) {
+				t.Fatalf("authority unavailable: error=%v dial=%d closed=%v", err, len(connects), disconnects)
+			}
+		})
+	}
+}
+
 func TestPeerConnectionReconcilerDialsOnlyDelegatedRemoteNodesAndRotatesBatch(t *testing.T) {
 	identityID := "gi_aaaaaaaaaaaaaaaaaaaaaa"
 	localNodeID := "nd_0000000000000000000000"
@@ -84,9 +127,9 @@ func TestPeerConnectionReconcilerDialsOnlyDelegatedRemoteNodesAndRotatesBatch(t 
 	}
 	peers := &fakePeerConnectionManager{connectErr: map[string]error{}}
 	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, NodeIDs: nodes}, found: true},
+		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: nodes}, found: true},
 		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
-		peers:    peers,
+		peers:    peers, resolve: currentPeerHead,
 	}
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
@@ -136,7 +179,7 @@ func TestPeerConnectionReconcilerResumesFairBatchAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity := fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, NodeIDs: nodes}, found: true}
+	identity := fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: nodes}, found: true}
 	localNode := fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}}
 
 	// A new reconciler and reopened store model a process restart on every pass.
@@ -149,7 +192,7 @@ func TestPeerConnectionReconcilerResumesFairBatchAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		peers := &fakePeerConnectionManager{connectErr: connectErr}
-		reconciler := &peerConnectionReconciler{identity: identity, node: localNode, peers: peers, cursorStore: store}
+		reconciler := &peerConnectionReconciler{identity: identity, node: localNode, peers: peers, resolve: currentPeerHead, cursorStore: store}
 		if err := reconciler.Reconcile(context.Background()); err == nil {
 			t.Fatalf("pass %d: unavailable peers were not reported", pass+1)
 		}
@@ -238,9 +281,9 @@ func TestPeerConnectionReconcilerDisconnectsRevokedAndWrongIdentitySessions(t *t
 		connectErr: map[string]error{},
 	}
 	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, NodeIDs: []string{localNodeID, authorized}}, found: true},
+		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: []string{localNodeID, authorized}}, found: true},
 		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
-		peers:    peers,
+		peers:    peers, resolve: currentPeerHead,
 	}
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
@@ -264,7 +307,7 @@ func TestPeerConnectionReconcilerFrozenIdentityDisconnectsAllAndDoesNotDial(t *t
 	reconciler := &peerConnectionReconciler{
 		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: "gi_aaaaaaaaaaaaaaaaaaaaaa", Frozen: true}, found: true},
 		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: "nd_local0000000000000000"}},
-		peers:    peers,
+		peers:    peers, resolve: currentPeerHead,
 	}
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
@@ -281,9 +324,9 @@ func TestPeerConnectionReconcilerUsesOneDeterministicDialerPerPair(t *testing.T)
 	remoteNodeID := "nd_aaaaaaaaaaaaaaaaaaaaaa"
 	peers := &fakePeerConnectionManager{connectErr: map[string]error{}}
 	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, NodeIDs: []string{localNodeID, remoteNodeID}}, found: true},
+		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: []string{localNodeID, remoteNodeID}}, found: true},
 		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
-		peers:    peers,
+		peers:    peers, resolve: currentPeerHead,
 	}
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
@@ -300,9 +343,9 @@ func TestPeerConnectionReconcilerRetriesFailedDialOnNextPass(t *testing.T) {
 	remoteNodeID := "nd_remote00000000000000"
 	peers := &fakePeerConnectionManager{connectErr: map[string]error{remoteNodeID: errors.New("temporary signaling failure")}}
 	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, NodeIDs: []string{localNodeID, remoteNodeID}}, found: true},
+		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: []string{localNodeID, remoteNodeID}}, found: true},
 		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
-		peers:    peers,
+		peers:    peers, resolve: currentPeerHead,
 	}
 	if err := reconciler.Reconcile(context.Background()); err == nil {
 		t.Fatal("failed connection attempt was hidden")
@@ -351,4 +394,19 @@ func containsString(values []string, wanted string) bool {
 		}
 	}
 	return false
+}
+
+func TestPeerCleanupSurvivesUnavailableDialCursor(t *testing.T) {
+	peers := &fakePeerConnectionManager{sessions: []peerapi.SessionInfo{{IdentityID: "identity", NodeID: "revoked"}, {IdentityID: "identity", NodeID: "valid"}}}
+	r := peerConnectionReconciler{
+		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: "identity", HeadHash: "head", NodeIDs: []string{"a", "b", "valid"}}, found: true},
+		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: "a"}}, peers: peers, resolve: currentPeerHead, disableDial: true,
+	}
+	if err := r.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	connected, closed := peers.results()
+	if len(connected) != 0 || !reflect.DeepEqual(closed, []string{"revoked"}) {
+		t.Fatalf("dial=%v closed=%v", connected, closed)
+	}
 }

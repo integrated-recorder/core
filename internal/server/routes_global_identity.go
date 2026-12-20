@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -162,6 +163,7 @@ func (s *Server) globalIdentityHistoryPublish(w http.ResponseWriter, r *http.Req
 // or interrupt local recording; the response reports a sanitized pending
 // status and remote authority remains fail-closed until publication recovers.
 func (s *Server) publishCurrentIdentityHistory(w http.ResponseWriter) {
+	s.pruneIdentitySessions()
 	if s.identityFederation == nil && s.identityWitness == nil {
 		w.Header().Set("X-IR-Identity-History-Sync", "disabled")
 		return
@@ -406,6 +408,7 @@ func (s *Server) globalIdentityHistoryImport(w http.ResponseWriter, r *http.Requ
 	}
 	err = s.globalIdentity.ImportHistory(bundle, localNodeID)
 	if errors.Is(err, globalidentity.ErrIdentityFork) {
+		s.pruneIdentitySessions()
 		s.auditMutation(w, r, "identity_history_fork_detected", bundle.IdentityID)
 		writeCodedError(w, http.StatusConflict, "identity_fork_detected", "Conflicting valid identity histories were preserved and frozen.")
 		return
@@ -534,6 +537,30 @@ func (s *Server) applyGlobalIdentityNodeEvent(w http.ResponseWriter, r *http.Req
 	s.applyVerifiedNodeEvent(w, r, event, canonical, signature, auditType)
 }
 
+// Drop revoked sessions before attempting network publication. A transport
+// close failure cannot undo a committed event. Periodic reconciliation retries
+// cleanup and each command still requires independent authorization.
+func (s *Server) pruneIdentitySessions() {
+	if s.peerSessions == nil || s.globalIdentity == nil {
+		return
+	}
+	sessions := s.peerSessions.List()
+	if len(sessions) == 0 {
+		return
+	}
+	snapshot, ok, err := s.globalIdentity.Snapshot()
+	localActive := false
+	if err == nil && ok && !snapshot.Frozen && s.nodeIdentity != nil {
+		local, infoErr := s.nodeIdentity.Info()
+		localActive = infoErr == nil && slices.Contains(snapshot.NodeIDs, local.NodeID)
+	}
+	for _, session := range sessions {
+		if !localActive || (session.IdentityID == snapshot.IdentityID && !slices.Contains(snapshot.NodeIDs, session.NodeID)) {
+			_ = s.peerSessions.Disconnect(session.NodeID)
+		}
+	}
+}
+
 func (s *Server) applyVerifiedNodeEvent(w http.ResponseWriter, r *http.Request, event identityprotocol.Event, canonical, signature []byte, auditType string) {
 	if s.globalIdentity == nil {
 		writeCodedError(w, http.StatusServiceUnavailable, "global_identity_unavailable", "Global identity is unavailable.")
@@ -541,6 +568,7 @@ func (s *Server) applyVerifiedNodeEvent(w http.ResponseWriter, r *http.Request, 
 	}
 	err := s.globalIdentity.ApplyNodeEvent(canonical, signature)
 	if errors.Is(err, globalidentity.ErrIdentityFork) {
+		s.pruneIdentitySessions()
 		s.auditMutation(w, r, "identity_history_fork_detected", event.IdentityID)
 		writeCodedError(w, http.StatusConflict, "identity_fork_detected", "Conflicting valid identity histories were preserved and frozen.")
 		return

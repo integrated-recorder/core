@@ -46,6 +46,7 @@ type peerConnectionReconciler struct {
 	resolve     authority.AuthorityIdentityResolver
 	owners      *authority.Store
 	cursorStore peerConnectionCursorStore
+	disableDial bool
 
 	mu     sync.Mutex
 	cursor int // in-memory fallback for unit fixtures without a durable cursor store
@@ -57,14 +58,14 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 	}
 	snapshot, initialized, err := r.identity.Snapshot()
 	if err != nil {
-		return errors.New("global identity state is unavailable")
+		return errors.Join(errors.New("global identity state is unavailable"), r.disconnectAll())
 	}
 	if !initialized || snapshot.Frozen || snapshot.IdentityID == "" {
 		return r.disconnectAll()
 	}
 	local, nodeErr := r.node.Info()
 	if nodeErr != nil {
-		return errors.New("local Node identity is unavailable")
+		return errors.Join(errors.New("local Node identity is unavailable"), r.disconnectAll())
 	}
 
 	desired := make(map[string]struct{}, len(snapshot.NodeIDs))
@@ -73,9 +74,22 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 			desired[nodeID] = struct{}{}
 		}
 	}
-	if !containsNodeID(snapshot.NodeIDs, local.NodeID) {
+	if local.NodeID == "" || !containsNodeID(snapshot.NodeIDs, local.NodeID) {
 		// An undelegated local key must not initiate or retain peer sessions.
-		desired = map[string]struct{}{}
+		return r.disconnectAll()
+	}
+	sessions := r.peers.List()
+	if len(sessions) == 0 && (len(desired) == 0 || r.disableDial) {
+		return nil
+	}
+	// Request the current head, never a historical proof. The local delegation
+	// list is usable only while the witness quorum confirms that exact head.
+	if r.resolve == nil {
+		return errors.Join(authority.ErrStaleIdentity, r.disconnectAll())
+	}
+	state, err := r.resolve(snapshot.IdentityID, "", time.Now().UTC())
+	if err != nil || state.HeadHash != snapshot.HeadHash || !identityHeadFresh(state, snapshot.IdentityID, time.Now().UTC()) {
+		return errors.Join(authority.ErrStaleIdentity, r.disconnectAll())
 	}
 
 	connected := make(map[string]struct{})
@@ -94,7 +108,7 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 		defer errorMu.Unlock()
 		return errors.Join(cleanupErrors...)
 	}
-	for _, session := range r.peers.List() {
+	for _, session := range sessions {
 		_, delegated := desired[session.NodeID]
 		if delegated && session.IdentityID == snapshot.IdentityID {
 			connected[session.NodeID] = struct{}{}
@@ -111,7 +125,7 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 			addError(err)
 		}
 	}
-	if len(desired) == 0 {
+	if len(desired) == 0 || r.disableDial {
 		return joinedErrors()
 	}
 

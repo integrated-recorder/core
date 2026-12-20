@@ -266,16 +266,22 @@ func authorizePeerSession(localIdentityID, localNodeID, targetIdentityID, target
 		return peerprotocol.ErrCommandDenied
 	}
 	local, err := resolve(localIdentityID, "", now)
-	if err != nil || local.Frozen || local.IdentityID != localIdentityID || !peerIdentityHasNode(local, localNodeID) {
+	if err != nil || !identityHeadFresh(local, localIdentityID, now) || !peerIdentityHasNode(local, localNodeID) {
 		return peerprotocol.ErrCommandDenied
 	}
-	target, err := resolve(targetIdentityID, "", now)
-	if err != nil || target.Frozen || target.IdentityID != targetIdentityID || !peerIdentityHasNode(target, targetNodeID) {
-		return peerprotocol.ErrCommandDenied
-	}
+	// Both keys must be delegated simultaneously. Separate lookups could
+	// splice our previous delegation with a later grant to the peer.
 	if targetIdentityID == localIdentityID {
+		if !peerIdentityHasNode(local, targetNodeID) {
+			return peerprotocol.ErrCommandDenied
+		}
 		return nil
 	}
+	target, err := resolve(targetIdentityID, "", now)
+	if err != nil || !identityHeadFresh(target, targetIdentityID, now) || !peerIdentityHasNode(target, targetNodeID) {
+		return peerprotocol.ErrCommandDenied
+	}
+
 	if authorities == nil {
 		return peerprotocol.ErrCommandDenied
 	}

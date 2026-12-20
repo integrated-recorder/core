@@ -88,7 +88,7 @@ async function createIdentity(page: Page, context: BrowserContext, nodeURL: stri
   return { phrase, identityID: status.identity.identity_id, nodeID: proof.node_id }
 }
 
-async function connectSameIdentityPeer(page: Page, identityID: string, nodeID: string): Promise<void> {
+async function connectSameIdentityPeer(page: Page, identityID: string, nodeID: string, expected = 204): Promise<void> {
   const result = await page.evaluate(async ({ identityID, nodeID }) => {
     const session = await fetch('/api/auth/session', { credentials: 'same-origin' }).then(response => response.json()) as { csrf_token?: string }
     const response = await fetch('/api/peer-sessions', {
@@ -98,7 +98,8 @@ async function connectSameIdentityPeer(page: Page, identityID: string, nodeID: s
     })
     return { status: response.status, body: await response.text() }
   }, { identityID, nodeID })
-  expect(result.status, `authenticated same-identity peer API: ${result.status} ${result.body}`).toBe(204)
+  expect(result.status, `authenticated same-identity peer API: ${result.status} ${result.body}`).toBe(expected)
+  if (expected === 502) expect(result.body).toContain('peer_connection_failed')
 }
 
 async function nodePage(browser: Browser, url: string): Promise<{ context: BrowserContext; page: Page }> {
@@ -416,6 +417,35 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     }
     const remaining = await readdir(providerObjects)
     expect(storedObjects.some(name => remaining.includes(name))).toBe(false)
+    expect((await c.page.request.get(masterURL.href)).status()).toBe(200)
+
+    // Revoking C blocks future access even before C learns the new head.
+    // A local plaintext copy already authorized and published remains local.
+    const connections = async (page: Page, base: string) => {
+      const response = await page.request.get(new URL('/api/peer-sessions', base).href)
+      expect(response.status()).toBe(200)
+      const state = await response.json() as { sessions: Array<{ node_id: string }> }
+      return state.sessions.map(session => session.node_id)
+    }
+    expect(await connections(b.page, nodeBURL)).toContain(cNode.node.node_id)
+    await b.page.goto(`${nodeBURL}/account/security`)
+    await b.page.getByLabel('24개 복구 단어').fill(source.phrase)
+    b.page.once('dialog', dialog => dialog.accept())
+    await b.page.locator('div.flex.items-center.justify-between.gap-2.text-xs')
+      .filter({ hasText: cNode.node.node_id })
+      .getByRole('button', { name: '위임 폐기' }).click()
+    await expect(b.page.getByText(`${cNode.node.node_id} Node 위임을 폐기했습니다.`, { exact: false })).toBeVisible()
+    expect(await connections(b.page, nodeBURL)).not.toContain(cNode.node.node_id)
+    await expect.poll(() => connections(c.page, nodeCURL)).not.toContain(source.nodeID)
+    await connectSameIdentityPeer(c.page, source.identityID, source.nodeID, 502)
+    const revoked = await b.page.request.get(new URL('/api/global-identity/history', nodeBURL).href)
+    expect(revoked.status()).toBe(200)
+    await c.page.goto(`${nodeCURL}/account/security`)
+    await c.page.getByLabel('서명된 신원 이력 JSON').setInputFiles({
+      name: 'revoked.json', mimeType: 'application/json', buffer: await revoked.body(),
+    })
+    await c.page.getByRole('button', { name: '서명된 이력 동기화' }).click()
+    await expect(c.page.getByText('서명과 Node 위임을 검증한 신원 이력을 가져왔습니다.', { exact: false })).toBeVisible()
     expect((await c.page.request.get(masterURL.href)).status()).toBe(200)
   } finally {
     await c.context.close()

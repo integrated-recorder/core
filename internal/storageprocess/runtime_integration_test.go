@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/integrated-recorder/core/internal/acquire"
 	"github.com/integrated-recorder/core/internal/archiveindex"
 	"github.com/integrated-recorder/core/internal/domain"
 	"github.com/integrated-recorder/core/internal/runtimehost/storagecatalog"
@@ -96,7 +97,7 @@ func exerciseUpgradeArchiveFixture(t *testing.T, ctx context.Context, store *sto
 			ID:             recordingID, SourceSessionID: sessionID,
 			Title: "Image upgrade archive fixture", AdapterID: "fixture",
 			State: domain.StateStopped, CreatedAt: now, StartedAt: now,
-			Tracks: map[string]*domain.Track{"main": {ID: "main", NextArchiveOrdinal: 1}},
+			Tracks: map[string]*domain.Track{"main": {ID: "main", NextArchiveOrdinal: 1, LivePresentation: &domain.LivePresentationState{NextOrdinal: 1}}},
 		}
 		if err := store.CreateShardedRecordingWithSidecar(header, "archive/acquisition/context", map[string]string{"fixture": "image-upgrade"}); err != nil {
 			t.Fatalf("create canonical v2 Recording root and acquisition sidecar: %v", err)
@@ -127,7 +128,7 @@ func exerciseUpgradeArchiveFixture(t *testing.T, ctx context.Context, store *sto
 			}
 			coordinate := archiveindex.Coordinate{SessionID: sessionID, TrackID: "main", Sequence: ordinal, Kind: archiveindex.ObjectMedia}
 			segment := domain.Segment{
-				ID: fmt.Sprintf("seg-%020d", ordinal), TrackID: "main", Sequence: ordinal, ArchiveOrdinal: ordinal,
+				ID: fmt.Sprintf("seg-%020d", ordinal), TrackID: "main", Sequence: ordinal, ArchiveOrdinal: ordinal, LivePresentationOrdinal: ordinal,
 				SourceURI: fmt.Sprintf("fixture://image-upgrade/media/%d", ordinal), Duration: 2,
 				InitSegmentID: initRecord.Segment.ID, StoragePath: mediaPath,
 				PayloadSize: stored.Size, SHA256: stored.SHA256,
@@ -167,6 +168,18 @@ func exerciseUpgradeArchiveFixture(t *testing.T, ctx context.Context, store *sto
 	}
 	if header.FormatVersion != storage.ShardedArchiveFormatVersion || header.Title != "Image upgrade archive fixture" || header.ShardedArchive.MediaCount != 2 || header.ShardedArchive.InitCount != 1 || header.ShardedArchive.ManifestSnapshotCount != 1 || header.ShardedArchive.MetadataRevisionCount != 1 {
 		t.Fatalf("archive root summary changed: %+v", header)
+	}
+	// A completed installation recovers the Engine's live tail, including
+	// init references, even when this archive is already stopped.
+	live := 0
+	if err := store.IterateShardedLiveSlots(ctx, recordingID, "main", acquire.LivePlaybackWindowSize, func(slot storage.V2LiveSlot) error {
+		live++
+		if slot.Segment == nil || slot.Segment.LivePresentationOrdinal != uint64(live) || slot.Segment.InitSegmentID != "init-upgrade-fixture" {
+			return errors.New("invalid live tail")
+		}
+		return nil
+	}); err != nil || live != len(mediaPayloads) {
+		t.Fatalf("live slots=%d err=%v", live, err)
 	}
 	var initRecords, mediaRecords, timelineRecords int
 	if err := store.IterateShardedInitSegments(ctx, recordingID, "main", func(record storage.V2MediaRecord) error {
@@ -640,6 +653,16 @@ func TestBundledLocalProviderArchiveRoundTrip(t *testing.T) {
 		t.Fatalf("close provider before archive fixture restart: %v", err)
 	}
 	store, provider = openStore()
+	manager, recoveryErr := acquire.NewManager(store, nil, nil, nil)
+	if recoveryErr != nil {
+		t.Fatalf("recover installed recording through storage.local: %v", recoveryErr)
+	}
+	if _, err := manager.Get("8a6c9c2e9d5140a8b7f00ce67a00c001"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
 	exerciseUpgradeArchiveFixture(t, ctx, store, "verify")
 	if err := store.DeleteRecordingData("8a6c9c2e9d5140a8b7f00ce67a00c001"); err != nil {
 		t.Fatalf("remove local-provider upgrade fixture: %v", err)

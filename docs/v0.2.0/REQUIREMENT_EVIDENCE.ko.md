@@ -214,3 +214,7 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - 이전 체크포인트 `18d93aa3` [CI](https://github.com/integrated-recorder/core/actions/runs/50640950159)와 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50640950198)는 통과했지만 암호화 도중 정책·연결·키 세대·신원 최신성·기존 예약이 바뀌는 다섯 가지 주입 시험에서 각각 불필요한 Offer 두 건이 만들어졌다. 이 수치는 제어기 시험 대역에서 관측한 발급 건수이며, 실노드로 무단 전송됐다는 증거는 아니다.
 - `cmd/control-plane/replica_offer_reconciler.go`는 암호화 후 snapshot과 키 세대, 연결, 신원, 권한 이력과 양쪽 grant를 재확인한다. 자동 Offer와 갱신의 기한은 두 grant chain 중 가장 이른 만료 이내로 제한된다. `internal/lease/store.go`는 영속 lease 잠금 아래 동일 시점의 목표·용량·Tombstone을 확인하고, 계획과 같은 OwnerSubject head의 Witness 관측 및 source grant를 검증한 뒤 권한 잠금을 유지하며 기록한다. Provider 동의는 별도이며, 이 작업이 전역 동시성이나 원격 변경의 즉시 관측을 보장하지 않는다.
 - `go test -race -count=25 -run 'TestConcurrentConditionalOffers|TestReplica(Offer|Renewal)' ./internal/lease ./cmd/control-plane` 통과. 동일 파일에 대한 두 Store의 동시 수량 판정·멱등 재시도와 제어기 fault injection에 한정한다. `TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI/automatic_offer_bound_to_planning_head`는 두 Discovery handler, 실제 서명 이력과 로컬 저장소, 테스트 Witness로 잘못된 head와 저장 직전 관측 만료를 거부하고 최신 관측으로 저장한다. 독립 Provider 장애 후 재배치 acceptance는 별도다.
+
+### M7 유지보수 단계별 시각 재검증
+- 느린 peer 두 곳으로 40초 경과를 주입했을 때 이전 tick으로 새 Witness 서명 2개를 검증하면 미래 발급으로 거부됐다. 각 단계 시작 시 UTC를 다시 읽고 시계 역행·취소 시 남은 단계 실행을 중지한다. Witness 허용 오차는 변경하지 않았다.
+- `go test -race -run 'TestMaintenance|TestReplica(Offer|Renewal)' -count=25 ./cmd/control-plane` 통과. 주입 시계와 실제 서명에 대한 단위 검증이며 외부망 지연 실증은 남아 있다.

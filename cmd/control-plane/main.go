@@ -882,36 +882,9 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 		leases: replicaLeaseStore, identity: globalIdentityStore, registry: globalIdentityRegistry,
 		federated: identityFederation, witness: identityWitnessClient, authority: ownerAuthorityStore, node: nodeIdentityStore, peers: peerSessions,
 	}
-	replicaMaintenancePass := func(ctx context.Context, now time.Time) error {
-		var passErrors []error
-		if err := tombstoneDelivery.Reconcile(ctx, now); err != nil {
-			passErrors = append(passErrors, err)
-		}
-		if replicaRenewalPass != nil {
-			if err := replicaRenewalPass(ctx, now); err != nil {
-				passErrors = append(passErrors, err)
-			}
-		}
-		if replicaTransferPass != nil {
-			if err := replicaTransferPass(ctx, now); err != nil {
-				passErrors = append(passErrors, err)
-			}
-		}
-		if replicaOfferPass != nil {
-			if err := replicaOfferPass(ctx, now); err != nil {
-				passErrors = append(passErrors, err)
-			}
-		}
-		// Full ciphertext readback may be expensive. Run it after deadline- and
-		// lease-sensitive maintenance so a slow peer cannot delay tombstones,
-		// renewals, imports, or offer creation in this pass.
-		if replicaIntegrityPass != nil {
-			if err := replicaIntegrityPass(ctx, now); err != nil {
-				passErrors = append(passErrors, err)
-			}
-		}
-		return errors.Join(passErrors...)
-	}
+	// Run full readback after the deadline-sensitive stages.
+	replicaMaintenancePass := replicaMaintenanceStages(time.Now, tombstoneDelivery.Reconcile,
+		replicaRenewalPass, replicaTransferPass, replicaOfferPass, replicaIntegrityPass)
 	return &controlApplication{adapters: adapters, manager: manager, store: store, storageRuntime: storageRuntime, peerSessions: peerSessions, peerConnectionPass: peerConnectionPass, replicaLeases: replicaLeaseStore, replicaMaintenancePass: replicaMaintenancePass, integrity: integrityService, exports: exportService, previews: previewService, watches: watchService, api: api, gate: gate, lifetime: processCtx, dataDir: config.dataDir, installationManaged: config.installationManaged}, nil
 }
 
@@ -1040,6 +1013,32 @@ type controlApplication struct {
 
 type replicaLeaseExpirer interface {
 	Expire(context.Context, time.Time) ([]string, error)
+}
+
+func replicaMaintenanceStages(clock func() time.Time, stages ...lease.MaintenancePass) lease.MaintenancePass {
+	return func(ctx context.Context, now time.Time) error {
+		var passErrors []error
+		for _, stage := range stages {
+			if stage == nil {
+				continue
+			}
+			// A transfer or several failed peer calls may exceed a signed
+			// checkpoint's entire lifetime. Never reuse the tick's timestamp
+			// to authorize the next stage or backdate after a clock rollback.
+			if err := ctx.Err(); err != nil {
+				return errors.Join(append(passErrors, err)...)
+			}
+			current := clock().UTC()
+			if current.IsZero() || current.Before(now) {
+				return errors.Join(append(passErrors, errors.New("replica maintenance clock moved backwards"))...)
+			}
+			now = current
+			if err := stage(ctx, now); err != nil {
+				passErrors = append(passErrors, err)
+			}
+		}
+		return errors.Join(passErrors...)
+	}
 }
 
 const replicaLeaseExpiryInterval = time.Minute

@@ -193,7 +193,7 @@ type replicaRestorePublicationStore interface {
 }
 
 type replicaRestorePublicationAuthorizer interface {
-	AuthorizeAndRun(context.Context, string, string, string, string, authority.Principal, []authority.SignedGrant, time.Time, func() error) error
+	AuthorizeAndRun(context.Context, string, string, string, string, authority.Principal, []authority.SignedGrant, func() time.Time, func() error) error
 }
 
 func replicaRestorePublisher(store replicaLeaseStore, archiveID, subjectID, snapshotID string, actor authority.Principal, chain []authority.SignedGrant, verifier lease.Authorizer) func(context.Context, func() error) error {
@@ -208,7 +208,7 @@ func replicaRestorePublisher(store replicaLeaseStore, archiveID, subjectID, snap
 		}
 		err = publisher.PublishRestoreIfNotTombstoned(ctx, archiveID, func() error {
 			publicationStarted := false
-			err := authorizer.AuthorizeAndRun(ctx, subjectID, archiveID, snapshotID, "archive.restore", actor, chain, time.Now().UTC(), func() error {
+			err := authorizer.AuthorizeAndRun(ctx, subjectID, archiveID, snapshotID, "archive.restore", actor, chain, time.Now, func() error {
 				publicationStarted = true
 				return publish()
 			})

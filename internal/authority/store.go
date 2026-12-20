@@ -575,8 +575,8 @@ func (s *Store) AuthorizeChain(subjectID string, chain []SignedGrant, resolve Au
 // External identity/witness changes not yet committed to this Store remain
 // subject to the freshness of the supplied resolver observation; this is not
 // a distributed consensus primitive.
-func (s *Store) AuthorizeChainAndRun(subjectID string, chain []SignedGrant, resolve AuthorityIdentityResolver, now time.Time, audience Principal, archiveID, snapshotID, action string, publish func() error) error {
-	if s == nil || resolve == nil || now.IsZero() || len(chain) == 0 || publish == nil {
+func (s *Store) AuthorizeChainAndRun(subjectID string, chain []SignedGrant, resolve AuthorityIdentityResolver, clock func() time.Time, audience Principal, archiveID, snapshotID, action string, publish func() error) error {
+	if s == nil || resolve == nil || clock == nil || len(chain) == 0 || publish == nil {
 		return ErrDenied
 	}
 	s.mu.Lock()
@@ -593,6 +593,10 @@ func (s *Store) AuthorizeChainAndRun(subjectID string, chain []SignedGrant, reso
 	index := subjectRecordIndex(stored.Subjects, subjectID)
 	if index < 0 {
 		return ErrAuthorityStore
+	}
+	now := clock().UTC()
+	if now.IsZero() {
+		return ErrDenied
 	}
 	state, err := validateSubjectLog(stored.Subjects[index], resolve, now)
 	if err != nil {
@@ -616,9 +620,14 @@ func (s *Store) AuthorizeChainAndRun(subjectID string, chain []SignedGrant, reso
 	if err != nil || identity.Frozen || validateIdentityState(identity, now) != nil {
 		return ErrStaleIdentity
 	}
+	// Resolution and lock acquisition can outlive a grant or identity observation.
+	checked := clock().UTC()
+	if checked.Before(now) || validateIdentityState(identity, checked) != nil {
+		return ErrStaleIdentity
+	}
 	verification := VerificationContext{
 		Subject: state.Subject, SubjectPolicyEpoch: state.Subject.PolicyEpoch,
-		RevokedGrantHashes: state.RevokedHashes, Identity: identity, Now: now,
+		RevokedGrantHashes: state.RevokedHashes, Identity: identity, Now: checked,
 	}
 	if err := VerifyGrantChain(verification, chain, audience, archiveID, snapshotID, action); err != nil {
 		return err

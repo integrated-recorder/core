@@ -59,11 +59,11 @@ func (a DurableAuthority) Authorize(ctx context.Context, subjectID, archiveID, s
 // This orders a local revoke, transfer, or policy change either before the
 // publication (denied) or after it completes. The callback must not call back
 // into the authority Store.
-func (a DurableAuthority) AuthorizeAndRun(ctx context.Context, subjectID, archiveID, snapshotID, action string, audience authority.Principal, chain []authority.SignedGrant, now time.Time, publish func() error) error {
-	if ctx == nil || ctx.Err() != nil || a.Store == nil || a.Resolve == nil || now.IsZero() || len(chain) == 0 || publish == nil {
+func (a DurableAuthority) AuthorizeAndRun(ctx context.Context, subjectID, archiveID, snapshotID, action string, audience authority.Principal, chain []authority.SignedGrant, clock func() time.Time, publish func() error) error {
+	if ctx == nil || ctx.Err() != nil || a.Store == nil || a.Resolve == nil || clock == nil || len(chain) == 0 || publish == nil {
 		return ErrDenied
 	}
-	return a.Store.AuthorizeChainAndRun(subjectID, chain, a.Resolve, now, audience, archiveID, snapshotID, action, publish)
+	return a.Store.AuthorizeChainAndRun(subjectID, chain, a.Resolve, clock, audience, archiveID, snapshotID, action, publish)
 }
 
 func equalGrantChains(a, b []authority.SignedGrant) bool {

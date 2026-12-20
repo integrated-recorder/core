@@ -99,6 +99,21 @@ func TestAuthorizeChainAndRunSerializesRevocationWithPublication(t *testing.T) {
 	if err := store.Apply(issue, resolve, f.now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	// A request can enter resolution while valid and expire before publication.
+	calls := 0
+	clock := func() time.Time {
+		calls++
+		if calls == 1 {
+			return f.now.Add(time.Minute)
+		}
+		return f.now.Add(2 * time.Hour)
+	}
+	if err := store.AuthorizeChainAndRun(f.subject.ID, chain, resolve, clock, f.delegate, f.archiveID, "", "archive.restore", func() error {
+		t.Fatal("published after authorization expired")
+		return nil
+	}); err == nil || calls < 2 {
+		t.Fatalf("late expiry: calls=%d err=%v", calls, err)
+	}
 	grantHash, err := GrantHash(grant)
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +123,7 @@ func TestAuthorizeChainAndRunSerializesRevocationWithPublication(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	published := make(chan error, 1)
 	go func() {
-		published <- store.AuthorizeChainAndRun(f.subject.ID, chain, resolve, f.now.Add(time.Minute), f.delegate, f.archiveID, "", "archive.restore", func() error {
+		published <- store.AuthorizeChainAndRun(f.subject.ID, chain, resolve, func() time.Time { return f.now.Add(time.Minute) }, f.delegate, f.archiveID, "", "archive.restore", func() error {
 			close(entered)
 			<-release
 			return nil
@@ -133,7 +148,7 @@ func TestAuthorizeChainAndRunSerializesRevocationWithPublication(t *testing.T) {
 	}
 
 	called := false
-	if err := other.AuthorizeChainAndRun(f.subject.ID, chain, resolve, f.now.Add(3*time.Minute), f.delegate, f.archiveID, "", "archive.restore", func() error {
+	if err := other.AuthorizeChainAndRun(f.subject.ID, chain, resolve, func() time.Time { return f.now.Add(3 * time.Minute) }, f.delegate, f.archiveID, "", "archive.restore", func() error {
 		called = true
 		return nil
 	}); !errors.Is(err, ErrRevoked) || called {

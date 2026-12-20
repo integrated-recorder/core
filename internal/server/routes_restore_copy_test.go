@@ -87,7 +87,7 @@ func (restorePublicationAuthFixture) Authorize(context.Context, string, string, 
 	return nil
 }
 
-func (restorePublicationAuthFixture) AuthorizeAndRun(_ context.Context, _, _, _, _ string, _ authority.Principal, _ []authority.SignedGrant, _ time.Time, publish func() error) error {
+func (restorePublicationAuthFixture) AuthorizeAndRun(_ context.Context, _, _, _, _ string, _ authority.Principal, _ []authority.SignedGrant, _ func() time.Time, publish func() error) error {
 	return publish()
 }
 

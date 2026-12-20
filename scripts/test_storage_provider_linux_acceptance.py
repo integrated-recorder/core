@@ -1229,6 +1229,13 @@ class CandidateImageBundleUpgradeDockerTests(unittest.TestCase):
 class RC12ToV020CandidateDockerTests(unittest.TestCase):
     """Exercise an installed RC12 data volume across a v0.2 candidate image."""
 
+    def check_provider_quota(self, port, owner, saved, effective):
+        state = installed_api(int(port), owner, "/api/settings")
+        self.assertEqual(state["settings"]["replication"]["provider_capacity_bytes"], saved)
+        self.assertEqual(state["effective_replication"]["provider_capacity_bytes"], effective)
+        self.assertEqual(state["max_provider_capacity_bytes"], str(1 << 50))
+        self.assertEqual("replication.provider_capacity_bytes" in state["restart_required"], saved != effective)
+
     def check_node_key(self, container, port, owner, expected):
         # Never read the private key out of the container, even in a fixture.
         status = installed_api(int(port), owner, "/api/node-identity/status")
@@ -1300,6 +1307,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 self.assertEqual(generation_pins(status["generation"]), pins)
                 self.assertEqual(installed_accounts(int(restored["port"]), owner, viewer), accounts)
                 self.check_node_key(container, restored["port"], owner, node)
+                self.check_provider_quota(restored["port"], owner, "1048576", "1048576")
                 docker(["exec", container, "sh", "-ec",
                         'test "$(id -u):$(id -g)" = 10001:10001 && '
                         'test "$(cat /data/rc12-v020-state-marker)" = state-preserved && '
@@ -1574,6 +1582,16 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertTrue(created["created"] and created["audit_recorded"])
                     node = created["node"]
                     self.check_node_key(candidate_container, port, owner_cookie, node)
+                    # RC12 had no provider quota. Writes require admin rights,
+                    # and a saved policy must not impersonate the running limit.
+                    self.check_provider_quota(port, owner_cookie, "0", "0")
+                    patch = {"replication": {"provider_capacity_bytes": "1048576"}}
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        installed_api(port, viewer_cookie, "/api/settings", "PUT", patch)
+                    self.assertEqual(denied.exception.code, 403)
+                    self.check_provider_quota(port, owner_cookie, "0", "0")
+                    installed_api(port, owner_cookie, "/api/settings", "PUT", patch)
+                    self.check_provider_quota(port, owner_cookie, "1048576", "0")
                     # Re-running the same pinned upgrade and recreating the
                     # container must not stage duplicate generations or rotate pins.
                     install_candidate()
@@ -1595,6 +1613,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
                     self.check_node_key(restarted, port, owner_cookie, node)
+                    self.check_provider_quota(port, owner_cookie, "1048576", "1048576")
                     self.assert_offline_restore(install_dir, candidate_metadata, active_id, migrated_pins,
                                                 accounts, owner_cookie, viewer_cookie, node)
                     print(

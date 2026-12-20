@@ -868,7 +868,8 @@ func TestAuthenticatedPionServesPersistedReplicaSnapshotAndCiphertext(t *testing
 		SubjectPolicyEpoch: "1", Identity: states[identityID], Now: now,
 	}
 	authorizer := &peerAPIScopeProbe{verification: verification}
-	providerStore, err := replication.Open(filepath.Join(t.TempDir(), "provider-replica"))
+	providerRoot := filepath.Join(t.TempDir(), "provider-replica")
+	providerStore, err := replication.Open(providerRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -896,6 +897,7 @@ func TestAuthenticatedPionServesPersistedReplicaSnapshotAndCiphertext(t *testing
 		Now:    func() time.Time { return time.Now().UTC() },
 	}
 	serveCtx, stopServe := context.WithCancel(ctx)
+	defer stopServe()
 	serveResult := make(chan error, 1)
 	go func() { serveResult <- service.Serve(serveCtx, targetSession) }()
 	client, err := NewScopedClient(sourceSession, MaxPeerResponseBytes, RequestScope{
@@ -963,14 +965,47 @@ func TestAuthenticatedPionServesPersistedReplicaSnapshotAndCiphertext(t *testing
 		stopServe()
 		t.Fatalf("persisted provider readback stream: wrote=%d/%d copy=%v close=%v", written, remoteObject.CiphertextSize, copyErr, closeErr)
 	}
-	var restored bytes.Buffer
-	if err := cryptoarchive.DecryptObject(ctx, dek, cryptoarchive.ObjectDescriptor{
+	descriptor := cryptoarchive.ObjectDescriptor{
 		ArchiveID: bundle.ArchiveID, Coordinate: remoteObject.Coordinate, ObjectType: string(remoteObject.Coordinate.Kind),
 		PlaintextSize: remoteObject.PlaintextSize, PlaintextSHA256: remoteObject.PlaintextSHA256,
 		CiphertextSize: remoteObject.CiphertextSize, CiphertextSHA256: remoteObject.CiphertextSHA256, KeyEpoch: 1,
-	}, bytes.NewReader(ciphertext.Bytes()), &restored); err != nil || !bytes.Equal(restored.Bytes(), canonicalBytes) {
+	}
+	var restored bytes.Buffer
+	if err := cryptoarchive.DecryptObject(ctx, dek, descriptor, bytes.NewReader(ciphertext.Bytes()), &restored); err != nil || !bytes.Equal(restored.Bytes(), canonicalBytes) {
 		stopServe()
 		t.Fatalf("restore provider ciphertext readback: bytes=%d err=%v", restored.Len(), err)
+	}
+	// A provider can return the right number of bytes with the wrong
+	// digest. Exercise the authenticated range path with actual disk damage,
+	// then distinguish a truncated object from two complete bad reads.
+	objectPath := filepath.Join(providerRoot, "objects", remoteObject.ObjectID+".irac")
+	damaged := bytes.Clone(ciphertext.Bytes())
+	damaged[len(damaged)-1] ^= 1
+	if err := os.WriteFile(objectPath, damaged, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		reader, err := readbackClient.OpenCiphertextRange(ctx, bundle.ArchiveID, snapshot.SnapshotID, remoteObject.ObjectID, 1, 0, remoteObject.CiphertextSize)
+		if err != nil {
+			t.Fatalf("complete damaged read %d: %v", attempt, err)
+		}
+		got, readErr := io.ReadAll(reader)
+		closeErr := reader.Close()
+		if readErr != nil || closeErr != nil || !bytes.Equal(got, damaged) {
+			t.Fatalf("incomplete damaged read %d", attempt)
+		}
+		var leaked bytes.Buffer
+		err = cryptoarchive.DecryptObject(ctx, dek, descriptor, bytes.NewReader(got), &leaked)
+		if err == nil || leaked.Len() != 0 {
+			t.Fatal("damaged peer ciphertext released plaintext")
+		}
+	}
+	if err := os.Truncate(objectPath, remoteObject.CiphertextSize-1); err != nil {
+		t.Fatal(err)
+	}
+	if reader, err := readbackClient.OpenCiphertextRange(ctx, bundle.ArchiveID, snapshot.SnapshotID, remoteObject.ObjectID, 1, 0, remoteObject.CiphertextSize); err == nil {
+		reader.Close()
+		t.Fatal("truncated replica allowed full readback")
 	}
 	stopServe()
 	if err := <-serveResult; !errors.Is(err, context.Canceled) {

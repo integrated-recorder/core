@@ -84,7 +84,7 @@ func newPeerSessionSlot(dataDir string, identity *globalidentity.Store, registry
 		authorizer := lease.FederatedAuthority{Store: authorityStore, Federation: federation, Witness: witness, Resolve: resolveAuthority}
 		service := &peerapi.Service{
 			Catalog: catalog, ReplicaSnapshots: ciphertexts, Ciphertexts: ciphertexts, Leases: leases, Authorizer: authorizer,
-			SessionKeys: controlPlaneSessionDEKProvider{store: ciphertexts, protector: nodeStore, nodeID: info.NodeID},
+			SessionKeys: peerapi.NewStoredSessionKeys(ciphertexts, nodeStore, info.NodeID),
 			IdentityID:  local.IdentityID, NodeID: info.NodeID, Resolve: resolvePeer, Signer: nodeStore,
 			Replay: nodeidentity.PeerCommandReplayConsumer{NodeStore: nodeStore},
 			Diagnostic: func(operation, stage, code string) {

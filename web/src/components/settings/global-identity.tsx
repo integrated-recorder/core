@@ -1712,11 +1712,31 @@ export function GlobalIdentityPanel() {
             {incomingReplicaSubjects.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.capabilitySubject')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={incomingReplicaSubjectID || incomingReplicaSubjects[0].subject.subject_id} onChange={event => { const subject = incomingReplicaSubjects.find(item => item.subject.subject_id === event.target.value); setIncomingReplicaSubjectID(event.target.value); setIncomingReplicaArchiveID(subject?.archive_ids[0] ?? ''); setIncomingReplicaOffers([]); setIncomingReplicaOffersFetched(false); setIncomingReplicaGrantHash(''); setIncomingReplicaResult(null) }}>{incomingReplicaSubjects.map(item => <option key={item.subject.subject_id} value={item.subject.subject_id}>{item.subject.subject_id} · {item.subject.controller.id}</option>)}</select></label>}
             <label className="block space-y-1.5 text-sm">{t('identity.replicaArchiveID')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={selectedIncomingReplicaArchiveID} onChange={event => { setIncomingReplicaArchiveID(event.target.value); setIncomingReplicaOffers([]); setIncomingReplicaOffersFetched(false); setIncomingReplicaSnapshotID(''); setIncomingReplicaLeaseID(''); setIncomingReplicaResult(null); setIncomingReplicaGrantHash('') }}><option value="">{t('identity.replicaArchiveSelect')}</option>{(selectedIncomingReplicaSubject?.archive_ids ?? []).map(archiveID => <option key={archiveID} value={archiveID}>{archiveID}</option>)}</select></label>
             <Button type="button" variant="outline" disabled={pending || window.location.protocol !== 'https:' || !incomingReplicaSourceNodeID || !selectedIncomingReplicaArchiveID || !selectedIncomingReplicaSubject} onClick={() => void findIncomingReplicaOffers()}>{t('identity.replicaFindOffers')}</Button>
-            {incomingReplicaOffers.length > 0 && <div className="space-y-2" role="list" aria-label={t('identity.replicaPendingOffers')}>{incomingReplicaOffers.map(offer => <div key={offer.lease_id} className="flex flex-col gap-2 rounded-md border border-border p-3 sm:flex-row sm:items-center sm:justify-between" role="listitem"><div className="min-w-0 text-xs"><p className="break-all font-mono">{offer.lease_id}</p><p className="break-all text-muted-foreground">{offer.snapshot_id} · {t('identity.replicaObjectCount', { count: offer.object_count })} · {offer.reserved_bytes} B</p></div><Button type="button" size="sm" variant="outline" onClick={() => { setIncomingReplicaArchiveID(offer.archive_id); setIncomingReplicaSnapshotID(offer.snapshot_id); setIncomingReplicaLeaseID(offer.lease_id); setIncomingReplicaGrantHash(offer.grant_hash); setIncomingReplicaResult(null) }}>{t('identity.replicaSelectOffer')}</Button></div>)}</div>}
+            {incomingReplicaOffers.length > 0 && (
+              <div className="space-y-2" role="list" aria-label={t('identity.replicaPendingOffers')}>
+                {incomingReplicaOffers.map(offer => (
+                  <div key={offer.lease_id} className="flex flex-col gap-2 rounded-md border border-border p-3 sm:flex-row sm:items-center sm:justify-between" role="listitem">
+                    <div className="min-w-0 space-y-1 break-all text-xs">
+                      <p className="font-mono">{offer.lease_id}</p>
+                      <p className="text-muted-foreground">{offer.snapshot_id} · {t('identity.replicaObjectCount', { count: offer.object_count })} · {offer.reserved_bytes} B</p>
+                      <p>{t('identity.replicaOfferTerm', { epoch: offer.key_epoch, expiry: offer.expires_at })}</p>
+                    </div>
+                    <Button type="button" size="sm" variant="outline" onClick={() => {
+                      setIncomingReplicaArchiveID(offer.archive_id)
+                      setIncomingReplicaSnapshotID(offer.snapshot_id)
+                      setIncomingReplicaLeaseID(offer.lease_id)
+                      setIncomingReplicaGrantHash(offer.grant_hash)
+                      setIncomingReplicaResult(null)
+                    }}>{t('identity.replicaSelectOffer')}</Button>
+                  </div>
+                ))}
+              </div>
+            )}
             {incomingReplicaOffersFetched && incomingReplicaOffers.length === 0 && <p className="text-xs text-muted-foreground">{t('identity.replicaNoOffers')}</p>}
             <label className="block space-y-1.5 text-sm">{t('identity.replicaSnapshotID')}<Input value={incomingReplicaSnapshotID} onChange={event => { setIncomingReplicaSnapshotID(event.target.value); setIncomingReplicaResult(null); setIncomingReplicaGrantHash('') }} autoComplete="off" spellCheck={false} /></label>
             <label className="block space-y-1.5 text-sm">{t('identity.replicaLeaseID')}<Input value={incomingReplicaLeaseID} onChange={event => { setIncomingReplicaLeaseID(event.target.value); setIncomingReplicaResult(null) }} autoComplete="off" spellCheck={false} /></label>
             {usableIncomingReplicaGrants.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.replicaGrant')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={incomingReplicaGrantHash || usableIncomingReplicaGrants[0].grant_hash} onChange={event => setIncomingReplicaGrantHash(event.target.value)}>{usableIncomingReplicaGrants.map(item => <option key={item.grant_hash} value={item.grant_hash}>{item.grant_hash}</option>)}</select></label>}
+            <p className="text-xs text-muted-foreground">{t('identity.replicaOfferConsent')}</p>
             <Button type="button" variant="outline" disabled={pending || window.location.protocol !== 'https:' || !incomingReplicaSourceNodeID || !incomingReplicaArchiveID.trim() || !incomingReplicaSnapshotID.trim() || !incomingReplicaLeaseID.trim() || usableIncomingReplicaGrants.length === 0} onClick={() => void importEncryptedReplica()}>{t('identity.replicaImport')}</Button>
             {window.location.protocol !== 'https:' && <p className="text-xs text-amber-700 dark:text-amber-400">{t('identity.replicaHTTPSRequired')}</p>}
             {incomingReplicaResult && <div role="status" className="rounded bg-muted/40 p-2 text-xs"><p>{t('identity.replicaImported', { count: incomingReplicaResult.objects, id: incomingReplicaResult.lease.lease_id })}</p><p>{incomingReplicaResult.lease.status} · {incomingReplicaResult.snapshot_id}</p></div>}

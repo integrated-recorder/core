@@ -355,9 +355,11 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     await c.page.getByRole('button', { name: '선택한 Node에서 대기 중인 Offer 찾기' }).click()
     const inboxResponse = await inboxPromise
     expect(inboxResponse.status()).toBe(200)
-    const listed = (await inboxResponse.json() as { offers: Array<{ lease_id: string; offer_hash: string }> }).offers
+    const listed = (await inboxResponse.json() as { offers: Array<{ lease_id: string; offer_hash: string; key_epoch: string; expires_at: string }> }).offers
     const selected = listed.find(item => item.lease_id === offer.lease.lease_id)
     expect(selected?.offer_hash).toBeTruthy()
+    await expect(c.page.getByText(`키 세대 ${selected?.key_epoch} · 최초 만료 ${selected?.expires_at}`, { exact: true })).toBeVisible()
+    await expect(c.page.getByText(/소유자 승인 방식의 계약은/)).toBeVisible()
     await expect(c.page.getByText(offer.lease.lease_id, { exact: true })).toBeVisible()
     await c.page.getByRole('button', { name: '이 Offer 사용' }).click()
     // Selecting an offer in the inbox is not storage consent.

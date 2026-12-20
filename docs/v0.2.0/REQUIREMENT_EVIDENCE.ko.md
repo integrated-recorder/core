@@ -325,3 +325,10 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `bc50ad815aa422ccfd859c0f54acbbb2ac6a5881`의 [격리 Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50666183679) RC12→후보 작업 통과. Viewer 세션으로 초기 설치, 활성화 후 pending, forward recovery, 재기동, 별도 상태 볼륨 및 archive bind 복원에서 각각 Installed VOD PASS를 확인했다. 다른 4개 작업은 조건부 제외다. macOS에서 go vet/build 및 go test -short -count=1 ./... 일반·race 각각 71개 패키지 통과.
 - `f087cb749af9bee8e533835369d38c805cb13059` **LOCALLY VERIFIED**. web에서 npm run typecheck, lint, test (62개 파일, 317건) 및 임시 출력 디렉터리 build 통과. 재생목록은 응답의 로컬 복원 ID에 대응하는 정확한 경로만 허용한다. 다른 ID·외부 URL·재생 불가능한 복원본은 플레이어를 열지 않는다.
 - `IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle`을 `IR_E2E_REKEY_TRANSFER=1`과 `IR_E2E_RELAY_ONLY=1`로 각각 실행했다. 전자는 재키잉과 소유권 이전, 후자는 loopback TURN과 복원 권한 폐기를 포함한다. 새 복원 거부(403) 후 기존 복원본의 로컬 재생 시간 증가, 2.25초 시킹 완료, 플레이어 닫기를 확인했다. 같은 호스트의 별도 프로세스 및 테스트 인증 환경이다. 로그의 추가 연결 대기 만료는 연결 장기 안정성을 입증하지 않는다. 외부망·실기기 검증은 남아 있다.
+
+### M6·M7 — 수동 Offer 발행 및 수신 동의
+
+- 이전 후보 `145b979b128034ff2524303a96d76aded9f50f0a`에서 [CI](https://github.com/integrated-recorder/core/actions/runs/50667584685) 5개 job 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50667584601) RC12 전환 job 성공. 다른 조건부 Docker job 4개는 건너뜀. 이후 변경에는 이 결과를 승계하지 않는다.
+- `d022c2870ab9d5cfe9b010eec9e487cbd9b8886f`에서 수동 발행과 동일 요청 재시도에도 source epoch 잠금과 witnessed authority head 검사를 적용했다. 수정 전에는 epoch 2 준비 뒤 epoch 1 새 요청이 성공했다. `TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI`에서 이전 세대의 신규 발행과 재시도가 거부되고 기존 revision이 유지되는지 확인한다.
+- 수신자가 용량 부족으로 대기 중인 제안에 다른 원본 세션으로 재시도하면 원격 거부 시점에 이미 로컬 서명과 예약이 남던 오류를 재현했다. `TestReplicaOfferPagingCrossesDurableReceiverValidation`에서 수신 전과 영속 상태 재개 시 원본 Node, 선택한 제안 내용, 동의 없는 자동 재시도 거부를 검사한다. 목록에서 선택하면 UI가 `expected_offer`를 보내며 직접 ID 입력은 사전 조회가 없어 표시값 비교 대상에서 제외된다. 두 경로 모두 원본 Node와 서명 검증을 요구한다.
+- `6a40a115d20f1e58ecf394ade007453d07880e07`의 수신 경계에 대해 macOS에서 Go vet/build, 변경 과정의 6개 패키지 short 테스트, HTTP 통합 race 3회, 최종 peerapi·Control Plane 재개 회귀 race 3회, 웹 typecheck/lint/317 tests/build 통과. HTTP 테스트는 메모리 전송 링크를 사용한다. 자동 재개는 최초 동의를 생성할 수 없다. 실제 브라우저 전송 및 Docker 검증은 별도 게이트다.

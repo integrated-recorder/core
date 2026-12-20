@@ -537,10 +537,24 @@ func planAutomaticReplicaOffers(policy authority.ReplicationPolicy, ownerSubject
 			occupiedProviders[provider] = struct{}{}
 			continue
 		}
-		if !replicaLeaseHoldsCapacity(item, now) {
+		// A signed renewal request reserves capacity while awaiting the
+		// provider's receipt. Only the last committed deadline proves coverage.
+		// Also honor relocation policy before the expiry worker catches up.
+		if !replicaLeaseReservesCapacity(item) {
 			continue
 		}
 		occupiedProviders[provider] = struct{}{}
+		deadline := replicaLeaseCommittedExpiry(item)
+		if deadline.IsZero() {
+			return nil, errors.New("replica lease deadline is invalid")
+		}
+		if !deadline.After(now) {
+			if deadline.After(latestTerminal) {
+				latestTerminal = deadline
+			}
+			hasTerminal = true
+			continue
+		}
 		switch item.Status {
 		case lease.StatusActive, lease.StatusRenewing:
 			activeProviders[provider] = struct{}{}
@@ -607,16 +621,6 @@ func replicaLeaseReservesCapacity(item lease.Lease) bool {
 	case lease.StatusOffered, lease.StatusAccepted, lease.StatusTransferring, lease.StatusVerifying,
 		lease.StatusActive, lease.StatusRenewing, lease.StatusTerminating, lease.StatusUnconfirmed:
 		return true
-	default:
-		return false
-	}
-}
-
-func replicaLeaseHoldsCapacity(item lease.Lease, now time.Time) bool {
-	switch item.Status {
-	case lease.StatusOffered, lease.StatusAccepted, lease.StatusTransferring, lease.StatusVerifying,
-		lease.StatusActive, lease.StatusRenewing, lease.StatusTerminating:
-		return replicaLeaseEffectiveExpiry(item).After(now)
 	default:
 		return false
 	}

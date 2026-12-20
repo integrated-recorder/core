@@ -496,3 +496,46 @@ func replicaOfferTestSnapshot(t *testing.T, recordingID, archiveID string) archi
 	}
 	return snapshot
 }
+
+func TestReplicaOfferPlannerUnconfirmedRenewalDoesNotProveCoverage(t *testing.T) {
+	deadline := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
+	item := replicaOfferPlanningLease("rl_0000000000000000000001", "owner", "archive", "snapshot", "provider-a", lease.StatusRenewing, "20", deadline)
+	renewal := lease.Renewal{ExpiresAt: deadline.Add(24 * time.Hour).Format(time.RFC3339)}
+	for _, status := range []lease.Status{lease.StatusActive, lease.StatusRenewing} {
+		item.Status = status
+		if status == lease.StatusActive {
+			item.PendingRenewal = nil
+		} else {
+			item.PendingRenewal = &lease.SignedRenewalRequest{Renewal: renewal}
+		}
+		for _, tc := range []struct {
+			name     string
+			since    time.Duration
+			relocate bool
+			capacity string
+			want     bool
+		}{
+			{"before expiry", -time.Second, true, "30", false},
+			{"grace", 59 * time.Second, true, "30", false},
+			{"after grace", time.Minute, true, "30", true},
+			{"no consent", time.Hour, false, "30", false},
+			{"keep old reservation", time.Hour, true, "29", false},
+		} {
+			t.Run(string(status)+"/"+tc.name, func(t *testing.T) {
+				policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "60", CapacityLimitBytes: tc.capacity, RelocateAfterGrace: tc.relocate}
+				got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", []lease.Lease{item}, nil, []string{"provider-a", "provider-b"}, deadline.Add(tc.since), 1, 10)
+				if err != nil || (tc.want && !reflect.DeepEqual(got, []string{"provider-b"})) || (!tc.want && len(got) != 0) {
+					t.Fatalf("planned %v, want relocation %v, err=%v", got, tc.want, err)
+				}
+			})
+		}
+	}
+	item.Status = lease.StatusActive
+	item.Renewals = []lease.SignedRenewal{{Renewal: renewal}}
+	item.PendingRenewal = nil
+	policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "60", CapacityLimitBytes: "30", RelocateAfterGrace: true}
+	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", []lease.Lease{item}, nil, []string{"provider-b"}, deadline.Add(time.Hour), 1, 10)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("committed renewal not honored: %v %v", got, err)
+	}
+}

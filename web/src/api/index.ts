@@ -1,4 +1,4 @@
-import { api, queryString } from './client'
+import { api, APIError, queryString } from './client'
 import { fetchCiphertextRangeWithRetry } from '@/identity/ciphertext-range'
 import type { AccountAuthorization, AccountRole, AccountSession, AccountUser, Adapter, AdapterConfig, AdapterDescriptor, AdapterReconcileResult, ApiSession, ArchiveIndexPage, ArchiveSnapshotIdentity, AuditEvent, Dashboard, ExportJob, GlobalIdentityForkChoice, GlobalIdentityHistoryBundle, GlobalIdentitySession, GlobalIdentitySnapshot, GlobalIdentityStatus, InstallationStatus, IntegrityJob, IntegrityResult, LogEntry, NodeEnrollmentProof, NodeIdentityInfo, NodeIdentityStatus, Notification, OwnerAuthoritySubject, OwnerAuthoritySubjects, PeerArchiveCapabilities, PeerArchiveHead, PeerSessions, PermissionID, PluginRegistryStatus, PreviewFramesResponse, RecordingDetail, RecordingEvent, RecordingMetadata, RecordingPage, RecordingSummary, RegisteredGlobalIdentity, ReplicaInbox, ReplicaLeaseList, ReplicaManifest, ReplicaTombstoneResult, Resource, ResourceRef, RuntimeUpdateStatus, Schema, SearchResult, SetupStorageTest, StorageInfo, StorageInstanceCreateBody, StorageInstanceSummary, StorageMetricsResponse, StoragePoolsResponse, StorageProviderConfig, StorageProviderConfigBody, StorageProviderStatus, StorageSettings, SystemInfo, SystemSettings, TimedEventPage, UserPreferences, VerifiedGlobalIdentityRecipient, WatchEvent, WatchView, WorkflowHistoryEvent, WorkflowProgress, WorkflowSummary } from '@/types/api'
 
@@ -57,10 +57,16 @@ export const replicaImportsAPI = {
   importFromPeer: (body: { source_node_id: string; owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; lease_id: string }) =>
     api<{ lease: import('@/types/api').ReplicaLeaseSummary; snapshot_id: string; objects: number }>('/api/replica-imports', { method: 'POST', body }),
 }
+// Do not follow a redirect that could replay a key-bearing POST.
+async function postArchiveKey<T>(path: string, body: unknown): Promise<T> {
+  if (window.location.protocol !== 'https:') throw new APIError(426, 'HTTPS required', undefined, 'https_required')
+  return api<T>(path, { method: 'POST', body, mode: 'same-origin', redirect: 'error' })
+}
+
 export const replicaRestoresAPI = {
   list: () => api<import('@/types/api').RestoredArchiveCopies>('/api/restored-archives'),
   restore: (body: { owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; key_epoch: string; data_key: string; confirm_plaintext_restore: true }) =>
-    api<import('@/types/api').RestoredArchiveCopy>('/api/replica-restores', { method: 'POST', body }),
+    postArchiveKey<import('@/types/api').RestoredArchiveCopy>('/api/replica-restores', body),
 }
 export const replicaLeasesAPI = {
   list: () => api<ReplicaLeaseList>('/api/replica-leases'),
@@ -137,9 +143,9 @@ export const recordingsAPI = {
   setTags: (id: string, tags: string[]) => api<{ tags: string[] }>(`/api/recordings/${encodeURIComponent(id)}/tags`, { method: 'PUT', body: { tags } }),
   archive: (id: string, query: { limit?: number; cursor?: string } = {}) => api<ArchiveIndexPage>(`/api/recordings/${encodeURIComponent(id)}/archive/index${queryString(query)}`),
   archiveSnapshotIdentity: (id: string) => api<ArchiveSnapshotIdentity>(`/api/recordings/${encodeURIComponent(id)}/archive/snapshot`),
-  encryptArchiveReplica: (id: string, body: { owner_subject_id: string; grant_hash: string; key_epoch: number; data_key?: string; key_envelope?: import('@/identity/cryptoarchive').KeyEnvelope }) => api<{ manifest: ReplicaManifest }>(`/api/recordings/${encodeURIComponent(id)}/replicas/encrypt`, { method: 'POST', body }),
-  rekeyArchiveHistory: (id: string, body: { owner_subject_id: string; grant_hash: string; recipient_identity_id: string; previous_key_epoch: number; key_epoch: number; data_key?: string; key_envelope: import('@/identity/cryptoarchive').KeyEnvelope }) => api<{ verification: { archive_id: string; previous_key_epoch: string; new_key_epoch: string; snapshot_count: string; head_sequence: string; head_snapshot_id: string; bundle_set_commitment: string; envelope_sha256: string; recipient_key_id: string }; key_envelope: import('@/identity/cryptoarchive').KeyEnvelope }>(`/api/recordings/${encodeURIComponent(id)}/replicas/rekey`, { method: 'POST', body }),
-  createReplicaOffer: (id: string, body: { owner_subject_id: string; grant_hash: string; key_epoch: number; data_key?: string; key_envelope?: import('@/identity/cryptoarchive').KeyEnvelope; lease_id: string; provider_node_id: string }) => api<{ manifest?: ReplicaManifest; lease: import('@/types/api').ReplicaLeaseSummary; reused?: boolean }>(`/api/recordings/${encodeURIComponent(id)}/replicas/offers`, { method: 'POST', body }),
+  encryptArchiveReplica: (id: string, body: { owner_subject_id: string; grant_hash: string; key_epoch: number; data_key?: string; key_envelope?: import('@/identity/cryptoarchive').KeyEnvelope }) => postArchiveKey<{ manifest: ReplicaManifest }>(`/api/recordings/${encodeURIComponent(id)}/replicas/encrypt`, body),
+  rekeyArchiveHistory: (id: string, body: { owner_subject_id: string; grant_hash: string; recipient_identity_id: string; previous_key_epoch: number; key_epoch: number; data_key?: string; key_envelope: import('@/identity/cryptoarchive').KeyEnvelope }) => postArchiveKey<{ verification: { archive_id: string; previous_key_epoch: string; new_key_epoch: string; snapshot_count: string; head_sequence: string; head_snapshot_id: string; bundle_set_commitment: string; envelope_sha256: string; recipient_key_id: string }; key_envelope: import('@/identity/cryptoarchive').KeyEnvelope }>(`/api/recordings/${encodeURIComponent(id)}/replicas/rekey`, body),
+  createReplicaOffer: (id: string, body: { owner_subject_id: string; grant_hash: string; key_epoch: number; data_key?: string; key_envelope?: import('@/identity/cryptoarchive').KeyEnvelope; lease_id: string; provider_node_id: string }) => postArchiveKey<{ manifest?: ReplicaManifest; lease: import('@/types/api').ReplicaLeaseSummary; reused?: boolean }>(`/api/recordings/${encodeURIComponent(id)}/replicas/offers`, body),
   events: (id: string) => api<{ items: RecordingEvent[] }>(`/api/recordings/${encodeURIComponent(id)}/events`),
   timedEvents: (id: string, query: { limit?: number; cursor?: string; after?: number; tail?: 1; type?: string; from_ms?: number; to_ms?: number } = {}) => api<TimedEventPage>(`/api/recordings/${encodeURIComponent(id)}/timed-events${queryString(query)}`),
   timedEventsExport: (id: string) => `/api/recordings/${encodeURIComponent(id)}/timed-events/export`,

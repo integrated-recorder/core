@@ -21,6 +21,15 @@ describe('API CSRF token scope', () => {
     expect(headers.get('X-CSRF-Token')).toBe('local-account-token')
   })
 
+  it('rejects key-bearing requests before fetch on HTTP loopback', async () => {
+    const request = vi.fn()
+    vi.stubGlobal('fetch', request)
+    await expect(recordingsAPI.encryptArchiveReplica('test', {
+      owner_subject_id: 'fixture', grant_hash: 'fixture', key_epoch: 1, data_key: 'fixture',
+    })).rejects.toMatchObject({ status: 426, errorCode: 'https_required' })
+    expect(request).not.toHaveBeenCalled()
+  })
+
   it('submits a replica offer through the HTTPS-only public recording API', async () => {
     const requests: Array<{ url: string; init?: RequestInit }> = []
     const request = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -41,9 +50,11 @@ describe('API CSRF token scope', () => {
       lease_id: 'rl_AAAAAAAAAAAAAAAAAAAAAA', provider_node_id: 'nd_BBBBBBBBBBBBBBBBBBBBBB',
     }
 
+    vi.stubGlobal('window', { location: new URL('https://recorder.example/') })
     await recordingsAPI.createReplicaOffer('recording/one', body)
 
     expect(request).toHaveBeenCalledOnce()
+    expect(requests[0]?.init).toMatchObject({ redirect: 'error', mode: 'same-origin' })
     expect(requests[0]?.url).toBe('/api/recordings/recording%2Fone/replicas/offers')
     const init = requests[0]?.init
     expect(init?.method).toBe('POST')
@@ -63,9 +74,11 @@ describe('API CSRF token scope', () => {
       key_epoch: 123, lease_id: 'rl_AAAAAAAAAAAAAAAAAAAAAA', provider_node_id: 'nd_BBBBBBBBBBBBBBBBBBBBBB',
     }
 
+    vi.stubGlobal('window', { location: new URL('https://recorder.example/') })
     await recordingsAPI.createReplicaOffer('recording/one', body)
 
     expect(requests).toHaveLength(1)
+    expect(requests[0]?.init).toMatchObject({ redirect: 'error', mode: 'same-origin' })
     expect(requests[0]?.url).toBe('/api/recordings/recording%2Fone/replicas/offers')
     expect(JSON.parse(String(requests[0]?.init?.body))).toEqual(body)
     expect(String(requests[0]?.init?.body)).not.toMatch(/data_key|key_envelope/)
@@ -85,9 +98,11 @@ describe('API CSRF token scope', () => {
       key_epoch: 123,
     }
 
+    vi.stubGlobal('window', { location: new URL('https://recorder.example/') })
     await recordingsAPI.encryptArchiveReplica('recording/one', body)
 
     expect(requests).toHaveLength(1)
+    expect(requests[0]?.init).toMatchObject({ redirect: 'error', mode: 'same-origin' })
     expect(requests[0]?.url).toBe('/api/recordings/recording%2Fone/replicas/encrypt')
     expect(JSON.parse(String(requests[0]?.init?.body))).toEqual(body)
     expect(JSON.stringify(requests[0]?.init?.body)).not.toMatch(/data_key|key_envelope/)

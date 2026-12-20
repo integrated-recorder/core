@@ -93,7 +93,13 @@ function renderBrowser(seedEmptyRestoredList = true) {
   return queryClient
 }
 
-function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlaylist = true) {
+function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlaylist = true, protocol = 'https:') {
+  vi.stubGlobal('window', new Proxy(window, {
+    get(target, property) {
+      if (property === 'location') return { ...target.location, protocol }
+      return Reflect.get(target, property, target)
+    },
+  }))
   vi.stubGlobal('crypto', { subtle: {} })
   Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true })
   const NativeURL = URL
@@ -487,6 +493,26 @@ describe('remote archive browser', () => {
     expect(screen.queryByText('복구 문구 또는 복구 파일을 제공하세요.')).not.toBeInTheDocument()
   })
 
+  it('does not transmit a restore key from HTTP localhost even in a secure context', async () => {
+    const dek = new Uint8Array(32).fill(0x7b)
+    const requests = prepareRestoreBrowser(dek, 200, true, 'http:')
+    renderBrowser()
+
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    await screen.findByText('확인된 키 Epoch: 7')
+
+    const restoreButton = screen.getByRole('button', { name: '읽기 전용 복사본 복원' })
+    expect(restoreButton).toBeDisabled()
+    expect(requests.some(request => request.path === '/api/replica-restores')).toBe(false)
+    fireEvent.click(screen.getByLabelText('이 장치에 평문 복사본을 저장하는 것을 확인합니다.'))
+    fireEvent.click(restoreButton)
+    expect(requests.some(request => request.path === '/api/replica-restores')).toBe(false)
+    expect(restoreButton).toBeDisabled()
+  })
+
   it('requires explicit confirmation, sends the restore capability and clears the transient key on success', async () => {
     const dek = new Uint8Array(32).fill(0x7b)
     const requests = prepareRestoreBrowser(dek)
@@ -506,7 +532,7 @@ describe('remote archive browser', () => {
 
     expect(await screen.findAllByText('불변 읽기 전용 복사본을 복원했습니다.')).toHaveLength(2)
     const restoreRequest = requests.find(request => request.path === '/api/replica-restores')
-    expect(restoreRequest?.init?.method).toBe('POST')
+    expect(restoreRequest?.init).toMatchObject({ method: 'POST', mode: 'same-origin', redirect: 'error' })
     expect(JSON.parse(String(restoreRequest?.init?.body))).toEqual({
       owner_subject_id: ownerSubjectID,
       grant_hash: restoreGrantHash,

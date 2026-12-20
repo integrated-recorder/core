@@ -186,11 +186,13 @@ export function RemoteArchiveBrowser() {
     setRestoreConfirmed(false)
   }, [])
 
+  // Localhost can expose WebCrypto over HTTP. Sending a DEK requires TLS.
+  const restoreHTTPS = window.isSecureContext && window.location.protocol === 'https:'
   const restoreSelectedSnapshot = async () => {
     const snapshot = selectedSnapshot?.snapshot
     const dek = dekRef.current
     const grant = selectedRestoreGrant
-    if (!snapshot || !dek || !grant || !playbackKeyEpoch || !window.isSecureContext || !restoreConfirmed || restorePending) return
+    if (!snapshot || !dek || !grant || !playbackKeyEpoch || !restoreHTTPS || !restoreConfirmed || restorePending) return
     if (grant.snapshot_id && grant.snapshot_id !== snapshot.snapshot_id) return
     setRestorePending(true)
     setRestoreError('')
@@ -753,10 +755,10 @@ export function RemoteArchiveBrowser() {
               <input type="checkbox" className="mt-0.5" checked={restoreConfirmed} onChange={event => setRestoreConfirmed(event.target.checked)} />
               <span>{t('identity.remoteArchiveRestoreConfirm')}</span>
             </label>
-            <Button type="button" size="sm" variant="outline" disabled={!restoreConfirmed || restorePending || !window.isSecureContext} onClick={() => void restoreSelectedSnapshot()}>
+            <Button type="button" size="sm" variant="outline" disabled={!restoreConfirmed || restorePending || !restoreHTTPS} onClick={() => void restoreSelectedSnapshot()}>
               {restorePending ? t('common.loading') : t('identity.remoteArchiveRestoreAction')}
             </Button>
-            {!window.isSecureContext && <p className="text-xs text-destructive">{t('identity.remoteArchiveRestoreNeedsHTTPS')}</p>}
+            {!restoreHTTPS && <p className="text-xs text-destructive">{t('identity.remoteArchiveRestoreNeedsHTTPS')}</p>}
           </div>}
           {playbackMessage && <p role="status" className="text-xs text-muted-foreground">{playbackMessage}</p>}
           {playbackError && <p role="alert" className="text-sm text-destructive">{playbackError}</p>}

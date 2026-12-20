@@ -178,3 +178,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 
 - M5/M6 — `0d01a3fa` 이전에는 중복 확인·epoch·이스케이프된 키·대소문자 별칭이 복원 요청 구조 검사를 통과했다(저장소 없는 fixture에서 503). 변경 후 400으로 거부한다. `70f8cad6`의 실제 HTTP handler 회귀시험에서 복원 준비 후 두 번째 로컬 Store 핸들이 서명된 폐기 결정을 반영한 경우, Discovery 두 곳이 이전 이력을 제공해도 게시 거부(403)·평문 잔여 0·폐기 지속을 확인했다. macOS server 대상 race 2회. 아직 도착하지 않은 원격 변경에 대한 보장은 없다.
 - M2/M7 — `f7d129d0`의 macOS loopback Pion 통합 시험은 격리 Provider 파일의 같은 크기 바이트 변조를 두 번 읽고 복호화 거부·평문 출력 0을 확인했다. 잘린 파일은 온전한 범위 요청에 실패했다. peerapi·witnessservice·identitywitness·control-plane 대상 race 3회 통과. 세 개의 HTTPS Witness 서비스에서 부분 게시·재시작·구 이력 복원·재동기화·정족수 미달을 검증했다. 단일 프로세스 안의 독립 저장소 시험이다. 손상 판정 및 재배치 planner 시험과 실제 peer를 거친 재배치 완료 검증은 구별한다.
+
+### 2026-12-20 Witness 게시 기한과 복제 현황
+
+- M3/M9 — `2203d8ed` 이후 설치기는 호스트 사용자에게 TURN 비밀 파일 읽기 권한을 요구하지 않는다. 실제 서비스 UID로 실행한 Control Plane의 사전 검사가 설정을 검증한다. `798944f9` [Linux 50634832794](https://github.com/integrated-recorder/core/actions/runs/50634832794)에서 10001 소유 0400 임시 파일과 읽기 전용 마운트, pending 재시도 및 재기동을 확인했다. 예약 도메인을 사용했으며 외부 TURN 연결은 검증하지 않았다.
+- M7/M8 — `139d9c71`의 요약 API는 미확정 연장을 제외하고 최종 확정 만료일을 표시한다. `798944f9`에서 308개 프런트엔드 단위 시험과 macOS Chrome 다중 프로세스 복제 시험을 통과했다. 복제 대상 UI에서 활성 상태와 4/4 객체를 확인했다. 이 흐름에 소유권 이전·재키잉·자동 갱신까지 연결한 시험은 아직 없다.
+- M2/M5/M6 — `c2fceea6`의 비정규 서명 표현이 두 번째 집계에 포함되던 회귀와 가장 이른 서명 만료 시각 선택을 race 10회 검증했다. `e24b841d`에서 로컬 게시 잠금 대기 중 관측 만료·이력 불일치·시계 역행·기한 없는 verifier를 거부한다. macOS authority/identitywitness/witnessservice/server 대상 race 2회와 vet/build 통과. 외부 네트워크 지연 중 전역 최신성은 보장하지 않는다.

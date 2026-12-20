@@ -2250,3 +2250,19 @@ func TestProviderSpaceAvailableUsesCiphertextStaging(t *testing.T) {
 		t.Fatal("invalid staging space admission")
 	}
 }
+
+func TestRestorePayloadFailure(t *testing.T) {
+	for _, tc := range []struct{ cause, want error }{
+		{&os.PathError{Op: "write", Path: "private-staging-path", Err: syscall.ENOSPC}, ErrObjectUnavailable},
+		{&os.PathError{Op: "sync", Path: "private-staging-path", Err: syscall.EIO}, ErrObjectUnavailable},
+		{io.ErrShortWrite, ErrObjectUnavailable},
+		{context.Canceled, context.Canceled},
+		{context.DeadlineExceeded, context.DeadlineExceeded},
+		{cryptoarchive.ErrCiphertextInvalid, ErrInvalid},
+		{cryptoarchive.ErrInvalidInput, ErrInvalid},
+	} {
+		if got := restorePayloadFailure(tc.cause); got != tc.want {
+			t.Errorf("got %v want %v", got, tc.want)
+		}
+	}
+}

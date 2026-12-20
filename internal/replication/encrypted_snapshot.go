@@ -1694,6 +1694,22 @@ type RestoreManifest struct {
 	Objects          []RestoredObject   `json:"objects"`
 }
 
+// A full destination or a failed fsync is not evidence against the DEK.
+// Keep path-bearing filesystem errors inside the restore boundary.
+func restorePayloadFailure(err error) error {
+	var pathErr *os.PathError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.As(err, &pathErr), errors.Is(err, io.ErrShortWrite):
+		return ErrObjectUnavailable
+	default:
+		return ErrInvalid
+	}
+}
+
 // RestoreSnapshot decrypts every object into a private sibling staging
 // directory and atomically renames the complete directory into destination.
 // The destination must not exist. Any size, hash, coordinate, key, or tag
@@ -1767,7 +1783,7 @@ func (s *Store) RestoreSnapshot(ctx context.Context, snapshot archivesnapshot.Sn
 			decryptErr = closeFileErr
 		}
 		if decryptErr != nil {
-			return RestoreManifest{}, ErrInvalid
+			return RestoreManifest{}, restorePayloadFailure(decryptErr)
 		}
 		manifest.Objects = append(manifest.Objects, RestoredObject{Coordinate: binding.Coordinate, Path: filepath.ToSlash(filepath.Join("objects", name)), Size: binding.PlaintextSize, SHA256: binding.PlaintextSHA256})
 	}

@@ -13,6 +13,11 @@ import (
 )
 
 func TestRestoreCopyIsIdempotentDurableAndReadOnly(t *testing.T) {
+	checkRestoreCopy(t, t.TempDir(), nil)
+}
+
+func checkRestoreCopy(t *testing.T, parent string, exhaust func() func()) {
+	t.Helper()
 	ctx := context.Background()
 	replica, err := Open(filepath.Join(t.TempDir(), "replica-state"))
 	if err != nil {
@@ -28,10 +33,28 @@ func TestRestoreCopyIsIdempotentDurableAndReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	copiesRoot := filepath.Join(t.TempDir(), "restored-copies")
+	copiesRoot := filepath.Join(parent, "restored-copies")
 	copies, err := OpenRestoreCopyStore(copiesRoot)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if exhaust != nil {
+		release := exhaust()
+		if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{})); err != ErrObjectUnavailable {
+			t.Fatalf("restore on exhausted volume: %v", err)
+		}
+		entries, err := os.ReadDir(filepath.Join(copiesRoot, restoreCopiesDir))
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("failed restore left staged or published data: %d entries, %v", len(entries), err)
+		}
+		release()
+		copies, err = OpenRestoreCopyStore(copiesRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{denyOn: 1})); !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("retry ignored revoked authorization: %v", err)
+		}
 	}
 	copy, err := copies.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{}))
 	if err != nil {

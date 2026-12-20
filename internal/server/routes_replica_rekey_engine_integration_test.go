@@ -331,7 +331,7 @@ func TestArchiveReplicaRekeyHTTPRouteThroughEngineIPCAndDurableStore(t *testing.
 	})
 	body, err := json.Marshal(archiveReplicaRekeyRequest{
 		OwnerSubjectID: subject.ID, GrantHash: grantHash, RecipientIdentityID: recipientIdentityID,
-		PreviousKeyEpoch: 1, KeyEpoch: 2, DataKey: base64.StdEncoding.EncodeToString(newDEKBytes), KeyEnvelope: recipientEnvelope,
+		PreviousKeyEpoch: 1, KeyEpoch: 2, DataKey: newDEKBytes, KeyEnvelope: recipientEnvelope,
 	})
 	if err != nil {
 		t.Fatal(err)

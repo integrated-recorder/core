@@ -147,11 +147,31 @@ func (s *Server) archiveSnapshotIdentity(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+// archiveRequestKey keeps one-shot encryption and rotation keys in mutable
+// storage. Omission explicitly requests the stored key. A malformed or
+// repeated field must never silently select that path.
+type archiveRequestKey []byte
+
+func (k *archiveRequestKey) UnmarshalJSON(raw []byte) error {
+	invalid := errors.New("invalid archive key")
+	if *k != nil || len(raw) != 46 || raw[0] != '"' || raw[44] != '=' || raw[45] != '"' {
+		return invalid
+	}
+	decoded := make([]byte, 32)
+	n, err := base64.StdEncoding.Strict().Decode(decoded, raw[1:45])
+	if err != nil || n != len(decoded) {
+		clear(decoded)
+		return invalid
+	}
+	*k = decoded
+	return nil
+}
+
 type archiveReplicaEncryptRequest struct {
 	OwnerSubjectID string                    `json:"owner_subject_id"`
 	GrantHash      string                    `json:"grant_hash"`
 	KeyEpoch       uint64                    `json:"key_epoch"`
-	DataKey        string                    `json:"data_key"`
+	DataKey        archiveRequestKey         `json:"data_key,omitempty"`
 	KeyEnvelope    cryptoarchive.KeyEnvelope `json:"key_envelope"`
 	LeaseID        string                    `json:"lease_id,omitempty"`
 	ProviderNodeID string                    `json:"provider_node_id,omitempty"`
@@ -231,6 +251,7 @@ func (s *Server) archiveReplicaEncryptMode(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var request archiveReplicaEncryptRequest
+	defer func() { clear(request.DataKey) }()
 	if err := decodeJSONBody(w, r, 64<<10, &request); err != nil || request.OwnerSubjectID == "" || request.GrantHash == "" || request.KeyEpoch == 0 ||
 		createOffer && (!validReplicaLeaseID(request.LeaseID) || request.ProviderNodeID == "") {
 		writeCodedError(w, http.StatusBadRequest, "archive_replication_request_invalid", "The encrypted archive request is invalid.")
@@ -325,7 +346,7 @@ func (s *Server) archiveReplicaEncryptMode(w http.ResponseWriter, r *http.Reques
 		writeCodedError(w, http.StatusForbidden, "archive_key_envelope_invalid", "The recovery key envelope is not valid for the current identity.")
 		return
 	}
-	useStoredKey := request.DataKey == ""
+	useStoredKey := request.DataKey == nil
 	request.KeyEnvelope, err = resolveArchiveReplicaKeyEnvelope(
 		s.replicaCiphertexts, snapshot, request.KeyEpoch, recipientPublic, rootPublic, request.KeyEnvelope,
 	)
@@ -337,22 +358,12 @@ func (s *Server) archiveReplicaEncryptMode(w http.ResponseWriter, r *http.Reques
 		writeCodedError(w, http.StatusForbidden, "archive_key_envelope_invalid", "The recovery key envelope is not valid for the current identity.")
 		return
 	}
-	var dekBytes []byte
-	if !useStoredKey {
-		dekBytes, err = base64.StdEncoding.DecodeString(request.DataKey)
-		if err != nil || len(dekBytes) != 32 || base64.StdEncoding.EncodeToString(dekBytes) != request.DataKey {
-			clear(dekBytes)
-			writeCodedError(w, http.StatusBadRequest, "archive_replication_request_invalid", "The encrypted archive request is invalid.")
-			return
-		}
-		defer clear(dekBytes)
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
 	manager := s.manager.(archiveSnapshotEncryptor)
 	manifest, err := manager.EncryptArchiveSnapshot(ctx, recorderengine.EncryptArchiveSnapshotRequest{
 		RecordingID: id, SnapshotID: snapshot.SnapshotID, SubjectID: request.OwnerSubjectID,
-		GrantChain: chain, KeyEpoch: request.KeyEpoch, DataKey: dekBytes, UseStoredKey: useStoredKey, KeyEnvelope: request.KeyEnvelope,
+		GrantChain: chain, KeyEpoch: request.KeyEpoch, DataKey: request.DataKey, UseStoredKey: useStoredKey, KeyEnvelope: request.KeyEnvelope,
 	})
 	if err != nil {
 		writeCodedError(w, http.StatusConflict, "archive_replication_failed", "The sealed archive could not be encrypted for replication.")
@@ -402,7 +413,7 @@ type archiveReplicaRekeyRequest struct {
 	RecipientIdentityID string                    `json:"recipient_identity_id"`
 	PreviousKeyEpoch    uint64                    `json:"previous_key_epoch"`
 	KeyEpoch            uint64                    `json:"key_epoch"`
-	DataKey             string                    `json:"data_key,omitempty"`
+	DataKey             archiveRequestKey         `json:"data_key,omitempty"`
 	KeyEnvelope         cryptoarchive.KeyEnvelope `json:"key_envelope"`
 }
 
@@ -455,6 +466,7 @@ func (s *Server) archiveReplicaRekey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request archiveReplicaRekeyRequest
+	defer func() { clear(request.DataKey) }()
 	if err := decodeJSONBody(w, r, 64<<10, &request); err != nil || request.OwnerSubjectID == "" || request.GrantHash == "" ||
 		request.RecipientIdentityID == "" || request.PreviousKeyEpoch == 0 || request.KeyEpoch <= request.PreviousKeyEpoch {
 		writeCodedError(w, http.StatusBadRequest, "archive_rekey_request_invalid", "The archive key rotation request is invalid.")
@@ -508,22 +520,12 @@ func (s *Server) archiveReplicaRekey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var dataKey []byte
-	useStoredKey := request.DataKey == ""
-	if !useStoredKey {
-		dataKey, err = base64.StdEncoding.DecodeString(request.DataKey)
-		if err != nil || len(dataKey) != 32 || base64.StdEncoding.EncodeToString(dataKey) != request.DataKey {
-			clear(dataKey)
-			writeCodedError(w, http.StatusBadRequest, "archive_rekey_request_invalid", "The archive key rotation request is invalid.")
-			return
-		}
-		defer clear(dataKey)
-	}
+	useStoredKey := request.DataKey == nil
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 	defer cancel()
 	result, err := manager.RekeyArchiveHistory(ctx, recorderengine.RekeyArchiveHistoryRequest{
 		RecordingID: id, SnapshotID: snapshot.SnapshotID, SubjectID: request.OwnerSubjectID, GrantChain: chain,
-		PreviousKeyEpoch: request.PreviousKeyEpoch, KeyEpoch: request.KeyEpoch, DataKey: dataKey,
+		PreviousKeyEpoch: request.PreviousKeyEpoch, KeyEpoch: request.KeyEpoch, DataKey: request.DataKey,
 		UseStoredKey: useStoredKey, KeyEnvelope: request.KeyEnvelope, Recipient: recipientState,
 	})
 	if err != nil {

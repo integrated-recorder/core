@@ -20,6 +20,8 @@ const storageDefaults: StorageSettings = {
 const settingsDefaults: SystemSettings = {
   settings: { ui: { theme: 'light' }, integrity: { concurrency: 1 }, retention: { enabled: false, completed_after_days: 30 }, storage: storageDefaults, replication: { provider_capacity_bytes: '0' } },
   effective_storage: storageDefaults,
+  effective_replication: { provider_capacity_bytes: '0' },
+  max_provider_capacity_bytes: '1125899906842624',
   restart_required: [],
 }
 const storageInfo = { archive_root: '', filesystem_total_bytes: 0, filesystem_used_bytes: 0, filesystem_available_bytes: 0, recordings_bytes: 0, recording_count: 0, segment_count: 0, init_segment_count: 0, manifest_count: 0 }
@@ -83,7 +85,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); document.document
 describe('storage ingest settings UI', () => {
   it('saves provider replica capacity as an exact decimal string and trusts restart status from the API', async () => {
     const saved = structuredClone(settingsDefaults)
-    saved.settings.replication.provider_capacity_bytes = '900719925474099312345'
+    saved.settings.replication.provider_capacity_bytes = '1125899906842624'
     saved.restart_required = ['replication.provider_capacity_bytes']
     vi.mocked(productAPI.saveSettings).mockResolvedValue(saved)
     renderSettings('advanced-storage')
@@ -92,12 +94,23 @@ describe('storage ingest settings UI', () => {
     expect(await screen.findByLabelText('복제 데이터 허용 용량')).toHaveValue('0')
     expect(screen.getByText(/OwnerSubject의 복제 정책과 별개입니다/)).toBeInTheDocument()
     expect(screen.getByText(/복제 Offer를 자동으로 수락하지 않습니다/)).toBeInTheDocument()
-    expect(screen.queryByText('서버가 API 응답에서 재시작 필요 상태를 보고했습니다.')).not.toBeInTheDocument()
+    expect(screen.queryByText('저장한 한도는 Control Plane을 재시작한 뒤 적용됩니다.')).not.toBeInTheDocument()
 
-    fireEvent.change(screen.getByLabelText('복제 데이터 허용 용량'), { target: { value: '900719925474099312345' } })
+    const input = screen.getByLabelText('복제 데이터 허용 용량')
+    const save = screen.getByRole('button', { name: '복제 용량 저장' })
+    for (const value of ['', '01', '-1', '1.0', '1e4', '1125899906842625', '900719925474099312345']) {
+      fireEvent.change(input, { target: { value } })
+      expect(save).toBeDisabled()
+      expect(input).toHaveAttribute('aria-invalid', 'true')
+    }
+    expect(productAPI.saveSettings).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText('복제 데이터 허용 용량'), { target: { value: '1125899906842624' } })
     fireEvent.click(screen.getByRole('button', { name: '복제 용량 저장' }))
-    await waitFor(() => expect(productAPI.saveSettings).toHaveBeenCalledWith({ replication: { provider_capacity_bytes: '900719925474099312345' } }))
-    expect(await screen.findByRole('status')).toHaveTextContent('서버가 API 응답에서 재시작 필요 상태를 보고했습니다.')
+    await waitFor(() => expect(productAPI.saveSettings).toHaveBeenCalledWith({ replication: { provider_capacity_bytes: '1125899906842624' } }))
+    expect(await screen.findByRole('status')).toHaveTextContent('저장한 한도는 Control Plane을 재시작한 뒤 적용됩니다.')
+    expect(screen.getByText('현재 복제 저장 용량 제한이 없습니다.')).toBeInTheDocument()
+    fireEvent.change(input, { target: { value: '0' } })
+    expect(save).toBeEnabled()
   })
 
   it('loads MiB/seconds values, shows effective values separately, and sends bytes/milliseconds to the API', async () => {

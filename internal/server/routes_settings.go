@@ -4,7 +4,9 @@ import (
 	"errors"
 	"net/http"
 	"sort"
+	"strconv"
 
+	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/systemsettings"
 )
 
@@ -101,14 +103,17 @@ func (s *Server) writeSettings(w http.ResponseWriter, status int, settings syste
 		restartRequired = append(restartRequired, "integrity.concurrency")
 	}
 	restartRequired = append(restartRequired, changedStorageSettings(s.effectiveStorage, settings.Storage)...)
-	if s.settings != nil && settings.Replication.ProviderCapacityBytes != s.settings.InitialProviderCapacityBytes() {
+	effective := systemsettings.ReplicationSettings{ProviderCapacityBytes: s.settings.InitialProviderCapacityBytes()}
+	if settings.Replication != effective {
 		restartRequired = append(restartRequired, "replication.provider_capacity_bytes")
 	}
 	sort.Strings(restartRequired)
 	writeJSON(w, status, map[string]any{
-		"settings":          settings,
-		"effective_storage": s.effectiveStorage,
-		"restart_required":  restartRequired,
+		"settings":                    settings,
+		"effective_storage":           s.effectiveStorage,
+		"effective_replication":       effective,
+		"max_provider_capacity_bytes": strconv.FormatUint(lease.MaxReservedBytes, 10),
+		"restart_required":            restartRequired,
 	})
 }
 

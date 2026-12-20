@@ -242,6 +242,8 @@ export type SystemSettings = {
     storage: StorageSettings
     replication: ProviderReplicationSettings
   }
+  effective_replication?: ProviderReplicationSettings
+  max_provider_capacity_bytes?: string
   effective_storage: StorageSettings
   restart_required: string[]
 }

@@ -912,7 +912,8 @@ func TestSystemSettingsAPIReportsRestartRequiredAndValidatesStrictly(t *testing.
 }
 
 func TestSystemSettingsProviderCapacityRequiresRestartAndValidatesCanonicalBytes(t *testing.T) {
-	settings, err := systemsettings.Open(t.TempDir())
+	root := t.TempDir()
+	settings, err := systemsettings.Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -924,6 +925,18 @@ func TestSystemSettingsProviderCapacityRequiresRestartAndValidatesCanonicalBytes
 		t.Fatalf("capacity update=%d %s", update.Code, update.Body.String())
 	}
 
+	if !strings.Contains(update.Body.String(), `"effective_replication":{"provider_capacity_bytes":"0"}`) || !strings.Contains(update.Body.String(), `"max_provider_capacity_bytes":"1125899906842624"`) {
+		t.Fatal("pending limit must not be advertised as active before restart")
+	}
+	reopened, err := systemsettings.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := httptest.NewRecorder()
+	NewWithOptions(nil, nil, nil, Options{Settings: reopened}).ServeHTTP(after, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	if after.Code != http.StatusOK || !strings.Contains(after.Body.String(), `"effective_replication":{"provider_capacity_bytes":"1048576"}`) || strings.Contains(after.Body.String(), "replication.provider_capacity_bytes") {
+		t.Fatal("restart did not apply the saved provider capacity")
+	}
 	for _, capacity := range []string{"01", "1.0", "1125899906842625"} {
 		body, _ := json.Marshal(map[string]any{"replication": map[string]string{"provider_capacity_bytes": capacity}})
 		response := httptest.NewRecorder()

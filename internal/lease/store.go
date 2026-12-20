@@ -308,9 +308,7 @@ func (s *Store) issueOffer(ctx context.Context, signed SignedOffer, head string,
 	}
 	var prepared DurableAuthority
 	if head != "" {
-		federated, ok := s.authorizer.(interface {
-			PreparePublication(context.Context, string, time.Time) (DurableAuthority, error)
-		})
+		federated, ok := s.authorizer.(publicationPreparer)
 		if !ok {
 			return Lease{}, ErrDenied
 		}
@@ -752,6 +750,19 @@ func (s *Store) Renew(ctx context.Context, signed SignedRenewal) (Lease, error) 
 // BeginRenewal durably records the current-authorized owner request before a
 // provider receipt is available. A process restart can resume at CompleteRenewal.
 func (s *Store) BeginRenewal(ctx context.Context, request SignedRenewalRequest) (Lease, error) {
+	return s.beginRenewal(ctx, request, "")
+}
+
+// BeginPlannedRenewal binds the scheduler's policy and provider grant
+// selection to the same witnessed subject log at durable publication.
+func (s *Store) BeginPlannedRenewal(ctx context.Context, request SignedRenewalRequest, head string) (Lease, error) {
+	if head == "" {
+		return Lease{}, ErrDenied
+	}
+	return s.beginRenewal(ctx, request, head)
+}
+
+func (s *Store) beginRenewal(ctx context.Context, request SignedRenewalRequest, head string) (Lease, error) {
 	r := request.Renewal
 	canonical, err := CanonicalRenewal(r)
 	if err != nil {
@@ -777,10 +788,7 @@ func (s *Store) BeginRenewal(ctx context.Context, request SignedRenewalRequest) 
 	if err := validateRenewalForLease(lease, request, s.now().UTC()); err != nil {
 		return Lease{}, err
 	}
-	if err := s.authorize(ctx, r.OwnerSubjectID, lease.Offer.Offer.ArchiveID, lease.Offer.Offer.SnapshotID, "archive.replicate", request.Actor, request.GrantChain); err != nil {
-		return Lease{}, err
-	}
-	return s.mutateLease(ctx, r.LeaseID, func(current *Lease) error {
+	return s.mutateRenewal(ctx, lease.Offer.Offer, request.Actor, request.GrantChain, head, func(current *Lease) error {
 		if current.Status == StatusRenewing && current.PendingRenewal != nil && reflect.DeepEqual(*current.PendingRenewal, request) {
 			return nil
 		}
@@ -832,10 +840,7 @@ func (s *Store) CompleteRenewal(ctx context.Context, signed SignedRenewal) (Leas
 	if err := s.verifyNodeSignature(ctx, lease.Offer.Offer.ProviderNodeID, parseTime(r.IssuedAt), signed.ProviderSignature, renewDomain, canonical); err != nil {
 		return Lease{}, err
 	}
-	if err := s.authorize(ctx, r.OwnerSubjectID, lease.Offer.Offer.ArchiveID, lease.Offer.Offer.SnapshotID, "archive.replicate", signed.Actor, signed.GrantChain); err != nil {
-		return Lease{}, err
-	}
-	return s.mutateLease(ctx, r.LeaseID, func(current *Lease) error {
+	return s.mutateRenewal(ctx, lease.Offer.Offer, signed.Actor, signed.GrantChain, "", func(current *Lease) error {
 		if current.Status != StatusRenewing || current.Revision != lease.Revision || current.PendingRenewal == nil || !renewalRequestMatches(*current.PendingRenewal, signed) {
 			return ErrConflict
 		}
@@ -1226,7 +1231,62 @@ func (s *Store) ReportDeletion(ctx context.Context, signed SignedDeletionReport)
 	return result, err
 }
 
+type publicationPreparer interface {
+	PreparePublication(context.Context, string, time.Time) (DurableAuthority, error)
+}
+
+// Resolve remote history before taking the lease lock. Recheck the observed
+// head, grant and freshness under the authority lock through the disk write.
+func (s *Store) mutateRenewal(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string, mutate func(*Lease) error) (Lease, error) {
+	var prepared DurableAuthority
+	if federated, ok := s.authorizer.(publicationPreparer); ok {
+		var err error
+		prepared, err = federated.PreparePublication(ctx, o.OwnerSubjectID, s.now().UTC())
+		if err != nil || prepared.observation == nil || head != "" && prepared.observation.HeadHash != head {
+			return Lease{}, ErrDenied
+		}
+	} else {
+		if head != "" {
+			return Lease{}, ErrDenied
+		}
+		switch a := s.authorizer.(type) {
+		case DurableAuthority:
+			prepared = a
+		case *DurableAuthority:
+			if a == nil {
+				return Lease{}, ErrDenied
+			}
+			prepared = *a
+		default:
+			// Standalone stores may use a synchronous authorizer without federation.
+			if err := s.authorize(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain); err != nil {
+				return Lease{}, err
+			}
+			return s.mutateLease(ctx, o.LeaseID, mutate)
+		}
+	}
+	return s.mutateLeaseGuarded(ctx, o.LeaseID, mutate, func(run func() error) error {
+		entered := false
+		err := prepared.AuthorizeAndRun(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain, s.now,
+			func(next func() error) error { return next() }, func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				entered = true
+				return run()
+			})
+		if !entered {
+			return ErrDenied
+		}
+		return err
+	})
+}
+
 func (s *Store) mutateLease(ctx context.Context, leaseID string, mutate func(*Lease) error) (Lease, error) {
+	return s.mutateLeaseGuarded(ctx, leaseID, mutate, nil)
+}
+
+func (s *Store) mutateLeaseGuarded(ctx context.Context, leaseID string, mutate func(*Lease) error, guard authority.PublicationGuard) (Lease, error) {
 	if !leaseIDPattern.MatchString(leaseID) {
 		return Lease{}, ErrInvalid
 	}
@@ -1236,20 +1296,27 @@ func (s *Store) mutateLease(ctx context.Context, leaseID string, mutate func(*Le
 		if index < 0 {
 			return false, ErrNotFound
 		}
-		before := cloneLease(lease)
-		if err := mutate(&lease); err != nil {
-			return false, err
-		}
-		if reflect.DeepEqual(lease, before) {
+		apply := func() error {
+			before := cloneLease(lease)
+			if err := mutate(&lease); err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(lease, before) {
+				if err := bumpLease(&lease); err != nil {
+					return err
+				}
+				state.Leases[index] = lease
+				if err := s.writeState(*state); err != nil {
+					return err
+				}
+			}
 			result = cloneLease(lease)
-			return false, nil
+			return nil
 		}
-		if err := bumpLease(&lease); err != nil {
-			return false, err
+		if guard != nil {
+			return false, guard(apply)
 		}
-		state.Leases[index] = lease
-		result = cloneLease(lease)
-		return true, nil
+		return false, apply()
 	})
 	return result, err
 }
@@ -1312,8 +1379,16 @@ func (s *Store) withLocked(ctx context.Context, fn func(*snapshot) (bool, error)
 	if err != nil {
 		return err
 	}
+	// Migrate only the validated input. A guarded callback can assemble a
+	// candidate and then decline publication; never flush that candidate
+	// merely because the file was read from an earlier schema.
+	if state.Migrated {
+		state.Migrated = false
+		if err := s.writeState(state); err != nil {
+			return err
+		}
+	}
 	changed, opErr := fn(&state)
-	changed = changed || state.Migrated
 	if opErr != nil {
 		if changed {
 			if writeErr := s.writeState(state); writeErr != nil {

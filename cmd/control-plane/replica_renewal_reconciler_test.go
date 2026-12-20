@@ -28,7 +28,10 @@ func (s *renewalTestLeaseStore) Snapshot(context.Context) ([]lease.Lease, []leas
 	return append([]lease.Lease(nil), s.items...), nil, nil
 }
 
-func (s *renewalTestLeaseStore) BeginRenewal(_ context.Context, request lease.SignedRenewalRequest) (lease.Lease, error) {
+func (s *renewalTestLeaseStore) BeginPlannedRenewal(_ context.Context, request lease.SignedRenewalRequest, head string) (lease.Lease, error) {
+	if head != "sha256:"+stringsRepeat("e", 64) {
+		return lease.Lease{}, lease.ErrDenied
+	}
 	s.request = request
 	return lease.Lease{}, s.beginErr
 }
@@ -111,7 +114,7 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 			authority.PrincipalNode + ":" + info.NodeID:    nodePublic,
 		},
 	}
-	owner := authority.AuthoritySnapshot{
+	owner := authority.AuthoritySnapshot{HeadHash: "sha256:" + stringsRepeat("e", 64),
 		Subject:           authority.OwnerSubject{ID: ownerID, Controller: authority.Principal{Kind: authority.PrincipalIdentity, ID: identityID}},
 		ReplicationPolicy: authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "0", CapacityLimitBytes: "0", RelocateAfterGrace: true},
 		ArchiveIDs:        []string{archiveID}, Grants: map[string][]authority.SignedGrant{"renew": {grant}},

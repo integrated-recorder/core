@@ -222,3 +222,8 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 ### M8/M9 브라우저 시험 기동
 - b186e3d1 [Docker](https://github.com/integrated-recorder/core/actions/runs/50643535995) 성공. [CI](https://github.com/integrated-recorder/core/actions/runs/50643535934)의 두 번째 서버 준비 중 ::1 TLS 리스너에 HTTP가 도착해 Chrome 시나리오가 시작되지 않았다. 원격 포트 번호는 로그로 확정할 수 없다.
 - IPv6 서비스와 동일 번호의 IPv4 포트를 강제한 TestBrowserListenerAvoidsIPv6DiscoveryPort는 수정 전 실패, 수정 후 race 50회 통과. localhost를 쓰는 브라우저용 동적 HTTP 및 HTTPS 포트 선택에서 이미 사용 중인 IPv6 포트를 제외한다. 제품의 TLS 및 WebAuthn 정책 변경 없음.
+
+### M6/M7 갱신 게시 및 M9 구형 lease 변환
+- 기존 구현에서 일반 권한 확인은 허용하되 최종 공개 관측을 거절하는 시험으로 갱신 요청 및 수령 서명 저장을 재현했다. 수정 후 자동 갱신은 계획한 OwnerSubject head에 묶고, federated 요청·수령 모두 동기화 후 lease → authority 잠금 순서로 최종 검증부터 쓰기까지 보호한다.
+- 구형 lease 파일 변환을 거부된 후보 상태와 분리했다. 구형 상태를 열어 후보 변경을 거절한 뒤에도 변경이 남던 fault injection이 수정 후 통과했다. 실제 RC12 운영 데이터 시험은 아니다.
+- `go test -race -short -count=1 ./internal/lease ./cmd/control-plane ./internal/peerapi` 통과. 46f0b286 격리 복사본 Chrome 1건, WebKit desktop 3건 및 모바일 에뮬레이션 2건 통과. 실제 iPhone 검증은 남아 있다.

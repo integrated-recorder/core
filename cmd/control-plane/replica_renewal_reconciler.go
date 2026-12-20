@@ -26,7 +26,7 @@ const (
 
 type replicaRenewalLeaseStore interface {
 	Snapshot(context.Context) ([]lease.Lease, []lease.TombstoneRecord, error)
-	BeginRenewal(context.Context, lease.SignedRenewalRequest) (lease.Lease, error)
+	BeginPlannedRenewal(context.Context, lease.SignedRenewalRequest, string) (lease.Lease, error)
 }
 
 type replicaRenewalNode interface {
@@ -221,7 +221,7 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 	if err != nil {
 		return errors.New("replica renewal request signing failed")
 	}
-	_, err = r.leases.BeginRenewal(ctx, request)
+	_, err = r.leases.BeginPlannedRenewal(ctx, request, owner.HeadHash)
 	if errors.Is(err, lease.ErrConflict) {
 		return nil
 	}

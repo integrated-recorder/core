@@ -1738,3 +1738,69 @@ func TestConcurrentConditionalOffersReserveOnceAcrossStores(t *testing.T) {
 		t.Fatalf("idempotent retry failed: %v", err)
 	}
 }
+
+func TestLegacyMigrationCannotCommitDeniedPublication(t *testing.T) {
+	f := newLeaseFixture(t)
+	path := filepath.Join(f.root, stateName)
+	data, err := json.Marshal(snapshotV1{Version: stateVersionV1, Leases: []Lease{}, Tombstones: []TombstoneRecord{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	err = f.store.withLocked(t.Context(), func(state *snapshot) (bool, error) {
+		// A guarded operation can assemble a candidate before its final
+		// authority check. A declined write must never persist that candidate.
+		state.Leases = append(state.Leases, Lease{})
+		return false, ErrDenied
+	})
+	if !errors.Is(err, ErrDenied) {
+		t.Fatal(err)
+	}
+	if items, _, err := f.store.Snapshot(t.Context()); err != nil || len(items) != 0 {
+		t.Fatalf("denied mutation leaked into migrated state: %v", err)
+	}
+}
+
+type deniedPublication struct{ allowAuthority }
+
+func (deniedPublication) PreparePublication(context.Context, string, time.Time) (DurableAuthority, error) {
+	return DurableAuthority{}, ErrDenied
+}
+
+func TestRenewalRequiresPublicationAuthority(t *testing.T) {
+	f, active := activeOutboundLease(t)
+	ctx := t.Context()
+	req, err := SignRenewalRequest(Renewal{
+		Version: ProtocolVersion, LeaseID: f.offer.LeaseID, OfferHash: active.OfferHash,
+		OwnerSubjectID: f.offer.OwnerSubjectID, IssuedAt: f.now.Add(3 * time.Second).Format(time.RFC3339),
+		ExpiresAt: f.now.Add(48 * time.Hour).Format(time.RFC3339),
+	}, f.owner, f.chain, f.ownerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.authorizer = deniedPublication{}
+	if _, err := f.store.BeginRenewal(ctx, req); !errors.Is(err, ErrDenied) {
+		t.Errorf("request without checkpoint: %v", err)
+	}
+	if got, err := f.store.Get(ctx, f.offer.LeaseID); err != nil || !reflect.DeepEqual(got, active) {
+		t.Errorf("active state changed: %v", err)
+	}
+	f.store.authorizer = allowAuthority{}
+	pending, err := f.store.BeginRenewal(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := SignRenewalReceipt(req, f.providerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.authorizer = deniedPublication{}
+	if _, err := f.store.CompleteRenewal(ctx, receipt); !errors.Is(err, ErrDenied) {
+		t.Errorf("extension without checkpoint: %v", err)
+	}
+	if got, err := f.store.Get(ctx, f.offer.LeaseID); err != nil || !reflect.DeepEqual(got, pending) {
+		t.Errorf("pending state changed: %v", err)
+	}
+}

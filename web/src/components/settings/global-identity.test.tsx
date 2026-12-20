@@ -14,6 +14,21 @@ vi.mock('@zxing/browser', () => ({
   },
 }))
 
+// These flows repeatedly change a large panel. Check the accessible name
+// and visibility of the matching button without computing every control's
+// accessible name on every poll.
+function panelAction(name: string) {
+  const button = screen.getByText(name, { selector: 'button' })
+  expect(button).toBeVisible()
+  expect(button).toHaveRole('button')
+  expect(button).toHaveAccessibleName(name)
+  return button
+}
+
+function findPanelAction(name: string) {
+  return waitFor(() => panelAction(name))
+}
+
 async function makeForkFixture(keys: Awaited<ReturnType<typeof deriveRecoveryKeys>>) {
   const previousHash = ''
   const encode = (signed: ReturnType<typeof signIdentityGenesis>) => ({ canonical_event: Buffer.from(signed.canonicalEvent).toString('base64url'), signature: Buffer.from(signed.signature).toString('base64url') })
@@ -672,11 +687,11 @@ describe('global identity account panel', () => {
     fireEvent.change(await screen.findByLabelText('24개 복구 단어'), { target: { value: recoveryPhrase } })
     fireEvent.change(screen.getByLabelText('대상 Identity 또는 Node ID'), { target: { value: nodeID } })
     fireEvent.change(screen.getByLabelText('녹화 ID'), { target: { value: 'recording-for-capability' } })
-    fireEvent.click(screen.getByRole('button', { name: '봉인된 스냅샷 조회' }))
+    fireEvent.click(panelAction('봉인된 스냅샷 조회'))
     await waitFor(() => expect(screen.getByLabelText('Archive ID')).toHaveValue(archiveID))
     expect(screen.getByLabelText('선택적 Snapshot ID')).toHaveValue(`snap_${'b'.repeat(64)}`)
     fireEvent.change(screen.getByLabelText('Archive ID'), { target: { value: archiveID } })
-    fireEvent.click(screen.getByRole('button', { name: '선택한 아카이브 연결' }))
+    fireEvent.click(panelAction('선택한 아카이브 연결'))
     await waitFor(() => expect(postedEvents).toHaveLength(1))
     expect(postedEvents[0].event).toMatchObject({ operation: 'archive_claim', sequence: '2', payload: { archive_id: archiveID } })
     expect(JSON.stringify(postedEvents[0])).not.toContain(recoveryPhrase)
@@ -687,14 +702,14 @@ describe('global identity account panel', () => {
     fireEvent.click(rotateKeyAction)
     fireEvent.click(screen.getByLabelText('복호화 복원'))
     fireEvent.change(screen.getByLabelText('24개 복구 단어'), { target: { value: recoveryPhrase } })
-    fireEvent.click(screen.getByRole('button', { name: '아카이브 Capability 발급' }))
+    fireEvent.click(panelAction('아카이브 Capability 발급'))
     await waitFor(() => expect(postedEvents).toHaveLength(2))
     expect(postedEvents[1].event).toMatchObject({ operation: 'grant_issue', identity_id: identityID, sequence: '3', payload: { chain: [{ grant: { issuer: { kind: 'identity', id: identityID }, audience: { kind: 'node', id: nodeID }, archive_id: archiveID, actions: ['archive.restore', 'archive.view', 'key.rotate'], policy_epoch: '1' } }] } })
     expect(JSON.stringify(postedEvents[1])).not.toContain(recoveryPhrase)
     expect(JSON.stringify(postedEvents[1])).not.toContain('private_key')
 
     fireEvent.change(screen.getByLabelText('24개 복구 단어'), { target: { value: recoveryPhrase } })
-    fireEvent.click(await screen.findByRole('button', { name: '권한 폐기' }))
+    fireEvent.click(await findPanelAction('권한 폐기'))
     await waitFor(() => expect(postedEvents).toHaveLength(3))
     expect(postedEvents[2].event).toMatchObject({ operation: 'grant_revoke', sequence: '4', payload: { grant_hash: authorityView.grants[0].grant_hash } })
     expect(JSON.stringify(postedEvents[2])).not.toContain(recoveryPhrase)
@@ -705,7 +720,7 @@ describe('global identity account panel', () => {
     fireEvent.change(screen.getByLabelText('재배치 전 유예 시간 (초, 최대 30일)'), { target: { value: '3600' } })
     fireEvent.change(screen.getByLabelText('복제본 총 용량 제한 (바이트, 0은 제한 없음)'), { target: { value: '1073741824' } })
     fireEvent.click(screen.getByLabelText('유예 시간 후 다른 공급자로 재배치 허용'))
-    fireEvent.click(screen.getByRole('button', { name: '서명된 정책 저장' }))
+    fireEvent.click(panelAction('서명된 정책 저장'))
     await waitFor(() => expect(postedEvents).toHaveLength(4))
     expect(postedEvents[3].event).toMatchObject({
       operation: 'replication_policy_set', identity_id: identityID, subject_id: subjectID, sequence: '5',
@@ -763,12 +778,12 @@ describe('global identity account panel', () => {
     render(<QueryClientProvider client={queryClient}><GlobalIdentityPanel /></QueryClientProvider>)
     fireEvent.change(await screen.findByLabelText('24개 복구 단어'), { target: { value: recoveryPhrase } })
     fireEvent.change(screen.getByLabelText('수신 Global Identity ID'), { target: { value: recipientID } })
-    fireEvent.click(await screen.findByRole('button', { name: '서명된 이전 제안 다운로드' }))
+    fireEvent.click(await findPanelAction('서명된 이전 제안 다운로드'))
     expect(await screen.findByText('서명된 제안을 다운로드했습니다. 수신자에게 안전한 경로로 전달하세요.')).toBeInTheDocument()
     expect(paths).toContain(`/api/global-identity/verified/${identityID}`)
     expect(paths).toContain(`/api/global-identity/verified/${recipientID}`)
     expect(downloaded).toHaveLength(1)
-    expect(screen.getByRole('button', { name: '서명된 이전 제안 다운로드' })).toBeDisabled()
+    expect(panelAction('서명된 이전 제안 다운로드')).toBeDisabled()
   })
 
   it('resumes a possibly committed replica offer after reload without recovery material', async () => {
@@ -850,25 +865,25 @@ describe('global identity account panel', () => {
     let panel = render(<QueryClientProvider client={queryClient}><GlobalIdentityPanel /></QueryClientProvider>)
 
     fireEvent.change(await screen.findByLabelText('암호화할 녹화 ID'), { target: { value: 'recording-retry' } })
-    fireEvent.click(screen.getByRole('button', { name: '봉인된 스냅샷 확인' }))
+    fireEvent.click(panelAction('봉인된 스냅샷 확인'))
     await waitFor(() => expect(screen.getByText(`${archiveID} · ${snapshotID} · 객체 3개`)).toBeInTheDocument())
     fireEvent.change(screen.getByLabelText('복제본을 보관할 위임 Node'), { target: { value: providerNodeID } })
     fireEvent.change(screen.getByLabelText('24개 복구 단어'), { target: { value: recoveryPhrase } })
-    fireEvent.click(screen.getByRole('button', { name: '암호화하고 서명된 복제 Offer 만들기' }))
+    fireEvent.click(panelAction('암호화하고 서명된 복제 Offer 만들기'))
 
     expect(await screen.findByRole('alert')).toBeInTheDocument()
-    await screen.findByRole('button', { name: '같은 복제 요청 안전하게 재시도' })
+    await findPanelAction('같은 복제 요청 안전하게 재시도')
     await waitFor(() => expect(queryClient.getQueryData(['replica-leases'])).toMatchObject({ leases: [{ lease_id: offerBodies[0]?.lease_id }] }))
 
     panel.unmount()
     queryClient = makeQueryClient()
     panel = render(<QueryClientProvider client={queryClient}><GlobalIdentityPanel /></QueryClientProvider>)
     fireEvent.change(await screen.findByLabelText('암호화할 녹화 ID'), { target: { value: 'recording-retry' } })
-    fireEvent.click(screen.getByRole('button', { name: '봉인된 스냅샷 확인' }))
+    fireEvent.click(panelAction('봉인된 스냅샷 확인'))
     await waitFor(() => expect(screen.getByText(`${archiveID} · ${snapshotID} · 객체 3개`)).toBeInTheDocument())
     fireEvent.change(screen.getByLabelText('복제본을 보관할 위임 Node'), { target: { value: providerNodeID } })
-    fireEvent.click(await screen.findByRole('button', { name: '저장된 Offer 재개' }))
-    const retryAfterReload = screen.getByRole('button', { name: '같은 복제 요청 안전하게 재시도' })
+    fireEvent.click(await findPanelAction('저장된 Offer 재개'))
+    const retryAfterReload = panelAction('같은 복제 요청 안전하게 재시도')
     expect(retryAfterReload).toBeEnabled()
     fireEvent.click(retryAfterReload)
 

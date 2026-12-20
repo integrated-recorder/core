@@ -88,7 +88,7 @@ function head(nodeID: string, snapshotID = `snap_${'c'.repeat(64)}`, sequence = 
 
 function renderBrowser(seedEmptyRestoredList = true) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
-  if (seedEmptyRestoredList) queryClient.setQueryData(['restoredArchives'], { restored_archives: [] })
+  if (seedEmptyRestoredList) queryClient.setQueryData(['restoredArchives'], { pages: [{ restored_archives: [] }], pageParams: [''] })
   render(<QueryClientProvider client={queryClient}><RemoteArchiveBrowser /></QueryClientProvider>)
   return queryClient
 }
@@ -158,6 +158,24 @@ describe('remote archive browser', () => {
       expect(request).toContain(`archive_id=${archiveID}`)
       expect(request).toContain(`grant_hash=${encodeURIComponent(grantHash)}`)
     }
+  })
+
+  it('continues from the last restored ID while keeping earlier entries visible', async () => {
+    const id = 'rec_AAAAAAAAAAAAAAAAAAAAAA'
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/restored-archives') return Response.json({
+        restored_archives: [{ recording_id: id, archive_id: archiveID, snapshot_id: 's1', read_only: true }], next_cursor: id,
+      })
+      if (String(input) === '/api/restored-archives?after=' + id) return Response.json({
+        restored_archives: [{ recording_id: 'rec_BBBBBBBBBBBBBBBBBBBBBA', archive_id: archiveID, snapshot_id: 's2', read_only: true }],
+      })
+      return Response.json({ ...capabilities(), sessions: [], capabilities: [] })
+    }))
+    renderBrowser(false)
+    fireEvent.click(await screen.findByRole('button', { name: '복원본 더 보기' }))
+    expect(await screen.findByText('s2')).toBeInTheDocument()
+    expect(screen.getByText('s1')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '복원본 더 보기' })).toBeNull()
   })
 
   it('never plays a different restored recording or a foreign playlist from a list entry', async () => {

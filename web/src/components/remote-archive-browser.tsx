@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, useMutation, useQuery } from '@tanstack/react-query'
 import { globalIdentityAPI, peerArchivesAPI, replicaRestoresAPI } from '@/api'
 import { RecordingPlayer } from '@/components/recording/player'
 import { Button } from '@/components/ui/button'
@@ -139,9 +139,12 @@ export function RemoteArchiveBrowser() {
     refetchIntervalInBackground: false,
     retry: false,
   })
-  const restoredCopiesQuery = useQuery({
+  const restoredCopiesQuery = useInfiniteQuery({
     queryKey: ['restoredArchives'],
-    queryFn: replicaRestoresAPI.list,
+    initialPageParam: '',
+    queryFn: ({ pageParam }) => replicaRestoresAPI.list(pageParam),
+    getNextPageParam: (page, _pages, after) => page.next_cursor && page.next_cursor > after
+      && page.next_cursor === page.restored_archives.at(-1)?.recording_id ? page.next_cursor : undefined,
     staleTime: 30_000,
     retry: false,
   })
@@ -681,7 +684,7 @@ export function RemoteArchiveBrowser() {
     setTrackID(value)
   }
 
-  const restoredArchives = restoredCopiesQuery.data?.restored_archives ?? []
+  const restoredArchives = restoredCopiesQuery.data?.pages.flatMap(page => page.restored_archives) ?? []
   const restoredCopiesSection = <Card className="mb-4">
     <CardHeader><CardTitle>{t('identity.restoredArchivesTitle')}</CardTitle><p className="text-xs text-muted-foreground">{t('identity.restoredArchivesHelp')}</p></CardHeader>
     <CardContent className="space-y-3">
@@ -706,6 +709,8 @@ export function RemoteArchiveBrowser() {
           </>
           : <p className="text-muted-foreground">{t('identity.remoteArchiveRestorePlaybackUnavailable')}</p>}
       </div>)}
+      {restoredCopiesQuery.hasNextPage && <Button type="button" variant="outline" disabled={restoredCopiesQuery.isFetching}
+        onClick={() => void restoredCopiesQuery.fetchNextPage()}>{t('identity.moreRestoredArchives')}</Button>}
     </CardContent>
   </Card>
 

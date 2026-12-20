@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -397,7 +398,13 @@ func (s *Server) restoredCopiesList(w http.ResponseWriter, r *http.Request) {
 		writeCodedError(w, http.StatusServiceUnavailable, "replica_restore_unavailable", "Local restored archive storage is unavailable.")
 		return
 	}
-	copies, err := s.restoreCopies.List(r.Context())
+	query, parseErr := url.ParseQuery(r.URL.RawQuery)
+	after := query.Get("after")
+	if parseErr != nil || len(query["after"]) > 1 || query.Has("after") && !replication.ValidRestoreCursor(after) {
+		writeCodedError(w, http.StatusBadRequest, "invalid_cursor", "Invalid restored archive cursor.")
+		return
+	}
+	copies, next, err := s.restoreCopies.ListPage(r.Context(), after, 32)
 	if err != nil {
 		writeCodedError(w, http.StatusServiceUnavailable, "restored_archives_unavailable", "Restored archive metadata could not be verified.")
 		return
@@ -413,7 +420,7 @@ func (s *Server) restoredCopiesList(w http.ResponseWriter, r *http.Request) {
 		}
 		views = append(views, view)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"restored_archives": views})
+	writeJSON(w, http.StatusOK, map[string]any{"restored_archives": views, "next_cursor": next})
 }
 
 func (s *Server) restoredCopyMasterPlaylist(w http.ResponseWriter, r *http.Request) {

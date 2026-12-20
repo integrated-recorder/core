@@ -95,34 +95,52 @@ func OpenRestoreCopyStore(root string) (*RestoreCopyStore, error) {
 // Only new, recording-scoped stages have a provable writer lock. Never guess
 // whether an older anonymous directory belongs to an active writer.
 func (s *RestoreCopyStore) reapInterruptedCopies() error {
-	dir, err := os.Open(filepath.Join(s.root, restoreCopiesDir))
-	if err != nil {
-		return ErrObjectUnavailable
-	}
-	defer dir.Close()
-	names, err := dir.Readdirnames(maxRestoreCopies + 1)
-	if err != nil && err != io.EOF {
-		return ErrObjectUnavailable
-	}
-	for _, name := range names {
+	return s.walkNames(context.Background(), func(name string) error {
 		id, ok := strings.CutPrefix(name, restoreStagePrefix)
 		if !ok || !validRestoreRecordingID(id) {
-			continue
+			return nil
 		}
 		unlock, err := s.lock(context.Background(), id, false)
 		if err != nil {
 			return err
 		}
 		if unlock == nil {
-			continue
+			return nil
 		}
-		err = s.discardStage(id)
-		unlock()
-		if err != nil {
-			return err
+		defer unlock()
+		return s.discardStage(id)
+	})
+}
+
+// Stream the entire directory, including stages beyond the first catalog page.
+func (s *RestoreCopyStore) walkNames(ctx context.Context, visit func(string) error) error {
+	root := filepath.Join(s.root, restoreCopiesDir)
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return ErrInvalid
+	}
+	dir, err := os.Open(root)
+	if err != nil {
+		return ErrObjectUnavailable
+	}
+	defer dir.Close()
+	for {
+		names, err := dir.Readdirnames(128)
+		if err != nil && err != io.EOF {
+			return ErrObjectUnavailable
+		}
+		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := visit(name); err != nil {
+				return err
+			}
+		}
+		if err == io.EOF {
+			return nil
 		}
 	}
-	return nil
 }
 
 // Caller holds the per-recording writer lock.
@@ -292,51 +310,70 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 	return copy, nil
 }
 
-// List returns copies persisted in the dedicated store. Hidden staging
-// directories are never exposed.
+// List is the bounded, all-or-error variant for callers requiring a full list.
 func (s *RestoreCopyStore) List(ctx context.Context) ([]RestoreCopy, error) {
-	if s == nil || ctx == nil {
+	copies, next, err := s.ListPage(ctx, "", maxRestoreCopies)
+	if next != "" {
 		return nil, ErrInvalid
 	}
-	root := filepath.Join(s.root, restoreCopiesDir)
-	rootInfo, rootErr := os.Lstat(root)
-	if rootErr != nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 || rootInfo.Mode().Perm() != 0700 {
-		return nil, ErrInvalid
-	}
-	directory, err := os.Open(root)
+	return copies, err
+}
+
+// ListPage uses immutable recording IDs as exclusive cursors. A concurrent
+// publication before the cursor becomes visible on a fresh traversal.
+func (s *RestoreCopyStore) ListPage(ctx context.Context, after string, limit int) ([]RestoreCopy, string, error) {
+	ids, next, err := s.pageIDs(ctx, after, limit)
 	if err != nil {
-		return nil, ErrObjectUnavailable
-	}
-	entries, err := directory.Readdirnames(maxRestoreCopies + 1)
-	closeErr := directory.Close()
-	if err != nil && err != io.EOF {
-		return nil, ErrObjectUnavailable
-	}
-	if closeErr != nil {
-		return nil, ErrObjectUnavailable
-	}
-	if len(entries) > maxRestoreCopies {
-		return nil, ErrInvalid
+		return nil, "", err
 	}
 	var copies []RestoreCopy
-	for _, name := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	for _, id := range ids {
+		item, err := s.Get(ctx, id)
+		if err != nil {
+			return nil, "", err
 		}
+		copies = append(copies, item)
+	}
+	return copies, next, nil
+}
+
+func (s *RestoreCopyStore) pageIDs(ctx context.Context, after string, limit int) ([]string, string, error) {
+	if s == nil || ctx == nil || limit < 1 || limit > maxRestoreCopies || after != "" && !validRestoreRecordingID(after) {
+		return nil, "", ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	// Directory order is unspecified. Retain only the smallest limit+1 names.
+	ids := make([]string, 0, limit+1)
+	err := s.walkNames(ctx, func(name string) error {
 		if strings.HasPrefix(name, ".") {
-			continue
+			return nil
 		}
 		if !validRestoreRecordingID(name) {
-			return nil, ErrInvalid
+			return ErrInvalid
 		}
-		copy, err := s.load(filepath.Join(root, name), name, "", "", false)
-		if err != nil {
-			return nil, err
+		if name <= after {
+			return nil
 		}
-		copies = append(copies, copy)
+		i := sort.SearchStrings(ids, name)
+		if i > limit || i < len(ids) && ids[i] == name {
+			return nil
+		}
+		if len(ids) <= limit {
+			ids = append(ids, "")
+		}
+		copy(ids[i+1:], ids[i:])
+		ids[i] = name
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
 	}
-	sort.Slice(copies, func(i, j int) bool { return copies[i].RecordingID < copies[j].RecordingID })
-	return copies, nil
+	if len(ids) > limit {
+		return ids[:limit], ids[limit-1], nil
+	}
+	return ids, "", nil
 }
 
 // Get returns one persisted copy after validating its private metadata and
@@ -679,6 +716,9 @@ func restoredCopyRecordingID(archiveID, snapshotID string) string {
 	h := sha256.Sum256([]byte("IR/restore-copy-recording/v1\x00" + archiveID + "\x00" + snapshotID))
 	return "rec_" + base64.RawURLEncoding.EncodeToString(h[:16])
 }
+
+// ValidRestoreCursor accepts only canonical local recording IDs.
+func ValidRestoreCursor(value string) bool { return len(value) == 26 && validRestoreRecordingID(value) }
 
 func validRestoreRecordingID(value string) bool {
 	if !strings.HasPrefix(value, "rec_") {

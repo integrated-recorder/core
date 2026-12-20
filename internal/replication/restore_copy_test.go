@@ -7,6 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
 	"testing"
 
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
@@ -431,5 +434,70 @@ func TestRestoreRestartReapsOnlyUnlockedPrivateStages(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(legacy, "plaintext")); err != nil {
 		t.Fatal("unrelated stage changed")
+	}
+}
+
+func TestRestoreLargeDirectoryHidesAndReapsStages(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "copies")
+	store, err := OpenRestoreCopyStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, restoreCopiesDir)
+	for i := 0; i < 1025; i++ {
+		id := restoredCopyRecordingID("archive", strconv.Itoa(i))
+		if err := os.Mkdir(filepath.Join(dir, restoreStagePrefix+id), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := store.List(context.Background()); err != nil || len(got) != 0 {
+		t.Errorf("hidden stages affected listing: %v", err)
+	}
+	if _, err := OpenRestoreCopyStore(root); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("remaining stages=%d err=%v", len(entries), err)
+	}
+}
+
+func TestRestoreCatalogPagesAreOrderedAndBounded(t *testing.T) {
+	s, err := OpenRestoreCopyStore(filepath.Join(t.TempDir(), "root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for i := 0; i < 1003; i++ {
+		id := restoredCopyRecordingID("archive", strconv.Itoa(i))
+		if err := os.Mkdir(s.copyPath(id), 0700); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, id)
+	}
+	sort.Strings(want)
+	ctx := context.Background()
+	after := ""
+	for len(want) > 0 {
+		ids, next, err := s.pageIDs(ctx, after, 32)
+		n := min(32, len(want))
+		if err != nil || !slices.Equal(ids, want[:n]) {
+			t.Fatalf("page after %q: %v", after, err)
+		}
+		want = want[n:]
+		if len(want) > 0 && next != ids[n-1] || len(want) == 0 && next != "" {
+			t.Fatal("incorrect continuation")
+		}
+		after = next
+	}
+	if _, _, err := s.ListPage(ctx, "../", 32); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ListPage(ctx, "", 32); err == nil {
+		t.Fatal("unverified copy exposed")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := s.ListPage(canceled, "", 32); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
 }

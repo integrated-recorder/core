@@ -64,7 +64,7 @@ async function postArchiveKey<T>(path: string, body: unknown): Promise<T> {
 }
 
 export const replicaRestoresAPI = {
-  list: () => api<import('@/types/api').RestoredArchiveCopies>('/api/restored-archives'),
+  list: (after = '') => api<import('@/types/api').RestoredArchiveCopies>('/api/restored-archives' + (after ? '?after=' + encodeURIComponent(after) : '')),
   restore: (body: { owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; key_epoch: string; data_key: string; confirm_plaintext_restore: true }) =>
     postArchiveKey<import('@/types/api').RestoredArchiveCopy>('/api/replica-restores', body),
 }

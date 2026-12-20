@@ -588,6 +588,13 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 		t.Fatalf("restored master playlist status=%d body=%s", playlist.Code, playlist.Body.String())
 	}
 	list := httptest.NewRecorder()
+	for query, want := range map[string]int{"?after=" + restored.RecordingID: 200, "?after=../": 400, "?after=" + restored.RecordingID + "&after=x": 400, "?after=": 400} {
+		page := httptest.NewRecorder()
+		handler.ServeHTTP(page, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com/api/restored-archives"+query, "", login))
+		if page.Code != want || bytes.Contains(page.Body.Bytes(), []byte(restored.RecordingID)) {
+			t.Fatalf("cursor %q status=%d", query, page.Code)
+		}
+	}
 	handler.ServeHTTP(list, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com/api/restored-archives", "", login))
 	if list.Code != http.StatusOK || !bytes.Contains(list.Body.Bytes(), []byte(restored.RecordingID)) || bytes.Contains(list.Body.Bytes(), []byte("data_key")) {
 		t.Fatalf("restored copy list status=%d body=%s", list.Code, list.Body.String())

@@ -111,6 +111,26 @@ func (s *Store) PublishRestoreIfNotTombstoned(ctx context.Context, archiveID str
 	})
 }
 
+// PublishReplica serializes the final filesystem commit with local lease
+// termination and archive tombstones. The importer already holds its store
+// lock. Never perform peer I/O or acquire another lease lock in publish.
+func (s *Store) PublishReplica(ctx context.Context, observed Lease, publish func() error) error {
+	if s == nil || ctx == nil || publish == nil || (observed.Status != StatusTransferring && observed.Status != StatusActive) {
+		return ErrInvalid
+	}
+	return s.withLocked(ctx, func(state *snapshot) (bool, error) {
+		current, index := findLease(state.Leases, observed.Offer.Offer.LeaseID)
+		if index < 0 || current.Revision != observed.Revision || current.OfferHash != observed.OfferHash || current.Status != observed.Status ||
+			findTombstone(state.Tombstones, current.Offer.Offer.ArchiveID) != nil || !current.CommittedExpiry().After(s.now().UTC()) {
+			return false, ErrDenied
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return false, publish()
+	})
+}
+
 // GetTombstoneDeliveryCursor returns the last planned tombstone delivery
 // target. A zero-value cursor means iteration starts at the first target.
 func (s *Store) GetTombstoneDeliveryCursor(ctx context.Context) (TombstoneDeliveryCursor, error) {

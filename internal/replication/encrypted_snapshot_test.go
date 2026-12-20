@@ -480,6 +480,15 @@ type replicaLeaseState struct {
 	checkpointPath string
 }
 
+func (s *replicaLeaseState) PublishReplica(_ context.Context, observed lease.Lease, publish func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.tombstones) > 0 || s.current.OfferHash != observed.OfferHash || s.current.Revision != observed.Revision || s.current.Status != observed.Status {
+		return lease.ErrDenied
+	}
+	return publish()
+}
+
 func (s *replicaLeaseState) Get(context.Context, string) (lease.Lease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2264,5 +2273,85 @@ func TestRestorePayloadFailure(t *testing.T) {
 		if got := restorePayloadFailure(tc.cause); got != tc.want {
 			t.Errorf("got %v want %v", got, tc.want)
 		}
+	}
+}
+
+func TestCiphertextReadUncertaintyIsNotRepairEvidence(t *testing.T) {
+	data := []byte("ciphertext")
+	size := int64(len(data))
+	digest := sha256.Sum256(data)
+	binding := "sha256:" + hex.EncodeToString(digest[:])
+	for _, tc := range []struct {
+		name  string
+		input io.Reader
+		want  error
+	}{
+		{"valid", bytes.NewReader(data), nil},
+		{"complete mismatch", bytes.NewReader(bytes.Repeat([]byte{0}, len(data))), errCipherFileMismatch},
+		{"read failure", io.MultiReader(bytes.NewReader(data[:2]), failingReader{syscall.EIO}), ErrObjectUnavailable},
+		{"error after bytes", io.MultiReader(bytes.NewReader(data), failingReader{syscall.EIO}), ErrObjectUnavailable},
+		{"shorter than stat", bytes.NewReader(data[:3]), ErrObjectUnavailable},
+		{"longer than stat", bytes.NewReader(append(data, 0)), ErrObjectUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkCiphertextRead(tc.input, size, binding); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRepairRechecksConsentAndObservedFileAfterStaging(t *testing.T) {
+	for _, swap := range []bool{false, true} {
+		t.Run(map[bool]string{false: "revoked", true: "replaced inode"}[swap], func(t *testing.T) {
+			store, err := Open(filepath.Join(t.TempDir(), "replica"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacement := []byte("correct")
+			hash := sha256.Sum256(replacement)
+			digest := "sha256:" + hex.EncodeToString(hash[:])
+			binding := ObjectBinding{ObjectID: objectIDForDigest(digest), CiphertextSize: int64(len(replacement)), CiphertextSHA256: digest}
+			destination := filepath.Join(store.root, objectDir, binding.ObjectID+".irac")
+			staged := filepath.Join(store.root, stageDir, "replacement")
+			want := []byte("damaged")
+			if err := os.WriteFile(destination, want, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(staged, replacement, 0600); err != nil {
+				t.Fatal(err)
+			}
+			observed, err := os.Lstat(destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			err = store.replaceCorruptObject(staged, binding, observed, func(publish func() error) error {
+				called = true
+				if !swap {
+					return ErrUnauthorized
+				}
+				// Simulate another writer substituting a different inode during the
+				// final authority check. The replacement must not clobber it.
+				want = []byte("changed")
+				other := filepath.Join(store.root, stageDir, "other")
+				if err := os.WriteFile(other, want, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(other, destination); err != nil {
+					t.Fatal(err)
+				}
+				return publish()
+			})
+			if !called || (!swap && !errors.Is(err, ErrUnauthorized)) || (swap && !errors.Is(err, ErrInvalid)) {
+				t.Fatalf("guard=%v err=%v", called, err)
+			}
+			if data, err := os.ReadFile(destination); err != nil || !bytes.Equal(data, want) {
+				t.Fatalf("destination changed after rejected repair: %v", err)
+			}
+			if files, err := os.ReadDir(filepath.Dir(destination)); err != nil || len(files) != 1 {
+				t.Fatal("unexpected repair residue")
+			}
+		})
 	}
 }

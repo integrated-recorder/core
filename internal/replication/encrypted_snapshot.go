@@ -242,7 +242,8 @@ type ReplicaObject struct {
 
 const ReplicaManifestVersion = "ir.replica-manifest/1"
 
-type leaseStateReader interface {
+type importLeaseStore interface {
+	PublishReplica(context.Context, lease.Lease, func() error) error
 	Get(context.Context, string) (lease.Lease, error)
 	Snapshot(context.Context) ([]lease.Lease, []lease.TombstoneRecord, error)
 }
@@ -267,7 +268,7 @@ type ReplicaCheckpointSigner interface {
 type LeaseImportAuthorizer struct {
 	LeaseID           string
 	ProviderNodeID    string
-	Leases            leaseStateReader
+	Leases            importLeaseStore
 	ForwardCheckpoint func(context.Context, lease.SignedCheckpoint) error
 }
 
@@ -906,7 +907,7 @@ func (s *Store) ImportCiphertextChunk(ctx context.Context, authorization LeaseIm
 		// verified. Unsafe paths (including symlinks) are never repair targets.
 		corruptObject = existing
 	} else if inspectErr != nil {
-		return lease.SignedCheckpoint{}, ErrInvalid
+		return lease.SignedCheckpoint{}, inspectErr
 	}
 
 	partialPath := s.transferPartialPath(authorization.LeaseID, object.ObjectID)
@@ -955,11 +956,14 @@ func (s *Store) ImportCiphertextChunk(ctx context.Context, authorization LeaseIm
 		if err := authorization.authorize(ctx, snapshot, manifest, object); err != nil {
 			return lease.SignedCheckpoint{}, ErrUnauthorized
 		}
+		guard := func(publish func() error) error {
+			return authorization.Leases.PublishReplica(ctx, current, publish)
+		}
 		var publishErr error
 		if corruptObject != nil {
-			publishErr = s.replaceCorruptObject(partialPath, binding, corruptObject)
+			publishErr = s.replaceCorruptObject(partialPath, binding, corruptObject, guard)
 		} else {
-			publishErr = s.publishObject(partialPath, binding)
+			publishErr = guard(func() error { return s.publishObject(partialPath, binding) })
 		}
 		if publishErr != nil {
 			return lease.SignedCheckpoint{}, publishErr
@@ -1212,15 +1216,17 @@ func (s *Store) FinalizeImportedReplica(ctx context.Context, authorization Lease
 			return Bundle{}, ErrInvalid
 		}
 	}
-	if err := s.PersistSnapshot(snapshot); err != nil {
-		return Bundle{}, err
-	}
 	path := s.bundlePath(bundle.ArchiveID, bundle.SnapshotID, keyEpoch)
 	disk, err := json.Marshal(bundleToDisk(bundle))
 	if err != nil || len(disk) > maxBundleSize {
 		return Bundle{}, ErrInvalid
 	}
-	if err := writeAtomicImmutable(s.root, path, disk); err != nil {
+	if err := authorization.Leases.PublishReplica(ctx, current, func() error {
+		if err := s.PersistSnapshot(snapshot); err != nil {
+			return err
+		}
+		return writeAtomicImmutable(s.root, path, disk)
+	}); err != nil {
 		return Bundle{}, err
 	}
 	return bundle, nil
@@ -1458,7 +1464,7 @@ func leaseMatchesReplica(current lease.Lease, authorization LeaseImportAuthorize
 	return len(leasedObjects) == 0
 }
 
-func leaseHasArchiveTombstone(ctx context.Context, state leaseStateReader, archiveID string) bool {
+func leaseHasArchiveTombstone(ctx context.Context, state importLeaseStore, archiveID string) bool {
 	_, tombstones, err := state.Snapshot(ctx)
 	if err != nil {
 		return true
@@ -1937,14 +1943,9 @@ func (s *Store) publishObject(staged string, binding ObjectBinding) error {
 // replaceCorruptObject atomically replaces only the same private regular file
 // observed as digest-mismatched by the caller. The caller holds the Store lock
 // and invokes this only after a full authorized transfer passed digest checks.
-func (s *Store) replaceCorruptObject(staged string, binding ObjectBinding, observed os.FileInfo) error {
+func (s *Store) replaceCorruptObject(staged string, binding ObjectBinding, observed os.FileInfo, guard func(func() error) error) error {
 	destination := filepath.Join(s.root, objectDir, binding.ObjectID+".irac")
-	existing, err := inspectCipherFile(destination, binding.CiphertextSize, binding.CiphertextSHA256)
-	if err == nil && existing != nil {
-		// Another valid publication won the race; preserve it.
-		return nil
-	}
-	if !errors.Is(err, errCipherFileMismatch) || existing == nil || observed == nil || !os.SameFile(observed, existing) {
+	if observed == nil || guard == nil {
 		return ErrInvalid
 	}
 	if err := verifyCipherFile(staged, binding.CiphertextSize, binding.CiphertextSHA256); err != nil {
@@ -1978,13 +1979,32 @@ func (s *Store) replaceCorruptObject(staged string, binding ObjectBinding, obser
 	if err := verifyCipherFile(temporaryPath, binding.CiphertextSize, binding.CiphertextSHA256); err != nil {
 		return ErrInvalid
 	}
-	if err := os.Rename(temporaryPath, destination); err != nil {
+	// Copying and syncing the replacement can take time. Recheck the
+	// target under the store lock and the live lease before publication.
+	existing, err := inspectCipherFile(destination, binding.CiphertextSize, binding.CiphertextSHA256)
+	if err == nil && existing != nil {
+		// Another valid publication won the race; preserve it.
+		return nil
+	}
+	if errors.Is(err, ErrObjectUnavailable) {
 		return ErrObjectUnavailable
 	}
-	if err := syncDirectory(filepath.Dir(destination)); err != nil {
-		return ErrObjectUnavailable
+	if !errors.Is(err, errCipherFileMismatch) || existing == nil || !os.SameFile(observed, existing) {
+		return ErrInvalid
 	}
-	return nil
+	return guard(func() error {
+		latest, err := os.Lstat(destination)
+		if err != nil || !os.SameFile(existing, latest) || latest.Mode() != existing.Mode() || latest.Size() != existing.Size() || !latest.ModTime().Equal(existing.ModTime()) {
+			return ErrInvalid
+		}
+		if err := os.Rename(temporaryPath, destination); err != nil {
+			return ErrObjectUnavailable
+		}
+		if err := syncDirectory(filepath.Dir(destination)); err != nil {
+			return ErrObjectUnavailable
+		}
+		return nil
+	})
 }
 
 func (s *Store) readBundle(path string, snapshot archivesnapshot.Snapshot) (Bundle, error) {
@@ -2243,18 +2263,27 @@ func inspectCipherFile(path string, expectedSize int64, expectedHash string) (os
 	}
 	defer file.Close()
 	opened, fileErr := file.Stat()
-	if fileErr != nil || !os.SameFile(info, opened) {
+	if fileErr != nil || !os.SameFile(info, opened) || opened.Mode() != info.Mode() || opened.Size() != info.Size() {
 		return info, ErrInvalid
 	}
 	if info.Size() != expectedSize {
 		return info, errCipherFileMismatch
 	}
+	return info, checkCiphertextRead(file, expectedSize, expectedHash)
+}
+
+func checkCiphertextRead(file io.Reader, expectedSize int64, expectedHash string) error {
 	hash := sha256.New()
 	n, err := io.Copy(hash, io.LimitReader(file, expectedSize+1))
-	if err != nil || n != expectedSize || "sha256:"+hex.EncodeToString(hash.Sum(nil)) != expectedHash {
-		return info, errCipherFileMismatch
+	// Only a complete read establishes a digest mismatch. An I/O failure
+	// or a length change since stat is not authority to replace the object.
+	if err != nil || n != expectedSize {
+		return ErrObjectUnavailable
 	}
-	return info, nil
+	if "sha256:"+hex.EncodeToString(hash.Sum(nil)) != expectedHash {
+		return errCipherFileMismatch
+	}
+	return nil
 }
 
 func objectIDForDigest(digest string) string {

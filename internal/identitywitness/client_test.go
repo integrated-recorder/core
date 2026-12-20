@@ -391,3 +391,17 @@ func signedWitnessResponseForNonce(request *http.Request, fixture witnessFixture
 	}
 	return witnessResponse(request, http.StatusOK, string(body)), nil
 }
+
+func TestLookupRejectsQuorumThatExpiresDuringCollection(t *testing.T) {
+	trust, fixtures := newTestTrust(t, 2)
+	issued := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	// Each receipt is valid at request start. Even one clock tick spent
+	// collecting and verifying the replies consumes the remaining lifetime.
+	now := issued.Add(time.Minute - time.Nanosecond)
+	client := newHTTPTestClient(t, trust, fixtures, witnessRoundTripper(func(request *http.Request) (*http.Response, error) {
+		return signedWitnessResponse(request, fixtures[witnessIndex(request.URL.Hostname())], GlobalIdentity, testIdentityID, "7", testHead, issued)
+	}))
+	if err := client.VerifyFreshness(context.Background(), GlobalIdentity, testIdentityID, "7", testHead, now); !errors.Is(err, ErrExpired) {
+		t.Fatalf("accepted an expired quorum at lookup completion: %v", err)
+	}
+}

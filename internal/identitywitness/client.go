@@ -126,6 +126,7 @@ func NewClient(trust *TrustSet, endpoints []Endpoint, client *http.Client) (*Cli
 // It queries all configured endpoints concurrently and accepts only a
 // threshold of distinct pinned signatures bound to a fresh random challenge.
 func (c *Client) Lookup(ctx context.Context, kind SubjectKind, subjectID, sequence, headHash string, now time.Time) (Checkpoint, []Status, error) {
+	started := time.Now()
 	if c == nil || c.trust == nil || ctx == nil || ctx.Err() != nil || now.IsZero() || !validSubject(kind, subjectID) || !validSequence(sequence) || !headPattern.MatchString(headHash) {
 		return Checkpoint{}, nil, ErrInvalid
 	}
@@ -167,6 +168,14 @@ func (c *Client) Lookup(ctx context.Context, kind SubjectKind, subjectID, sequen
 	if verifyErr != nil {
 		return Checkpoint{}, statuses, verifyErr
 	}
+	// Keep the caller's clock domain but charge the full monotonic elapsed
+	// time, including waiting for a possible veto and signature verification.
+	if err := ctx.Err(); err != nil {
+		return Checkpoint{}, statuses, err
+	}
+	if err := validateCheckpoint(checkpoint, now.Add(time.Since(started)), true); err != nil {
+		return Checkpoint{}, statuses, err
+	}
 	return checkpoint, statuses, nil
 }
 
@@ -182,6 +191,7 @@ func (c *Client) VerifyFreshness(ctx context.Context, kind SubjectKind, subjectI
 // least the configured threshold must acknowledge the exact requested head,
 // followed by a signed nonce-bound lookup quorum for that same head.
 func (c *Client) PublishHistory(ctx context.Context, kind SubjectKind, subjectID, sequence, headHash string, body []byte, now time.Time) ([]Status, error) {
+	started := time.Now()
 	if c == nil || c.trust == nil || ctx == nil || ctx.Err() != nil || now.IsZero() || !validSubject(kind, subjectID) || !validSequence(sequence) || !headPattern.MatchString(headHash) {
 		return nil, ErrInvalid
 	}
@@ -227,7 +237,7 @@ func (c *Client) PublishHistory(ctx context.Context, kind SubjectKind, subjectID
 	if acks < c.trust.threshold {
 		return statuses, ErrQuorum
 	}
-	if _, _, err := c.Lookup(ctx, kind, subjectID, sequence, headHash, now); err != nil {
+	if _, _, err := c.Lookup(ctx, kind, subjectID, sequence, headHash, now.Add(time.Since(started))); err != nil {
 		return statuses, err
 	}
 	return statuses, nil

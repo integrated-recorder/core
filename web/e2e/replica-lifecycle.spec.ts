@@ -1,28 +1,53 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { build } from 'vite'
+import { resolve } from 'node:path'
+import type { OwnerAuthoritySubject } from '../src/types/api'
 
-const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const recordingID = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
 const password = 'browser-e2e-strong-password'
 
-async function authorityBundle(): Promise<string> {
-  const outputs = await build({
-    configFile: false, root: webRoot, logLevel: 'error',
-    resolve: { alias: { '@': resolve(webRoot, 'src') } },
-    build: {
-      write: false, emptyOutDir: false,
-      lib: { entry: resolve(webRoot, 'e2e/browser-playback-authority.ts'), name: 'IRCrossIdentityAuthorityTest', formats: ['iife'], fileName: 'replica-authority' },
-      rollupOptions: { output: { inlineDynamicImports: true } },
-    },
-  })
-  const chunks = (Array.isArray(outputs) ? outputs : [outputs]).flatMap(output => output.output)
-  const chunk = chunks.find(item => item.type === 'chunk')
-  if (!chunk || chunk.type !== 'chunk') throw new Error('replica authority fixture bundle was not built')
-  return chunk.code
+async function grantReplicaAccess(page: Page, phrase: string, source: string, provider: string, archiveID: string) {
+  const recovery = page.getByLabel('24개 복구 단어')
+  const controls = page.getByRole('group', { name: '아카이브 Capability 발급', exact: true })
+  async function submit(label: string): Promise<OwnerAuthoritySubject> {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === '/api/owner-authority/events' && r.request().method() === 'POST'),
+      page.getByRole('button', { name: label, exact: true }).click(),
+    ])
+    expect(response.ok(), label).toBe(true)
+    await expect(recovery).toHaveValue('')
+    return response.json()
+  }
+
+  await recovery.fill(phrase)
+  const created = await submit('OwnerSubject 만들기')
+  await recovery.fill(phrase)
+  await controls.getByLabel('녹화 ID', { exact: true }).fill(recordingID)
+  await controls.getByRole('button', { name: '봉인된 스냅샷 조회' }).click()
+  await expect(controls.getByLabel('Archive ID', { exact: true })).toHaveValue(archiveID)
+  const claimed = await submit('선택한 아카이브 연결')
+  expect(claimed.archive_ids).toContain(archiveID)
+
+  async function grant(node: string, actions: string[]) {
+    await recovery.fill(phrase)
+    await controls.getByLabel('대상 Identity 또는 Node ID').fill(node)
+    // Explicit archive scope, including the tombstone command.
+    await controls.getByLabel('선택적 Snapshot ID').clear()
+    for (const name of ['보기', '복제', '삭제 승인', '복호화 복원']) {
+      await controls.getByRole('checkbox', { name, exact: true }).setChecked(actions.includes(name))
+    }
+    const updated = await submit('아카이브 Capability 발급')
+    expect(updated.subject.subject_id).toBe(created.subject.subject_id)
+    return updated
+  }
+  await grant(provider, ['보기'])
+  await grant(source, ['복제', '삭제 승인'])
+  await grant(provider, ['복제'])
+  const updated = await grant(provider, ['복호화 복원'])
+  const restore = updated.grants.find(g => g.audience.id === provider && g.archive_id === archiveID && g.actions.includes('archive.restore'))
+  if (!restore) throw new Error('UI did not issue destination restore capability')
+  return { ownerSubjectID: created.subject.subject_id, restoreGrantHash: restore.grant_hash }
 }
 
 async function signIn(page: Page, url: string): Promise<void> {
@@ -131,13 +156,7 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     await c.page.getByRole('button', { name: '위임된 신원에 연결' }).click()
     await expect(c.page.getByText('서명과 Node 위임을 검증한 신원 이력을 가져왔습니다.', { exact: true })).toBeVisible()
 
-    const bundle = await authorityBundle()
-    await b.page.route('**/__e2e/replica-authority.js', route => route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: bundle }))
-    await b.page.addScriptTag({ url: '/__e2e/replica-authority.js' })
-    const authority = await b.page.evaluate(async ({ phrase, sourceNodeID, providerNodeID, archiveID }) => {
-      const harness = (window as unknown as { IRCrossIdentityAuthorityTest: { createCrossIdentityPlaybackAuthority: (phrase: string, nodeID: string, archiveID: string, sourceNodeID?: string, providerNodeIDs?: string[], allowSourceTombstone?: boolean) => Promise<{ ownerSubjectID: string; restoreGrantHash: string }> } }).IRCrossIdentityAuthorityTest
-      return harness.createCrossIdentityPlaybackAuthority(phrase, providerNodeID, archiveID, sourceNodeID, [providerNodeID], true)
-    }, { phrase: source.phrase, sourceNodeID: source.nodeID, providerNodeID: cNode.node.node_id, archiveID })
+    const authority = await grantReplicaAccess(b.page, source.phrase, source.nodeID, cNode.node.node_id, archiveID)
 
     await c.page.goto(`${nodeCURL}/account/security`)
     await c.page.getByLabel('동기화할 OwnerSubject ID').fill(authority.ownerSubjectID)
@@ -277,6 +296,7 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     await expect(c.page.getByText('불변 읽기 전용 복사본', { exact: true }).first()).toBeVisible()
     await expect(c.page.getByText(archiveID, { exact: true })).toBeVisible()
     await expect(c.page.getByText(offer.lease.snapshot_id, { exact: true }).first()).toBeVisible()
+    if (!restored.playlist_url) throw new Error('Restored recording lacks a VOD playlist')
     const masterURL = new URL(restored.playlist_url, nodeCURL)
     const masterResponse = await c.page.request.get(masterURL.href)
     expect(masterURL.protocol).toBe('https:')
@@ -302,7 +322,7 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
       restoredHashes.push(createHash('sha256').update(await objectResponse.body()).digest('hex'))
     }
     const expectedHashes = await Promise.all(['init.mp4', 'segment00.m4s', 'segment01.m4s', 'segment02.m4s'].map(async name =>
-      createHash('sha256').update(await readFile(resolve(webRoot, 'e2e/fixtures/peer-playback', name))).digest('hex'),
+      createHash('sha256').update(await readFile(new URL(`./fixtures/peer-playback/${name}`, import.meta.url))).digest('hex'),
     ))
     // A known local recording ID and valid playlist URLs convey no access.
     const anonymous = await browser.newContext({ ignoreHTTPSErrors: true })

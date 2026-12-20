@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { errorMessage } from '@/lib/errors'
 import { useI18n } from '@/i18n/provider'
+import { scheduleGrantExpiry } from '@/identity/grant-expiry'
 import { decodeRecoveryFileBlob, deriveRecoveryKeys, recoveryEntropyFromMnemonic } from '@/identity/recovery'
 import { createSessionDEKKeyPair, openArchiveDEK, openSessionDEKEnvelope, type KeyEnvelope, type SessionDEKBinding } from '@/identity/cryptoarchive'
 import { createPeerArchiveFragmentLoader, createPeerPlaybackPlan, decryptPeerPlaybackObject, type PeerPlaybackPlan } from '@/identity/peer-playback'
@@ -326,17 +327,15 @@ export function RemoteArchiveBrowser() {
     if (!scope || !playbackPlan) return
     const grant = (capabilities.data?.capabilities ?? []).find(item =>
       item.owner_subject_id === scope.ownerSubjectID && item.archive_id === scope.archiveID && item.grant_hash === scope.grantHash)
-    const remaining = grant ? Date.parse(grant.expires_at) - Date.now() : 0
-    if (remaining <= 0) return
-    const timeout = window.setTimeout(() => {
+    if (!grant) return // The capability watcher above handles revocation.
+    return scheduleGrantExpiry(Date.parse(grant.expires_at), () => {
       if (playbackScopeRef.current !== scope) return
       clearPlayback()
       setRecoveryPhrase('')
       setRecoveryFile(null)
       setPlaybackMessage('')
       setPlaybackError(t('identity.remotePlaybackGrantEnded'))
-    }, remaining)
-    return () => window.clearTimeout(timeout)
+    })
   }, [capabilities.data, clearPlayback, playbackPlan, t])
 
   useEffect(() => () => {

@@ -202,3 +202,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 
 - `internal/lease/store.go`에서 만료 스캔 전에 도착한 수락·신규 갱신, 서명 검증과 권한 조회 중 기한이 지난 갱신 영수증을 저장 잠금 안에서 거부한다. 기한 내 기록된 pending 요청의 기존 복구 기한과 완료 영수증의 멱등 재전송은 유지한다.
 - 수정 전 세 시나리오 모두 만료 시점에 성공을 반환했다. 수정 후 `go test ./internal/lease -count=1` 및 `go test -race ./internal/lease -run 'BeforeExpirySweep|RenewalExpiresWhile|TransferReadbackRestartRenew' -count=10` 통과. 테스트용 시계와 실제 파일 저장소를 사용한 패키지 검증으로, 노드 간 시계 오차·망 분할 검증은 별도다.
+
+### 2026-12-21 M6/M8 — 제품 UI의 기본 권한으로 원격 재생
+
+- `3892dbe3`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50639485030) 5개 작업과 [RC12 Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50639485028) 통과. 이 시점 브라우저 복제 시험은 별도 스크립트로 1시간 권한을 만들었으므로 제품의 기본 기간을 검증하지 않았다.
+- `web/e2e/replica-lifecycle.spec.ts`에서 테스트 전용 서명 스크립트를 제거하고 실제 OwnerSubject 생성, 녹화 조회·연결, Node별 보기·복제·삭제 승인·복원 권한 발급 UI를 거친다. 기존 코드에서는 기본 30일 기한이 32비트 밀리초 한도를 초과해 Chrome이 재생을 즉시 해제했다. 두 차례 재현했고 별도 빈 페이지에서도 30일 타이머가 0ms에 발화했다.
+- 수정 후 macOS Chrome `IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 통과. 동일 호스트 프로세스 간 Provider 동의·암호문 전송·재생·복원 해시 비교·권한 폐기·Tombstone까지 확인했다. 최초 수정 시험에서 원본 비교용 파일 경로 오류를 바로잡았으며 E2E를 타입 검사에 포함했다. 1/30/366일 만료와 취소는 가상 시계로 검증했다. 실시간 장기 재생, 외부망, 동일 브라우저 흐름 내 소유권 이전·재키잉·갱신 검증은 남는다.

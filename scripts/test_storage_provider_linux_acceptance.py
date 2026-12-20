@@ -21,6 +21,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import unittest
 import uuid
@@ -108,6 +110,44 @@ def assert_running_identity(test: unittest.TestCase, container_id: str, tag: str
     test.assertTrue(generation.get("storage_provider_set_id"))
     test.assertTrue(generation.get("adapter_set_id"))
     return {"registry": state, "generation": generation}
+
+
+def generation_pins(generation: dict) -> tuple:
+    return tuple(generation.get(key) for key in (
+        "adapter_set_id", "storage_provider_set_id", "storage_instance_id",
+    ))
+
+
+def observe_first_activation(project, baseline_container, stopped):
+    """Read the candidate registry before the independent periodic adapter pass."""
+    while not stopped.wait(0.1):
+        containers = docker([
+            "ps", "--no-trunc", "--filter", f"label=com.docker.compose.project={project}",
+            "--filter", "label=com.docker.compose.service=archiver", "-q",
+        ]).stdout.split()
+        if len(containers) != 1 or containers[0] == baseline_container:
+            continue
+        result = docker(["exec", containers[0], "cat", "/data/runtime/state/generations.json"], check=False)
+        if result.returncode:
+            continue
+        registry = json.loads(result.stdout)
+        active = registry["generations"][registry["active_generation_id"]]
+        if active["commit"] != RC12_COMMIT:
+            return registry
+    raise AssertionError("candidate activation not observed during Compose replacement")
+
+
+def bundled_hls_digest(test, container, set_id):
+    test.assertRegex(set_id, r"^[a-zA-Z0-9_-]+$")
+    manifest = json.loads(docker([
+        "exec", container, "cat", f"/data/runtime/adapters/sets/{set_id}/adapter-set.json",
+    ]).stdout)
+    entries = manifest["entries"]
+    test.assertEqual([item["adapter_id"] for item in entries], ["hls"])
+    test.assertEqual(entries[0]["attestation"]["provenance"], "bundled")
+    digest = docker(["exec", container, "sha256sum", "/adapters/integrated-recorder-adapter-hls"]).stdout.split()[0]
+    test.assertEqual(entries[0]["artifact_sha256"], digest)
+    return digest
 
 
 def state_marker(container_id: str, name: str) -> None:
@@ -1252,26 +1292,26 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     # builds. Take the actual source tuple immediately before Compose
                     # replaces RC12, rather than assuming setup's first generation.
                     original_run = install.run
-                    source_observed = False
+                    first_activation = None
+                    previous_hls = None
 
                     def observe_replacement(command, *args, **kwargs):
-                        nonlocal baseline_generation_id, baseline_pins, source_observed
-                        if str(install_dir / "compose.pending.yaml") in command and "up" in command:
-                            source = assert_running_identity(self, baseline_container, RC12_TAG, RC12_COMMIT)
-                            source_id = source["registry"]["active_generation_id"]
-                            source_pins = tuple(source["generation"].get(key) for key in (
-                                "adapter_set_id", "storage_provider_set_id", "storage_instance_id",
-                            ))
-                            self.assertTrue(all(source_pins))
-                            self.assertEqual(source_pins[2], baseline_pins[2], "storage instance changed before upgrade")
-                            print("RC12 setup to replacement: "
-                                  f"generation_changed={source_id != baseline_generation_id} "
-                                  f"adapter_changed={source_pins[0] != baseline_pins[0]} "
-                                  f"storage_changed={source_pins[1] != baseline_pins[1]}", flush=True)
-                            baseline_generation_id, baseline_pins = source_id, source_pins
-                            run_upgrade_archive_fixture(self, baseline_container, "verify", baseline_pins[1])
-                            source_observed = True
-                        return original_run(command, *args, **kwargs)
+                        nonlocal first_activation, previous_hls
+                        if str(install_dir / "compose.pending.yaml") not in command or "up" not in command:
+                            return original_run(command, *args, **kwargs)
+                        source = assert_running_identity(self, baseline_container, RC12_TAG, RC12_COMMIT)
+                        self.assertEqual(source["registry"]["active_generation_id"], baseline_generation_id)
+                        self.assertEqual(generation_pins(source["generation"]), baseline_pins)
+                        previous_hls = bundled_hls_digest(self, baseline_container, baseline_pins[0])
+                        stopped = threading.Event()
+                        with ThreadPoolExecutor(max_workers=1) as observer:
+                            future = observer.submit(observe_first_activation, project, baseline_container, stopped)
+                            try:
+                                result = original_run(command, *args, **kwargs)
+                            finally:
+                                stopped.set()
+                            first_activation = future.result()
+                            return result
 
                     # Install a distinct development candidate from this exact
                     # checkout; it is not represented as a published release.
@@ -1290,8 +1330,45 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertEqual(install.load_metadata(install_dir / "deployment.json"), baseline_metadata)
                     pending_container = compose_container(install_dir)
                     activated = assert_running_identity(self, pending_container, tag, candidate_commit)
-                    self.assertTrue(source_observed)
-                    self.assertEqual(activated["registry"].get("previous_generation_id"), baseline_generation_id)
+                    self.assertIsNotNone(first_activation)
+                    first_id = first_activation["active_generation_id"]
+                    first = first_activation["generations"][first_id]
+                    self.assertEqual(first_activation.get("previous_generation_id"), baseline_generation_id)
+                    previous = first_activation["generations"][baseline_generation_id]
+                    self.assertEqual((previous["version"], previous["commit"], previous["state"]),
+                                     (RC12_TAG[1:], RC12_COMMIT, "draining"))
+                    self.assertEqual(generation_pins(previous), baseline_pins)
+                    self.assertEqual((first["version"], first["commit"], first["state"]),
+                                     (version, candidate_commit, "active"))
+                    self.assertEqual(generation_pins(first), baseline_pins)
+                    # On a completed installation the periodic reconciler may
+                    # adopt a changed image HLS adapter as a second generation.
+                    # Prove the precise chain and bytes, never accept arbitrary drift.
+                    image_hls = docker([
+                        "exec", pending_container, "sha256sum", "/adapters/integrated-recorder-adapter-hls",
+                    ]).stdout.split()[0]
+                    deadline = time.monotonic() + 30
+                    while image_hls != previous_hls and activated["registry"]["active_generation_id"] == first_id:
+                        if time.monotonic() >= deadline:
+                            self.fail("changed bundled HLS was not reconciled after migration")
+                        time.sleep(0.2)
+                        activated = assert_running_identity(self, pending_container, tag, candidate_commit)
+                    active_pins = generation_pins(activated["generation"])
+                    self.assertEqual(active_pins[1:], baseline_pins[1:])
+                    current_hls = bundled_hls_digest(self, pending_container, active_pins[0])
+                    if current_hls != previous_hls:
+                        self.assertNotEqual(active_pins[0], baseline_pins[0])
+                        self.assertNotEqual(activated["registry"]["active_generation_id"], first_id)
+                        predecessor_id = first_id
+                    else:
+                        self.assertEqual(active_pins, baseline_pins)
+                        self.assertEqual(activated["registry"]["active_generation_id"], first_id)
+                        predecessor_id = baseline_generation_id
+                    self.assertEqual(activated["registry"]["previous_generation_id"], predecessor_id)
+                    predecessor = first_activation["generations"][predecessor_id]
+                    print(f"RC12={baseline_generation_id} migration={first_id} "
+                          f"ready={activated['registry']['active_generation_id']} "
+                          f"verified_hls_transition={previous_hls != current_hls}", flush=True)
                     check_network(pending_container, pending)
                     config_path.unlink()
                     args_candidate.identity_network_config = None
@@ -1311,18 +1388,13 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     check_network(candidate_container, candidate_metadata)
                     self.assertEqual(migrated["registry"]["active_generation_id"], activated_id)
                     self.assertNotEqual(migrated["registry"]["active_generation_id"], baseline_generation_id)
-                    previous_generation = migrated["registry"]["generations"].get(baseline_generation_id)
-                    self.assertIsNotNone(previous_generation, "RC12 generation identity was discarded during migration")
-                    self.assertEqual(previous_generation.get("version"), RC12_TAG[1:])
-                    self.assertEqual(previous_generation.get("commit"), RC12_COMMIT)
-                    self.assertNotEqual(previous_generation.get("state"), "active")
-                    self.assertEqual(
-                        tuple(migrated["generation"].get(key) for key in (
-                            "adapter_set_id", "storage_provider_set_id", "storage_instance_id",
-                        )),
-                        baseline_pins,
-                        "RC12 upgrade changed pinned adapter/storage/provider instance identity",
-                    )
+                    self.assertEqual(migrated["registry"]["previous_generation_id"], predecessor_id)
+                    retained = migrated["registry"]["generations"][predecessor_id]
+                    self.assertEqual(retained["state"], "draining")
+                    self.assertEqual(generation_pins(retained), generation_pins(predecessor))
+                    for key in ("version", "commit"):
+                        self.assertEqual(retained[key], predecessor[key])
+                    self.assertEqual(generation_pins(migrated["generation"]), active_pins)
                     self.assertTrue(before_release_dirs.issubset(release_directories(candidate_container)))
                     assert_storage_pin(self, candidate_container, baseline_pins[1])
                     run_upgrade_archive_fixture(self, candidate_container, "verify", baseline_pins[1])

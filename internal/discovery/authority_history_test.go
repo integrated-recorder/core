@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -186,4 +187,44 @@ func TestAuthorityTransportFollowsTransferWithoutTrustingNewIdentityLabel(t *tes
 	successor["event"].(map[string]any)["identity_id"] = recipient
 	incoming.Events[2] = mustJSON(t, successor)
 	check(incoming, true)
+}
+
+func TestOwnerHistorySharesBoundedReadsWithoutStarvingSignaling(t *testing.T) {
+	d := newTestDirectory(t)
+	bundle := testAuthorityHistory("1", "", "create", 0x11)
+	raw, err := json.Marshal(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PublishOwnerAuthorityHistory(bundle.Subject, raw); err != nil {
+		t.Fatal(err)
+	}
+	handler := HTTPHandler(d)
+	get := func(path string) int {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.RemoteAddr = "[::1]:54321"
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w.Code
+	}
+	path := "/v1/owner-authority-histories/" + bundle.Subject
+	for i := 0; i < requestsPerMinute; i++ {
+		if status := get(path); status != http.StatusOK {
+			t.Fatalf("read %d: %d", i, status)
+		}
+	}
+	// A missing query must reach signal validation rather than rate limiting.
+	if status := get("/v1/signals"); status != http.StatusBadRequest {
+		t.Fatalf("signal starved: %d", status)
+	}
+	for i := requestsPerMinute; i < identityHistoryReadsPerMinute; i++ {
+		if status := get(path); status != http.StatusOK {
+			t.Fatalf("read %d: %d", i, status)
+		}
+	}
+	for _, endpoint := range []string{path, "/v1/identity-histories/" + bundle.Identity} {
+		if status := get(endpoint); status != http.StatusTooManyRequests {
+			t.Fatalf("history budget not shared: %d", status)
+		}
+	}
 }

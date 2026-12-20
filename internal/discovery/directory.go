@@ -36,8 +36,8 @@ const (
 	maxLookupBody      = 8 << 10
 	maxRateEntries     = 10000
 	requestsPerMinute  = 120
-	// Identity histories are fetched repeatedly by freshness resolvers while
-	// multiple nodes may share one NAT address. Give this read-only endpoint a
+	// Identity and OwnerSubject histories are fetched repeatedly by freshness resolvers while
+	// multiple nodes may share one NAT address. Give both read-only endpoints a
 	// separate request budget, while bounding aggregate bytes independently so
 	// a high request allowance cannot become an unbounded egress allowance.
 	identityHistoryReadsPerMinute = 1200
@@ -411,7 +411,7 @@ func HTTPHandler(directory *Directory) http.Handler {
 	limiter := &requestLimiter{buckets: map[string]rateBucket{}}
 	identityHistoryReadLimiter := &requestLimiter{buckets: map[string]rateBucket{}}
 	mux := http.NewServeMux()
-	registerAuthorityHistoryRoutes(mux, directory, limiter)
+	registerAuthorityHistoryRoutes(mux, directory, limiter, identityHistoryReadLimiter)
 	mux.HandleFunc("PUT /v1/identity-histories/{identityID}", func(w http.ResponseWriter, r *http.Request) {
 		if directory == nil {
 			http.Error(w, "directory unavailable", http.StatusServiceUnavailable)

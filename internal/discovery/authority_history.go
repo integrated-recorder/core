@@ -426,7 +426,7 @@ func rawDigest(body []byte) string {
 // registerAuthorityHistoryRoutes adds the opaque mirror endpoints to the
 // directory API. Only bounded public signed history is accepted; credentials,
 // API keys and HTTP request bodies are never logged.
-func registerAuthorityHistoryRoutes(mux *http.ServeMux, directory *Directory, limiter *requestLimiter) {
+func registerAuthorityHistoryRoutes(mux *http.ServeMux, directory *Directory, limiter, reads *requestLimiter) {
 	mux.HandleFunc("PUT /v1/owner-authority-histories/{subjectID}", func(w http.ResponseWriter, r *http.Request) {
 		if directory == nil || !limiter.allow(r.RemoteAddr, time.Now()) {
 			http.Error(w, "request unavailable", http.StatusTooManyRequests)
@@ -451,7 +451,7 @@ func registerAuthorityHistoryRoutes(mux *http.ServeMux, directory *Directory, li
 		}
 	})
 	mux.HandleFunc("GET /v1/owner-authority-histories/{subjectID}", func(w http.ResponseWriter, r *http.Request) {
-		if directory == nil || !limiter.allow(r.RemoteAddr, time.Now()) {
+		if directory == nil || !reads.allowWithLimit(r.RemoteAddr, time.Now(), identityHistoryReadsPerMinute) {
 			http.Error(w, "request unavailable", http.StatusTooManyRequests)
 			return
 		}
@@ -468,16 +468,26 @@ func registerAuthorityHistoryRoutes(mux *http.ServeMux, directory *Directory, li
 			http.NotFound(w, r)
 			return
 		}
+		// Charge the exact wire length before committing response headers.
+		const prefix, suffix = `{"histories": [`, `]}`
+		size := int64(len(prefix) + len(suffix) + len(heads) - 1)
+		for _, head := range heads {
+			size += int64(len(head))
+		}
+		if !reads.allowBytes(r.RemoteAddr, time.Now(), size, identityHistoryBytesPerMinute) {
+			http.Error(w, "request unavailable", http.StatusTooManyRequests)
+			return
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"histories": [`))
+		_, _ = w.Write([]byte(prefix))
 		for i, head := range heads {
 			if i > 0 {
 				_, _ = w.Write([]byte{','})
 			}
 			_, _ = w.Write(head)
 		}
-		_, _ = w.Write([]byte(`]}`))
+		_, _ = w.Write([]byte(suffix))
 	})
 }
 

@@ -338,7 +338,7 @@ func run() error {
 		serverOptions.PeerSessions = playbackPeer
 	}
 	api := server.NewWithOptions(manager, adapters, configs, serverOptions)
-	httpsProbe, err := net.Listen("tcp", "127.0.0.1:0")
+	httpsProbe, err := browserListener(openBrowserIPv4)
 	if err != nil {
 		return fmt.Errorf("select HTTPS browser fixture port: %w", err)
 	}
@@ -801,7 +801,7 @@ func runIdentityPeerProcess() error {
 		backend = server.NewWithOptions(manager, nil, nil, serverOptions)
 	}
 	handler := legacyWorkflowReadyHostProjection(backend, auth)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := browserListener(openBrowserIPv4)
 	if err != nil {
 		return err
 	}
@@ -815,7 +815,7 @@ func runIdentityPeerProcess() error {
 		host = "localhost"
 	}
 	url := "http://" + net.JoinHostPort(host, strconv.Itoa(address.Port))
-	httpsProbe, err := net.Listen("tcp", "127.0.0.1:0")
+	httpsProbe, err := browserListener(openBrowserIPv4)
 	if err != nil {
 		_ = listener.Close()
 		return err
@@ -1162,4 +1162,33 @@ func (fixture *sourceFixture) serveHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "video/mp2t")
 	_, _ = w.Write(payload)
+}
+func openBrowserIPv4() (net.Listener, error) {
+	return net.Listen("tcp4", "127.0.0.1:0")
+}
+
+// The Discovery and Witness IPv6 listeners are already running by the time
+// we allocate browser ports. localhost can route to either address family,
+// but a successful TCP connection to the wrong service won't fall back.
+func browserListener(open func() (net.Listener, error)) (net.Listener, error) {
+	for range 16 {
+		listener, err := open()
+		if err != nil {
+			return nil, err
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		probe, err := net.ListenTCP("tcp6", &net.TCPAddr{IP: net.IPv6loopback, Port: port})
+		if err == nil {
+			_ = probe.Close()
+			return listener, nil
+		}
+		if errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL) {
+			return listener, nil
+		}
+		_ = listener.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, err
+		}
+	}
+	return nil, errors.New("no unambiguous localhost browser port")
 }

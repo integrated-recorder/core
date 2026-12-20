@@ -218,3 +218,7 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 ### M7 유지보수 단계별 시각 재검증
 - 느린 peer 두 곳으로 40초 경과를 주입했을 때 이전 tick으로 새 Witness 서명 2개를 검증하면 미래 발급으로 거부됐다. 각 단계 시작 시 UTC를 다시 읽고 시계 역행·취소 시 남은 단계 실행을 중지한다. Witness 허용 오차는 변경하지 않았다.
 - `go test -race -run 'TestMaintenance|TestReplica(Offer|Renewal)' -count=25 ./cmd/control-plane` 통과. 주입 시계와 실제 서명에 대한 단위 검증이며 외부망 지연 실증은 남아 있다.
+
+### M8/M9 브라우저 시험 기동
+- b186e3d1 [Docker](https://github.com/integrated-recorder/core/actions/runs/50643535995) 성공. [CI](https://github.com/integrated-recorder/core/actions/runs/50643535934)의 두 번째 서버 준비 중 ::1 TLS 리스너에 HTTP가 도착해 Chrome 시나리오가 시작되지 않았다. 원격 포트 번호는 로그로 확정할 수 없다.
+- IPv6 서비스와 동일 번호의 IPv4 포트를 강제한 TestBrowserListenerAvoidsIPv6DiscoveryPort는 수정 전 실패, 수정 후 race 50회 통과. localhost를 쓰는 브라우저용 동적 HTTP 및 HTTPS 포트 선택에서 이미 사용 중인 IPv6 포트를 제외한다. 제품의 TLS 및 WebAuthn 정책 변경 없음.

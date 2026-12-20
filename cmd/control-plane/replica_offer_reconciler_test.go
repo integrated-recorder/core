@@ -717,3 +717,57 @@ func TestReplicaOfferPlannerDistinctProvidersAndInvalidRenewal(t *testing.T) {
 		t.Fatalf("invalid renewal fell back to previous expiry: %v %v", got, err)
 	}
 }
+
+func TestReplicaOfferPlannerRotatesExpiredDestinations(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "60", CapacityLimitBytes: "0", RelocateAfterGrace: true}
+	expired := func(id, provider string, age time.Duration) lease.Lease {
+		return replicaOfferPlanningLease(id, "owner", "archive", "snapshot", provider, lease.StatusExpired, "20", now.Add(-age))
+	}
+	recent := expired("rl_0000000000000000000001", "a", time.Minute)
+	older := expired("rl_0000000000000000000002", "b", 2*time.Minute)
+	oldest := expired("rl_0000000000000000000003", "a", 3*time.Minute)
+	other := expired("rl_0000000000000000000004", "c", time.Second)
+	other.Offer.Offer.SnapshotID = "previous"
+	for _, tc := range []struct {
+		name      string
+		items     []lease.Lease
+		providers []string
+		want      string
+	}{
+		{"prefer unused after grace", []lease.Lease{recent, older, other}, []string{"a", "b", "c"}, "c"},
+		{"rotate by latest expiry per peer", []lease.Lease{recent, older, oldest}, []string{"a", "b"}, "b"},
+		{"retry sole destination", []lease.Lease{recent}, []string{"a"}, "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := append([]string(nil), tc.providers...)
+			got, err := lease.PlanReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1, tc.items, nil, tc.providers, now, 1, 10)
+			if err != nil || !reflect.DeepEqual(got, []string{tc.want}) || !reflect.DeepEqual(original, tc.providers) {
+				t.Fatalf("plan=%v err=%v input=%v want %q without changing candidate order", got, err, tc.providers, tc.want)
+			}
+		})
+	}
+}
+
+func TestReplicaOfferPlannerPagesConnectedProviders(t *testing.T) {
+	var r replicaOfferReconciler
+	peers := make([]string, maxAutomaticReplicaProviders+3)
+	for i := range peers {
+		peers[i] = strconv.Itoa(10000 + i)
+	}
+	first := r.providerPage(peers)
+	if !reflect.DeepEqual(first, peers[:maxAutomaticReplicaProviders]) {
+		t.Fatal("first page exceeded the authorization work bound")
+	}
+	// A peer disappearing between scans must not skip its successor.
+	tail := r.providerPage(peers[1:])
+	if !reflect.DeepEqual(tail, peers[maxAutomaticReplicaProviders:]) {
+		t.Fatalf("later peers starved: %v", tail)
+	}
+	if !reflect.DeepEqual(r.providerPage(peers), first) {
+		t.Fatal("scan did not wrap")
+	}
+	if !reflect.DeepEqual(r.providerPage(peers[:2]), peers[:2]) || !reflect.DeepEqual(r.providerPage(peers), first) {
+		t.Fatal("small peer set did not reset the cursor")
+	}
+}

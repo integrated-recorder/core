@@ -95,17 +95,18 @@ type replicaOfferManager interface {
 // locally protected DEK prepared through the existing explicit flow. The
 // reconciler will not generate or replace either authority artifact.
 type replicaOfferReconciler struct {
-	leases     replicaOfferLeaseStore
-	identity   replicaOfferIdentityStore
-	resolve    authority.AuthorityIdentityResolver
-	authority  replicaOfferAuthorityStore
-	node       replicaOfferNodeStore
-	peers      replicaOfferPeerSessions
-	catalog    replicaOfferArchiveCatalog
-	ciphertext replicaOfferCiphertextStore
-	manager    replicaOfferManager
-	maxPerPass int
-	clock      func() time.Time
+	leases         replicaOfferLeaseStore
+	identity       replicaOfferIdentityStore
+	resolve        authority.AuthorityIdentityResolver
+	authority      replicaOfferAuthorityStore
+	node           replicaOfferNodeStore
+	peers          replicaOfferPeerSessions
+	catalog        replicaOfferArchiveCatalog
+	ciphertext     replicaOfferCiphertextStore
+	manager        replicaOfferManager
+	maxPerPass     int
+	providerCursor string
+	clock          func() time.Time
 
 	mu sync.Mutex
 }
@@ -154,7 +155,7 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 	if err != nil {
 		return errors.New("replica offer authority state is unavailable")
 	}
-	providers := automaticReplicaProviders(localNode.NodeID, identityState, r.resolve, r.peers.List(), now)
+	providers := r.providerPage(automaticReplicaProviders(localNode.NodeID, identityState, r.resolve, r.peers.List(), now))
 	if len(providers) == 0 {
 		return nil
 	}
@@ -531,10 +532,24 @@ func automaticReplicaProviders(localNodeID string, sourceState authority.Identit
 		result = append(result, id)
 	}
 	sort.Strings(result)
-	if len(result) > maxAutomaticReplicaProviders {
-		result = result[:maxAutomaticReplicaProviders]
-	}
 	return result
+}
+
+// Under r.mu, bound per-archive grant checks without permanently excluding
+// later Node IDs. Refresh checks membership in the full current session set,
+// independent of the scheduling cursor. Restarting only resets scan order.
+func (r *replicaOfferReconciler) providerPage(sorted []string) []string {
+	if len(sorted) <= maxAutomaticReplicaProviders {
+		r.providerCursor = ""
+		return sorted
+	}
+	start := sort.Search(len(sorted), func(i int) bool { return sorted[i] > r.providerCursor })
+	if start == len(sorted) {
+		start = 0
+	}
+	page := sorted[start:min(start+maxAutomaticReplicaProviders, len(sorted))]
+	r.providerCursor = page[len(page)-1]
+	return page
 }
 
 func replicaManifestReservedBytes(manifest replication.ReplicaManifest) (uint64, error) {

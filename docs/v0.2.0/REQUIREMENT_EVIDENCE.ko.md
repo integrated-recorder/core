@@ -390,3 +390,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 
 - `eb9d870ee2b50d246ca06ecfa8376fd0255d3a21`에서 암호문 최초 게시, 손상 파일 교체 및 최종 Snapshot·Bundle 기록은 수신 노드의 복제 저장소 잠금 아래 Lease 잠금을 획득한다. 이력 revision·Offer·상태·확정 기한·Tombstone을 검사하고 파일 게시까지 Lease 잠금을 유지한다. 이 경계는 해당 노드의 정상적인 저장소 사용자를 직렬화한다. 원격 권한 변경의 동시 전파나 로컬 관리자에 의한 임의의 파일 교체를 차단한다는 보장은 없다.
 - macOS `go test -race -count=1 ./internal/replication ./internal/lease` 및 관련 세 패키지 vet 통과. 수정 전 읽기 중 EIO, 마지막 바이트 직후 EIO, stat보다 짧거나 긴 읽기 모두 손상으로 오인했다. 수정 후 네 경우 모두 교체 근거로 사용되지 않는다. `TestRepairRechecksConsentAndObservedFileAfterStaging`은 승인 거부와 inode 교체에서 대상·임시 파일을 확인한다. `TestReplicaPublicationHoldsLeaseLockAndRejectsStaleState`는 별도 파일 핸들의 비차단 잠금 실패, 오래된 revision·다른 Offer hash·만료·삭제 결정을 확인한다. 실제 NFS 오류는 주입하지 않았다.
+
+### M7 — 만료된 Offer 이후 대상 순회
+
+- `76143a5c`의 배치 함수에 `TestReplicaOfferPlannerRotatesExpiredDestinations`를 적용하면 미시도 노드 및 가장 오래전에 종료된 노드 대신 정렬상 첫 노드만 재선택하는 두 사례가 실패한다. 이제 같은 OwnerSubject·Archive·Snapshot·key epoch에서 유예 기간 후 후보별 마지막 종료 시각으로 우선순위를 정한다. 다른 선택지가 없으면 재제안할 수 있다. 수신 동의, 용량, 손상 노드 제외, 발행 직전 권한 검증은 그대로 유지한다.
+- `TestReplicaOfferPlannerPagesConnectedProviders`는 128개 초과 시 뒤쪽 후보도 검사하며 중간 이탈·순회 재개를 처리하는지 확인한다. 커서는 프로세스 재시작 시 초기화되며 권한 상태가 아니다. macOS에서 `cmd/control-plane`과 `internal/lease` 일반·race·vet 및 `go test -race -count=50 -run TestReplicaOfferPlanner ./cmd/control-plane` 통과. 129대 이상 독립 노드 부하 시험은 아니다.
+- 직전 SHA `76143a5c57fd9840ee43096abf61d7076a65fa15`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50685037736) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50685037810)는 성공했다. 독립 브리지 간 직접 후보 허용 상태에서 TURN 대체 및 강제 릴레이, 공유 브리지 직접 연결을 구분한다. 실제 외부 NAT·TURN 증거로 사용하지 않는다.

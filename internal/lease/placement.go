@@ -3,6 +3,7 @@ package lease
 import (
 	"errors"
 	"math"
+	"sort"
 	"strconv"
 	"time"
 
@@ -32,6 +33,7 @@ func PlanReplicaOffers(policy authority.ReplicationPolicy, ownerSubjectID, archi
 	pendingProviders := make(map[string]struct{})
 	occupiedProviders := make(map[string]struct{})
 	damagedProviders := make(map[string]struct{})
+	lastTerminal := make(map[string]time.Time)
 	var capacityUsed uint64
 	var latestTerminal time.Time
 	hasTerminal := false
@@ -65,7 +67,11 @@ func PlanReplicaOffers(policy authority.ReplicationPolicy, ownerSubjectID, archi
 				// another authorized provider or leave the target unmet.
 				damagedProviders[offer.ProviderNodeID] = struct{}{}
 			}
-			if terminalAt := replicaLeaseTerminalTime(item); terminalAt.After(latestTerminal) {
+			terminalAt := replicaLeaseTerminalTime(item)
+			if terminalAt.After(lastTerminal[offer.ProviderNodeID]) {
+				lastTerminal[offer.ProviderNodeID] = terminalAt
+			}
+			if terminalAt.After(latestTerminal) {
 				latestTerminal = terminalAt
 				hasTerminal = true
 			}
@@ -138,6 +144,16 @@ func PlanReplicaOffers(policy authority.ReplicationPolicy, ownerSubjectID, archi
 	needed := int(minimum - uint64(len(coveredOrPending)))
 	if needed > limit {
 		needed = limit
+	}
+	// Connected peers arrive in stable Node ID order. Always taking the
+	// first one after an unanswered offer expires can starve every other
+	// destination indefinitely. Prefer untried peers, then the least recently
+	// ended placement. Keep the original order for ties and for other plans.
+	if len(lastTerminal) > 0 {
+		providers = append([]string(nil), providers...)
+		sort.SliceStable(providers, func(i, j int) bool {
+			return lastTerminal[providers[i]].Before(lastTerminal[providers[j]])
+		})
 	}
 	result := make([]string, 0, needed)
 	for _, provider := range providers {

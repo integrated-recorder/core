@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -51,10 +52,11 @@ type replicaRenewalReconciler struct {
 		Snapshot(string, authority.AuthorityIdentityResolver, time.Time) (authority.AuthoritySnapshot, error)
 		AuthorizeChain(string, []authority.SignedGrant, authority.AuthorityIdentityResolver, time.Time, authority.Principal, string, string, string) error
 	}
-	node       replicaRenewalNode
-	peers      replicaRenewalPeers
-	store      *lease.Store
-	maxPerPass int
+	node        replicaRenewalNode
+	peers       replicaRenewalPeers
+	store       *lease.Store
+	maxPerPass  int
+	sourceEpoch func(context.Context, string, string) (uint64, error)
 
 	mu       sync.Mutex
 	cursorID string
@@ -184,22 +186,39 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 	if _, rekeyPending := owner.RekeyRequiredArchives[offer.ArchiveID]; rekeyPending {
 		return nil
 	}
-	chain := replicaRenewalGrant(owner, nodeID, offer.ArchiveID, offer.SnapshotID,
-		func(candidate []authority.SignedGrant) error {
-			return r.owners.AuthorizeChain(offer.OwnerSubjectID, candidate, r.resolve, now,
-				authority.Principal{Kind: authority.PrincipalNode, ID: nodeID}, offer.ArchiveID, offer.SnapshotID, "archive.replicate")
-		})
-	if len(chain) == 0 {
+	// Do not extend a retired encryption epoch or reserve another term
+	// after either participant has lost replication authority.
+	if r.sourceEpoch == nil {
+		return errors.New("replica renewal epoch lookup unavailable")
+	}
+	epoch, err := r.sourceEpoch(ctx, offer.ArchiveID, offer.SnapshotID)
+	if err != nil || epoch == 0 {
+		return errors.New("replica renewal epoch unavailable")
+	}
+	if strconv.FormatUint(epoch, 10) != offer.KeyEpoch {
+		return nil
+	}
+	grantFor := func(id string) []authority.SignedGrant {
+		return replicaRenewalGrant(owner, id, offer.ArchiveID, offer.SnapshotID,
+			func(candidate []authority.SignedGrant) error {
+				return r.owners.AuthorizeChain(offer.OwnerSubjectID, candidate, r.resolve, now,
+					authority.Principal{Kind: authority.PrincipalNode, ID: id}, offer.ArchiveID, offer.SnapshotID, "archive.replicate")
+			})
+	}
+	chain, providerChain := grantFor(nodeID), grantFor(offer.ProviderNodeID)
+	if len(chain) == 0 || len(providerChain) == 0 {
 		return nil
 	}
 	expiresAt := now.Add(automaticReplicaOfferTTL)
 	if maximum := now.Add(lease.MaxLeaseDuration); expiresAt.After(maximum) {
 		expiresAt = maximum
 	}
-	for _, signed := range chain {
-		grantExpiry := parseReplicaExpiry(signed.Grant.ExpiresAt)
-		if !grantExpiry.IsZero() && grantExpiry.Before(expiresAt) {
-			expiresAt = grantExpiry
+	for _, grants := range [][]authority.SignedGrant{chain, providerChain} {
+		for _, signed := range grants {
+			grantExpiry := parseReplicaExpiry(signed.Grant.ExpiresAt)
+			if !grantExpiry.IsZero() && grantExpiry.Before(expiresAt) {
+				expiresAt = grantExpiry
+			}
 		}
 	}
 	if !expiresAt.After(replicaLeaseEffectiveExpiry(item)) {

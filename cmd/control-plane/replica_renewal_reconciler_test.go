@@ -121,7 +121,7 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 			Actor: authority.Principal{Kind: authority.PrincipalNode, ID: info.NodeID},
 			Offer: lease.Offer{LeaseID: "rl_" + stringsRepeat("d", 22), OwnerSubjectID: ownerID,
 				ArchiveID: archiveID, SnapshotID: snapshotID, ProviderNodeID: providerID,
-				RenewalPolicy: "owner_approval", ExpiresAt: now.Add(6 * time.Hour).Format(time.RFC3339)},
+				KeyEpoch: "1", RenewalPolicy: "owner_approval", ExpiresAt: now.Add(6 * time.Hour).Format(time.RFC3339)},
 		},
 		OfferHash: "sha256:" + stringsRepeat("c", 64), Status: lease.StatusActive,
 	}
@@ -133,7 +133,14 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 		t.Fatalf("fixture renewal signing: %v", err)
 	}
 	store := &renewalTestLeaseStore{items: []lease.Lease{item}}
+	currentEpoch := uint64(1)
 	reconciler := &replicaRenewalReconciler{
+		sourceEpoch: func(_ context.Context, archive, snapshot string) (uint64, error) {
+			if archive != archiveID || snapshot != snapshotID {
+				t.Fatal("wrong renewal scope")
+			}
+			return currentEpoch, nil
+		},
 		leases:   store,
 		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID}, found: true},
 		resolve: func(candidate, head string, at time.Time) (authority.IdentityState, error) {
@@ -146,14 +153,31 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 		node:   renewalTestNode{store: nodeStore, info: info}, peers: renewalTestPeers{},
 		store: &lease.Store{},
 	}
+	if err := reconciler.Reconcile(context.Background(), now); err != nil || store.request.OwnerSignature != "" {
+		t.Fatalf("renewed without current provider authorization: signed=%t err=%v", store.request.OwnerSignature != "", err)
+	}
+	providerGrant := grant.Grant
+	providerGrant.Audience.ID = providerID
+	providerGrant.ExpiresAt = now.Add(12 * time.Hour).Format(time.RFC3339)
+	providerGrant.Nonce = base64.RawURLEncoding.EncodeToString([]byte(stringsRepeat("p", 32)))
+	signedProvider, err := authority.SignGrant(providerGrant, identityPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.Grants["provider"] = []authority.SignedGrant{signedProvider}
+	currentEpoch = 2
+	if err := reconciler.Reconcile(context.Background(), now); err != nil || store.request.OwnerSignature != "" {
+		t.Fatalf("renewed retired epoch: signed=%t err=%v", store.request.OwnerSignature != "", err)
+	}
+	currentEpoch = 1
 	if err := reconciler.Reconcile(context.Background(), now); err != nil {
 		t.Fatalf("owner-approved renewal pass: %v", err)
 	}
 	request := store.request
 	if request.Renewal.LeaseID != item.Offer.Offer.LeaseID || request.Renewal.OfferHash != item.OfferHash ||
 		request.Renewal.OwnerSubjectID != ownerID || request.Actor != (authority.Principal{Kind: authority.PrincipalNode, ID: info.NodeID}) ||
-		request.OwnerSignature == "" || request.Renewal.ExpiresAt != now.Add(automaticReplicaOfferTTL).Format(time.RFC3339) {
-		t.Fatalf("invalid durable renewal request: lease=%t hash=%t owner=%t actor=%t signature=%t expiry=%t request=%+v", request.Renewal.LeaseID == item.Offer.Offer.LeaseID, request.Renewal.OfferHash == item.OfferHash, request.Renewal.OwnerSubjectID == ownerID, request.Actor == (authority.Principal{Kind: authority.PrincipalNode, ID: info.NodeID}), request.OwnerSignature != "", request.Renewal.ExpiresAt == now.Add(automaticReplicaOfferTTL).Format(time.RFC3339), request)
+		request.OwnerSignature == "" || request.Renewal.ExpiresAt != providerGrant.ExpiresAt {
+		t.Fatalf("invalid durable renewal request: lease=%t hash=%t owner=%t actor=%t signature=%t expiry=%t request=%+v", request.Renewal.LeaseID == item.Offer.Offer.LeaseID, request.Renewal.OfferHash == item.OfferHash, request.Renewal.OwnerSubjectID == ownerID, request.Actor == (authority.Principal{Kind: authority.PrincipalNode, ID: info.NodeID}), request.OwnerSignature != "", request.Renewal.ExpiresAt == providerGrant.ExpiresAt, request)
 	}
 	canonical, err := lease.CanonicalRenewal(request.Renewal)
 	if err != nil || !ed25519.Verify(ed25519.PublicKey(nodePublic), append([]byte("IR/replica-lease/v1/renew\x00"), canonical...), mustDecodeSignature(t, request.OwnerSignature)) {

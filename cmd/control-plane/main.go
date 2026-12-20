@@ -853,6 +853,13 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 		}
 		replicaOfferPass = offerReconciler.Reconcile
 		renewalReconciler := &replicaRenewalReconciler{
+			sourceEpoch: func(ctx context.Context, archiveID, snapshotID string) (uint64, error) {
+				snapshot, err := archiveCatalogStore.Snapshot(ctx, archiveID, snapshotID)
+				if err != nil {
+					return 0, err
+				}
+				return replicaCiphertexts.LatestBundleEpoch(snapshot)
+			},
 			leases: replicaLeaseStore, identity: globalIdentityStore, resolve: identityResolver,
 			owners: ownerAuthorityStore, node: nodeIdentityStore, peers: peerSessions, store: replicaLeaseStore,
 		}

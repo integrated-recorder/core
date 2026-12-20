@@ -21,6 +21,7 @@ import (
 
 const (
 	restoreCopiesDir       = "copies"
+	restoreStagePrefix     = ".pending-restore-v1-"
 	restoreCopyLocksDir    = ".copy-locks"
 	restoreCopyMetadata    = "copy.json"
 	maxRestoreCopyMetadata = 32 << 20
@@ -84,7 +85,59 @@ func OpenRestoreCopyStore(root string) (*RestoreCopyStore, error) {
 	if err := ensurePrivateDirectories(root, filepath.Join(root, restoreCopyLocksDir)); err != nil {
 		return nil, err
 	}
+	if err := store.reapInterruptedCopies(); err != nil {
+		return nil, err
+	}
 	return store, nil
+}
+
+// Only new, recording-scoped stages have a provable writer lock. Never guess
+// whether an older anonymous directory belongs to an active writer.
+func (s *RestoreCopyStore) reapInterruptedCopies() error {
+	dir, err := os.Open(filepath.Join(s.root, restoreCopiesDir))
+	if err != nil {
+		return ErrObjectUnavailable
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(maxRestoreCopies + 1)
+	if err != nil && err != io.EOF {
+		return ErrObjectUnavailable
+	}
+	for _, name := range names {
+		id, ok := strings.CutPrefix(name, restoreStagePrefix)
+		if !ok || !validRestoreRecordingID(id) {
+			continue
+		}
+		unlock, err := s.lock(context.Background(), id, false)
+		if err != nil {
+			return err
+		}
+		if unlock == nil {
+			continue
+		}
+		err = s.discardStage(id)
+		unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Caller holds the per-recording writer lock.
+func (s *RestoreCopyStore) discardStage(id string) error {
+	path := filepath.Join(s.root, restoreCopiesDir, restoreStagePrefix+id)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return ErrInvalid
+	}
+	if os.RemoveAll(path) != nil || syncDirectory(filepath.Dir(path)) != nil {
+		return ErrObjectUnavailable
+	}
+	return nil
 }
 
 // Restore explicitly decrypts and verifies a snapshot, then atomically
@@ -95,7 +148,7 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 		return RestoreCopy{}, ErrInvalid
 	}
 	recordingID := restoredCopyRecordingID(bundle.ArchiveID, bundle.SnapshotID)
-	unlock, err := s.lock(ctx, recordingID)
+	unlock, err := s.lock(ctx, recordingID, true)
 	if err != nil {
 		return RestoreCopy{}, err
 	}
@@ -119,8 +172,11 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return RestoreCopy{}, ErrObjectUnavailable
 	}
-	stage, err := os.MkdirTemp(filepath.Join(s.root, restoreCopiesDir), ".restore-copy-stage-")
-	if err != nil {
+	if err := s.discardStage(recordingID); err != nil {
+		return RestoreCopy{}, err
+	}
+	stage := filepath.Join(s.root, restoreCopiesDir, restoreStagePrefix+recordingID)
+	if err := os.Mkdir(stage, 0700); err != nil {
 		return RestoreCopy{}, ErrObjectUnavailable
 	}
 	if err := os.Chmod(stage, 0700); err != nil {
@@ -563,7 +619,7 @@ func (s *RestoreCopyStore) openVerifiedFile(path string, size int64, digest stri
 	return file, nil
 }
 
-func (s *RestoreCopyStore) lock(ctx context.Context, recordingID string) (func(), error) {
+func (s *RestoreCopyStore) lock(ctx context.Context, recordingID string, wait bool) (func(), error) {
 	path := filepath.Join(s.root, restoreCopyLocksDir, recordingID+".lock")
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -585,6 +641,10 @@ func (s *RestoreCopyStore) lock(ctx context.Context, recordingID string) (func()
 		} else if !replicationLockWouldBlock(err) {
 			_ = file.Close()
 			return nil, ErrObjectUnavailable
+		}
+		if !wait {
+			_ = file.Close()
+			return nil, nil
 		}
 		select {
 		case <-ctx.Done():

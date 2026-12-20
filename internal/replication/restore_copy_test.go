@@ -302,3 +302,54 @@ func ioReadAllAndClose(r io.ReadCloser) ([]byte, error) {
 	}
 	return b, err
 }
+
+func TestRestoreRestartReapsOnlyUnlockedPrivateStages(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "copies-root")
+	store, err := OpenRestoreCopyStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := restoredCopyRecordingID("archive", "snapshot")
+	unlock, err := store.lock(context.Background(), id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	stage := filepath.Join(root, restoreCopiesDir, restoreStagePrefix+id)
+	legacy := filepath.Join(root, restoreCopiesDir, ".restore-copy-stage-123")
+	for _, dir := range []string{stage, legacy} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "plaintext"), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := OpenRestoreCopyStore(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(stage, "plaintext")); err != nil {
+		t.Fatal("active restore discarded")
+	}
+	unlock()
+	unlock = nil
+	if _, err := OpenRestoreCopyStore(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("orphaned stage retained")
+	}
+	if err := os.Symlink(legacy, stage); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenRestoreCopyStore(root); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unsafe stage: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(legacy, "plaintext")); err != nil {
+		t.Fatal("unrelated stage changed")
+	}
+}

@@ -265,3 +265,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `76433c75`에서 동일 신원 양쪽 Node Key를 같은 최신 head에서 검사한다. 주기적 점검은 Witness 쿼럼 실패, 이전 head, 만료, 동결, 로컬 신원 읽기 오류 시 세션을 종료한다. 커서가 손상된 경우 발신을 중단해도 정리는 계속한다. 서명된 로컬 폐기는 네트워크 게시 전에 연결을 정리한다. 개별 명령의 권한 검사는 별개다.
 - macOS arm64에서 `433c06b`의 staged tree로 `IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 통과. 동일 호스트의 별도 프로세스가 제품 `peerapi.AuthorizeSession`을 공유한다. 위임 폐기 직후 양단 연결 종료, 아직 새 이력을 수입하지 않은 노드의 재접속 거부, 이력 수입 후 수신 프로세스 교체와 같은 Node ID·폐기 상태 유지, 재접속 거부, 로컬 복원본 init 및 media 4개 해시 일치를 확인했다. 기존 평문은 원격 폐기 대상이 아니다. 외부 NAT, 독립 장비, 실제 Control generation 전환은 포함하지 않는다.
 - `c427fa0`에서 `go test -race -count=25 -run 'ReplicaIntegrity|VerifyRemoteReplica' ./cmd/control-plane` 통과. 둘째 객체가 중단될 때 재검사 위치는 같은 프로세스·Offer 해시·Lease revision에만 유효하다. 서명·권한과 완전한 객체 검사를 매번 다시 수행하고, 재시작·revision 변경·Offer 변경·다음 전체 검사에서는 첫 객체부터 시작한다. 단일 객체 전송이 제한 시간 안에 끝나지 않는 환경은 별도 검증이 필요하다.
+
+### 2026-12-21 M2·M7·M9 — 최초 키 생성과 저장 동의
+
+- 수정 전에는 Control 실행 후 처음 만든 Node Key가 이미 열린 Lease Store에 반영되지 않아 유효한 수락이 용량 검사 전에 거부됐다. `4c5de08f`는 로컬 키에서만 최초 유효 ID를 고정하고, 수락과 재시도 시 서명 검증 전 및 Lease 잠금 안에서 같은 키를 다시 확인한다. 키 누락·손상·교체 시 거부한다. macOS arm64에서 `go test -race -count=25 -run 'ProviderEnrollmentAfterStoreOpen|NodeKeyCorruption|ProviderCapacity' ./internal/lease ./internal/nodeidentity` 통과.
+- `919a58ef`에 반영한 Provider UI 시나리오는 같은 호스트의 Chrome과 별도 프로세스에서 수신 노드 키를 최초 생성하고 재시작 없이 명시적으로 복제에 동의했다. `IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle`에서 실제 파일시스템 여유 공간 검사, 전송, 재생, 복원, 위임 폐기, 수신 프로세스 재시작과 기존 복사본 해시 검사를 통과했다. 독립 장비·NFS 인수시험은 별도다.
+- `4dc3cdd5`는 RC12 이관 후 세션을 통해 키를 생성하고 재생성·오프라인 복구 후 공개 ID와 키, 컨테이너 내부 소유권 및 모드를 검사하도록 Linux Docker 시험을 확장한다. 실제 운영 데이터는 사용하지 않는다.

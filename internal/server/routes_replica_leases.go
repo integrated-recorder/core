@@ -276,12 +276,13 @@ func archiveClaimed(archives []string, archiveID string) bool {
 }
 
 type replicaImportRequest struct {
-	SourceNodeID   string `json:"source_node_id"`
-	OwnerSubjectID string `json:"owner_subject_id"`
-	GrantHash      string `json:"grant_hash"`
-	ArchiveID      string `json:"archive_id"`
-	SnapshotID     string `json:"snapshot_id"`
-	LeaseID        string `json:"lease_id"`
+	ExpectedOffer  *lease.PendingOffer `json:"expected_offer,omitempty"`
+	SourceNodeID   string              `json:"source_node_id"`
+	OwnerSubjectID string              `json:"owner_subject_id"`
+	GrantHash      string              `json:"grant_hash"`
+	ArchiveID      string              `json:"archive_id"`
+	SnapshotID     string              `json:"snapshot_id"`
+	LeaseID        string              `json:"lease_id"`
 }
 
 type peerReplicaImporter interface {
@@ -327,6 +328,7 @@ func (s *Server) replicaImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope, ok := s.replicaImportScope(w, r, request)
+	scope.ExpectedOffer = request.ExpectedOffer
 	if !ok {
 		return
 	}

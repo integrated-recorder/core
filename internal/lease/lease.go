@@ -129,6 +129,15 @@ type PendingOffer struct {
 	ObjectCount   int    `json:"object_count"`
 }
 
+// Preview is the complete provider-facing projection of a hashed offer.
+func (offer Offer) Preview(hash string) PendingOffer {
+	return PendingOffer{
+		LeaseID: offer.LeaseID, ArchiveID: offer.ArchiveID, SnapshotID: offer.SnapshotID,
+		OwnerSubject: offer.OwnerSubjectID, OfferHash: hash, KeyEpoch: offer.KeyEpoch,
+		ExpiresAt: offer.ExpiresAt, ReservedBytes: offer.ReservedBytes, ObjectCount: len(offer.EncryptedObjectSet),
+	}
+}
+
 type Acceptance struct {
 	Version        string `json:"receipt_version"`
 	LeaseID        string `json:"lease_id"`

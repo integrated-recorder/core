@@ -1176,6 +1176,9 @@ type PeerCommandSigner interface {
 // client bound to one authenticated peer session. Individual range requests
 // may select only an object and byte range inside this fixed scope.
 type RequestScope struct {
+	// Local only. An inbox selection must survive paging and receipt retries.
+	ExpectedOffer    *lease.PendingOffer
+	ResumeOnly       bool // Automatic retries require an existing durable consent receipt.
 	IdentityID       string
 	IdentityHead     string
 	NodeID           string
@@ -1217,6 +1220,10 @@ func NewScopedClient(session RequestSession, maxResponseBytes int, scope Request
 		return nil, ErrInvalidRequest
 	}
 	scope.GrantChain = append([]authority.SignedGrant(nil), scope.GrantChain...)
+	if scope.ExpectedOffer != nil {
+		preview := *scope.ExpectedOffer
+		scope.ExpectedOffer = &preview
+	}
 	client.scope = &scope
 	return client, nil
 }
@@ -1500,7 +1507,7 @@ func (c *Client) ReplicaOffer(ctx context.Context, archiveID, snapshotID, leaseI
 	}
 	header.Offer.EncryptedObjectSet = objects
 	computedHash, err := lease.OfferHash(header.Offer)
-	if err != nil || computedHash != offerHash {
+	if err != nil || computedHash != offerHash || !c.matchesReplicaSource(header, computedHash) {
 		return lease.SignedOffer{}, ErrResponseInvalid
 	}
 	return header, nil
@@ -1588,6 +1595,15 @@ func (c *Client) ReplicaOffers(ctx context.Context) ([]lease.PendingOffer, error
 	}
 }
 
+// Check both fresh and previously persisted offers before signing or reserving
+// storage. The lease ID alone does not identify the authenticated sender.
+func (c *Client) matchesReplicaSource(signed lease.SignedOffer, hash string) bool {
+	remote := c.session.Remote()
+	return remote.Kind == authority.PrincipalNode && remote.ID == c.scope.TargetNodeID &&
+		signed.Actor == remote && hash != "" &&
+		(c.scope.ExpectedOffer == nil || *c.scope.ExpectedOffer == signed.Offer.Preview(hash))
+}
+
 // ReceiveReplicaOffer fetches an offer and crosses the receiver's durable
 // authorization boundary before returning. It cannot mark an offer accepted;
 // that requires a separate provider-signed acceptance receipt.
@@ -1625,12 +1641,15 @@ func (c *Client) AcceptReplicaOffer(ctx context.Context, destination *lease.Stor
 		return lease.Lease{}, ErrInvalidRequest
 	}
 	current, err := destination.Get(ctx, leaseID)
+	if c.scope.ResumeOnly && (errors.Is(err, lease.ErrNotFound) || err == nil && current.Status == lease.StatusOffered) {
+		return lease.Lease{}, ErrInvalidRequest
+	}
 	if errors.Is(err, lease.ErrNotFound) {
 		current, err = c.ReceiveReplicaOffer(ctx, destination, archiveID, snapshotID, leaseID)
 	} else if err == nil {
 		offer := current.Offer.Offer
 		if offer.ArchiveID != archiveID || offer.SnapshotID != snapshotID || offer.ProviderNodeID != c.scope.NodeID ||
-			offer.OwnerSubjectID != c.scope.OwnerSubjectID || current.OfferHash == "" {
+			offer.OwnerSubjectID != c.scope.OwnerSubjectID || !c.matchesReplicaSource(current.Offer, current.OfferHash) {
 			return lease.Lease{}, ErrInvalidRequest
 		}
 	}

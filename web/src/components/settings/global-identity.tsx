@@ -1158,7 +1158,17 @@ export function GlobalIdentityPanel() {
       grant.audience.kind !== 'node' || grant.audience.id !== localNodeID || !grant.actions.includes('archive.replicate')) {
       throw new Error(t('identity.replicaGrantRequired'))
     }
+    const preview = incomingReplicaOffers.find(item => item.lease_id === leaseID)
+    if (preview && (preview.snapshot_id !== snapshotID || preview.archive_id !== archiveID ||
+      preview.owner_subject_id !== subject.subject.subject_id || preview.grant_hash !== grant.grant_hash)) {
+      throw new Error(t('identity.replicaImportPrerequisites'))
+    }
     const result = await replicaImportsAPI.importFromPeer({
+      expected_offer: preview && {
+        lease_id: preview.lease_id, archive_id: preview.archive_id, snapshot_id: preview.snapshot_id,
+        owner_subject_id: preview.owner_subject_id, offer_hash: preview.offer_hash, key_epoch: preview.key_epoch,
+        expires_at: preview.expires_at, reserved_bytes: preview.reserved_bytes, object_count: preview.object_count,
+      },
       source_node_id: sourceNodeID,
       owner_subject_id: subject.subject.subject_id,
       grant_hash: grant.grant_hash,
@@ -1697,7 +1707,7 @@ export function GlobalIdentityPanel() {
           {replicaLease && <p className="break-all text-xs text-muted-foreground">{t('identity.replicaTransferReference', { subject: selectedReplicaSubject?.subject.subject_id ?? '', grant: replicaGrantHash || usableReplicaGrants[0]?.grant_hash || '', archive: replicaLease.archive_id, snapshot: replicaLease.snapshot_id })}</p>}
           <div className="space-y-3 border-t border-border pt-3">
             <div><p className="text-sm font-medium">{t('identity.replicaImportTitle')}</p><p className="text-xs text-muted-foreground">{t('identity.replicaImportHelp')}</p></div>
-            <label className="block space-y-1.5 text-sm">{t('identity.replicaSource')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={incomingReplicaSourceNodeID} onChange={event => { setIncomingReplicaSourceNodeID(event.target.value); setIncomingReplicaOffers([]); setIncomingReplicaOffersFetched(false); setIncomingReplicaResult(null) }}><option value="">{t('identity.peerTargetSelect')}</option>{connectedReplicaSources.map(peer => <option key={`${peer.identityID}:${peer.nodeID}`} value={peer.nodeID}>{peer.identityID} · {peer.nodeID}</option>)}</select></label>
+            <label className="block space-y-1.5 text-sm">{t('identity.replicaSource')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={incomingReplicaSourceNodeID} onChange={event => { setIncomingReplicaSourceNodeID(event.target.value); setIncomingReplicaSnapshotID(''); setIncomingReplicaLeaseID(''); setIncomingReplicaGrantHash(''); setIncomingReplicaOffers([]); setIncomingReplicaOffersFetched(false); setIncomingReplicaResult(null) }}><option value="">{t('identity.peerTargetSelect')}</option>{connectedReplicaSources.map(peer => <option key={`${peer.identityID}:${peer.nodeID}`} value={peer.nodeID}>{peer.identityID} · {peer.nodeID}</option>)}</select></label>
             {ambiguousReplicaSourceSessions && <p role="alert" className="text-xs text-amber-700 dark:text-amber-400">{t('identity.replicaSourceAmbiguous')}</p>}
             {incomingReplicaSubjects.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.capabilitySubject')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={incomingReplicaSubjectID || incomingReplicaSubjects[0].subject.subject_id} onChange={event => { const subject = incomingReplicaSubjects.find(item => item.subject.subject_id === event.target.value); setIncomingReplicaSubjectID(event.target.value); setIncomingReplicaArchiveID(subject?.archive_ids[0] ?? ''); setIncomingReplicaOffers([]); setIncomingReplicaOffersFetched(false); setIncomingReplicaGrantHash(''); setIncomingReplicaResult(null) }}>{incomingReplicaSubjects.map(item => <option key={item.subject.subject_id} value={item.subject.subject_id}>{item.subject.subject_id} · {item.subject.controller.id}</option>)}</select></label>}
             <label className="block space-y-1.5 text-sm">{t('identity.replicaArchiveID')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={selectedIncomingReplicaArchiveID} onChange={event => { setIncomingReplicaArchiveID(event.target.value); setIncomingReplicaOffers([]); setIncomingReplicaOffersFetched(false); setIncomingReplicaSnapshotID(''); setIncomingReplicaLeaseID(''); setIncomingReplicaResult(null); setIncomingReplicaGrantHash('') }}><option value="">{t('identity.replicaArchiveSelect')}</option>{(selectedIncomingReplicaSubject?.archive_ids ?? []).map(archiveID => <option key={archiveID} value={archiveID}>{archiveID}</option>)}</select></label>

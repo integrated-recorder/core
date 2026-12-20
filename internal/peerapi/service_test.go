@@ -252,6 +252,11 @@ func TestReplicaOfferPagingCrossesDurableReceiverValidation(t *testing.T) {
 		t.Fatalf("provider inbox=%+v err=%v", inbox, err)
 	}
 	signer := peerOfferAcceptanceSigner{privateKey: providerPrivate}
+	client.scope.ResumeOnly = true
+	if _, err := client.AcceptReplicaOffer(ctx, destinationStore, signer, archiveID, snapshotID, offer.LeaseID); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("automatic retry without consent: %v", err)
+	}
+	client.scope.ResumeOnly = false
 	received, err := client.AcceptReplicaOffer(ctx, destinationStore, signer, archiveID, snapshotID, offer.LeaseID)
 	if !errors.Is(err, lease.ErrCapacityExceeded) || received.Status != lease.StatusOffered || len(received.Offer.Offer.EncryptedObjectSet) != len(objects) {
 		t.Fatalf("provider over-capacity acceptance should remain unaccepted: status=%q objects=%d err=%v", received.Status, len(received.Offer.Offer.EncryptedObjectSet), err)
@@ -268,11 +273,61 @@ func TestReplicaOfferPagingCrossesDurableReceiverValidation(t *testing.T) {
 	if persisted, err := destinationStore.Get(ctx, offer.LeaseID); err != nil || persisted.Status != lease.StatusOffered {
 		t.Fatalf("provider offer did not survive capacity reconfiguration: status=%q err=%v", persisted.Status, err)
 	}
+	otherPrivate := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x56}, ed25519.SeedSize))
+	otherPublic := otherPrivate.Public().(ed25519.PublicKey)
+	otherID, err := identityprotocol.NodeID(otherPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys[authority.PrincipalNode+":"+otherID] = otherPublic
+	otherSigned, err := lease.SignOffer(offer, authority.Principal{Kind: authority.PrincipalNode, ID: otherID},
+		[]authority.SignedGrant{grantFor(otherID, "archive.replicate", 0x67)}, otherPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := destinationStore.IssueOffer(ctx, otherSigned); !errors.Is(err, lease.ErrConflict) {
+		t.Fatalf("same offer body from a different signer must conflict: %v", err)
+	}
+	otherScope := *client.scope
+	otherScope.TargetNodeID = otherID
+	otherSession := &offerLoopbackSession{
+		remote: authority.Principal{Kind: authority.PrincipalNode, ID: otherID},
+		actor:  session.actor, sessionID: session.sessionID, service: service,
+	}
+	other, err := NewScopedClient(otherSession, MaxPeerResponseBytes, otherScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wrongSourceErr := other.AcceptReplicaOffer(ctx, destinationStore, signer, archiveID, snapshotID, offer.LeaseID)
+	if stored, err := destinationStore.Get(ctx, offer.LeaseID); err != nil || stored.Status != lease.StatusOffered || stored.Acceptance.Signature != "" || !errors.Is(wrongSourceErr, ErrInvalidRequest) {
+		t.Fatalf("wrong source consent: status=%s signed=%t rejection=%v read=%v", stored.Status, stored.Acceptance.Signature != "", wrongSourceErr, err)
+	}
+	for _, change := range []func(*lease.PendingOffer){
+		func(p *lease.PendingOffer) { p.OfferHash = "wrong" },
+		func(p *lease.PendingOffer) { p.ReservedBytes = "1" },
+		func(p *lease.PendingOffer) { p.ObjectCount++ },
+		func(p *lease.PendingOffer) { p.KeyEpoch = "2" },
+		func(p *lease.PendingOffer) { p.ExpiresAt = "" },
+	} {
+		preview := inbox[0]
+		change(&preview)
+		client.scope.ExpectedOffer = &preview
+		if _, err := client.AcceptReplicaOffer(ctx, destinationStore, signer, archiveID, snapshotID, offer.LeaseID); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("mismatched preview consent: %v", err)
+		}
+	}
+	client.scope.ExpectedOffer = &inbox[0]
+	client.scope.ResumeOnly = true
+	if _, err := client.AcceptReplicaOffer(ctx, destinationStore, signer, archiveID, snapshotID, offer.LeaseID); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("automatic retry without consent: %v", err)
+	}
+	client.scope.ResumeOnly = false
 	received, err = client.AcceptReplicaOffer(ctx, destinationStore, signer, archiveID, snapshotID, offer.LeaseID)
 	if err == nil || received.Status != lease.StatusAccepted || len(received.Offer.Offer.EncryptedObjectSet) != len(objects) {
 		t.Fatalf("lost acceptance response should preserve local accepted lease: status=%q objects=%d err=%v", received.Status, len(received.Offer.Offer.EncryptedObjectSet), err)
 	}
 	session.dropAcceptanceResponse = false
+	client.scope.ResumeOnly = true
 	received, err = client.AcceptReplicaOffer(ctx, destinationStore, signer, archiveID, snapshotID, offer.LeaseID)
 	if err != nil || received.Status != lease.StatusTransferring || len(received.Offer.Offer.EncryptedObjectSet) != len(objects) {
 		t.Fatalf("retry durable acceptance status=%q objects=%d err=%v", received.Status, len(received.Offer.Offer.EncryptedObjectSet), err)

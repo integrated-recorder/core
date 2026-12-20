@@ -54,7 +54,7 @@ export const peerSessionsAPI = {
 export const replicaImportsAPI = {
   offers: (sourceNodeID: string, ownerSubjectID: string, archiveID: string) =>
     api<ReplicaInbox>(`/api/peer-archives/${encodeURIComponent(sourceNodeID)}/replica-offers${queryString({ owner_subject_id: ownerSubjectID, archive_id: archiveID })}`),
-  importFromPeer: (body: { source_node_id: string; owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; lease_id: string }) =>
+  importFromPeer: (body: { expected_offer?: Omit<import('@/types/api').ReplicaInboxOffer, 'grant_hash'>; source_node_id: string; owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; lease_id: string }) =>
     api<{ lease: import('@/types/api').ReplicaLeaseSummary; snapshot_id: string; objects: number }>('/api/replica-imports', { method: 'POST', body }),
 }
 // Do not follow a redirect that could replay a key-bearing POST.

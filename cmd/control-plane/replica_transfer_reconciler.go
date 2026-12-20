@@ -236,7 +236,9 @@ func (r *replicaTransferReconciler) resumeOne(
 			return errors.New("replica source peer is unavailable")
 		}
 	}
+	preview := offer.Preview(current.OfferHash)
 	scope := peerapi.RequestScope{
+		ExpectedOffer: &preview, ResumeOnly: true,
 		IdentityID: identityID, IdentityHead: identityState.HeadHash, NodeID: localNodeID,
 		TargetIdentityID: sourceIdentityID, TargetNodeID: sourceNodeID,
 		OwnerSubjectID: offer.OwnerSubjectID, ArchiveID: offer.ArchiveID, SnapshotID: offer.SnapshotID,

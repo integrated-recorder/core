@@ -173,7 +173,8 @@ func TestReplicaTransferReconcilerResumesCrossIdentityLeaseUnderOwnerController(
 		node: fakeNodeInfoReader{info: providerInfo}, signer: fakePeerCommandSigner{}, peers: peers,
 		importGate: replication.NewImportGate(),
 		importReplica: func(_ context.Context, sourceNode string, scope peerapi.RequestScope, gotArchive, gotSnapshot, leaseID string) (lease.Lease, error) {
-			if sourceNode != sourceNodeID || scope.IdentityID != providerIdentityID || scope.TargetIdentityID != sourceIdentityID ||
+			if !scope.ResumeOnly || scope.ExpectedOffer == nil || *scope.ExpectedOffer != item.Offer.Offer.Preview(item.OfferHash) ||
+				sourceNode != sourceNodeID || scope.IdentityID != providerIdentityID || scope.TargetIdentityID != sourceIdentityID ||
 				scope.TargetNodeID != sourceNodeID || gotArchive != archiveID || gotSnapshot != snapshotID || leaseID != item.Offer.Offer.LeaseID {
 				return lease.Lease{}, errors.New("cross-identity peer scope was not preserved")
 			}

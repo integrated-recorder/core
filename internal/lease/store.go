@@ -280,11 +280,7 @@ func (s *Store) PendingOffersForProvider(ctx context.Context, providerNodeID, ow
 				offer.ArchiveID != archiveID || snapshotID != "" && offer.SnapshotID != snapshotID || !parseTime(offer.ExpiresAt).After(now) {
 				continue
 			}
-			items = append(items, PendingOffer{
-				LeaseID: offer.LeaseID, ArchiveID: offer.ArchiveID, SnapshotID: offer.SnapshotID,
-				OwnerSubject: offer.OwnerSubjectID, OfferHash: current.OfferHash, KeyEpoch: offer.KeyEpoch,
-				ExpiresAt: offer.ExpiresAt, ReservedBytes: offer.ReservedBytes, ObjectCount: len(offer.EncryptedObjectSet),
-			})
+			items = append(items, offer.Preview(current.OfferHash))
 			if len(items) > MaxPendingOffers {
 				return false, ErrConflict
 			}

@@ -425,6 +425,25 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 	}
 	requestBody := `{"source_node_id":"` + sourceNode.NodeID + `","owner_subject_id":"` + subject.ID + `","grant_hash":"` + targetGrantHash +
 		`","archive_id":"` + archiveID + `","snapshot_id":"` + snapshot.SnapshotID + `","lease_id":"` + leaseID + `"}`
+	var listing replicaInboxResponse
+	if err := json.Unmarshal(inbox.Body.Bytes(), &listing); err != nil || len(listing.Offers) != 1 {
+		t.Fatalf("read preview: %v count=%d", err, len(listing.Offers))
+	}
+	withPreview := func(preview lease.PendingOffer) string {
+		data, err := json.Marshal(preview)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSuffix(requestBody, "}") + `,"expected_offer":` + string(data) + "}"
+	}
+	altered := listing.Offers[0].PendingOffer
+	altered.ObjectCount++
+	rejected := httptest.NewRecorder()
+	handler.ServeHTTP(rejected, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.test/api/replica-imports", withPreview(altered), webSession).WithContext(ctx))
+	if _, err := targetLeases.Get(ctx, leaseID); rejected.Code != http.StatusBadGateway || !errors.Is(err, lease.ErrNotFound) {
+		t.Fatalf("changed preview: response=%d target=%v", rejected.Code, err)
+	}
+	requestBody = withPreview(listing.Offers[0].PendingOffer)
 	imported := httptest.NewRecorder()
 	importedCtx, importedCancel := context.WithTimeout(ctx, 20*time.Second)
 	handler.ServeHTTP(imported, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.test/api/replica-imports", requestBody, webSession).WithContext(importedCtx))

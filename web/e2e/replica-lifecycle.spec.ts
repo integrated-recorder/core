@@ -353,7 +353,11 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     await c.page.getByLabel('수신 Archive ID').selectOption(archiveID)
     const inboxPromise = c.page.waitForResponse(response => response.url().includes(`/api/peer-archives/${source.nodeID}/replica-offers?`) && response.request().method() === 'GET')
     await c.page.getByRole('button', { name: '선택한 Node에서 대기 중인 Offer 찾기' }).click()
-    expect((await inboxPromise).status()).toBe(200)
+    const inboxResponse = await inboxPromise
+    expect(inboxResponse.status()).toBe(200)
+    const listed = (await inboxResponse.json() as { offers: Array<{ lease_id: string; offer_hash: string }> }).offers
+    const selected = listed.find(item => item.lease_id === offer.lease.lease_id)
+    expect(selected?.offer_hash).toBeTruthy()
     await expect(c.page.getByText(offer.lease.lease_id, { exact: true })).toBeVisible()
     await c.page.getByRole('button', { name: '이 Offer 사용' }).click()
     // Selecting an offer in the inbox is not storage consent.
@@ -364,6 +368,9 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     const importPromise = c.page.waitForResponse(response => response.url().endsWith('/api/replica-imports') && response.request().method() === 'POST')
     await c.page.getByRole('button', { name: '서명 Offer 확인 및 암호문 가져오기' }).click()
     const importedResponse = await importPromise
+    expect(importedResponse.request().postDataJSON().expected_offer).toMatchObject({
+      offer_hash: selected?.offer_hash, lease_id: offer.lease.lease_id, object_count: offer.manifest.objects.length,
+    })
     expect(importedResponse.status(), `Import API: ${importedResponse.status()}`).toBe(200)
     const imported = await importedResponse.json() as { lease: { lease_id: string; status: string }; snapshot_id: string; objects: number }
     expect(imported.lease).toMatchObject({ lease_id: offer.lease.lease_id, status: 'active' })

@@ -355,7 +355,7 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 	}
 }
 
-func testWitnessTLSCertificate(hostname string) (tls.Certificate, error) {
+func testWitnessTLSCertificate(hostname string, ips ...net.IP) (tls.Certificate, error) {
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return tls.Certificate{}, err
@@ -365,6 +365,7 @@ func testWitnessTLSCertificate(hostname string) (tls.Certificate, error) {
 		SerialNumber:          big.NewInt(now.UnixNano()),
 		Subject:               pkix.Name{CommonName: hostname},
 		DNSNames:              []string{hostname},
+		IPAddresses:           ips,
 		NotBefore:             now.Add(-time.Minute),
 		NotAfter:              now.Add(time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature,

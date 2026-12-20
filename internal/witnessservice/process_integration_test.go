@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -64,7 +65,13 @@ func TestDirectoryAndWitnessProcessRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		host := fmt.Sprintf("service-%d.example.test", i)
-		cert, err := testWitnessTLSCertificate(host)
+		// The Linux CLI can use distinct loopback IP SANs without overriding
+		// DNS or installing anything in the runner's system trust store.
+		ip := "127.0.0.1"
+		if runtime.GOOS == "linux" && i >= directoryCount {
+			ip = fmt.Sprintf("127.0.0.%d", i+1)
+		}
+		cert, err := testWitnessTLSCertificate(host, net.ParseIP(ip))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,7 +85,7 @@ func TestDirectoryAndWitnessProcessRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		listener, err := net.Listen("tcp4", ip+":0")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -179,6 +186,17 @@ func TestDirectoryAndWitnessProcessRecovery(t *testing.T) {
 	}
 	witnesses[1].stop(t)
 	witnesses[2].stop(t)
+	inventory := func() string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), witnesses[2].exe, "backup-inventory")
+		cmd.Env = witnesses[2].env
+		out, err := cmd.Output()
+		if err != nil || len(strings.TrimSpace(string(out))) != 64 {
+			t.Fatal("backup inventory failed")
+		}
+		return strings.TrimSpace(string(out))
+	}
+	genesisInventory := inventory()
 	// Save a stopped, genesis-only store. Do not copy either private key.
 	data := filepath.Join(witnesses[2].root, "data")
 	old := filepath.Join(witnesses[2].root, "genesis-only")
@@ -230,12 +248,54 @@ func TestDirectoryAndWitnessProcessRecovery(t *testing.T) {
 	if err := lookup(next); err != nil {
 		t.Fatalf("one unavailable: %v", err)
 	}
+	currentInventory := inventory()
+	if currentInventory == genesisInventory {
+		t.Fatal("advanced witness retained genesis inventory")
+	}
+	// Go's Linux verifier accepts a per-process SSL_CERT_FILE. Do not modify
+	// the macOS keychain or disable certificate verification on other systems.
+	verify := func(name, digest, want string) {
+		t.Run(name, func(t *testing.T) {
+			t.Helper()
+			if runtime.GOOS != "linux" {
+				t.Skip("per-process test CA and multiple loopback IPs require Linux")
+			}
+			var roots []byte
+			var pins []map[string]string
+			for i, w := range witnesses {
+				cert, err := os.ReadFile(filepath.Join(w.root, "tls.crt"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				roots = append(roots, cert...)
+				host := strings.TrimPrefix(w.url, "https://")
+				pins = append(pins, map[string]string{"url": "https://" + addrs[host], "public_key": base64.RawURLEncoding.EncodeToString(keys[i].PublicKey)})
+			}
+			bundle := filepath.Join(t.TempDir(), "roots.pem")
+			if err := os.WriteFile(bundle, roots, 0600); err != nil {
+				t.Fatal(err)
+			}
+			config, err := json.Marshal(map[string]any{"witnesses": pins, "threshold": 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), witnesses[2].exe, "verify-restore", "--expected-inventory", digest)
+			cmd.Env = append(append([]string{}, witnesses[2].env...), "SSL_CERT_FILE="+bundle, "IR_IDENTITY_WITNESS_CONFIG="+string(config))
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != (want == "") || !strings.Contains(string(out), want) || (err == nil && !strings.Contains(string(out), "Inventory and external quorum matched")) {
+				t.Fatalf("restore check: expected diagnostic %q, exit=%v", want, err)
+			}
+		})
+	}
+	verify("current", currentInventory, "")
 	if err := os.Rename(data, data+"-current"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(old, data); err != nil {
 		t.Fatal(err)
 	}
+	verify("wrong-inventory", currentInventory, "inventory or recovery verification failed")
+	verify("stale-head", genesisInventory, "history frozen or conflicting")
 	witnesses[2].start(t, httpClient)
 	if err := lookup(next); !errors.Is(err, identitywitness.ErrConflict) {
 		t.Fatalf("restored stale witness did not veto current majority: %v", err)
@@ -244,6 +304,7 @@ func TestDirectoryAndWitnessProcessRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	witnesses[2].stop(t)
+	verify("caught-up", currentInventory, "")
 	witnesses[2].start(t, httpClient)
 	witnesses[0].stop(t)
 	if err := lookup(next); err != nil {

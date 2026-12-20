@@ -114,7 +114,7 @@ jobs:
       - name: Test
         run: go test -short -timeout=30m ./...
       - name: Discovery and witness process recovery
-        run: go test -count=1 -timeout=3m -run '^TestDirectoryAndWitnessProcessRecovery$' ./internal/witnessservice
+        run: go test -v -count=1 -timeout=3m -run '^TestDirectoryAndWitnessProcessRecovery$' ./internal/witnessservice
       - name: Vet
         run: go vet ./...
       - name: Build

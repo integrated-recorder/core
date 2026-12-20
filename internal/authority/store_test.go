@@ -806,6 +806,45 @@ func TestAuthorityStoreTransferPersistsEpochAndInvalidatesOldAuthority(t *testin
 		t.Fatalf("transfer did not durably derive rekey-required state for the previously claimed archive: %+v", snapshot.RekeyRequiredArchives)
 	}
 
+	at := f.now.Add(2 * time.Minute)
+	bundle, err := store.ExportFederatedHistory(f.subject.ID, resolve, at)
+	if err != nil || bundle.Identity != f.recipient.ID {
+		t.Fatalf("export transferred subject: %v", err)
+	}
+	remote, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := bundle
+	wrong.Identity = f.subject.Controller.ID
+	if err := remote.ImportFederatedHistory(wrong, resolve, at); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("wrong terminal controller accepted: %v", err)
+	}
+	// Even a correctly signed outer event cannot substitute the outgoing
+	// owner's proof for the recipient's consent.
+	forged := accepted
+	forged.RecipientProof = accepted.CurrentControllerProof
+	invalidTransfer := signedAuthorityEvent(t, f, f.subject.ID, "2", transfer.Event.PreviousHash, AuthorityTransfer, TransferPayload{Accepted: forged}, f.now.Add(time.Minute))
+	tampered := bundle
+	tampered.Events = append([]json.RawMessage(nil), bundle.Events...)
+	tampered.Events[len(tampered.Events)-1], err = json.Marshal(invalidTransfer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.ImportFederatedHistory(tampered, resolve, at); err == nil {
+		t.Fatal("transfer imported without recipient consent")
+	}
+	if _, err := remote.Snapshot(f.subject.ID, resolve, at); err == nil {
+		t.Fatal("invalid envelope left durable state")
+	}
+	if err := remote.ImportFederatedHistory(bundle, resolve, at); err != nil {
+		t.Fatalf("import transferred history: %v", err)
+	}
+	replica, err := remote.Snapshot(f.subject.ID, resolve, at)
+	if err != nil || replica.HeadHash != snapshot.HeadHash || replica.Subject.Controller != f.recipient || replica.RekeyRequiredSinceHash != snapshot.HeadHash {
+		t.Fatalf("transfer did not preserve the new controller and rekey lock: %v", err)
+	}
+
 	newOwnerGrant := func(archiveID string, nonce byte) SignedGrant {
 		t.Helper()
 		publicKey := f.recipientPrivate.Public().(ed25519.PublicKey)

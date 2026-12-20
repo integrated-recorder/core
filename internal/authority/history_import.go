@@ -22,14 +22,14 @@ func (s *Store) ImportFederatedHistory(bundle discovery.OwnerAuthorityHistoryBun
 	}
 	candidate := authoritySubjectDisk{SubjectID: bundle.Subject, Events: make([]SignedAuthorityEvent, 0, len(bundle.Events))}
 	for _, raw := range bundle.Events {
-		event, err := decodeFederatedAuthorityEvent(raw, bundle.Identity, bundle.Subject)
+		event, err := decodeFederatedAuthorityEvent(raw, bundle.Subject)
 		if err != nil {
 			return err
 		}
 		candidate.Events = append(candidate.Events, event)
 	}
 	for _, raw := range bundle.ForkEvents {
-		second, err := decodeFederatedAuthorityEvent(raw, bundle.Identity, bundle.Subject)
+		second, err := decodeFederatedAuthorityEvent(raw, bundle.Subject)
 		if err != nil {
 			return err
 		}
@@ -51,8 +51,15 @@ func (s *Store) ImportFederatedHistory(bundle discovery.OwnerAuthorityHistoryBun
 		}
 		candidate.Forks = append(candidate.Forks, authorityFork{PreviousHash: second.Event.PreviousHash, First: first, Second: second})
 	}
-	if _, err := validateSubjectLog(candidate, resolve, now); err != nil {
+	// Transfer is signed by the outgoing controller. Only full replay,
+	// including both transfer proofs, determines the terminal controller.
+	verified, err := validateSubjectLog(candidate, resolve, now)
+	if err != nil {
 		return err
+	}
+
+	if verified.Subject.Controller.ID != bundle.Identity {
+		return ErrInvalid
 	}
 
 	s.mu.Lock()
@@ -143,11 +150,11 @@ func (s *Store) ImportFederatedHistory(bundle discovery.OwnerAuthorityHistoryBun
 	return nil
 }
 
-func decodeFederatedAuthorityEvent(raw []byte, identityID, subjectID string) (SignedAuthorityEvent, error) {
+func decodeFederatedAuthorityEvent(raw []byte, subjectID string) (SignedAuthorityEvent, error) {
 	var event SignedAuthorityEvent
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&event) != nil || decoder.Decode(&struct{}{}) != io.EOF || event.Event.IdentityID != identityID || event.Event.SubjectID != subjectID {
+	if decoder.Decode(&event) != nil || decoder.Decode(&struct{}{}) != io.EOF || event.Event.SubjectID != subjectID {
 		return SignedAuthorityEvent{}, ErrInvalid
 	}
 	if _, err := CanonicalAuthorityEvent(event.Event); err != nil || len(event.Signature) != 64 {

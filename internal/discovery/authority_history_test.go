@@ -148,3 +148,42 @@ func mustJSON(t *testing.T, value any) []byte {
 	}
 	return body
 }
+
+func TestAuthorityTransportFollowsTransferWithoutTrustingNewIdentityLabel(t *testing.T) {
+	base := testAuthorityHistory("1", "", "create", 1)
+	incoming := testAuthorityHistory("2", "one", "subject_transfer", 2)
+	const recipient = "gi_BBBBBBBBBBBBBBBBBBBBBB"
+	var signed map[string]any
+	if err := json.Unmarshal(incoming.Events[0], &signed); err != nil {
+		t.Fatal(err)
+	}
+	signed["event"].(map[string]any)["payload"] = map[string]any{
+		"accepted_transfer": map[string]any{"offer": map[string]any{"to": map[string]string{"id": recipient}}},
+	}
+	incoming.Identity = recipient
+	incoming.Events = []json.RawMessage{base.Events[0], mustJSON(t, signed)}
+	check := func(bundle OwnerAuthorityHistoryBundle, valid bool) {
+		t.Helper()
+		_, _, err := decodeAuthorityHistoryBundle(mustJSON(t, bundle), bundle.Subject)
+		if (err == nil) != valid {
+			t.Fatalf("wanted valid=%t, got %v", valid, err)
+		}
+	}
+	check(incoming, true)
+	wrong := incoming
+	wrong.Identity = base.Identity
+	check(wrong, false)
+	wrong = base
+	wrong.Identity = recipient
+	check(wrong, false)
+	next := testAuthorityHistory("3", "two", "rekey_complete", 3)
+	incoming.Events = append(incoming.Events, next.Events[0])
+	check(incoming, false)
+	var successor map[string]any
+	if err := json.Unmarshal(next.Events[0], &successor); err != nil {
+		t.Fatal(err)
+	}
+	successor["event"].(map[string]any)["identity_id"] = recipient
+	incoming.Events[2] = mustJSON(t, successor)
+	check(incoming, true)
+}

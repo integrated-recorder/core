@@ -211,8 +211,22 @@ func decodeAuthorityHistoryBundle(body []byte, subjectID string) (OwnerAuthority
 	if decoder.Decode(&bundle) != nil || decoder.Decode(&struct{}{}) != io.EOF || bundle.Version != 1 || !identityIDWirePattern.MatchString(bundle.Identity) || bundle.Subject != subjectID || len(bundle.Events) == 0 || len(bundle.Events) > maxAuthorityHistoryEntries || len(bundle.ForkEvents) > 16 {
 		return OwnerAuthorityHistoryBundle{}, nil, ErrAuthorityHistory
 	}
-	for _, event := range append(append([]json.RawMessage(nil), bundle.Events...), bundle.ForkEvents...) {
-		if !validAuthorityEventEnvelope(event, bundle.Identity, bundle.Subject) {
+	// The envelope names the final controller. Earlier signers can differ
+	// only along explicit transfer edges. This is transport shape checking;
+	// consumers still replay the signed history and verify both proofs.
+	var controller string
+	for _, event := range bundle.Events {
+		if !validAuthorityEventEnvelope(event, &controller, bundle.Subject) {
+			return OwnerAuthorityHistoryBundle{}, nil, ErrAuthorityHistory
+		}
+	}
+	if controller != bundle.Identity {
+		return OwnerAuthorityHistoryBundle{}, nil, ErrAuthorityHistory
+	}
+	for _, event := range bundle.ForkEvents {
+		// A competing event must not advance the primary branch.
+		var forkController string
+		if !validAuthorityEventEnvelope(event, &forkController, bundle.Subject) {
 			return OwnerAuthorityHistoryBundle{}, nil, ErrAuthorityHistory
 		}
 	}
@@ -223,7 +237,7 @@ func decodeAuthorityHistoryBundle(body []byte, subjectID string) (OwnerAuthority
 	return bundle, canonical, nil
 }
 
-func validAuthorityEventEnvelope(raw []byte, identityID, subjectID string) bool {
+func validAuthorityEventEnvelope(raw []byte, controller *string, subjectID string) bool {
 	if !strictJSONDocument(raw) {
 		return false
 	}
@@ -249,7 +263,7 @@ func validAuthorityEventEnvelope(raw []byte, identityID, subjectID string) bool 
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&event) != nil || decoder.Decode(&struct{}{}) != io.EOF || event.Event.Version == "" ||
-		event.Event.IdentityID != identityID || event.Event.SubjectID != subjectID ||
+		!identityIDWirePattern.MatchString(event.Event.IdentityID) || event.Event.SubjectID != subjectID ||
 		!sequenceWirePattern.MatchString(event.Event.Sequence) || event.Event.Signer.ID == "" ||
 		event.Event.Signer.Kind == "" || event.Event.SignerKeyID == "" || len(event.Event.Payload) == 0 {
 		return false
@@ -258,7 +272,27 @@ func validAuthorityEventEnvelope(raw []byte, identityID, subjectID string) bool 
 		return false
 	}
 	signature, err := base64.StdEncoding.DecodeString(event.Signature)
-	return err == nil && len(signature) == 64
+	if err != nil || len(signature) != 64 || (*controller != "" && event.Event.IdentityID != *controller) {
+		return false
+	}
+	next := event.Event.IdentityID
+	if event.Event.Operation == "subject_transfer" {
+		var payload struct {
+			Accepted struct {
+				Offer struct {
+					To struct {
+						ID string `json:"id"`
+					} `json:"to"`
+				} `json:"offer"`
+			} `json:"accepted_transfer"`
+		}
+		if json.Unmarshal(event.Event.Payload, &payload) != nil || !identityIDWirePattern.MatchString(payload.Accepted.Offer.To.ID) {
+			return false
+		}
+		next = payload.Accepted.Offer.To.ID
+	}
+	*controller = next
+	return true
 }
 
 func (d *Directory) readAuthorityHistoryLocked() (ownerAuthorityMirrorDisk, error) {

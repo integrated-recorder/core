@@ -62,6 +62,12 @@ Authority projection은 현재 검증된 Global Identity genesis에 서명된 X2
 
 현재 HTTPS 전용 `/api/recordings/{id}/replicas/rekey`와 authenticated Engine IPC는 fresh federation-verified recipient identity를 Control Plane에서 resolve하고, source Node의 `key.rotate` 및 `archive.replicate` grants를 재검증한 뒤 이전 DEK로 전체 immutable snapshot chain을 확인·재암호화하고 새 recovery recipient용 signed envelope를 준비한다. 이전 plaintext claim을 현재 sealed inventory에서 찾을 때 snapshot의 정확한 coordinate/size/digest와 일치하는 verified payload만 허용한다. 이 operation은 partial immutable output 뒤 같은 epoch/key로 retry할 수 있고 authority gate를 변경하지 않는다. UI는 준비 파일을 통한 수신자 검증과 완료 event signing을 연결한다. 수신자는 이전 DEK를 받지 않고 새 envelope와 전체 history를 직접 검증한다. 서버는 브라우저 복호화를 다시 수행하지 않으므로 완료 event는 새 controller의 서명 선언이며 임의 클라이언트가 신뢰 경계를 우회해 서명할 수 있다는 위협 모델 한계가 남는다. 이전 복호화 키 권한을 새 소유자 권한으로 간주하지 않는다.
 
+### 소유권 이전 이력의 교환
+
+전송 묶음의 `identity_id`는 마지막 이벤트를 적용한 뒤의 제어자다. 각 서명 이벤트의 `identity_id`는 그 이벤트를 적용하기 전의 제어자다. 따라서 이전 직후에는 마지막 서명자와 전송 묶음의 제어자가 다르다. Discovery는 명시적인 `subject_transfer`에서만 다음 제어자 표기를 바꿀 수 있으며, 전송 형식 검사가 권한을 부여하지 않는다.
+
+가져오기는 최초 이벤트부터 해시 연결, 각 신원 이력과 서명, 이전 당사자 양측의 증명을 검증한다. 재생 결과가 묶음의 최종 제어자와 다르면 영속화하지 않는다. 승인된 이전은 기존 grant를 무효화하며, 새 제어자가 정확한 이전 이벤트 해시와 모든 대상 Archive에 대한 재키잉 증거를 서명할 때까지 잠금을 유지한다. 이미 받은 평문을 원격으로 회수할 수는 없다.
+
 ## 신뢰 경계 및 미완료
 
 `internal/authority`는 현재 서명 grant chain을 검증하는 핵심이다. Grant 발급은 현재 OwnerSubject 이력에 Archive ID가 명시적으로 claim된 뒤에만 허용된다. 검증 호출자는 `IdentityState`를 verified Global Identity history에서 구성해야 하며, 임의의 peer가 제공한 active key/revocation map을 넣어서는 안 된다. Discovery와 transport는 이 상태를 권위 있게 만들지 않는다.

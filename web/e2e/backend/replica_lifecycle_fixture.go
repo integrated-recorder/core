@@ -1,22 +1,25 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"log"
-	"strconv"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/integrated-recorder/core/internal/acquire"
+	"github.com/integrated-recorder/core/internal/adapterhost"
 	"github.com/integrated-recorder/core/internal/adapterproto"
 	"github.com/integrated-recorder/core/internal/archivecatalog"
-	"github.com/integrated-recorder/core/internal/archiveindex"
 	"github.com/integrated-recorder/core/internal/archivesnapshot"
 	"github.com/integrated-recorder/core/internal/authority"
-	"github.com/integrated-recorder/core/internal/cryptoarchive"
 	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/domain"
 	"github.com/integrated-recorder/core/internal/globalidentity"
@@ -25,6 +28,8 @@ import (
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/recorderengine"
 	"github.com/integrated-recorder/core/internal/replication"
+	"github.com/integrated-recorder/core/internal/runtimeipc"
+	"github.com/integrated-recorder/core/internal/storage"
 )
 
 // Recording route identifiers use the same fixed-width hexadecimal contract
@@ -55,101 +60,140 @@ func newE2ECrossLeaseState(root string, identity *globalidentity.Store, registry
 	return leases, ciphertexts, authorizer, resolve, nil
 }
 
-type e2eCrossCanonicalSource struct {
-	objects map[archiveindex.Coordinate][]byte
-}
-
-func (s e2eCrossCanonicalSource) OpenCanonical(ctx context.Context, coordinate archiveindex.Coordinate) (io.ReadCloser, error) {
-	if ctx == nil || ctx.Err() != nil {
-		return nil, replication.ErrObjectUnavailable
-	}
-	data := s.objects[coordinate]
-	if len(data) == 0 {
-		return nil, replication.ErrObjectUnavailable
-	}
-	return io.NopCloser(bytes.NewReader(data)), nil
-}
-
-// e2eCrossRecordingManager exposes one immutable synthetic completed archive
-// through the public source-offer route while retaining the real replication
-// encryption, signature and durable-store implementation.
-type e2eCrossRecordingManager struct {
-	*acquire.Manager
-	archive     *e2eCrossArchiveService
-	ciphertexts *replication.Store
-	identity    *globalidentity.Store
-	authority   *authority.Store
-	node        *nodeidentity.Store
-	resolve     authority.AuthorityIdentityResolver
-}
-
-func (m *e2eCrossRecordingManager) Get(id string) (*domain.Recording, error) {
-	if id == e2eReplicaRecordingID && m.archive != nil {
-		stopped := time.Now().UTC()
-		return &domain.Recording{FormatVersion: 1, ID: id, ArchiveID: e2eCrossArchiveID, Title: "Cross-node replica fixture", AdapterID: "e2e-fixture", State: domain.StateStopped, ArchiveSealed: true, CreatedAt: stopped, StartedAt: stopped.Add(-time.Minute), StoppedAt: &stopped}, nil
-	}
-	return m.Manager.Get(id)
-}
-
-func (m *e2eCrossRecordingManager) EncryptArchiveSnapshot(ctx context.Context, request recorderengine.EncryptArchiveSnapshotRequest) (replication.ReplicaManifest, error) {
-	defer clear(request.DataKey)
-	if ctx == nil || ctx.Err() != nil || request.RecordingID != e2eReplicaRecordingID || request.SubjectID == "" || request.KeyEpoch == 0 || len(request.DataKey) != 32 || m.archive == nil || m.ciphertexts == nil || m.identity == nil || m.authority == nil || m.node == nil || m.resolve == nil {
-		return replication.ReplicaManifest{}, replication.ErrInvalid
-	}
-	snapshot := m.archive.archive.snapshot
-	if request.SnapshotID != snapshot.SnapshotID || archivesnapshot.Verify(snapshot) != nil {
-		return replication.ReplicaManifest{}, replication.ErrInvalid
-	}
-	local, initialized, err := m.identity.Snapshot()
-	if err != nil || !initialized || local.Frozen {
-		return replication.ReplicaManifest{}, replication.ErrUnauthorized
-	}
-	state, err := m.resolve(local.IdentityID, "", time.Now().UTC())
-	if err != nil || state.Frozen {
-		return replication.ReplicaManifest{}, replication.ErrUnauthorized
-	}
-	rootPublic := ed25519.PublicKey(state.CurrentKeys[authority.PrincipalIdentity+":"+local.IdentityID])
-	if len(rootPublic) != ed25519.PublicKeySize || request.KeyEnvelope.ArchiveID != snapshot.Content.ArchiveID || request.KeyEnvelope.KeyEpoch != strconv.FormatUint(request.KeyEpoch, 10) {
-		return replication.ReplicaManifest{}, cryptoarchive.ErrEnvelopeUnauthorized
-	}
-	if err := m.ciphertexts.PersistArchiveDEK(snapshot, request.KeyEpoch, request.DataKey, m.node); err != nil {
-		return replication.ReplicaManifest{}, err
-	}
-	dek, err := cryptoarchive.DEKFromBytes(request.DataKey)
+// Only the upstream playlist and its media are fixtures. Acquire must commit
+// the fMP4 objects, finish the recording and seal its canonical archive.
+func captureReplicaSource(ctx context.Context, backing *storage.Store, catalog *archivecatalog.Store) (*acquire.Manager, archivesnapshot.Snapshot, error) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /live.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:1
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:1,
+segment00.m4s
+#EXTINF:1,
+segment01.m4s
+#EXTINF:1,
+segment02.m4s
+#EXT-X-ENDLIST
+`)
+	})
+	mux.Handle("/", http.FileServer(http.Dir(filepath.Join(repositoryRoot(), "web", "e2e", "fixtures", "peer-playback"))))
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+	var empty archivesnapshot.Snapshot
+	manager, err := acquire.NewManager(backing, upstream.Client(), nil, func(ctx context.Context, raw string) error {
+		if !strings.HasPrefix(raw, upstream.URL+"/") {
+			return errors.New("unexpected replica media origin")
+		}
+		return ctx.Err()
+	})
 	if err != nil {
-		return replication.ReplicaManifest{}, err
+		return nil, empty, err
 	}
-	defer dek.Destroy()
-	chain := append([]authority.SignedGrant(nil), request.GrantChain...)
-	bundle, err := m.ciphertexts.EncryptSnapshot(ctx, snapshot, e2eCrossCanonicalSource{objects: m.archive.archive.canonical}, dek, request.KeyEpoch,
-		replication.Authorization{SubjectID: request.SubjectID, Actor: authority.Principal{Kind: authority.PrincipalNode, ID: mustE2ENodeID(m.node)}, Chain: chain, Verifier: lease.DurableAuthority{Store: m.authority, Resolve: m.resolve}})
+	_, err = manager.StartResolvedWithID(ctx, e2eReplicaRecordingID, "fixture", adapterproto.MediaSource{Type: "hls", ManifestURL: upstream.URL + "/live.m3u8"}, nil, "Cross-node replica fixture", nil)
 	if err != nil {
-		return replication.ReplicaManifest{}, err
+		return nil, empty, err
 	}
-	if err := m.ciphertexts.PersistKeyEnvelope(snapshot, request.KeyEnvelope, rootPublic); err != nil {
-		return replication.ReplicaManifest{}, err
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		record, err := manager.Get(e2eReplicaRecordingID)
+		if err != nil {
+			return nil, empty, err
+		}
+		if record.State == domain.StateCompleted {
+			break
+		}
+		if record.State != domain.StateRecording {
+			return nil, empty, fmt.Errorf("unexpected capture state %s", record.State)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, empty, ctx.Err()
+		case <-ticker.C:
+		}
 	}
-	return replication.PublicReplicaManifest(snapshot, bundle)
+	if err := manager.SealArchiveContext(ctx, e2eReplicaRecordingID); err != nil {
+		return nil, empty, err
+	}
+	snapshot, err := manager.PersistArchiveSnapshot(ctx, catalog, e2eReplicaRecordingID)
+	return manager, snapshot, err
 }
 
-func mustE2ENodeID(node *nodeidentity.Store) string {
-	info, err := node.Info()
+// Run the production IPC handler inside the source peer process. The browser
+// route cannot access a synthetic DEK or bypass the Engine's grant checks.
+func startReplicaEngine(manager *acquire.Manager, catalog *archivecatalog.Store, store *replication.Store, identity *globalidentity.Store, owner *authority.Store, node *nodeidentity.Store) (*recorderengine.ManagerClient, func(), error) {
+	gen := strings.Repeat("a", 32)
+	engine, err := recorderengine.New(manager, &adapterhost.Host{}, gen, strings.Repeat("b", 32))
 	if err != nil {
-		return ""
+		return nil, nil, err
 	}
-	return info.NodeID
-}
-
-// e2eCrossArchiveCatalog is the immutable source-side catalog used by the
-// public archive identity and replica-offer routes.
-type e2eCrossArchiveCatalog struct{ store *archivecatalog.Store }
-
-func (c e2eCrossArchiveCatalog) Head(ctx context.Context, archiveID string) (archivesnapshot.Snapshot, error) {
-	return c.store.Head(ctx, archiveID)
-}
-
-func (c e2eCrossArchiveCatalog) Snapshot(ctx context.Context, archiveID, snapshotID string) (archivesnapshot.Snapshot, error) {
-	return c.store.Snapshot(ctx, archiveID, snapshotID)
+	if err := engine.ConfigureArchiveCatalog(catalog); err != nil {
+		return nil, nil, err
+	}
+	if err := engine.ConfigureArchiveReplication(store, identity, owner, node); err != nil {
+		return nil, nil, err
+	}
+	var token [32]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return nil, nil, err
+	}
+	dir, err := os.MkdirTemp("/tmp", "ir-engine-")
+	if err != nil {
+		return nil, nil, err
+	}
+	socket := filepath.Join(dir, "engine.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	var done chan struct{}
+	closeEngine := func() {
+		cancel()
+		if done != nil {
+			<-done
+		}
+		stop, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = engine.Close(stop)
+		_ = os.RemoveAll(dir)
+	}
+	success := false
+	defer func() {
+		if !success {
+			closeEngine()
+		}
+	}()
+	srv, err := runtimeipc.NewServer(socket, gen, token[:], engine)
+	if err != nil {
+		return nil, nil, err
+	}
+	client, err := runtimeipc.NewClient(socket, gen, token[:], 10*time.Second)
+	if err != nil {
+		return nil, nil, err
+	}
+	done = make(chan struct{})
+	go func() { defer close(done); _ = srv.Serve(ctx) }()
+	readyCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	for {
+		var result recorderengine.ReadyResult
+		if err := client.Call(readyCtx, recorderengine.OperationReady, nil, &result); err == nil && result.Ready {
+			break
+		}
+		select {
+		case <-done:
+			return nil, nil, errors.New("replica engine exited")
+		case <-readyCtx.Done():
+			return nil, nil, readyCtx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	proxy, err := recorderengine.NewManagerClient(client)
+	if err != nil {
+		return nil, nil, err
+	}
+	success = true
+	return proxy, closeEngine, nil
 }
 
 func newE2ECrossArchiveCatalog(root string, archive *e2eCrossArchiveService) (*archivecatalog.Store, error) {
@@ -162,16 +206,3 @@ func newE2ECrossArchiveCatalog(root string, archive *e2eCrossArchiveService) (*a
 	}
 	return store, nil
 }
-
-var _ interface {
-	StartResolved(context.Context, string, adapterproto.MediaSource, *adapterproto.ResourceRef, string, *adapterproto.AdapterProvenance) (*domain.Recording, error)
-	StartResolvedWithID(context.Context, string, string, adapterproto.MediaSource, *adapterproto.ResourceRef, string, *adapterproto.AdapterProvenance) (*domain.Recording, error)
-	Get(string) (*domain.Recording, error)
-	List() []*domain.Recording
-	ListForManagement(context.Context, int) ([]*domain.Recording, error)
-	LifecycleSnapshot(context.Context, string) (acquire.LifecycleSnapshot, error)
-	Stop(string) (*domain.Recording, error)
-	CompleteRecording(context.Context, string) (*domain.Recording, error)
-	SealArchiveContext(context.Context, string) error
-	Delete(string) error
-} = (*e2eCrossRecordingManager)(nil)

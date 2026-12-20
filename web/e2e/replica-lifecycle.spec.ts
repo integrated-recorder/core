@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const archiveID = 'arc_AAAAAAAAAAAAAAAAAAAAAA'
 const recordingID = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
 const password = 'browser-e2e-strong-password'
 
@@ -100,6 +99,11 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
   const c = await nodePage(browser, nodeCURL)
   try {
     const source = await createIdentity(b.page, b.context, nodeBURL)
+    const captured = await b.page.request.get(new URL(`/api/recordings/${recordingID}/archive/snapshot`, nodeBURL).href)
+    expect(captured.status()).toBe(200)
+    const snapshot = await captured.json() as { archive_id: string; snapshot_id: string }
+    expect(snapshot).toMatchObject({ recording_id: recordingID, object_count: 4 })
+    const archiveID = snapshot.archive_id
     const cNodeResponse = await c.page.request.get(new URL('/api/node-identity/status', nodeCURL).href)
     expect(cNodeResponse.ok()).toBe(true)
     const cNode = await cNodeResponse.json() as { node: { node_id: string } }
@@ -174,7 +178,8 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     const offerResponse = await offerPromise
     expect(offerResponse.status(), `Offer API: ${offerResponse.status()} ${await offerResponse.text()}`).toBe(200)
     const offer = await offerResponse.json() as { lease: { lease_id: string; snapshot_id: string }; manifest: { objects: unknown[] } }
-    expect(offer.manifest.objects.length).toBeGreaterThan(0)
+    expect(offer.lease.snapshot_id).toBe(snapshot.snapshot_id)
+    expect(offer.manifest.objects).toHaveLength(4)
     const sourceLeases = await (await b.page.request.get(new URL('/api/replica-leases', nodeBURL).href)).json() as { leases: Array<{ lease_id: string; status: string }> }
     expect(sourceLeases.leases.find(item => item.lease_id === offer.lease.lease_id)?.status).toBe('offered')
 

@@ -16,6 +16,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/integrated-recorder/core/internal/archivecatalog"
 	"io"
 	"log"
 	"math/big"
@@ -890,6 +891,7 @@ func diagnosticConnectStage(err error) string {
 }
 
 type e2eCrossArchiveService struct {
+	catalog    *archivecatalog.Store
 	archive    e2ePlaybackArchive
 	dek        []byte
 	replicas   *replication.Store
@@ -1024,6 +1026,12 @@ func newE2ECrossPeerSlot(side string, identity *globalidentity.Store, registry *
 			return nil, peerapi.ErrSessionNetworkingUnavailable
 		}
 		service := &peerapi.Service{Catalog: archive, Ciphertexts: archive, SessionKeys: archive, Leases: archive.leases, Authorizer: lease.FederatedAuthority{Store: authorities, Federation: federation, Witness: witness, Resolve: resolveAuthority}, IdentityID: local.IdentityID, NodeID: info.NodeID, Resolve: resolvePeer, Signer: node, Replay: nodeidentity.PeerCommandReplayConsumer{NodeStore: node}}
+		if archive.catalog != nil {
+			service.Catalog = archive.catalog
+			service.ReplicaSnapshots = archive.replicas
+			service.Ciphertexts = archive.replicas
+			service.SessionKeys = peerapi.NewStoredSessionKeys(archive.replicas, node, info.NodeID)
+		}
 		service.Diagnostic = func(operation, stage, code string) {
 			log.Printf("[cross-e2e:%s] peer command failure operation=%s stage=%s code=%s", side, operation, stage, code)
 		}

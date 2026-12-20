@@ -37,6 +37,7 @@ import (
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/pluginconfig"
 	"github.com/integrated-recorder/core/internal/preview"
+	"github.com/integrated-recorder/core/internal/recorderengine"
 	"github.com/integrated-recorder/core/internal/replication"
 	"github.com/integrated-recorder/core/internal/runtimehost/httpapi"
 	"github.com/integrated-recorder/core/internal/runtimehost/tlsserver"
@@ -704,11 +705,7 @@ func runIdentityPeerProcess() error {
 	var replicaCiphertexts *replication.Store
 	var restoreCopies *replication.RestoreCopyStore
 	var replicaCatalog *archivecatalog.Store
-	var sourceManager *e2eCrossRecordingManager
-	// server.NewWithOptions takes the recording manager through an interface.
-	// Always provide a concrete manager here: passing the nil *e2eCrossRecordingManager
-	// below as that interface creates a non-nil typed-nil value and panics when
-	// ordinary recording routes call through it.
+	var sourceManager *recorderengine.ManagerClient
 	recordingRoot := filepath.Join(dataDir, "recordings")
 	if configPath != "" {
 		// Keep replica fixtures isolated from the ordinary identity-peer store.
@@ -718,9 +715,14 @@ func runIdentityPeerProcess() error {
 	if storageErr != nil {
 		return fmt.Errorf("prepare identity peer fixture storage: %w", storageErr)
 	}
-	manager, managerErr := acquire.NewManager(backing, &http.Client{Timeout: 5 * time.Second}, nil, nil)
-	if managerErr != nil {
-		return fmt.Errorf("prepare identity peer fixture manager: %w", managerErr)
+	var manager *acquire.Manager
+	lifecycle := configPath != "" && os.Getenv("IR_E2E_REPLICA_LIFECYCLE") == "1"
+	capture := lifecycle && role == "b"
+	if !capture {
+		manager, err = acquire.NewManager(backing, &http.Client{Timeout: 5 * time.Second}, nil, nil)
+		if err != nil {
+			return err
+		}
 	}
 	if configPath != "" {
 		identityFederation, err = e2eCrossFederationFromConfig(configPath)
@@ -731,9 +733,31 @@ func runIdentityPeerProcess() error {
 		if err != nil {
 			return fmt.Errorf("configure identity peer Witness: %w", err)
 		}
-		archive, archiveErr := newE2ECrossArchiveService()
-		if archiveErr != nil {
-			return archiveErr
+		catalogDir := filepath.Join(dataDir, "cross-replica", "archive-catalog")
+		var archive *e2eCrossArchiveService
+		if lifecycle {
+			replicaCatalog, err = archivecatalog.Open(catalogDir)
+			if err != nil {
+				return err
+			}
+			archive = &e2eCrossArchiveService{catalog: replicaCatalog}
+			if capture {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				manager, _, err = captureReplicaSource(ctx, backing, replicaCatalog)
+				cancel()
+				if err != nil {
+					return fmt.Errorf("capture replica source: %w", err)
+				}
+			}
+		} else {
+			archive, err = newE2ECrossArchiveService()
+			if err != nil {
+				return err
+			}
+			replicaCatalog, err = newE2ECrossArchiveCatalog(catalogDir, archive)
+			if err != nil {
+				return err
+			}
 		}
 		replicaLeases, replicaCiphertexts, archive.authorizer, _, err = newE2ECrossLeaseState(filepath.Join(dataDir, "cross-replica"), identity, registry, ownerAuthority, node, identityFederation, identityWitness)
 		if err != nil {
@@ -745,12 +769,14 @@ func runIdentityPeerProcess() error {
 		}
 		archive.replicas = replicaCiphertexts
 		archive.leases = replicaLeases
-		replicaCatalog, err = newE2ECrossArchiveCatalog(filepath.Join(dataDir, "cross-replica", "archive-catalog"), archive)
-		if err != nil {
-			return fmt.Errorf("prepare identity peer archive catalog: %w", err)
+		if capture {
+			var closeEngine func()
+			sourceManager, closeEngine, err = startReplicaEngine(manager, replicaCatalog, replicaCiphertexts, identity, ownerAuthority, node)
+			if err != nil {
+				return fmt.Errorf("start replica Engine: %w", err)
+			}
+			defer closeEngine()
 		}
-		sourceManager = &e2eCrossRecordingManager{Manager: manager, archive: archive, ciphertexts: replicaCiphertexts, identity: identity, authority: ownerAuthority, node: node}
-		sourceManager.resolve = authority.IdentityStateResolverFromFederated(identity, authority.NewFederatedIdentityResolver(registry, identityFederation, identityWitness))
 		peerSessions, err = newE2ECrossPeerSlot("node-"+role, identity, registry, ownerAuthority, node, identityFederation, identityWitness, archive)
 		if err != nil {
 			return err

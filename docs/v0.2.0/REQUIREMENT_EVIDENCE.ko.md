@@ -403,3 +403,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `cmd/identity-witness`의 `backup-inventory`와 `verify-restore`, `internal/witnessservice/restore.go` 및 `internal/identitywitness.Client.ExcludingWitness`를 연결했다. 별도 보존한 head·전환 승인 목록의 해시를 대조하고, 자신의 키를 제외한 기존 정족수로 모든 신원과 OwnerSubject를 새로 조회한다. 운영 절차와 한계는 [Witness 명세](PROTOCOL_WITNESS_V1.ko.md#witness-백업과-재가입-전-대조) 참조.
 - macOS에서 세 패키지 vet·일반·race 통과. `go test -race -count=10 -run 'TestProductionHTTPClientAgainstIndependentWitnessServices|TestLegacyApprovalStateIsBound' ./internal/witnessservice` 통과. 동일 프로세스의 HTTPS 서버 3개로 자체 응답 제외, 부분 게시, 오래된 백업과 동결, 동기화 후 재검사 및 전환 기록 유실을 검사했다. 실제 독립 운영자 재가입과 전체 클러스터 동시 롤백에 대한 보장은 아니다.
 - `TestDirectoryAndWitnessProcessRecovery`는 별도 프로세스에서 백업 목록을 생성한다. Linux에서는 격리한 루프백 IP SAN과 자식 프로세스 전용 CA 번들을 사용해 실제 CLI로 현재 백업, 잘못된 목록, 오래된 head, 수렴 후 재검증을 실행한다. macOS는 이 네 하위 시험을 명시적으로 건너뛴다. CI의 Discovery and witness process recovery 단계에서 각 결과를 별도로 확인한다.
+
+### M3·M9 — 설치기 및 Pion ICE 설정 경계
+
+- `e357d18a`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50689508033) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50689508030)는 통과했다. 복구 CLI의 current·wrong-inventory·stale-head·caught-up 네 하위 시험이 모두 Linux에서 실행됐다.
+- 그 이후 `scripts/test_install.py`의 `test_ice_uri_contract_matches_peer_runtime`에서 기존 검증이 URI 경로, 빈 쿼리 값 등을 허용하고 잘못된 IPv6에서 예외를 노출함을 재현했다. Control Plane의 장기 설정과 세션 검증도 같은 URI 검사를 사용하도록 했다. 지원하지 않는 STUN TLS를 평문으로 대체하지 않는다.
+- macOS에서 installer 56건 통과·Docker 전용 1건 제외. `internal/peertransport`·`cmd/control-plane` vet 및 일반·race 통과. `TestConfiguredICEURIsReachPion`과 `TestTURNAuthConfig` 계열 race 30회 통과. Pion PeerConnection 생성은 주소 형식 호환성만 확인한다. 외부 TURN 서버 도달성, TLS 신뢰 및 실제 WAN 경로는 별도 검증이 필요하다.

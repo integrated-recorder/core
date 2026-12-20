@@ -5,7 +5,9 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"fmt"
-	"net/url"
+	"net/netip"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -96,7 +98,7 @@ func (c TURNAuthConfig) validate() error {
 	if len(c.turnURLs) > 8 || len(c.stunURLs) > 8 || len(c.sharedSecret) > maxTURNSharedSecretBytes {
 		return ErrConfig
 	}
-	if len(c.stunURLs) > 0 && !validICEURLs(c.stunURLs, "stun", "stuns") {
+	if len(c.stunURLs) > 0 && !validICEURLs(c.stunURLs, "stun") {
 		return ErrConfig
 	}
 	if len(c.turnURLs) == 0 {
@@ -117,46 +119,55 @@ func (c TURNAuthConfig) validate() error {
 	return nil
 }
 
+// Only opaque ICE URIs reach Pion. Its server-reflexive gatherer supports
+// UDP STUN, not STUN over TLS. Never rewrite a secure scheme to plaintext.
+var iceURI = regexp.MustCompile(`^([a-zA-Z]+):([a-zA-Z0-9.-]+|\[[0-9a-fA-F:.]+\])(?::([0-9]{1,5}))?(?:\?transport=(tcp|udp))?$`)
+var iceDNSLabel = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
 func validICEURLs(values []string, schemes ...string) bool {
-	allowed := make(map[string]bool, len(schemes))
-	for _, scheme := range schemes {
-		allowed[scheme] = true
-	}
 	for _, raw := range values {
-		if len(raw) == 0 || len(raw) > maxICEURLBytes {
+		if !slices.Contains(schemes, iceScheme(raw)) {
 			return false
-		}
-		parsed, err := url.Parse(strings.TrimSpace(raw))
-		if err != nil || parsed.User != nil || parsed.Fragment != "" || !allowed[strings.ToLower(parsed.Scheme)] {
-			return false
-		}
-		authority := parsed
-		if parsed.Opaque != "" {
-			authority, err = url.Parse("//" + parsed.Opaque)
-			if err != nil || authority.User != nil || authority.Path != "" || authority.RawQuery != "" {
-				return false
-			}
-		}
-		if authority.Hostname() == "" || (authority.Path != "" && authority.Path != "/") {
-			return false
-		}
-		if port := authority.Port(); port != "" {
-			parsedPort, err := strconv.Atoi(port)
-			if err != nil || parsedPort < 1 || parsedPort > 65535 {
-				return false
-			}
-		} else if strings.HasSuffix(authority.Host, ":") {
-			return false
-		}
-		if parsed.RawQuery != "" {
-			query, err := url.ParseQuery(parsed.RawQuery)
-			if err != nil || strings.ToLower(parsed.Scheme) != "turn" && strings.ToLower(parsed.Scheme) != "turns" ||
-				len(query) != 1 || len(query["transport"]) != 1 || (query.Get("transport") != "udp" && query.Get("transport") != "tcp") {
-				return false
-			}
 		}
 	}
 	return len(values) > 0
+}
+
+func iceScheme(raw string) string {
+	if len(raw) > maxICEURLBytes {
+		return ""
+	}
+	parts := iceURI.FindStringSubmatch(raw)
+	if parts == nil {
+		return ""
+	}
+	scheme, host, port, transport := strings.ToLower(parts[1]), parts[2], parts[3], parts[4]
+	if scheme != "turn" && scheme != "turns" && (scheme != "stun" || transport != "") {
+		return ""
+	}
+	if port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return ""
+		}
+	}
+	if host[0] == '[' {
+		addr, err := netip.ParseAddr(host[1 : len(host)-1])
+		if err != nil || !addr.Is6() {
+			return ""
+		}
+	} else {
+		name := strings.TrimSuffix(host, ".")
+		if len(name) > 253 {
+			return ""
+		}
+		for _, part := range strings.Split(name, ".") {
+			if !iceDNSLabel.MatchString(part) {
+				return ""
+			}
+		}
+	}
+	return scheme
 }
 
 func webrtcICEServer(urls []string, username, credential string) webrtc.ICEServer {

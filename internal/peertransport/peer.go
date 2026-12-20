@@ -10,8 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/url"
-	"strings"
+
 	"sync"
 	"sync/atomic"
 	"time"
@@ -113,19 +112,8 @@ func validateICEConfig(config ICEConfig) error {
 		}
 		serverHasTURN := false
 		for _, raw := range server.URLs {
-			parsed, err := url.Parse(strings.TrimSpace(raw))
-			if err != nil || parsed.User != nil || parsed.Fragment != "" || parsed.Opaque == "" && parsed.Host == "" {
-				return ErrConfig
-			}
-			scheme := strings.ToLower(parsed.Scheme)
-			if parsed.RawQuery != "" {
-				query, queryErr := url.ParseQuery(parsed.RawQuery)
-				if (scheme != "turn" && scheme != "turns") || queryErr != nil || len(query) != 1 || len(query["transport"]) != 1 || (query.Get("transport") != "udp" && query.Get("transport") != "tcp") {
-					return ErrConfig
-				}
-			}
-			switch scheme {
-			case "stun", "stuns":
+			switch iceScheme(raw) {
+			case "stun":
 			case "turn", "turns":
 				serverHasTURN, hasTURN = true, true
 			default:

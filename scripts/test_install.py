@@ -492,6 +492,27 @@ class ReleaseSelectionTests(unittest.TestCase):
             disabled = install.cli_parser().parse_args(["--recordings-dir", "/tmp/records", "--disable-peer-ice"])
             self.assertEqual(install.peer_ice_settings(disabled, {"peer_ice": selected}), {})
 
+    def test_ice_uri_contract_matches_peer_runtime(self):
+        parser = install.cli_parser()
+        for value in ("stun://relay.example", "stun://relay.example/private", "stun:relay.example:",
+                      "stun:[::1", "stun:bad host", "stun:relay.example?private=", "stun:relay.example#",
+                      "stun:relay.example\n.test", "stun:bad$host", "stuns:relay.example"):
+            with self.subTest(value=value):
+                with self.assertRaises(install.InstallError) as caught:
+                    install.peer_ice_settings(parser.parse_args(["--peer-stun-urls", value]), None)
+                self.assertNotIn(value, str(caught.exception))
+        for query in ("?transport=tcp&token=", "?transport=&transport=tcp", "?transport=udp&", "?transport="):
+            with self.subTest(query=query), self.assertRaises(install.InstallError):
+                install.parse_ice_urls("turn:relay.example" + query, ("turn", "turns"), "TURN")
+        valid = ["stun:relay.example", "stun:[2001:db8::1]:3478", "stun:127.0.0.1:3478"]
+        saved = install.peer_ice_settings(parser.parse_args(["--peer-stun-urls", ",".join(valid)]), None)
+        self.assertEqual(saved["stun_urls"], valid)
+        self.assertEqual(install.peer_ice_settings(parser.parse_args([]), {"peer_ice": saved}), saved)
+        prior = {"peer_ice": {"stun_urls": ["stun://relay.example"]}}
+        with self.assertRaises(install.InstallError):
+            install.peer_ice_settings(parser.parse_args([]), prior)
+        self.assertEqual(install.peer_ice_settings(parser.parse_args(["--peer-stun-urls", ",".join(valid)]), prior), saved)
+
     def test_peer_ice_configuration_rejects_untrusted_urls_and_incomplete_turn_setup(self):
         for arguments in (
             ["--peer-turn-urls", "turn:user:pass@turn.example.test:3478"],

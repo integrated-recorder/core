@@ -140,6 +140,8 @@ Installer는 선택한 공식 Git tag에서 Docker image를 build합니다. Appl
 
 ### 선택적 피어 릴레이 (v0.2 개발 빌드)
 
+UDP STUN은 `--peer-stun-urls 'stun:stun.example.org:3478'`로 지정합니다. STUN과 TURN 목록은 각각 쉼표로 구분한 URI를 최대 8개까지 받습니다. DNS 이름, IPv4 또는 대괄호로 감싼 IPv6 주소를 사용해 `scheme:host[:port]`로 쓰고 `//`, 경로, 인증 정보, 프래그먼트는 넣지 않습니다. TURN에만 `?transport=tcp` 또는 `?transport=udp`를 붙일 수 있습니다. 현재 ICE 구현은 `stuns:`를 지원하지 않으며 보안 연결을 임의로 평문으로 바꾸지 않습니다. 저장된 URI가 거부되면 재시도할 때 올바른 목록을 명시하세요. 설치기의 형식 검사만으로 실제 연결 가능 여부를 알 수는 없습니다.
+
 직접 관리하는 coturn REST 배포에서는 설치 명령에 `--peer-turn-urls 'turns:relay.example.org:5349?transport=tcp' --peer-turn-secret-file /absolute/private/turn-secret`을 추가하고 주소를 실제 값으로 교체합니다. 컨테이너 UID 10001이 읽을 수 있는 소유자 전용(0400 또는 0600) 일반 파일을 사용합니다. 심볼릭 링크는 허용하지 않으며 줄바꿈 포함 1024바이트 이하, 앞뒤 공백 제거 후 32바이트 이상이어야 합니다. 공유 비밀을 맡길 수 있는 노드만 등록합니다. 비밀값은 URL, 네트워크 JSON, 로그, 명령행 인수에 넣지 않습니다.
 
 설치 후 교체할 때는 기존 파일이 없어도 새 파일 경로를 명시할 수 있습니다. 경로를 생략한 재시도에는 저장된 파일이 필요합니다. 릴레이 시험은 `--peer-ice-relay-only`를 지정하고 실제 릴레이 연결과 데이터 전송을 확인합니다. 직접 연결 협상을 다시 허용하려면 `--no-peer-ice-relay-only`, ICE 서버 설정을 모두 제거하려면 `--disable-peer-ice`를 사용합니다.

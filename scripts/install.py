@@ -228,33 +228,35 @@ def parse_ice_urls(value: str | None, allowed_schemes: tuple[str, ...], label: s
     if value is None or not value.strip():
         return []
     entries = [entry.strip() for entry in value.split(",")]
-    if len(entries) > MAX_ICE_URLS or any(not entry or len(entry) > 2048 for entry in entries):
-        raise InstallError(f"{label} must contain at most {MAX_ICE_URLS} valid ICE URLs.")
+    # Keep the raw URI grammar aligned with peertransport.validICEURLs.
+    # Never put a discarded path, userinfo, or query field into Compose.
+    if len(entries) > MAX_ICE_URLS or len(",".join(entries)) > 4096:
+        raise InstallError(f"{label} allows at most {MAX_ICE_URLS} ICE URLs and 4096 bytes.")
     for entry in entries:
-        parsed = urllib.parse.urlsplit(entry)
-        scheme = parsed.scheme.lower()
-        if scheme not in allowed_schemes or parsed.fragment or parsed.username is not None or parsed.password is not None:
-            raise InstallError(f"{label} contains an invalid ICE URL.")
-        # ICE URIs use scheme:authority rather than scheme://authority.
-        authority_text = parsed.netloc if parsed.netloc else parsed.path
-        authority = urllib.parse.urlsplit("//" + authority_text)
-        if not authority.hostname or authority.username is not None or authority.password is not None or authority.path:
-            raise InstallError(f"{label} contains an invalid ICE host.")
-        try:
-            port = authority.port
-        except ValueError:
-            raise InstallError(f"{label} contains an invalid ICE port.") from None
-        if port is not None and not 1 <= port <= 65535:
+        match = re.fullmatch(
+            r"([a-zA-Z]+):([a-zA-Z0-9.-]+|\[[0-9a-fA-F:.]+\])(?::([0-9]{1,5}))?(?:\?transport=(tcp|udp))?",
+            entry,
+        )
+        if not match or len(entry) > 2048:
+            raise InstallError(f"{label} requires scheme:host[:port], without credentials or paths.")
+        scheme, host, port, transport = match.groups()
+        scheme = scheme.lower()
+        if scheme == "stuns":
+            raise InstallError(f"{label} cannot use STUN over TLS with this ICE implementation. No downgrade was made.")
+        if scheme not in allowed_schemes or (transport and scheme not in ("turn", "turns")):
+            raise InstallError(f"{label} contains an unsupported ICE scheme or transport.")
+        if port and not 1 <= int(port) <= 65535:
             raise InstallError(f"{label} contains an invalid ICE port.")
-        try:
-            query = urllib.parse.parse_qs(parsed.query, strict_parsing=True) if parsed.query else {}
-        except ValueError:
-            raise InstallError(f"{label} contains a malformed query.") from None
-        if scheme in ("turn", "turns"):
-            if set(query) - {"transport"} or len(query.get("transport", [])) > 1 or (query and query.get("transport", [""])[0] not in ("udp", "tcp")):
-                raise InstallError(f"{label} contains an unsupported TURN transport query.")
-        elif query:
-            raise InstallError(f"{label} STUN URLs must not contain query parameters.")
+        if host.startswith("["):
+            try:
+                ipaddress.IPv6Address(host[1:-1])
+            except ValueError:
+                raise InstallError(f"{label} contains an invalid IPv6 address.") from None
+        else:
+            name = host.removesuffix(".")
+            if len(name) > 253 or any(not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+                                     for part in name.split(".")):
+                raise InstallError(f"{label} contains an invalid ICE hostname.")
     return entries
 
 
@@ -371,8 +373,10 @@ def peer_ice_settings(args: argparse.Namespace, existing: dict[str, Any] | None)
             or not isinstance(prior_secret, str) or not isinstance(prior_ttl, str) or not isinstance(prior_relay, bool)):
         raise InstallError("Stored peer networking settings are malformed; refusing to rewrite the Compose configuration.")
     result = {
-        "stun_urls": parse_ice_urls(",".join(prior_stun), ("stun", "stuns"), "stored STUN URLs") if prior_stun else [],
-        "turn_urls": parse_ice_urls(",".join(prior_turn), ("turn", "turns"), "stored TURN URLs") if prior_turn else [],
+        "stun_urls": parse_ice_urls(args.peer_stun_urls if args.peer_stun_urls is not None else ",".join(prior_stun),
+                                    ("stun",), "STUN URLs"),
+        "turn_urls": parse_ice_urls(args.peer_turn_urls if args.peer_turn_urls is not None else ",".join(prior_turn),
+                                    ("turn", "turns"), "TURN URLs"),
         "turn_secret_file": prior_secret,
         "credential_ttl": prior_ttl,
         "relay_only": prior_relay,
@@ -381,10 +385,6 @@ def peer_ice_settings(args: argparse.Namespace, existing: dict[str, Any] | None)
         result["turn_secret_file"] = str(validate_private_turn_secret(Path(result["turn_secret_file"])))
     if result["credential_ttl"] and not re.fullmatch(r"(?:[1-9]|10)m", result["credential_ttl"]):
         raise InstallError("Stored TURN credential TTL is invalid.")
-    if args.peer_stun_urls is not None:
-        result["stun_urls"] = parse_ice_urls(args.peer_stun_urls, ("stun", "stuns"), "--peer-stun-urls")
-    if args.peer_turn_urls is not None:
-        result["turn_urls"] = parse_ice_urls(args.peer_turn_urls, ("turn", "turns"), "--peer-turn-urls")
     if args.peer_turn_secret_file is not None:
         if not args.peer_turn_secret_file.strip():
             result["turn_secret_file"] = ""

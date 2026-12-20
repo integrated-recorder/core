@@ -92,6 +92,12 @@ func TestTURNAuthConfigRejectsUnsafeOrInconsistentConfiguration(t *testing.T) {
 		ttl       time.Duration
 		relayOnly bool
 	}{
+		{name: "Pion rejects hierarchical STUN", stun: []string{"stun://relay.example"}},
+		{name: "Pion rejects hierarchical TURN", turn: []string{"turn://relay.example"}, secret: validSecret},
+		{name: "STUN over TLS cannot gather reflexive candidates", stun: []string{"stuns:relay.example"}},
+		{name: "invalid ICE host", stun: []string{"stun:bad$host"}},
+		{name: "empty fragment", stun: []string{"stun:relay.example#"}},
+		{name: "unknown empty query", turn: []string{"turn:relay.example?transport=tcp&"}, secret: validSecret},
 		{name: "turn missing shared secret", turn: []string{"turn:turn.example.test:3478"}},
 		{name: "short shared secret", turn: []string{"turn:turn.example.test:3478"}, secret: []byte("too-short")},
 		{name: "secret without turn", secret: validSecret},
@@ -123,5 +129,30 @@ func TestTURNAuthConfigRejectsInvalidNodeAndTime(t *testing.T) {
 	nodeID, _ := identityprotocol.NodeID(publicKey)
 	if _, err := config.ICE(nodeID, time.Time{}); err == nil {
 		t.Fatal("zero credential timestamp was accepted")
+	}
+}
+
+func TestConfiguredICEURIsReachPion(t *testing.T) {
+	nodeID, _ := identityprotocol.NodeID(make(ed25519.PublicKey, ed25519.PublicKeySize))
+	cfg, err := NewTURNAuthConfig([]string{"turns:relay.example:5349?transport=tcp", "turn:[2001:db8::1]?transport=udp"}, []string{"stun:stun.example", "stun:127.0.0.1:3478", "stun:[2001:db8::2]:3478"}, make([]byte, 32), 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ice, err := cfg.ICE(nodeID, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := NewPeerConnection(ice)
+	if err != nil {
+		t.Fatalf("Pion failed before ICE gathering: %v", err)
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"turn://relay.example:3478", "stun:/path", "turn:[not-an-ip]", "turn:host?transport=udp&private="} {
+		ice.Servers[1].URLs = []string{invalid}
+		if validateICEConfig(ice) != ErrConfig {
+			t.Fatalf("direct ICE configuration admitted %q", invalid)
+		}
 	}
 }

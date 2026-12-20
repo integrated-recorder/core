@@ -140,6 +140,8 @@ Omit the option to reuse pinned values. Complete any pending installation with u
 
 ### Optional peer relay (v0.2 development builds)
 
+Use `--peer-stun-urls 'stun:stun.example.org:3478'` for UDP STUN. Each STUN or TURN list accepts up to eight comma-separated URIs with a DNS name, IPv4 or bracketed IPv6 address. Write `scheme:host[:port]` without `//`, paths, credentials or fragments. Only TURN accepts `?transport=tcp` or `?transport=udp`. The current ICE gatherer does not support `stuns:`. No secure endpoint is downgraded. If a saved URI is rejected, pass a corrected list explicitly on retry. The installer validates syntax, not network reachability.
+
 For a coturn REST deployment under your control, add `--peer-turn-urls 'turns:relay.example.org:5349?transport=tcp' --peer-turn-secret-file /absolute/private/turn-secret` to the installer. Replace the example with your actual address. Use a dedicated regular file readable by container UID 10001, owner access only (0400 or 0600), no symlink, at most 1024 bytes including line endings and at least 32 bytes after trimming whitespace. Only enroll nodes trusted to hold the shared secret. Never put its contents in URLs, network JSON, logs or shell arguments.
 
 To rotate after installation, explicitly select a new private file path, even if the old file is gone. Retries without a replacement still require the saved file. Use `--peer-ice-relay-only` for a relay test. Confirm an actual relayed peer connection and data transfer before counting the test. Return to direct negotiation with `--no-peer-ice-relay-only`. Use `--disable-peer-ice` to remove all configured ICE servers.

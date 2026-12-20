@@ -117,6 +117,7 @@ export function RemoteArchiveBrowser() {
   const [playbackMessage, setPlaybackMessage] = useState('')
   const [peerRecoveryPending, setPeerRecoveryPending] = useState(false)
   const [restoreConfirmed, setRestoreConfirmed] = useState(false)
+  const restoreRequest = useRef<AbortController | null>(null)
   const [restorePending, setRestorePending] = useState(false)
   const [restoreError, setRestoreError] = useState('')
   const [playingCopy, setPlayingCopy] = useState<string | null>(null)
@@ -168,6 +169,11 @@ export function RemoteArchiveBrowser() {
   const canStartPlayback = !capabilities.error && selectedPeerConnected && selectedGrantActive && Boolean(selectedSnapshot && nodeID)
 
   const clearPlayback = useCallback(() => {
+    // Abort is best effort. Publication may already have committed on the
+    // server. Never let an old request update a later playback session.
+    restoreRequest.current?.abort()
+    restoreRequest.current = null
+    setRestorePending(false)
     playbackAttemptRef.current++
     playbackScopeRef.current = null
     hlsRef.current?.destroy()
@@ -199,41 +205,40 @@ export function RemoteArchiveBrowser() {
     const snapshot = selectedSnapshot?.snapshot
     const dek = dekRef.current
     const grant = selectedRestoreGrant
-    if (!snapshot || !dek || !grant || !playbackKeyEpoch || !restoreHTTPS || !restoreConfirmed || restorePending) return
+    if (!snapshot || !dek || !grant || !playbackKeyEpoch || !restoreHTTPS || !restoreConfirmed || restoreRequest.current) return
     if (grant.snapshot_id && grant.snapshot_id !== snapshot.snapshot_id) return
+    const request = new AbortController()
+    restoreRequest.current = request
     setRestorePending(true)
     setRestoreError('')
     setRestoredCopy(null)
-    let encodedKey = ''
     try {
-      encodedKey = base64UrlBytes(dek)
       const result = await replicaRestoresAPI.restore({
         owner_subject_id: grant.owner_subject_id,
         grant_hash: grant.grant_hash,
         archive_id: snapshot.content.archive_id,
         snapshot_id: snapshot.snapshot_id,
         key_epoch: playbackKeyEpoch,
-        data_key: encodedKey,
+        data_key: base64UrlBytes(dek),
         confirm_plaintext_restore: true,
-      })
+      }, request.signal)
+      if (restoreRequest.current !== request) return
       if (result.archive_id !== snapshot.content.archive_id || result.snapshot_id !== snapshot.snapshot_id || result.read_only !== true ||
         !result.recording_id || (result.playlist_url !== undefined && !isSafeRestoredPlaylistURL(result))) {
         throw new TypeError('restored archive response is invalid')
       }
+      restoreRequest.current = null
       setRestoredCopy(result)
       void restoredCopiesQuery.refetch()
       setPlaybackMessage(t('identity.remoteArchiveRestored'))
       clearPlayback()
     } catch (cause) {
+      if (restoreRequest.current !== request) return
+      restoreRequest.current = null
       setRestoreError(errorMessage(cause))
       clearPlayback()
       setRecoveryPhrase('')
       setRecoveryFile(null)
-    } finally {
-      // The encoded key exists only for this explicit HTTPS request. clearPlayback
-      // also zeroes the original DEK so it cannot linger in the player.
-      encodedKey = ''
-      setRestorePending(false)
     }
   }
 
@@ -345,6 +350,8 @@ export function RemoteArchiveBrowser() {
   }, [capabilities.data, clearPlayback, playbackPlan, t])
 
   useEffect(() => () => {
+    restoreRequest.current?.abort()
+    restoreRequest.current = null
     headRequestRef.current++
     playbackAttemptRef.current++
     hlsRef.current?.destroy()

@@ -58,15 +58,15 @@ export const replicaImportsAPI = {
     api<{ lease: import('@/types/api').ReplicaLeaseSummary; snapshot_id: string; objects: number }>('/api/replica-imports', { method: 'POST', body }),
 }
 // Do not follow a redirect that could replay a key-bearing POST.
-async function postArchiveKey<T>(path: string, body: unknown): Promise<T> {
+async function postArchiveKey<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   if (window.location.protocol !== 'https:') throw new APIError(426, 'HTTPS required', undefined, 'https_required')
-  return api<T>(path, { method: 'POST', body, mode: 'same-origin', redirect: 'error' })
+  return api<T>(path, { method: 'POST', body, mode: 'same-origin', redirect: 'error', signal })
 }
 
 export const replicaRestoresAPI = {
   list: (after = '') => api<import('@/types/api').RestoredArchiveCopies>('/api/restored-archives' + (after ? '?after=' + encodeURIComponent(after) : '')),
-  restore: (body: { owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; key_epoch: string; data_key: string; confirm_plaintext_restore: true }) =>
-    postArchiveKey<import('@/types/api').RestoredArchiveCopy>('/api/replica-restores', body),
+  restore: (body: { owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; key_epoch: string; data_key: string; confirm_plaintext_restore: true }, signal?: AbortSignal) =>
+    postArchiveKey<import('@/types/api').RestoredArchiveCopy>('/api/replica-restores', body, signal),
 }
 export const replicaLeasesAPI = {
   list: () => api<ReplicaLeaseList>('/api/replica-leases'),

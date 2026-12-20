@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { globalIdentityAPI, peerArchivesAPI } from '@/api'
 import { openArchiveDEK } from '@/identity/cryptoarchive'
@@ -93,7 +93,7 @@ function renderBrowser(seedEmptyRestoredList = true) {
   return queryClient
 }
 
-function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlaylist = true, protocol = 'https:') {
+function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlaylist = true, protocol = 'https:', restoreGate?: Promise<void>) {
   vi.stubGlobal('window', new Proxy(window, {
     get(target, property) {
       if (property === 'location') return { ...target.location, protocol }
@@ -120,6 +120,7 @@ function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlay
     else if (path.includes('/manifest?')) body = { replica_manifest_version: 'ir.replica-manifest/1', archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, key_epoch: '7', objects: [] }
     else if (path.includes('/key-envelope?')) body = { envelope_version: 'ir.key-envelope/1' }
     else if (path === '/api/replica-restores') {
+      await restoreGate
       status = restoreStatus
       body = restoreStatus === 200
         ? { recording_id: 'rec_AAAAAAAAAAAAAAAAAAAAAA', archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, read_only: true, ...(includePlaylist ? { playlist_url: '/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/play/index.m3u8' } : {}) }
@@ -591,6 +592,29 @@ describe('remote archive browser', () => {
     })
     expect(dek.every(byte => byte === 0)).toBe(true)
     expect(screen.getByRole('link', { name: '복원된 복사본 재생목록 열기' })).toHaveAttribute('href', '/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/play/index.m3u8')
+  })
+
+  it.each(['pagehide', 'unmount'])('abandons the restore request on %s and ignores a late successful response', async event => {
+    const dek = new Uint8Array(32).fill(0x7b)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const requests = prepareRestoreBrowser(dek, 200, true, 'https:', gate)
+    renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    await screen.findByText('확인된 키 Epoch: 7')
+    fireEvent.click(screen.getByLabelText('이 장치에 평문 복사본을 저장하는 것을 확인합니다.'))
+    fireEvent.click(screen.getByRole('button', { name: '읽기 전용 복사본 복원' }))
+    const request = requests.find(item => item.path === '/api/replica-restores')
+    expect(request).toBeDefined()
+    if (event === 'unmount') cleanup()
+    else fireEvent(window, new Event('pagehide'))
+    await act(async () => { release(); await gate })
+    expect(dek.every(byte => byte === 0)).toBe(true)
+    expect(screen.queryAllByText('불변 읽기 전용 복사본을 복원했습니다.')).toHaveLength(0)
+    expect(request?.init?.signal?.aborted).toBe(true)
   })
 
   it('clears the transient key and reports a safe error when restore fails', async () => {

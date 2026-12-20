@@ -244,7 +244,12 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
     const result = destination.waitForResponse(r => new URL(r.url()).pathname === '/api/owner-authority/events' && r.request().method() === 'POST')
     await destination.getByRole('button', { name: '모든 pending Archive 완료 서명' }).click()
     const completed = await result
-    expect(completed.ok()).toBe(true)
+    if (!completed.ok()) {
+      const body: unknown = await completed.json().catch(() => null)
+      const code = body && typeof body === 'object' && 'error_code' in body ? body.error_code : undefined
+      const safe = typeof code === 'string' && /^(owner_authority_[a-z_]+|archive_rekey_required|permission_denied|audit_unavailable)$/u.test(code)
+      throw new Error(`Rekey completion failed (HTTP ${completed.status()}, ${safe ? code : 'unknown'})`)
+    }
     const verified = await completed.json() as OwnerAuthoritySubject
     expect(verified.subject.controller.id).toBe(next.identityID)
     expect(verified.archive_ids).toContain(archiveID)

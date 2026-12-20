@@ -1000,14 +1000,7 @@ func validateSubjectLog(record authoritySubjectDisk, resolve AuthorityIdentityRe
 	if len(record.Events) == 0 || len(record.Events) > maxAuthorityEvents || record.SubjectID == "" {
 		return AuthoritySnapshot{}, ErrAuthorityStore
 	}
-	first := record.Events[0]
-	identity, err := resolve(first.Event.IdentityID, first.Event.IdentityHead, now)
-	if err != nil || identity.IdentityID != first.Event.IdentityID || identity.HeadHash != first.Event.IdentityHead {
-		return AuthoritySnapshot{}, ErrStaleIdentity
-	}
-	if err := verifyEventSignature(first, identity); err != nil {
-		return AuthoritySnapshot{}, err
-	}
+	// replayAuthorityEvents validates the first signature and create payload.
 	state, err := replayAuthorityEvents(record.Events, resolve, now)
 	if err != nil {
 		return AuthoritySnapshot{}, err
@@ -1068,6 +1061,28 @@ func replayAuthorityEvents(events []SignedAuthorityEvent, resolve AuthorityIdent
 	if len(events) == 0 || len(events) > maxAuthorityEvents {
 		return AuthoritySnapshot{}, ErrAuthorityStore
 	}
+	// Each historical lookup can require a full Discovery and Witness round
+	// trip. Resolve an immutable (identity, head) once per replay, never a
+	// floating current head. Every event still verifies its own signature.
+	started := time.Now()
+	lookup := resolve
+	type historicalHead struct{ id, hash string }
+	history := make(map[historicalHead]IdentityState)
+	resolve = func(id, head string, at time.Time) (IdentityState, error) {
+		if head == "" || !at.Equal(now) {
+			return lookup(id, head, at)
+		}
+		key := historicalHead{id, head}
+		if state, ok := history[key]; ok {
+			return state, nil
+		}
+		state, err := lookup(id, head, at)
+		if err != nil || state.IdentityID != id || state.HeadHash != head || validateIdentityState(state, at) != nil {
+			return IdentityState{}, ErrStaleIdentity
+		}
+		history[key] = state
+		return state, nil
+	}
 	first := events[0]
 	identity, err := resolve(first.Event.IdentityID, first.Event.IdentityHead, now)
 	if err != nil || identity.IdentityID != first.Event.IdentityID || identity.HeadHash != first.Event.IdentityHead {
@@ -1110,6 +1125,12 @@ func replayAuthorityEvents(events []SignedAuthorityEvent, resolve AuthorityIdent
 		}
 		if err := applyNextEvent(&state, event, resolve, now); err != nil {
 			return AuthoritySnapshot{}, err
+		}
+	}
+	finished := now.Add(time.Since(started))
+	for _, observed := range history {
+		if validateIdentityState(observed, finished) != nil {
+			return AuthoritySnapshot{}, ErrStaleIdentity
 		}
 	}
 	return state, nil

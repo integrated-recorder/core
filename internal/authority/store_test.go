@@ -1043,9 +1043,45 @@ func TestNewControllerMustAcknowledgeCompleteRekeyForEveryTransferredArchive(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	completed, err := reopened.Snapshot(f.subject.ID, resolve, f.now.Add(4*time.Minute))
+	// Exact historical keys are immutable within one replay. Current
+	// authority still requires an independent observation on each call.
+	historical, live := 0, 0
+	counted := func(id, head string, at time.Time) (IdentityState, error) {
+		if head == "" {
+			live++
+		} else {
+			historical++
+		}
+		return resolve(id, head, at)
+	}
+	completed, err := reopened.Snapshot(f.subject.ID, counted, f.now.Add(4*time.Minute))
+	if historical != 2 || live != 1 {
+		t.Fatalf("one replay: historical=%d live=%d", historical, live)
+	}
+	if _, err := reopened.Snapshot(f.subject.ID, counted, f.now.Add(4*time.Minute)); err != nil || historical != 4 || live != 2 {
+		t.Fatalf("independent replay: historical=%d live=%d err=%v", historical, live, err)
+	}
 	if err != nil || len(completed.RekeyRequiredArchives) != 0 || completed.RekeyRequiredSinceHash != "" {
 		t.Fatalf("rekey acknowledgement did not survive replay: pending=%v transferHash=%q err=%v", completed.RekeyRequiredArchives, completed.RekeyRequiredSinceHash, err)
+	}
+	for _, fault := range []string{"expired during replay", "frozen live head", "historical witness unavailable"} {
+		t.Run(fault, func(t *testing.T) {
+			unavailable := func(id, head string, at time.Time) (IdentityState, error) {
+				state, err := resolve(id, head, at)
+				switch {
+				case fault == "expired during replay" && id == f.identityID:
+					state.FreshUntil = at.Add(time.Nanosecond)
+				case fault == "frozen live head" && head == "":
+					state.Frozen = true
+				case fault == "historical witness unavailable" && id == f.identityID:
+					return IdentityState{}, ErrStaleIdentity
+				}
+				return state, err
+			}
+			if _, err := reopened.Snapshot(f.subject.ID, unavailable, f.now.Add(4*time.Minute)); !errors.Is(err, ErrStaleIdentity) {
+				t.Fatalf("stale history accepted: %v", err)
+			}
+		})
 	}
 	if err := reopened.Authorize(f.subject.ID, resolve, f.now.Add(4*time.Minute), f.delegate, f.archiveID, "", "archive.view"); !errors.Is(err, ErrDenied) {
 		t.Fatalf("cleared rekey gate unexpectedly authorized an unissued grant: %v", err)

@@ -121,7 +121,7 @@ export async function openPlaybackEnvelope(
  * identity. The browser derives its normal recovery signing key and submits
  * standard signed OwnerSubject events through the real authenticated API.
  */
-export async function createCrossIdentityPlaybackAuthority(phrase: string, audienceNodeID: string, archiveID: string, sourceNodeID?: string, replicationProviderNodeIDs: string[] = []) {
+export async function createCrossIdentityPlaybackAuthority(phrase: string, audienceNodeID: string, archiveID: string, sourceNodeID?: string, replicationProviderNodeIDs: string[] = [], allowSourceTombstone = false) {
   const session = await authAPI.session()
   if (!session.authenticated) throw new Error('controller local Owner session is unavailable')
   const entropy = recoveryEntropyFromMnemonic(phrase)
@@ -188,7 +188,7 @@ export async function createCrossIdentityPlaybackAuthority(phrase: string, audie
       const replicaGrant = {
         grant_version: 'ir.capability.grant/1' as const, subject_id: ownerSubjectID,
         issuer: subject.controller, audience: { kind: 'node' as const, id: nodeID },
-        archive_id: archiveID, actions: ['archive.replicate'], not_before: replicaAt,
+        archive_id: archiveID, actions: allowSourceTombstone && nodeID === sourceNodeID ? ['archive.delete', 'archive.replicate'] : ['archive.replicate'], not_before: replicaAt,
         expires_at: formatAuthorityTimestamp(new Date(Date.now() + 60 * 60 * 1000)),
         delegation_depth: '0', nonce: createCapabilityNonce(),
         policy_epoch: current.subject.policy_epoch, issuer_key_id: keys.signerKeyId,

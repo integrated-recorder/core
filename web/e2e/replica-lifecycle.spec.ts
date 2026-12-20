@@ -84,7 +84,7 @@ async function nodePage(browser: Browser, url: string): Promise<{ context: Brows
   return { context, page }
 }
 
-test('same-host processes: signed Offer → recipient inbox → explicit import persists active lease', async ({ browser }) => {
+test('same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → tombstone', async ({ browser }) => {
   test.setTimeout(240_000)
   const dataDir = process.env.IR_E2E_DATA_DIR
   if (!dataDir) throw new Error('isolated E2E data directory is missing')
@@ -131,8 +131,8 @@ test('same-host processes: signed Offer → recipient inbox → explicit import 
     await b.page.route('**/__e2e/replica-authority.js', route => route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: bundle }))
     await b.page.addScriptTag({ url: '/__e2e/replica-authority.js' })
     const authority = await b.page.evaluate(async ({ phrase, sourceNodeID, providerNodeID, archiveID }) => {
-      const harness = (window as unknown as { IRCrossIdentityAuthorityTest: { createCrossIdentityPlaybackAuthority: (phrase: string, nodeID: string, archiveID: string, sourceNodeID?: string, providerNodeIDs?: string[]) => Promise<{ ownerSubjectID: string; restoreGrantHash: string }> } }).IRCrossIdentityAuthorityTest
-      return harness.createCrossIdentityPlaybackAuthority(phrase, providerNodeID, archiveID, sourceNodeID, [providerNodeID])
+      const harness = (window as unknown as { IRCrossIdentityAuthorityTest: { createCrossIdentityPlaybackAuthority: (phrase: string, nodeID: string, archiveID: string, sourceNodeID?: string, providerNodeIDs?: string[], allowSourceTombstone?: boolean) => Promise<{ ownerSubjectID: string; restoreGrantHash: string }> } }).IRCrossIdentityAuthorityTest
+      return harness.createCrossIdentityPlaybackAuthority(phrase, providerNodeID, archiveID, sourceNodeID, [providerNodeID], true)
     }, { phrase: source.phrase, sourceNodeID: source.nodeID, providerNodeID: cNode.node.node_id, archiveID })
 
     await c.page.goto(`${nodeCURL}/account/security`)
@@ -220,7 +220,15 @@ test('same-host processes: signed Offer → recipient inbox → explicit import 
       const path = new URL(response.url()).pathname
       if (path.includes('/api/peer-archives/') && path.includes('/objects/')) encryptedObjects.push({ url: response.url(), status: response.status() })
     })
-    await c.page.getByRole('button', { name: '복호화 재생' }).click()
+    // Key discovery precedes two authenticated peer round trips. Observe
+    // both responses separately from the browser's decryption/render step.
+    const [manifest, envelope] = await Promise.all([
+      c.page.waitForResponse(r => new URL(r.url()).pathname.endsWith(`/snapshots/${offer.lease.snapshot_id}/manifest`)),
+      c.page.waitForResponse(r => new URL(r.url()).pathname.endsWith(`/snapshots/${offer.lease.snapshot_id}/key-envelope`)),
+      c.page.getByRole('button', { name: '복호화 재생' }).click(),
+    ] as const)
+    expect(manifest.status()).toBe(200)
+    expect(envelope.status()).toBe(200)
     await expect(c.page.getByText('복구 키가 브라우저에서 검증되었습니다. 재생 버튼을 누르세요.', { exact: true })).toBeVisible({ timeout: 15_000 })
     const video = c.page.locator('video')
     await expect(video).toBeVisible()
@@ -297,6 +305,30 @@ test('same-host processes: signed Offer → recipient inbox → explicit import 
       await anonymous.close()
     }
     expect(restoredHashes.sort()).toEqual(expectedHashes.sort())
+
+    // Only the source has the signed delete grant. A receipt ends remote
+    // replication authority without recalling an explicitly published copy.
+    await b.page.goto(`${nodeBURL}/account/security`)
+    await b.page.getByLabel('대상 녹화 ID', { exact: true }).fill(recordingID)
+    await b.page.getByRole('button', { name: '아카이브 확인', exact: true }).click()
+    const submit = b.page.getByRole('button', { name: '삭제 결정 기록 및 전달', exact: true })
+    await expect(submit).toBeEnabled()
+    b.page.once('dialog', dialog => dialog.accept())
+    const decisionPromise = b.page.waitForResponse(response =>
+      response.url().endsWith('/api/replica-tombstones') && response.request().method() === 'POST',
+    )
+    await submit.click()
+    const decision = await decisionPromise
+    expect(decision.status()).toBe(200)
+    expect(await decision.json()).toMatchObject({
+      archive_id: archiveID, local_decision: 'durable', physical_deletion_performed: false,
+    })
+    await expect.poll(async () => {
+      const response = await c.page.request.get(new URL('/api/replica-leases', nodeCURL).href)
+      const state = await response.json() as { tombstones: Array<{ archive_id: string; frozen: boolean }> }
+      return state.tombstones.some(item => item.archive_id === archiveID && !item.frozen)
+    }).toBe(true)
+    expect((await c.page.request.get(masterURL.href)).status()).toBe(200)
   } finally {
     await c.context.close()
     await b.context.close()

@@ -1956,3 +1956,25 @@ func TestProviderEnrollmentAfterStoreOpen(t *testing.T) {
 		t.Fatalf("duplicate reservation or stale identity: %v", err)
 	}
 }
+
+type unexpectedReceiptLookup struct{ allowAuthority }
+
+func (unexpectedReceiptLookup) PreparePublication(context.Context, string, time.Time) (DurableAuthority, error) {
+	panic("missing local consent reached remote publication lookup")
+}
+
+func TestFederatedProviderRequiresLocalConsentBeforeReceiptProcessing(t *testing.T) {
+	f := newLeaseFixture(t)
+	offer := f.signedOffer(t, f.offer.LeaseID)
+	if _, err := f.store.IssueOffer(t.Context(), offer); err != nil {
+		t.Fatal(err)
+	}
+	receipt := f.signedAcceptance(t, offer)
+	f.store.localProviderNodeID = offer.Offer.ProviderNodeID
+	f.store.authorizer = unexpectedReceiptLookup{}
+	for _, accept := range []func(context.Context, SignedAcceptance) (Lease, error){f.store.AcceptProvider, f.store.Accept} {
+		if _, err := accept(t.Context(), receipt); !errors.Is(err, ErrDenied) {
+			t.Fatalf("unguarded local receipt was processed: %v", err)
+		}
+	}
+}

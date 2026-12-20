@@ -301,6 +301,14 @@ func TestNodeKeyDelegationAndRevocationAreRootAuthorizedAndPersistent(t *testing
 	if err != nil || len(loaded.NodeIDs) != 1 || loaded.NodeIDs[0] != nodeID {
 		t.Fatalf("node delegation did not survive reopen: snapshot=%+v err=%v", loaded, err)
 	}
+	published := 0
+	publish := func() error { published++; return nil }
+	if err := store.WithDelegatedNode(loaded.IdentityID, loaded.HeadHash, nodeID, publish); err != nil || published != 1 {
+		t.Fatalf("current delegation denied: %v count=%d", err, published)
+	}
+	if err := store.WithDelegatedNode(loaded.IdentityID, initial.HeadHash, nodeID, publish); !errors.Is(err, ErrDelegationChanged) || published != 1 {
+		t.Fatalf("stale head accepted: %v count=%d", err, published)
+	}
 	revoke, revokeSignature := signNodeRevoke(t, loaded.IdentityID, "2", loaded.HeadHash, nodeID)
 	if err := reopened.ApplyNodeEvent(revoke, revokeSignature); err != nil {
 		t.Fatalf("apply recovery-root-signed Node Key revocation: %v", err)
@@ -308,6 +316,11 @@ func TestNodeKeyDelegationAndRevocationAreRootAuthorizedAndPersistent(t *testing
 	final, _, err := reopened.Snapshot()
 	if err != nil || len(final.NodeIDs) != 0 || final.Sequence != "2" {
 		t.Fatalf("revoked node projection=%+v err=%v", final, err)
+	}
+	for _, head := range []string{loaded.HeadHash, final.HeadHash} {
+		if err := store.WithDelegatedNode(loaded.IdentityID, head, nodeID, publish); !errors.Is(err, ErrDelegationChanged) || published != 1 {
+			t.Fatalf("revoked delegation accepted: %v count=%d", err, published)
+		}
 	}
 }
 

@@ -1178,6 +1178,7 @@ type PeerCommandSigner interface {
 type RequestScope struct {
 	// Local only. An inbox selection must survive paging and receipt retries.
 	ExpectedOffer    *lease.PendingOffer
+	ConsentGuard     authority.PublicationGuard
 	ResumeOnly       bool // Automatic retries require an existing durable consent receipt.
 	IdentityID       string
 	IdentityHead     string
@@ -1673,7 +1674,13 @@ func (c *Client) AcceptReplicaOffer(ctx context.Context, destination *lease.Stor
 		}
 		// The destination is the receiving provider's local durable store. Its
 		// explicit consent must reserve capacity atomically with acceptance.
-		accepted, acceptErr := destination.AcceptProvider(ctx, signed)
+		var accepted lease.Lease
+		var acceptErr error
+		if c.scope.ConsentGuard != nil {
+			accepted, acceptErr = destination.AcceptWithConsent(ctx, signed, lease.ProviderConsent{Chain: c.scope.GrantChain, Guard: c.scope.ConsentGuard})
+		} else {
+			accepted, acceptErr = destination.AcceptProvider(ctx, signed)
+		}
 		if acceptErr != nil {
 			// Another caller may have durably accepted the same offer between
 			// our read and mutation. Reuse that exact signed receipt; never mint

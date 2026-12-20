@@ -328,10 +328,10 @@ func (s *Server) replicaImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope, ok := s.replicaImportScope(w, r, request)
-	scope.ExpectedOffer = request.ExpectedOffer
 	if !ok {
 		return
 	}
+	scope.ExpectedOffer = request.ExpectedOffer
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
 	releaseImport, gateErr := s.replicaImportGate.Acquire(ctx, request.LeaseID)
@@ -448,12 +448,34 @@ func (s *Server) replicaImportScope(w http.ResponseWriter, r *http.Request, requ
 		writeCodedError(w, http.StatusForbidden, "replica_import_denied", "The capability is expired, revoked, stale, or does not authorize this archive.")
 		return peerapi.RequestScope{}, false
 	}
+	principal, _ := authn.PrincipalFromContext(r.Context())
+	token := authn.SessionToken(r)
+	// Lease -> OwnerSubject -> local identity -> auth. Neither the remote request nor a
+	// witness refresh may run inside the local session lock.
+	consent := func(commit func() error) error {
+		if s.auth == nil {
+			return lease.ErrDenied
+		}
+		return s.globalIdentity.WithDelegatedNode(localIdentity.IdentityID, identityState.HeadHash, node.NodeID, func() error {
+			return s.auth.WithSessionPermission(token, principal.UserID, authn.PermissionRecordingExport, func() error {
+				return commitFreshReplicaConsent(now, time.Now().UTC(), identityState.FreshUntil, sourceIdentityState.FreshUntil, commit)
+			})
+		})
+	}
 	return peerapi.RequestScope{
-		IdentityID: localIdentity.IdentityID, IdentityHead: identityState.HeadHash, NodeID: node.NodeID,
+		ConsentGuard: consent,
+		IdentityID:   localIdentity.IdentityID, IdentityHead: identityState.HeadHash, NodeID: node.NodeID,
 		TargetIdentityID: sourceIdentityID, TargetNodeID: request.SourceNodeID,
 		OwnerSubjectID: request.OwnerSubjectID, ArchiveID: request.ArchiveID, SnapshotID: request.SnapshotID,
 		Action: "archive.replicate", GrantChain: chain, Resolve: peerprotocol.IdentityResolver(resolve), Signer: s.nodeIdentity,
 	}, true
+}
+
+func commitFreshReplicaConsent(observed, checked, localUntil, sourceUntil time.Time, commit func() error) error {
+	if checked.Before(observed) || !checked.Before(localUntil) || !checked.Before(sourceUntil) {
+		return lease.ErrDenied
+	}
+	return commit()
 }
 
 type replicaReadbackRequest struct {

@@ -592,7 +592,18 @@ type PublicationObservation struct {
 }
 
 func (s *Store) AuthorizeChainAtObservation(observation *PublicationObservation, subjectID string, chain []SignedGrant, resolve AuthorityIdentityResolver, clock func() time.Time, audience Principal, archiveID, snapshotID, action string, guard PublicationGuard, publish func() error) error {
-	if s == nil || resolve == nil || clock == nil || len(chain) == 0 || guard == nil || publish == nil {
+	return s.AuthorizeGrantsAtObservation(observation, subjectID, resolve, clock, archiveID, snapshotID, action, guard, publish, PublicationGrant{Audience: audience, Chain: chain})
+}
+
+// PublicationGrant identifies one principal whose exact chain must still be
+// valid at publication. All grants are checked against one locked history.
+type PublicationGrant struct {
+	Audience Principal
+	Chain    []SignedGrant
+}
+
+func (s *Store) AuthorizeGrantsAtObservation(observation *PublicationObservation, subjectID string, resolve AuthorityIdentityResolver, clock func() time.Time, archiveID, snapshotID, action string, guard PublicationGuard, publish func() error, grants ...PublicationGrant) error {
+	if s == nil || resolve == nil || clock == nil || len(grants) == 0 || guard == nil || publish == nil {
 		return ErrDenied
 	}
 	s.mu.Lock()
@@ -624,13 +635,19 @@ func (s *Store) AuthorizeChainAtObservation(observation *PublicationObservation,
 	if _, pending := state.RekeyRequiredArchives[archiveID]; pending {
 		return ErrRekeyRequired
 	}
-	leafHash, err := GrantHash(chain[len(chain)-1].Grant)
-	if err != nil {
-		return ErrDenied
-	}
-	committed, exists := state.Grants[leafHash]
-	if !exists || !sameGrantChain(committed, chain) {
-		return ErrDenied
+	for _, grant := range grants {
+		chain := grant.Chain
+		if len(chain) == 0 {
+			return ErrDenied
+		}
+		leafHash, err := GrantHash(chain[len(chain)-1].Grant)
+		if err != nil {
+			return ErrDenied
+		}
+		committed, exists := state.Grants[leafHash]
+		if !exists || !sameGrantChain(committed, chain) {
+			return ErrDenied
+		}
 	}
 	identity, err := resolve(state.Subject.Controller.ID, "", now)
 	if err != nil || identity.Frozen || validateIdentityState(identity, now) != nil {
@@ -650,8 +667,10 @@ func (s *Store) AuthorizeChainAtObservation(observation *PublicationObservation,
 			Subject: state.Subject, SubjectPolicyEpoch: state.Subject.PolicyEpoch,
 			RevokedGrantHashes: state.RevokedHashes, Identity: identity, Now: checked,
 		}
-		if err := VerifyGrantChain(verification, chain, audience, archiveID, snapshotID, action); err != nil {
-			return err
+		for _, grant := range grants {
+			if err := VerifyGrantChain(verification, grant.Chain, grant.Audience, archiveID, snapshotID, action); err != nil {
+				return err
+			}
 		}
 		return publish()
 	})

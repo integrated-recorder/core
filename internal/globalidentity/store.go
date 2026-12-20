@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ const (
 
 var (
 	ErrAlreadyInitialized = errors.New("global identity is already initialized")
+	ErrDelegationChanged  = errors.New("local node delegation is no longer current")
 	ErrNotInitialized     = errors.New("global identity is not initialized")
 	ErrCorruptStore       = errors.New("global identity store is invalid")
 	ErrInvalidGenesis     = errors.New("global identity genesis is invalid")
@@ -167,6 +169,23 @@ func (s *Store) Snapshot() (Snapshot, bool, error) {
 		return Snapshot{}, false, err
 	}
 	return snapshot, exists, nil
+}
+
+// WithDelegatedNode serializes a short, local publication with identity
+// changes. The caller must verify external freshness separately and must
+// not re-enter this store or perform network I/O inside publish.
+func (s *Store) WithDelegatedNode(identityID, head, nodeID string, publish func() error) error {
+	result := ErrDelegationChanged
+	err := s.withSnapshot(func(current Snapshot, exists bool) {
+		if exists && !current.Frozen && current.IdentityID == identityID && current.HeadHash == head &&
+			slices.Contains(current.NodeIDs, nodeID) && publish != nil {
+			result = publish()
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return result
 }
 
 // AuthorityProjection returns the public root and currently delegated Node

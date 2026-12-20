@@ -343,7 +343,7 @@ func (s *Store) issueOffer(ctx context.Context, signed SignedOffer, head string,
 	if err != nil || evidence != signed.Offer.AuthorizedEvidence {
 		return Lease{}, ErrDenied
 	}
-	guard, err := s.replicationGuard(ctx, signed.Offer, signed.Actor, signed.GrantChain, head)
+	guard, err := s.replicationGuard(ctx, signed.Offer, signed.Actor, signed.GrantChain, head, nil)
 	if err != nil {
 		return Lease{}, err
 	}
@@ -422,20 +422,41 @@ func (s *Store) issueOffer(ctx context.Context, signed SignedOffer, head string,
 }
 
 func (s *Store) Accept(ctx context.Context, signed SignedAcceptance) (Lease, error) {
-	return s.accept(ctx, signed, false)
+	return s.accept(ctx, signed, false, nil)
 }
 
-// AcceptProvider is used only at the explicit local-provider consent boundary.
+// AcceptProvider is for standalone stores. Federated providers must supply
+// both the receiving grant and the live local operator guard via AcceptWithConsent.
 // Its capacity reservation and status transition share one durable mutation,
 // so concurrent provider accepts cannot both consume the same remaining space.
 // Source-side receipt processing must continue to use Accept, which does not
 // apply this local provider's capacity configuration.
 func (s *Store) AcceptProvider(ctx context.Context, signed SignedAcceptance) (Lease, error) {
-	return s.accept(ctx, signed, true)
+	return s.accept(ctx, signed, true, nil)
 }
 
-func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProviderCapacity bool) (Lease, error) {
+// ProviderConsent binds a new local reservation to both the receiving Node's
+// replication grant and the logged-in operator's live permission.
+type ProviderConsent struct {
+	Chain []authority.SignedGrant
+	Guard authority.PublicationGuard
+}
+
+func (s *Store) AcceptWithConsent(ctx context.Context, signed SignedAcceptance, consent ProviderConsent) (Lease, error) {
+	if consent.Guard == nil || len(consent.Chain) == 0 {
+		return Lease{}, ErrDenied
+	}
+	return s.accept(ctx, signed, true, &consent)
+}
+
+func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProviderCapacity bool, consent *ProviderConsent) (Lease, error) {
 	a := signed.Acceptance
+	if _, federated := s.authorizer.(publicationPreparer); federated && consent == nil {
+		// The receipt-only source path cannot reserve storage on this node.
+		if enforceProviderCapacity || s.providerID() == a.ProviderNodeID {
+			return Lease{}, ErrDenied
+		}
+	}
 	localID := ""
 	if enforceProviderCapacity {
 		localID = s.providerID()
@@ -459,7 +480,7 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 		return Lease{}, ErrDenied
 	}
 	offer := proposed.Offer
-	guard, err := s.replicationGuard(ctx, offer.Offer, offer.Actor, offer.GrantChain, "")
+	guard, err := s.replicationGuard(ctx, offer.Offer, offer.Actor, offer.GrantChain, "", consent)
 	if err != nil {
 		return Lease{}, err
 	}
@@ -1287,7 +1308,7 @@ type publicationPreparer interface {
 // Resolve remote history before taking the lease lock. Recheck the observed
 // head, grant and freshness under the authority lock through the disk write.
 func (s *Store) mutateAuthorizedLease(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string, mutate func(*Lease) error) (Lease, error) {
-	guard, err := s.replicationGuard(ctx, o, actor, chain, head)
+	guard, err := s.replicationGuard(ctx, o, actor, chain, head, nil)
 	if err != nil {
 		return Lease{}, err
 	}
@@ -1312,7 +1333,7 @@ func (s *Store) pinSource(ctx context.Context, o Offer) (func(), error) {
 	return unlock, nil
 }
 
-func (s *Store) replicationGuard(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string) (authority.PublicationGuard, error) {
+func (s *Store) replicationGuard(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string, consent *ProviderConsent) (authority.PublicationGuard, error) {
 	var prepared DurableAuthority
 	if federated, ok := s.authorizer.(publicationPreparer); ok {
 		var err error
@@ -1333,6 +1354,9 @@ func (s *Store) replicationGuard(ctx context.Context, o Offer, actor authority.P
 			}
 			prepared = *a
 		default:
+			if consent != nil {
+				return nil, ErrDenied
+			}
 			// Standalone stores may use a synchronous authorizer without federation.
 			if err := s.authorize(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain); err != nil {
 				return nil, err
@@ -1343,16 +1367,22 @@ func (s *Store) replicationGuard(ctx context.Context, o Offer, actor authority.P
 	if err := prepared.Authorize(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain, s.now().UTC()); err != nil {
 		return nil, ErrDenied
 	}
+	grants := []authority.PublicationGrant{{Audience: actor, Chain: chain}}
+	local := authority.PublicationGuard(func(next func() error) error { return next() })
+	if consent != nil {
+		local = consent.Guard
+		grants = append(grants, authority.PublicationGrant{Audience: authority.Principal{Kind: authority.PrincipalNode, ID: o.ProviderNodeID}, Chain: consent.Chain})
+	}
 	return func(run func() error) error {
 		entered := false
-		err := prepared.AuthorizeAndRun(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain, s.now,
-			func(next func() error) error { return next() }, func() error {
+		err := prepared.Store.AuthorizeGrantsAtObservation(prepared.observation, o.OwnerSubjectID, prepared.Resolve, s.now,
+			o.ArchiveID, o.SnapshotID, "archive.replicate", local, func() error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 				entered = true
 				return run()
-			})
+			}, grants...)
 		if !entered {
 			return ErrDenied
 		}

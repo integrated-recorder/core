@@ -115,6 +115,7 @@ func (s *replicaInboxMemorySession) ReceiveAuthorizedCommand(ctx context.Context
 }
 
 type replicaInboxMemoryPeerManager struct {
+	beforeImport func()
 	localSession *replicaInboxMemorySession
 	infos        []peerapi.SessionInfo
 	lastErr      error
@@ -142,6 +143,9 @@ func (m *replicaInboxMemoryPeerManager) ImportReplicaFromPeer(ctx context.Contex
 	archiveID, snapshotID, leaseID string) (peerapi.ReplicaImportResult, error) {
 	if sourceNodeID != m.infos[0].NodeID {
 		return peerapi.ReplicaImportResult{}, peerapi.ErrPeerNotConnected
+	}
+	if m.beforeImport != nil {
+		m.beforeImport()
 	}
 	client, err := peerapi.NewScopedClient(m.localSession, peerapi.MaxPeerResponseBytes, scope)
 	if err != nil {
@@ -314,7 +318,7 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		}
 	}
 	sourceAuthorizer := replicaInboxAuthorityAdapter{store: ownerStore, resolve: resolve}
-	targetAuthorizer := replicaInboxAuthorityAdapter{store: targetOwnerStore, resolve: resolve}
+	targetAuthorizer := lease.DurableAuthority{Store: targetOwnerStore, Resolve: resolve}
 	keys := replicaInboxKeys{}
 	for _, entry := range []struct {
 		kind string
@@ -444,6 +448,44 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		t.Fatalf("changed preview: response=%d target=%v", rejected.Code, err)
 	}
 	requestBody = withPreview(listing.Offers[0].PendingOffer)
+	// Logout after the HTTP permission check, before the peer returns the signed offer.
+	revoked, err := users.LoginAs("replica-owner", "replica-owner-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.beforeImport = func() {
+		if err := users.Logout(revoked.Token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	interrupted := httptest.NewRecorder()
+	handler.ServeHTTP(interrupted, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.test/api/replica-imports", requestBody, revoked).WithContext(ctx))
+	manager.beforeImport = nil
+	if pending, err := targetLeases.Get(ctx, leaseID); err != nil || pending.Status != lease.StatusOffered || pending.Acceptance.Signature != "" || interrupted.Code != http.StatusForbidden {
+		t.Fatalf("consent after logout: http=%d status=%s receipt=%t read=%v", interrupted.Code, pending.Status, pending.Acceptance.Signature != "", err)
+	}
+	// A current source delegation cannot also stand in for the provider's
+	// own grant, even with a valid local session and provider signature.
+	offerHash, hashErr := lease.OfferHash(offer.Offer)
+	if hashErr != nil {
+		t.Fatal(hashErr)
+	}
+	receipt, err := localNodeStore.SignReplicaAcceptance(lease.Acceptance{
+		Version: lease.ProtocolVersion, LeaseID: leaseID, OfferHash: offerHash,
+		ProviderNodeID: localNode.NodeID, ReservedBytes: offer.Offer.ReservedBytes, AcceptedAt: now.Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, denied := targetLeases.AcceptWithConsent(ctx, receipt, lease.ProviderConsent{
+		Chain: []authority.SignedGrant{sourceGrant},
+		Guard: func(commit func() error) error {
+			return users.WithSessionPermission(webSession.Token, webSession.UserID, authn.PermissionRecordingExport, commit)
+		},
+	})
+	if pending, err := targetLeases.Get(ctx, leaseID); !errors.Is(denied, lease.ErrDenied) || err != nil || pending.Status != lease.StatusOffered || pending.Acceptance.Signature != "" {
+		t.Fatalf("receiver grant mismatch: denial=%v status=%s receipt=%t read=%v", denied, pending.Status, pending.Acceptance.Signature != "", err)
+	}
 	imported := httptest.NewRecorder()
 	importedCtx, importedCancel := context.WithTimeout(ctx, 20*time.Second)
 	handler.ServeHTTP(imported, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.test/api/replica-imports", requestBody, webSession).WithContext(importedCtx))
@@ -790,4 +832,27 @@ func (a delayedPublication) PreparePublication(ctx context.Context, id string, a
 		a.after()
 	}
 	return observed, err
+}
+
+func TestReplicaConsentChecksBothIdentityWindowsAfterSessionLock(t *testing.T) {
+	now := time.Now().UTC()
+	later := now.Add(time.Minute)
+	for _, tt := range []struct {
+		name                 string
+		check, local, source time.Time
+		allow                bool
+	}{
+		{"current", now, later, later, true},
+		{"clock rollback", now.Add(-time.Second), later, later, false},
+		{"local expired", now, now, later, false},
+		{"source expired", now, later, now, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			err := commitFreshReplicaConsent(now, tt.check, tt.local, tt.source, func() error { called = true; return nil })
+			if called != tt.allow || (err == nil) != tt.allow {
+				t.Fatalf("commit=%t err=%v", called, err)
+			}
+		})
+	}
 }

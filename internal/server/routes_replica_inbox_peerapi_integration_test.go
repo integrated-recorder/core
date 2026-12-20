@@ -185,8 +185,7 @@ func (s replicaInboxCanonicalObject) OpenCanonical(_ context.Context, coordinate
 }
 
 func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	root := t.TempDir()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -376,7 +375,7 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		Version: lease.ProtocolVersion, LeaseID: leaseID, ArchiveID: archiveID, SnapshotID: snapshot.SnapshotID, KeyEpoch: "1",
 		PlaintextManifestHash: snapshot.ContentHash, ReplicaManifestHash: manifestHash, EncryptedObjectSet: objects,
 		ProviderNodeID: localNode.NodeID, OwnerSubjectID: subject.ID, ReservedBytes: strconv.FormatInt(reserved, 10),
-		IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(time.Hour).Format(time.RFC3339), RenewalPolicy: "manual",
+		IssuedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(30 * time.Minute).Format(time.RFC3339), RenewalPolicy: "manual",
 	}, []authority.SignedGrant{sourceGrant})
 	if err != nil {
 		t.Fatal(err)
@@ -408,7 +407,11 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		NodeIdentity: localNodeStore, OwnerAuthority: targetOwnerStore, PeerSessions: manager, ReplicaLeases: targetLeases, ReplicaCiphertexts: targetCiphertexts})
 	query := "/api/peer-archives/" + sourceNode.NodeID + "/replica-offers?owner_subject_id=" + subject.ID + "&archive_id=" + archiveID
 	inbox := httptest.NewRecorder()
-	handler.ServeHTTP(inbox, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.test"+query, "", webSession).WithContext(ctx))
+	// Budget each HTTP request independently of key generation, fixture setup
+	// and the other request. Both clients must cancel blocked peer receives.
+	inboxCtx, inboxCancel := context.WithTimeout(ctx, 20*time.Second)
+	handler.ServeHTTP(inbox, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.test"+query, "", webSession).WithContext(inboxCtx))
+	inboxCancel()
 	if inbox.Code != http.StatusOK || !strings.Contains(inbox.Body.String(), leaseID) {
 		t.Fatalf("real cross-identity inbox status=%d peer_error=%v body=%s", inbox.Code, manager.lastErr, inbox.Body.String())
 	}
@@ -422,7 +425,9 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 	requestBody := `{"source_node_id":"` + sourceNode.NodeID + `","owner_subject_id":"` + subject.ID + `","grant_hash":"` + targetGrantHash +
 		`","archive_id":"` + archiveID + `","snapshot_id":"` + snapshot.SnapshotID + `","lease_id":"` + leaseID + `"}`
 	imported := httptest.NewRecorder()
-	handler.ServeHTTP(imported, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.test/api/replica-imports", requestBody, webSession).WithContext(ctx))
+	importedCtx, importedCancel := context.WithTimeout(ctx, 20*time.Second)
+	handler.ServeHTTP(imported, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.test/api/replica-imports", requestBody, webSession).WithContext(importedCtx))
+	importedCancel()
 	if imported.Code != http.StatusOK || !strings.Contains(imported.Body.String(), `"objects":1`) {
 		t.Fatalf("real cross-identity import status=%d body=%s", imported.Code, imported.Body.String())
 	}
@@ -473,7 +478,7 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		}
 	}
 	// Exercise the scheduler's witnessed publication separately from the
-	// manual offer used for the peer exchange below.
+	// manual offer used for the peer exchange above.
 	t.Run("automatic offer bound to planning head", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
@@ -506,7 +511,7 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 			t.Fatal("stale plan accepted")
 		}
 		// Advance only the fixture clock while placement holds the lease
-		// lock. The witness expires, but the signed offer still has 59 minutes.
+		// lock. The witness expires, but the signed offer still has 29 minutes.
 		reached := false
 		if _, err := planned.IssuePlannedOffer(ctx, offer, current.HeadHash, func([]lease.Lease, time.Time) error {
 			reached = true
@@ -527,7 +532,81 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 			t.Fatalf("planned offer not durable: %v", err)
 		}
 	})
-
+	t.Run("witness lifetime fences both renewal writes", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		history, err := ownerStore.ExportFederatedHistory(subject.ID, resolve, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := federation.PublishOwnerAuthorityHistory(ctx, subject.ID, history); err != nil {
+			t.Fatal(err)
+		}
+		accepted, err := time.Parse(time.RFC3339, sourceActive.Acceptance.Acceptance.AcceptedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clock := accepted.Add(time.Second)
+		request, err := sourceNodeStore.SignReplicaRenewalRequest(lease.Renewal{
+			Version: lease.ProtocolVersion, LeaseID: leaseID, OfferHash: sourceActive.OfferHash, OwnerSubjectID: subject.ID,
+			IssuedAt: clock.Format(time.RFC3339), ExpiresAt: now.Add(45 * time.Minute).Format(time.RFC3339),
+		}, []authority.SignedGrant{sourceGrant})
+		if err != nil {
+			t.Fatal(err)
+		}
+		delay := true
+		auth := delayedPublication{lease.FederatedAuthority{Store: ownerStore, Federation: federation, Witness: allowServerIdentityWitness{}, Resolve: resolve}, func() {
+			if delay {
+				clock = clock.Add(time.Minute)
+			}
+		}}
+		open := func() *lease.Store {
+			l, err := lease.Open(lease.Options{Root: filepath.Join(root, "source-leases"), Keys: keys, Now: func() time.Time { return clock }, Authorizer: auth})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return l
+		}
+		assertState := func(want lease.Lease) {
+			got, err := open().Get(ctx, leaseID)
+			if err != nil || got.Revision != want.Revision || got.Status != want.Status || len(got.Renewals) != len(want.Renewals) {
+				t.Fatalf("unexpected durable renewal state: %s revision %s %v", got.Status, got.Revision, err)
+			}
+		}
+		before := clock
+		if _, err := open().BeginRenewal(ctx, request); err == nil || !clock.Equal(before.Add(time.Minute)) {
+			t.Fatal("stale checkpoint published a request")
+		}
+		assertState(sourceActive)
+		delay = false
+		pending, err := open().BeginRenewal(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := targetLeases.BeginRenewal(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+		signed, err := localNodeStore.SignReplicaRenewalReceipt(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delay = true
+		before = clock
+		if _, err := open().CompleteRenewal(ctx, signed); err == nil || !clock.Equal(before.Add(time.Minute)) {
+			t.Fatal("stale checkpoint published a receipt")
+		}
+		assertState(pending)
+		delay = false
+		renewed, err := open().CompleteRenewal(ctx, signed)
+		if err != nil || renewed.Status != lease.StatusActive || len(renewed.Renewals) != 1 {
+			t.Fatalf("fresh receipt: %s %v", renewed.Status, err)
+		}
+		assertState(renewed)
+		provider, err := reopenedTargetLeases.CompleteRenewal(ctx, signed)
+		if err != nil || provider.Status != lease.StatusActive || len(provider.Renewals) != 1 || provider.Renewals[0].ProviderSignature != renewed.Renewals[0].ProviderSignature {
+			t.Fatalf("provider renewal did not converge: %s %v", provider.Status, err)
+		}
+	})
 }
 
 type replicaInboxSnapshotCatalog struct{ snapshot archivesnapshot.Snapshot }
@@ -637,4 +716,17 @@ func replicaInboxNodePublic(t *testing.T, info nodeidentity.Info) ed25519.Public
 		t.Fatalf("decode node public key: %v", err)
 	}
 	return ed25519.PublicKey(key)
+}
+
+type delayedPublication struct {
+	lease.FederatedAuthority
+	after func()
+}
+
+func (a delayedPublication) PreparePublication(ctx context.Context, id string, at time.Time) (lease.DurableAuthority, error) {
+	observed, err := a.FederatedAuthority.PreparePublication(ctx, id, at)
+	if err == nil {
+		a.after()
+	}
+	return observed, err
 }

@@ -231,3 +231,7 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 ### M7 연속 갱신 중 수령 확인 유실
 - TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot에서 원본의 영수증 저장 직후 제공 노드의 저장소를 다시 열고 다음 갱신까지 겹치게 했다. 같은 신원·다른 신원 모두 수정 전 두 번째 갱신에서 충돌했고, 수정 후 마지막으로 저장된 정확한 서명만 다시 확인해 세 번째 갱신까지 양측이 일치했다.
 - 로컬 Pion 전송, 실제 저장소 재열기 및 관련 세 패키지 race·전체 vet/build 통과. 이 시험은 프로세스 강제 종료, 외부망, 물리 디스크 장애 또는 브라우저에서 장기 갱신을 입증하지 않는다.
+
+### M6/M7 수동 복제 및 읽기 검증의 권한 경계
+- 신선한 게시 관측이 거부되어도 수동 Offer와 제공자 예약이 저장되며 읽기 도중 권한을 잃어도 active가 되는 경로를 재현했다. 제품의 federated 저장소에서는 읽기 종료 후 동기화하고 lease와 OwnerSubject 잠금 아래 현재 권한·기한·Tombstone을 확인한 뒤 저장한다.
+- Lease fault injection race 25회, lease/replication/peerapi/control-plane race, vet, build 통과. 교차 신원 서버 시험은 기존에 키 생성부터 두 HTTP 요청까지 합산 20초를 초과해 504를 관찰했다. 요청별 20초로 분리한 뒤 race 통과. 두 갱신 쓰기 직전 Witness 만료를 주입하고 재개 후 양측 서명이 일치하는 시험 2회 통과. 서명한 Node와 실제 파일 저장소, 메모리 전송 및 시험용 Witness를 사용했다.

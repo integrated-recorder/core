@@ -1067,7 +1067,7 @@ func TestProviderCapacityFailsClosedWithoutLocalNodeIdentity(t *testing.T) {
 	}
 }
 
-func activeOutboundLease(t *testing.T) (leaseFixture, Lease) {
+func verifyingOutboundLease(t *testing.T) leaseFixture {
 	t.Helper()
 	f := newLeaseFixture(t)
 	ctx := context.Background()
@@ -1093,6 +1093,40 @@ func activeOutboundLease(t *testing.T) (leaseFixture, Lease) {
 	if _, err := f.store.Checkpoint(ctx, checkpoint); err != nil {
 		t.Fatal(err)
 	}
+	return f
+}
+
+func TestAuthorizationLostDuringReplicaReadback(t *testing.T) {
+	f := verifyingOutboundLease(t)
+	ctx := t.Context()
+	before, err := f.store.Get(ctx, f.offer.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := revokedReader{objectMap{f.offer.EncryptedObjectSet[0].ObjectID: f.ciphertext}, func() { f.store.authorizer = deniedPublication{} }}
+	if _, err := f.store.VerifyReplica(ctx, f.offer.LeaseID, reader); !errors.Is(err, ErrDenied) {
+		t.Fatalf("lost authority but activated: %v", err)
+	}
+	if got, err := f.store.Get(ctx, f.offer.LeaseID); err != nil || !reflect.DeepEqual(got, before) {
+		t.Fatalf("verification state changed: %v", err)
+	}
+}
+
+type revokedReader struct {
+	objectMap
+	revoke func()
+}
+
+func (r revokedReader) OpenCiphertext(ctx context.Context, provider, leaseID, id string) (io.ReadCloser, error) {
+	r.revoke()
+	return r.objectMap.OpenCiphertext(ctx, provider, leaseID, id)
+}
+
+func activeOutboundLease(t *testing.T) (leaseFixture, Lease) {
+	t.Helper()
+	f := verifyingOutboundLease(t)
+	ctx := t.Context()
+	object := f.offer.EncryptedObjectSet[0]
 	active, err := f.store.VerifyReplica(ctx, f.offer.LeaseID, objectMap{object.ObjectID: f.ciphertext})
 	if err != nil || active.Status != StatusActive {
 		t.Fatalf("activate outbound fixture: lease=%+v err=%v", active, err)
@@ -1802,5 +1836,27 @@ func TestRenewalRequiresPublicationAuthority(t *testing.T) {
 	}
 	if got, err := f.store.Get(ctx, f.offer.LeaseID); err != nil || !reflect.DeepEqual(got, pending) {
 		t.Errorf("pending state changed: %v", err)
+	}
+}
+
+func TestNoOfferOrReservationWithoutPublicationAuthority(t *testing.T) {
+	f := newLeaseFixture(t)
+	ctx := t.Context()
+	signed := f.signedOffer(t, f.offer.LeaseID)
+	f.store.authorizer = deniedPublication{}
+	if _, err := f.store.IssueOffer(ctx, signed); !errors.Is(err, ErrDenied) {
+		t.Errorf("manual offer without checkpoint: %v", err)
+	}
+	f.store.authorizer = allowAuthority{}
+	offered, err := f.store.IssueOffer(ctx, signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.authorizer = deniedPublication{}
+	if _, err := f.store.AcceptProvider(ctx, f.signedAcceptance(t, signed)); !errors.Is(err, ErrDenied) {
+		t.Errorf("reservation without checkpoint: %v", err)
+	}
+	if got, err := f.store.Get(ctx, f.offer.LeaseID); err != nil || !reflect.DeepEqual(got, offered) {
+		t.Fatalf("reservation changed: %v", err)
 	}
 }

@@ -306,20 +306,8 @@ func (s *Store) issueOffer(ctx context.Context, signed SignedOffer, head string,
 	if err != nil || evidence != signed.Offer.AuthorizedEvidence {
 		return Lease{}, ErrDenied
 	}
-	var prepared DurableAuthority
-	if head != "" {
-		federated, ok := s.authorizer.(publicationPreparer)
-		if !ok {
-			return Lease{}, ErrDenied
-		}
-		prepared, err = federated.PreparePublication(ctx, signed.Offer.OwnerSubjectID, s.now().UTC())
-		if err != nil || prepared.observation == nil || prepared.observation.HeadHash != head {
-			return Lease{}, ErrDenied
-		}
-		if err := prepared.Authorize(ctx, signed.Offer.OwnerSubjectID, signed.Offer.ArchiveID, signed.Offer.SnapshotID, "archive.replicate", signed.Actor, signed.GrantChain, s.now().UTC()); err != nil {
-			return Lease{}, ErrDenied
-		}
-	} else if err := s.authorize(ctx, signed.Offer.OwnerSubjectID, signed.Offer.ArchiveID, signed.Offer.SnapshotID, "archive.replicate", signed.Actor, signed.GrantChain); err != nil {
+	guard, err := s.replicationGuard(ctx, signed.Offer, signed.Actor, signed.GrantChain, head)
+	if err != nil {
 		return Lease{}, err
 	}
 	if err := s.verifyPrincipalSignature(ctx, signed.Actor, parseTime(signed.Offer.IssuedAt), signed.Signature, offerDomain, canonical); err != nil {
@@ -366,25 +354,17 @@ func (s *Store) issueOffer(ctx context.Context, signed SignedOffer, head string,
 		lease := Lease{Offer: cloneSignedOffer(signed), OfferHash: hash, Status: StatusOffered, Revision: "1", Progress: initialProgress(signed.Offer)}
 		state.Leases = append(state.Leases, lease)
 		sort.Slice(state.Leases, func(i, j int) bool { return state.Leases[i].Offer.Offer.LeaseID < state.Leases[j].Offer.Offer.LeaseID })
-		if head != "" {
-			// Lock order matches restore publication: lease then authority.
-			// Persist here so the authority lock spans the atomic rename.
-			o := signed.Offer
-			err := prepared.AuthorizeAndRun(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", signed.Actor, signed.GrantChain, s.now,
-				func(run func() error) error { return run() }, func() error {
-					if ctx.Err() != nil || !expires.After(s.now().UTC()) {
-						return ErrDenied
-					}
-					return s.writeState(*state)
-				})
-			if err != nil {
-				return false, err
+		err := guard(func() error {
+			if ctx.Err() != nil || !expires.After(s.now().UTC()) {
+				return ErrDenied
 			}
-			result = cloneLease(lease)
-			return false, nil
+			return s.writeState(*state)
+		})
+		if err != nil {
+			return false, err
 		}
 		result = cloneLease(lease)
-		return true, nil
+		return false, nil
 	})
 	return result, err
 }
@@ -424,7 +404,8 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 		return Lease{}, ErrDenied
 	}
 	offer := proposed.Offer
-	if err := s.authorize(ctx, offer.Offer.OwnerSubjectID, offer.Offer.ArchiveID, offer.Offer.SnapshotID, "archive.replicate", offer.Actor, offer.GrantChain); err != nil {
+	guard, err := s.replicationGuard(ctx, offer.Offer, offer.Actor, offer.GrantChain, "")
+	if err != nil {
 		return Lease{}, err
 	}
 	var result Lease
@@ -468,14 +449,26 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 			acceptedAt.After(now.Add(2*time.Minute)) || !acceptedAt.Before(expires) {
 			return false, ErrDenied
 		}
-		lease.Acceptance = cloneAcceptance(signed)
-		lease.Status = StatusAccepted
-		if err := bumpLease(&lease); err != nil {
+		if findTombstone(state.Tombstones, lease.Offer.Offer.ArchiveID) != nil {
+			return false, ErrDenied
+		}
+		err := guard(func() error {
+			if !expires.After(s.now().UTC()) {
+				return ErrDenied
+			}
+			lease.Acceptance = cloneAcceptance(signed)
+			lease.Status = StatusAccepted
+			if err := bumpLease(&lease); err != nil {
+				return err
+			}
+			state.Leases[index] = lease
+			return s.writeState(*state)
+		})
+		if err != nil {
 			return false, err
 		}
-		state.Leases[index] = lease
 		result = cloneLease(lease)
-		return true, nil
+		return false, nil
 	})
 	return result, err
 }
@@ -699,27 +692,15 @@ func (s *Store) VerifyReplica(ctx context.Context, leaseID string, reader Object
 			return Lease{}, ErrConflict
 		}
 	}
-	var result Lease
-	err = s.withLocked(ctx, func(state *snapshot) (bool, error) {
-		current, index := findLease(state.Leases, leaseID)
-		if index < 0 {
-			return false, ErrNotFound
-		}
-		if current.Revision != lease.Revision || current.Status != StatusVerifying || !allTransferred(current) || !leaseExpiry(current).After(s.now().UTC()) {
-			return false, ErrConflict
-		}
-		if findTombstone(state.Tombstones, current.Offer.Offer.ArchiveID) != nil {
-			return false, ErrDenied
+	// Readback may span a revocation, transfer or witness expiry. Prepare
+	// authority after streaming, then hold both locks through activation.
+	return s.mutateAuthorizedLease(ctx, lease.Offer.Offer, lease.Offer.Actor, lease.Offer.GrantChain, "", func(current *Lease) error {
+		if current.Revision != lease.Revision || current.Status != StatusVerifying || !allTransferred(*current) || !leaseExpiry(*current).After(s.now().UTC()) {
+			return ErrConflict
 		}
 		current.Status = StatusActive
-		if err := bumpLease(&current); err != nil {
-			return false, err
-		}
-		state.Leases[index] = current
-		result = cloneLease(current)
-		return true, nil
+		return nil
 	})
-	return result, err
 }
 
 func (s *Store) Renew(ctx context.Context, signed SignedRenewal) (Lease, error) {
@@ -785,7 +766,7 @@ func (s *Store) beginRenewal(ctx context.Context, request SignedRenewalRequest, 
 	if err := validateRenewalForLease(lease, request, s.now().UTC()); err != nil {
 		return Lease{}, err
 	}
-	return s.mutateRenewal(ctx, lease.Offer.Offer, request.Actor, request.GrantChain, head, func(current *Lease) error {
+	return s.mutateAuthorizedLease(ctx, lease.Offer.Offer, request.Actor, request.GrantChain, head, func(current *Lease) error {
 		if current.Status == StatusRenewing && current.PendingRenewal != nil && reflect.DeepEqual(*current.PendingRenewal, request) {
 			return nil
 		}
@@ -846,7 +827,7 @@ func (s *Store) CompleteRenewal(ctx context.Context, signed SignedRenewal) (Leas
 	if err := s.verifyNodeSignature(ctx, lease.Offer.Offer.ProviderNodeID, parseTime(r.IssuedAt), signed.ProviderSignature, renewDomain, canonical); err != nil {
 		return Lease{}, err
 	}
-	return s.mutateRenewal(ctx, lease.Offer.Offer, signed.Actor, signed.GrantChain, "", func(current *Lease) error {
+	return s.mutateAuthorizedLease(ctx, lease.Offer.Offer, signed.Actor, signed.GrantChain, "", func(current *Lease) error {
 		if current.Status != StatusRenewing || current.Revision != lease.Revision || current.PendingRenewal == nil || !renewalRequestMatches(*current.PendingRenewal, signed) {
 			return ErrConflict
 		}
@@ -1243,35 +1224,46 @@ type publicationPreparer interface {
 
 // Resolve remote history before taking the lease lock. Recheck the observed
 // head, grant and freshness under the authority lock through the disk write.
-func (s *Store) mutateRenewal(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string, mutate func(*Lease) error) (Lease, error) {
+func (s *Store) mutateAuthorizedLease(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string, mutate func(*Lease) error) (Lease, error) {
+	guard, err := s.replicationGuard(ctx, o, actor, chain, head)
+	if err != nil {
+		return Lease{}, err
+	}
+	return s.mutateLeaseGuarded(ctx, o.LeaseID, mutate, guard)
+}
+
+func (s *Store) replicationGuard(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string) (authority.PublicationGuard, error) {
 	var prepared DurableAuthority
 	if federated, ok := s.authorizer.(publicationPreparer); ok {
 		var err error
 		prepared, err = federated.PreparePublication(ctx, o.OwnerSubjectID, s.now().UTC())
 		if err != nil || prepared.observation == nil || head != "" && prepared.observation.HeadHash != head {
-			return Lease{}, ErrDenied
+			return nil, ErrDenied
 		}
 	} else {
 		if head != "" {
-			return Lease{}, ErrDenied
+			return nil, ErrDenied
 		}
 		switch a := s.authorizer.(type) {
 		case DurableAuthority:
 			prepared = a
 		case *DurableAuthority:
 			if a == nil {
-				return Lease{}, ErrDenied
+				return nil, ErrDenied
 			}
 			prepared = *a
 		default:
 			// Standalone stores may use a synchronous authorizer without federation.
 			if err := s.authorize(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain); err != nil {
-				return Lease{}, err
+				return nil, err
 			}
-			return s.mutateLease(ctx, o.LeaseID, mutate)
+			return func(run func() error) error { return run() }, nil
 		}
 	}
-	return s.mutateLeaseGuarded(ctx, o.LeaseID, mutate, func(run func() error) error {
+	if err := prepared.Authorize(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain, s.now().UTC()); err != nil {
+		return nil, ErrDenied
+	}
+	return func(run func() error) error {
 		entered := false
 		err := prepared.AuthorizeAndRun(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain, s.now,
 			func(next func() error) error { return next() }, func() error {
@@ -1285,7 +1277,7 @@ func (s *Store) mutateRenewal(ctx context.Context, o Offer, actor authority.Prin
 			return ErrDenied
 		}
 		return err
-	})
+	}, nil
 }
 
 func (s *Store) mutateLease(ctx context.Context, leaseID string, mutate func(*Lease) error) (Lease, error) {
@@ -1301,6 +1293,9 @@ func (s *Store) mutateLeaseGuarded(ctx context.Context, leaseID string, mutate f
 		lease, index := findLease(state.Leases, leaseID)
 		if index < 0 {
 			return false, ErrNotFound
+		}
+		if guard != nil && findTombstone(state.Tombstones, lease.Offer.Offer.ArchiveID) != nil {
+			return false, ErrDenied
 		}
 		apply := func() error {
 			before := cloneLease(lease)

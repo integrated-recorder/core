@@ -294,3 +294,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `7448dc61`의 Linux 전용 시험은 격리 Docker에서 UID 10001로 1 MiB tmpfs의 공간을 사전 확인 후 소진한다. 커널 ENOSPC, 체크포인트 보존, 공간 확보·저장소 재개 후 재전송과 전체 읽기를 요구한다. macOS에서는 Linux amd64 교차 컴파일과 기존 replication race 3회만 수행했다. NFS, 실제 운영 디스크 및 전원 장애는 별도다.
 - `063d09a2` 이전에는 원자적 rename 직후 부모 디렉터리 동기화가 실패해도 같은 요청을 재시도하면 동기화 없이 성공했다. `TestRestoreCopyRetryRequiresDurableParent`에서 두 번째 시도 오승인을 재현했다. 수정 후에는 동일 파일을 유지하고 재검증한 뒤 최종 권한 보호 구간에서 동기화가 성공할 때만 응답한다. macOS에서 해당 race 10회 통과. 실패 주입 시험으로 실제 전원 손실 시험은 아니다.
 - 선행 `6eff9b0f`의 [CI 5개 작업](https://github.com/integrated-recorder/core/actions/runs/50656934458) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50656934410)는 성공했다. 이 기록은 위의 추가 변경과 tmpfs 시험을 포함하지 않는다.
+
+### M3·M8 — 실제 선택된 ICE 경로 확인
+
+- `63f8249c`에서 관리자 세션 목록에만 현재 선택된 ICE 쌍의 직접 연결·TURN 중계 구분을 추가했다. 신뢰 결정, 권한 및 자동 복제는 이 값에 의존하지 않는다. 후보 주소와 포트는 전달하지 않는다. 미확인 상태는 직접 연결로 간주하지 않는다.
+- macOS arm64에서 `go vet ./...`, `go build ./...`, peertransport·peerapi·web/e2e/backend race, server PeerSession race 3회, 프런트엔드 타입 검사·lint·316개 단위시험·빌드 통과. `cd web && IR_E2E_RELAY_ONLY=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 통과(2.4분). 별도 프로세스 양쪽의 실제 선택 쌍, 관리자 화면, 로컬 TURN 전송 관측, 복제·재생·복원·폐기·재시작을 함께 검사한다. 외부 NAT 및 물리 장비는 미검증이다.
+- 선행 `6b389203`의 [전체 CI](https://github.com/integrated-recorder/core/actions/runs/50658248325)와 [RC12→후보 및 tmpfs ENOSPC](https://github.com/integrated-recorder/core/actions/runs/50658248323)는 성공했다. 격리 Linux Docker에서 UID 10001의 실제 커널 공간 부족과 재개를 확인했다. 구버전 진단용 작업 4개는 브랜치 조건으로 제외됐다. 실제 NFS 또는 사용자 백업 복구 증거로 사용하지 않는다.

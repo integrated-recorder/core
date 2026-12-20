@@ -33,14 +33,17 @@ import (
 
 func TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot(t *testing.T) {
 	t.Run("same_identity", func(t *testing.T) {
-		runAuthenticatedPionLeaseLifecycle(t, false)
+		runAuthenticatedPionLeaseLifecycle(t, false, false)
 	})
 	t.Run("cross_identity", func(t *testing.T) {
-		runAuthenticatedPionLeaseLifecycle(t, true)
+		runAuthenticatedPionLeaseLifecycle(t, true, false)
+	})
+	t.Run("cross_identity_damaged_after_renewal", func(t *testing.T) {
+		runAuthenticatedPionLeaseLifecycle(t, true, true)
 	})
 }
 
-func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity bool) {
+func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool) {
 	t.Helper()
 	identityPublic, identityPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -191,7 +194,7 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity bool) {
 		t.Fatalf("open receiving node durable lease store: %v", err)
 	}
 	sourceLeaseRoot := filepath.Join(t.TempDir(), "source-leases")
-	sourceLeases, err := lease.Open(lease.Options{Root: sourceLeaseRoot, Keys: keyResolver, Authorizer: authorizer})
+	sourceLeases, err := lease.Open(lease.Options{Root: sourceLeaseRoot, Keys: keyResolver, Authorizer: authorizer, LocalProviderNodeID: sourceInfo.NodeID})
 	if err != nil {
 		t.Fatalf("open source node durable lease store: %v", err)
 	}
@@ -582,6 +585,42 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity bool) {
 	}, bytes.NewReader(durableCiphertext.Bytes()), &durableRestore); err != nil || !bytes.Equal(durableRestore.Bytes(), canonicalBytes) {
 		t.Fatalf("durable replica failed exact source-side recovery check: restored=%q err=%v", durableRestore.Bytes(), err)
 	}
+	if damage {
+		// After a successful renewal and reopen, change only the isolated
+		// provider's persisted bytes. Use the production two-read verifier
+		// over the real authenticated channel and pin the exact lease revision.
+		active, err := sourceLeases.Get(ctx, offer.Offer.LeaseID)
+		if err != nil || active.Status != lease.StatusActive || len(active.Renewals) != 3 {
+			t.Fatalf("renewed source lease unavailable: %v", err)
+		}
+		switchableCiphertexts.Set(reopenedProviderStore)
+		path := filepath.Join(providerReplicaRoot, "objects", object.ObjectID+".irac")
+		damaged := bytes.Clone(durableCiphertext.Bytes())
+		damaged[len(damaged)-1] ^= 1
+		if err := os.WriteFile(path, damaged, 0600); err != nil {
+			t.Fatal(err)
+		}
+		reads := 0
+		matches, err := replication.ConfirmCiphertextReadback(ctx, active.Offer.Offer.EncryptedObjectSet[0], func(offset, length int64) (io.ReadCloser, error) {
+			reads++
+			return replicationClient.OpenCiphertextRange(ctx, bundle.ArchiveID, snapshot.SnapshotID, object.ObjectID, 1, offset, length)
+		})
+		if err != nil || matches || reads != 2 {
+			t.Fatalf("expected two complete mismatches: reads=%d matches=%v err=%v", reads, matches, err)
+		}
+		if _, err := sourceLeases.FailReadbackMismatch(ctx, offer.Offer.LeaseID, active.OfferHash, active.Revision, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := lease.Open(lease.Options{Root: sourceLeaseRoot, Keys: keyResolver, Authorizer: authorizer, LocalProviderNodeID: sourceInfo.NodeID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failed, err := reopened.Get(ctx, offer.Offer.LeaseID)
+		if err != nil || failed.Status != lease.StatusFailed || failed.FailureCode != "ciphertext_readback_mismatch" {
+			t.Fatalf("confirmed damage was not preserved: %v", err)
+		}
+		sourceLeases = reopened
+	}
 	// This provider also offered the same snapshot to another Node.
 	// It must not report deletion on behalf of that other provider.
 	reverse := offer.Offer
@@ -681,7 +720,7 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity bool) {
 	if err := sourceLeases.MarkTombstoneDelivered(ctx, snapshot.Content.ArchiveID, targetInfo.NodeID, tombstoneRecord.Hash, time.Now().UTC()); err != nil {
 		t.Fatalf("idempotently persist repeated tombstone delivery acknowledgement: %v", err)
 	}
-	reopenedSourceLeases, err := lease.Open(lease.Options{Root: sourceLeaseRoot, Keys: keyResolver, Authorizer: authorizer})
+	reopenedSourceLeases, err := lease.Open(lease.Options{Root: sourceLeaseRoot, Keys: keyResolver, Authorizer: authorizer, LocalProviderNodeID: sourceInfo.NodeID})
 	if err != nil {
 		t.Fatalf("reopen source lease store after tombstone acknowledgement: %v", err)
 	}

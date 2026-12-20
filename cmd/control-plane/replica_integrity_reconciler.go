@@ -2,14 +2,11 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"io"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -300,56 +297,12 @@ func (progress *replicaIntegrityCheck) verifyRemoteReplicaObjects(ctx context.Co
 	}
 	for ; progress.nextObject < len(offer.EncryptedObjectSet); progress.nextObject++ {
 		object := offer.EncryptedObjectSet[progress.nextObject]
-		size, parseErr := strconv.ParseInt(object.CiphertextSize, 10, 64)
-		if parseErr != nil || size <= 0 || size > lease.MaxCiphertextObjectBytes || !strings.HasPrefix(object.CiphertextSHA256, "sha256:") {
-			return false, errors.New("replica object descriptor is invalid")
-		}
-		expectedDigest, decodeErr := hex.DecodeString(strings.TrimPrefix(object.CiphertextSHA256, "sha256:"))
-		if decodeErr != nil || len(expectedDigest) != sha256.Size {
-			return false, errors.New("replica object digest is invalid")
-		}
-		// A range scan can span an atomic replacement. Confirm the same
-		// object twice, never two unrelated mismatches in separate scans.
-		for attempt := 0; attempt < 2; attempt++ {
-			hasher := sha256.New()
-			for offset := int64(0); offset < size; {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-				length := int64(replication.MaxCiphertextChunkBytes)
-				if remaining := size - offset; remaining < length {
-					length = remaining
-				}
-				reader, openErr := peers.OpenCiphertextRange(ctx, session.NodeID, scope, offer.SnapshotID, object.ObjectID,
-					keyEpoch, offset, length)
-				if openErr != nil {
-					return false, openErr
-				}
-				written, copyErr := io.CopyN(hasher, reader, length)
-				closeErr := reader.Close()
-				if copyErr != nil || closeErr != nil || written != length {
-					return false, errors.New("replica object readback incomplete")
-				}
-				offset += length
-			}
-			if equalDigest(hasher.Sum(nil), expectedDigest) {
-				break
-			}
-			if attempt == 1 {
-				return false, nil
-			}
+		matches, err := replication.ConfirmCiphertextReadback(ctx, object, func(offset, length int64) (io.ReadCloser, error) {
+			return peers.OpenCiphertextRange(ctx, session.NodeID, scope, offer.SnapshotID, object.ObjectID, keyEpoch, offset, length)
+		})
+		if err != nil || !matches {
+			return false, err
 		}
 	}
 	return true, nil
-}
-
-func equalDigest(left, right []byte) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	var diff byte
-	for i := range left {
-		diff |= left[i] ^ right[i]
-	}
-	return diff == 0
 }

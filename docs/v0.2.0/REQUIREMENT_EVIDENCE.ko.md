@@ -241,3 +241,8 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - 03c782b1 자동 Offer·갱신은 암호문 저장소 → lease → 권한 순으로 잠금을 획득한다. TestKeyEpochsReturnsOnlyValidatedSnapshotBundlesNewestFirst race 15회로 이전 키, 손상된 최신 키, 겹치는 파일 잠금 및 재획득을 검사했다. 교차 신원 서버 통합 race 2회 통과.
 - Chrome 시험에서 즉시 전달 이후 원본 계약은 terminating, 제공자 계약은 deleted였다. HTTP가 보고서를 버리고 ACK만 기록하던 경로를 복구 루프와 통합했다. ACK만 저장된 구형 상태도 재조회한다. Tombstone 관련 Go race 3회 통과. 한 노드가 제공자·송신자를 겸할 때 상대의 계약까지 보고해 실패한 문제도 같은 신원·교차 신원 Pion 시험으로 재현하고 수정 후 일반 및 race 3회 통과.
 - 확장한 Chrome 제품 시험에서 Offer 선택만으로 예약되지 않음, 명시 동의 후 양쪽 active, 제공자 객체 4개, 삭제 후 양쪽 deleted와 제공자 파일 이름 소멸, 기존 평문 복원본 VOD 응답을 확인했다. 같은 호스트의 격리된 프로세스이며 원격 완전 삭제 증명이 아니다. WebKit 데스크톱 3건·모바일 에뮬레이션 2건 통과. 이 로컬 브라우저 실행은 양방향 계약 추가 수정 및 번역 변경 전의 격리 복사본이다. 프런트엔드 단위 316건·typecheck·lint·build 통과.
+
+### M7 — 갱신된 계약의 무결성 검사
+- 기준 01fbb6688ee35b3703c1f7336af08bde0ea965d6. 최초 Offer 권한을 거부하고 마지막 양측 서명 갱신의 권한만 허용하는 fixture에서 수정 전 읽기 0회로 실패했다. 이제 마지막 확정 기한과 같은 계약의 권한을 검사하고 동일 체인을 범위 읽기에 사용한다. 다른 서명 주체나 폐기된 갱신에는 이전 권한을 대신 사용하지 않는다.
+- TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch와 범위 검증 시험 race 25회, cmd/control-plane·internal/lease·internal/peerapi race 통과. 이 시험은 권한 교체를 모사한 스케줄러 시험이다. 같은 호스트의 Pion 시험은 별도로 전송과 양측 영수증을 검증하며 외부 네트워크 장기 갱신을 입증하지 않는다.
+- 기준 커밋 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50646820206) 성공. 격리된 RC12 설치 시험이며 후속 수정의 실증과 구분한다. 같은 기준의 로컬 WebKit desktop 3건, 모바일 에뮬레이션 2건, 설정 2건, 인증 이전 1건 통과. authority, archivesnapshot, cryptoarchive, signalingprotocol, identityprotocol의 fuzz 대상 8개 각각 12초 통과.

@@ -34,6 +34,7 @@ type replicaIntegrityRangeFixture struct {
 	clock     *time.Time
 	advance   time.Duration
 	issued    []time.Time
+	wantGrant string
 }
 
 func (f *replicaIntegrityRangeFixture) List() []peerapi.SessionInfo {
@@ -57,7 +58,10 @@ type replicaIntegrityOwnerFixture struct{ snapshot authority.AuthoritySnapshot }
 func (f replicaIntegrityOwnerFixture) Snapshot(string, authority.AuthorityIdentityResolver, time.Time) (authority.AuthoritySnapshot, error) {
 	return f.snapshot, nil
 }
-func (replicaIntegrityOwnerFixture) AuthorizeChain(string, []authority.SignedGrant, authority.AuthorityIdentityResolver, time.Time, authority.Principal, string, string, string) error {
+func (replicaIntegrityOwnerFixture) AuthorizeChain(_ string, chain []authority.SignedGrant, _ authority.AuthorityIdentityResolver, _ time.Time, _ authority.Principal, _, _, _ string) error {
+	if len(chain) != 1 || string(chain[0].Signature) != "current" {
+		return authority.ErrDenied
+	}
 	return nil
 }
 
@@ -85,6 +89,9 @@ func (f *replicaIntegrityLeaseFixture) FailReadbackMismatch(_ context.Context, l
 func (f *replicaIntegrityRangeFixture) OpenCiphertextRange(_ context.Context, nodeID string, scope peerapi.RequestScope,
 	snapshotID, objectID string, keyEpoch uint64, offset, length int64) (io.ReadCloser, error) {
 	f.calls++
+	if f.wantGrant != "" && (len(scope.GrantChain) != 1 || string(scope.GrantChain[0].Signature) != f.wantGrant) {
+		return nil, peerapi.ErrInvalidRequest
+	}
 	if scope.Now != nil {
 		f.issued = append(f.issued, scope.Now())
 	}
@@ -262,11 +269,17 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 			ProviderNodeID: providerNodeID, OwnerSubjectID: ownerID, ExpiresAt: now.Add(-time.Hour).Format(time.RFC3339),
 			EncryptedObjectSet: []lease.EncryptedObject{object},
 		}, Actor: authority.Principal{Kind: authority.PrincipalNode, ID: localNode.NodeID}, GrantChain: []authority.SignedGrant{{}}},
-		Renewals:  []lease.SignedRenewal{{Renewal: lease.Renewal{ExpiresAt: now.Add(24 * time.Hour).Format(time.RFC3339)}}},
+		// The initial grant has expired. Only the latest signed term has
+		// the current replication grant, which must also reach the wire.
+		Renewals: []lease.SignedRenewal{{
+			Actor:      authority.Principal{Kind: authority.PrincipalNode, ID: localNode.NodeID},
+			GrantChain: []authority.SignedGrant{{Signature: []byte("current")}},
+			Renewal:    lease.Renewal{ExpiresAt: now.Add(24 * time.Hour).Format(time.RFC3339)},
+		}},
 		OfferHash: "sha256:" + stringsRepeat("c", 64), Status: lease.StatusActive, Revision: "1",
 	}
 	leaseStore := &replicaIntegrityLeaseFixture{items: []lease.Lease{item}}
-	peers := &replicaIntegrityRangeFixture{data: data, responses: [][]byte{data, expected}, nodeID: providerNodeID, sourceID: localNode.NodeID,
+	peers := &replicaIntegrityRangeFixture{data: data, responses: [][]byte{data, expected}, nodeID: providerNodeID, sourceID: localNode.NodeID, wantGrant: "current",
 		sessions: []peerapi.SessionInfo{{IdentityID: providerIdentityID, NodeID: providerNodeID}}}
 	buildReconciler := func() *replicaIntegrityReconciler {
 		return &replicaIntegrityReconciler{
@@ -277,11 +290,38 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 			}}, node: nodeStore, peers: peers, interval: time.Hour, clock: func() time.Time { return now },
 		}
 	}
+	// A lease in its original term still uses its Offer authority.
+	initial := item
+	initial.Offer.GrantChain = item.Renewals[0].GrantChain
+	initial.Offer.Offer.ExpiresAt = item.Renewals[0].Renewal.ExpiresAt
+	initial.Renewals = nil
+	leaseStore.items[0] = initial
+	if err := buildReconciler().Reconcile(context.Background(), now); err != nil || peers.calls != 2 {
+		t.Fatalf("initial lease readback: calls=%d err=%v", peers.calls, err)
+	}
+	peers.calls = 0
+	// A once-valid Offer must not override the latest term.
+	leaseStore.items[0] = item
+	leaseStore.items[0].Offer.GrantChain = initial.Offer.GrantChain
+	for _, invalid := range []lease.SignedRenewal{
+		{Actor: item.Offer.Actor, GrantChain: []authority.SignedGrant{{Signature: []byte("revoked")}}},
+		{Actor: authority.Principal{Kind: authority.PrincipalNode, ID: providerNodeID}, GrantChain: item.Renewals[0].GrantChain},
+	} {
+		invalid.Renewal = item.Renewals[0].Renewal
+		leaseStore.items[0].Renewals = []lease.SignedRenewal{invalid}
+		if err := buildReconciler().Reconcile(context.Background(), now); err != nil || peers.calls != 0 {
+			t.Fatalf("unauthorized term used for readback: calls=%d err=%v", peers.calls, err)
+		}
+	}
+	leaseStore.items[0] = item
 	if err := buildReconciler().Reconcile(context.Background(), now); err != nil {
 		if diagnostic, ok := err.(replicaIntegrityReconcileError); ok {
 			t.Fatalf("integrity reconcile stage=%s: %v", diagnostic.stage, err)
 		}
 		t.Fatal(err)
+	}
+	if peers.calls != 2 {
+		t.Fatalf("renewed lease skipped integrity scan: reads=%d", peers.calls)
 	}
 	if leaseStore.failures != 0 || leaseStore.items[0].Status != lease.StatusActive {
 		t.Fatalf("single inconsistent read across atomic replacement was treated as damage: failures=%d lease=%+v", leaseStore.failures, leaseStore.items[0])

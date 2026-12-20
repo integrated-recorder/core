@@ -180,11 +180,22 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 		if previous, ok := r.last[offer.LeaseID]; ok && previous.offerHash == item.OfferHash && now.Before(previous.attempted.Add(previous.retryAfter)) {
 			continue
 		}
+		// Use the authority of the committed term for both authorization
+		// and readback. A pending extension is not provider consent, and
+		// a renewal by a different actor cannot delegate to this node.
+		chain := item.Offer.GrantChain
+		if n := len(item.Renewals); n > 0 {
+			term := item.Renewals[n-1]
+			if term.Actor != item.Offer.Actor {
+				continue
+			}
+			chain = term.GrantChain
+		}
 		owner, ownerErr := r.owners.Snapshot(offer.OwnerSubjectID, r.resolve, now)
 		if ownerErr != nil || owner.Frozen || owner.Subject.ID != offer.OwnerSubjectID ||
 			owner.Subject.Controller != (authority.Principal{Kind: authority.PrincipalIdentity, ID: identity.IdentityID}) ||
-			!containsArchiveID(owner.ArchiveIDs, offer.ArchiveID) || len(item.Offer.GrantChain) == 0 ||
-			r.owners.AuthorizeChain(offer.OwnerSubjectID, item.Offer.GrantChain, r.resolve, now,
+			!containsArchiveID(owner.ArchiveIDs, offer.ArchiveID) || len(chain) == 0 ||
+			r.owners.AuthorizeChain(offer.OwnerSubjectID, chain, r.resolve, now,
 				authority.Principal{Kind: authority.PrincipalNode, ID: info.NodeID}, offer.ArchiveID, offer.SnapshotID, "archive.replicate") != nil {
 			continue
 		}
@@ -199,7 +210,7 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 		r.cursorID = offer.LeaseID
 		checkCtx, cancel := context.WithTimeout(ctx, replicaIntegrityCheckTimeout)
 		matches, checkErr := verifyRemoteReplicaObjects(checkCtx, r.peers, session, r.resolve, r.node, identity.IdentityID,
-			identityState.HeadHash, info.NodeID, offer, item.Offer.GrantChain, clock)
+			identityState.HeadHash, info.NodeID, offer, chain, clock)
 		checked++
 		if checkErr != nil {
 			// A failed or incomplete readback is not evidence that bytes are bad.

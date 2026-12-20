@@ -11,6 +11,7 @@ IR_RUN_STORAGE_DIAGNOSTIC_DOCKER_E2E=1.
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import hashlib
 import http.cookies
@@ -1188,6 +1189,30 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 "--install-dir", str(install_dir), "--upgrade", "--version", tag,
             ])
 
+            # No reachable external authority is required for local operation.
+            # These public fixture pins and reserved origins are isolated to this runner.
+            network = {
+                "discovery": ["https://d1.invalid", "https://d2.invalid"],
+                "threshold": 2,
+                "witnesses": [
+                    {"url": f"https://w{i}.invalid",
+                     "public_key": base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")}
+                    for i in range(3)
+                ],
+            }
+            config_path = root / "public pins.json"
+            config_path.write_text(json.dumps(network), encoding="utf-8")
+            args_candidate.identity_network_config = str(config_path)
+
+            def check_network(container_id, deployment):
+                self.assertEqual(deployment.get("identity_network"), network)
+                for key, expected in (
+                    ("IR_DISCOVERY_PROVIDERS", ",".join(network["discovery"])),
+                    ("IR_IDENTITY_WITNESS_CONFIG", {k: network[k] for k in ("threshold", "witnesses")}),
+                ):
+                    value = docker(["exec", container_id, "printenv", key]).stdout.strip()
+                    self.assertEqual(json.loads(value) if isinstance(expected, dict) else value, expected)
+
             def install_candidate():
                 with mock.patch.object(
                     install, "prepare_release",
@@ -1223,6 +1248,31 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     run_upgrade_archive_fixture(self, baseline_container, "create", baseline_pins[1])
                     before_release_dirs = release_directories(baseline_container)
 
+                    # Ready installations may reconcile plugins while the next image
+                    # builds. Take the actual source tuple immediately before Compose
+                    # replaces RC12, rather than assuming setup's first generation.
+                    original_run = install.run
+                    source_observed = False
+
+                    def observe_replacement(command, *args, **kwargs):
+                        nonlocal baseline_generation_id, baseline_pins, source_observed
+                        if str(install_dir / "compose.pending.yaml") in command and "up" in command:
+                            source = assert_running_identity(self, baseline_container, RC12_TAG, RC12_COMMIT)
+                            source_id = source["registry"]["active_generation_id"]
+                            source_pins = tuple(source["generation"].get(key) for key in (
+                                "adapter_set_id", "storage_provider_set_id", "storage_instance_id",
+                            ))
+                            self.assertTrue(all(source_pins))
+                            self.assertEqual(source_pins[2], baseline_pins[2], "storage instance changed before upgrade")
+                            print("RC12 setup to replacement: "
+                                  f"generation_changed={source_id != baseline_generation_id} "
+                                  f"adapter_changed={source_pins[0] != baseline_pins[0]} "
+                                  f"storage_changed={source_pins[1] != baseline_pins[1]}", flush=True)
+                            baseline_generation_id, baseline_pins = source_id, source_pins
+                            run_upgrade_archive_fixture(self, baseline_container, "verify", baseline_pins[1])
+                            source_observed = True
+                        return original_run(command, *args, **kwargs)
+
                     # Install a distinct development candidate from this exact
                     # checkout; it is not represented as a published release.
                     # Compose --wait has succeeded, but deployment.json is
@@ -1230,7 +1280,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     with mock.patch.object(
                         install, "wait_for_runtime",
                         side_effect=install.InstallError("RC12 migration verification fault"),
-                    ):
+                    ), mock.patch.object(install, "run", side_effect=observe_replacement):
                         with self.assertRaisesRegex(install.InstallError, "RC12 migration verification fault"):
                             install_candidate()
                     pending = install.read_pending(install_dir / "deployment.pending.json")
@@ -1240,6 +1290,11 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertEqual(install.load_metadata(install_dir / "deployment.json"), baseline_metadata)
                     pending_container = compose_container(install_dir)
                     activated = assert_running_identity(self, pending_container, tag, candidate_commit)
+                    self.assertTrue(source_observed)
+                    self.assertEqual(activated["registry"].get("previous_generation_id"), baseline_generation_id)
+                    check_network(pending_container, pending)
+                    config_path.unlink()
+                    args_candidate.identity_network_config = None
                     activated_id = activated["registry"]["active_generation_id"]
                     self.assertNotEqual(activated_id, baseline_generation_id)
                     self.assertEqual(installed_accounts(int(baseline_metadata["port"]), owner_cookie, viewer_cookie), accounts)
@@ -1253,6 +1308,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertEqual(candidate_metadata["release"]["commit"], candidate_commit)
                     candidate_container = compose_container(install_dir)
                     migrated = assert_running_identity(self, candidate_container, tag, candidate_commit)
+                    check_network(candidate_container, candidate_metadata)
                     self.assertEqual(migrated["registry"]["active_generation_id"], activated_id)
                     self.assertNotEqual(migrated["registry"]["active_generation_id"], baseline_generation_id)
                     previous_generation = migrated["registry"]["generations"].get(baseline_generation_id)
@@ -1295,6 +1351,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     ))
                     restarted = compose_container(install_dir)
                     final = assert_running_identity(self, restarted, tag, candidate_commit)
+                    check_network(restarted, install.load_metadata(install_dir / "deployment.json"))
                     self.assertEqual(final["registry"]["active_generation_id"], active_id)
                     self.assertEqual(
                         tuple(final["generation"].get(key) for key in (

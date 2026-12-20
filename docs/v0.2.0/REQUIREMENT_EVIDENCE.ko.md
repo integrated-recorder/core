@@ -271,3 +271,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - 수정 전에는 Control 실행 후 처음 만든 Node Key가 이미 열린 Lease Store에 반영되지 않아 유효한 수락이 용량 검사 전에 거부됐다. `4c5de08f`는 로컬 키에서만 최초 유효 ID를 고정하고, 수락과 재시도 시 서명 검증 전 및 Lease 잠금 안에서 같은 키를 다시 확인한다. 키 누락·손상·교체 시 거부한다. macOS arm64에서 `go test -race -count=25 -run 'ProviderEnrollmentAfterStoreOpen|NodeKeyCorruption|ProviderCapacity' ./internal/lease ./internal/nodeidentity` 통과.
 - `919a58ef`에 반영한 Provider UI 시나리오는 같은 호스트의 Chrome과 별도 프로세스에서 수신 노드 키를 최초 생성하고 재시작 없이 명시적으로 복제에 동의했다. `IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle`에서 실제 파일시스템 여유 공간 검사, 전송, 재생, 복원, 위임 폐기, 수신 프로세스 재시작과 기존 복사본 해시 검사를 통과했다. 독립 장비·NFS 인수시험은 별도다.
 - `4dc3cdd5`는 RC12 이관 후 세션을 통해 키를 생성하고 재생성·오프라인 복구 후 공개 ID와 키, 컨테이너 내부 소유권 및 모드를 검사하도록 Linux Docker 시험을 확장한다. 실제 운영 데이터는 사용하지 않는다.
+
+### M2·M7·M9 후속 검증
+
+- `f1ae949067e724226928623480b4f194f8db5786`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50653520037) 5개 작업과 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50653520114)가 성공했다. 이 후보에서 신규 Node Key의 재생성 없는 보존과 격리된 RC12 설치의 복원 시험을 확인했다. 운영 백업, 독립 노드와 실제 NFS는 검증하지 않았다.
+- `68390971`의 설치기 단위시험은 활성화 전 실패에서만 이전 Compose 재기동을 허용하고 활성화 후 또는 상태 불명 시 금지한다. 세 경우 모두 동일한 pending 대상 재시도를 검증했다. macOS에서 `python3 -B -m unittest discover -s scripts -p 'test_install*.py'` 56개 중 55개 성공, Docker 1개 생략.
+- `57337ef1`의 `TestCheckpointBeforeAcceptanceCannotCorruptStore`는 서명된 체크포인트가 수락보다 이르면 저장을 거부하고 기존 상태를 재조회하며 동일한 초는 허용한다. 기존 구현에서는 잘못된 기록이 수락됐다. macOS arm64에서 해당 시험 race 25회와 `go test -race -count=1 ./internal/lease` 성공. 이미 손상된 상태를 임의 복구하지 않는다.

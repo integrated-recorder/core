@@ -130,6 +130,11 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     const snapshot = await captured.json() as { archive_id: string; snapshot_id: string }
     expect(snapshot).toMatchObject({ recording_id: recordingID, object_count: 4 })
     const archiveID = snapshot.archive_id
+    // The provider opens its lease store before a user creates the Node Key.
+    await c.page.goto(`${nodeCURL}/account/security`)
+    const created = c.page.waitForResponse(response => response.url().endsWith('/api/node-identity/create'))
+    await c.page.getByRole('button', { name: '이 설치의 Node Key 만들기' }).click()
+    expect((await created).status()).toBe(201)
     const cNodeResponse = await c.page.request.get(new URL('/api/node-identity/status', nodeCURL).href)
     expect(cNodeResponse.ok()).toBe(true)
     const cNode = await cNodeResponse.json() as { node: { node_id: string } }

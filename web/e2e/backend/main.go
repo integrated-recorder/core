@@ -693,7 +693,7 @@ func runIdentityPeerProcess() error {
 	if configPath == "" {
 		configPath = strings.TrimSpace(os.Getenv("IR_E2E_CROSS_IDENTITY_DISCOVERY_CONFIG"))
 	}
-	if configPath != "" {
+	if configPath != "" && role != "c" {
 		if _, err := node.Info(); err != nil {
 			if _, createErr := node.Create(); createErr != nil {
 				return fmt.Errorf("prepare isolated cross-identity Node Key: %w", createErr)

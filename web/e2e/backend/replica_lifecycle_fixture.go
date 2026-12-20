@@ -43,13 +43,13 @@ func newE2ECrossLeaseState(root string, identity *globalidentity.Store, registry
 	}
 	resolve := authority.IdentityStateResolverFromFederated(identity, authority.NewFederatedIdentityResolver(registry, federation, witness))
 	authorizer := lease.FederatedAuthority{Store: owner, Federation: federation, Witness: witness, Resolve: resolve}
-	nodeInfo, err := node.Info()
-	if err != nil || nodeInfo.NodeID == "" {
-		return nil, nil, nil, nil, errors.New("E2E replica Node identity is unavailable")
-	}
-	leases, err := lease.Open(lease.Options{Root: root + "/leases", Keys: lease.HistoryKeyResolver{Identity: identity, Registry: registry}, Authorizer: authorizer, LocalProviderNodeID: nodeInfo.NodeID, Diagnostic: func(stage string) {
-		log.Printf("[replica-e2e] durable lease validation failed stage=%s", stage)
-	}})
+	leases, err := lease.Open(lease.Options{
+		Root: root + "/leases", Keys: lease.HistoryKeyResolver{Identity: identity, Registry: registry},
+		Authorizer: authorizer, ReadLocalProviderID: node.LocalProviderID,
+		ProviderSpaceAvailable: func(needed uint64) bool { return replication.ProviderSpaceAvailable(root+"/ciphertexts", needed) },
+		Diagnostic: func(stage string) {
+			log.Printf("[replica-e2e] durable lease validation failed stage=%s", stage)
+		}})
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}

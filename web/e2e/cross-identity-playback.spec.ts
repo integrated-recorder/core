@@ -199,8 +199,16 @@ test('same-host process fixture: distinct identities authorize Pion peer playbac
     page.on('response', observePasskeyResponse)
     const passkeyButton = page.getByRole('button', { name: 'Passkey로 재생 키 받기' })
     await expect(passkeyButton).toBeEnabled()
-    await passkeyButton.click()
     try {
+      // The browser cannot unwrap the session key until both authenticated
+      // peer responses arrive. Check those independently of the UI render.
+      const [manifest, envelope] = await Promise.all([
+        page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/manifest')),
+        page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/session-key-envelope')),
+        passkeyButton.click(),
+      ])
+      expect(manifest.status()).toBe(200)
+      expect(envelope.status()).toBe(200)
       await expect(page.getByText('Passkey로 받은 임시 키를 브라우저에서 확인했습니다. 재생 버튼을 누르세요.', { exact: true })).toBeVisible({ timeout: 12_000 })
     } catch (cause) {
       const alerts = await page.getByRole('alert').allTextContents()

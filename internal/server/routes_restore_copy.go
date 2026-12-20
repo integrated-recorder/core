@@ -274,10 +274,13 @@ func (s *Server) replicaRestoreAuthority(w http.ResponseWriter, ctx context.Cont
 		writeCodedError(w, http.StatusServiceUnavailable, "replica_restore_authority_unavailable", "Current identity authority is unavailable or frozen.")
 		return nil, authority.Principal{}, nil, nil, false
 	}
-	resolve := authority.IdentityStateResolverFromLocalAndRegistry(s.globalIdentity, s.globalIdentityRegistry)
-	if s.federatedIdentityResolver != nil {
-		resolve = authority.IdentityStateResolverFromFederated(s.globalIdentity, s.federatedIdentityResolver)
+	// A locally cached replica may outlive a grant or even the enrollment
+	// of this Node. Missing trust configuration is never an offline restore grant.
+	if s.identityFederation == nil || s.identityWitness == nil || s.federatedIdentityResolver == nil {
+		writeCodedError(w, http.StatusServiceUnavailable, "replica_restore_authority_unavailable", "Distributed archive authority is unavailable.")
+		return nil, authority.Principal{}, nil, nil, false
 	}
+	resolve := authority.IdentityStateResolverFromFederated(s.globalIdentity, s.federatedIdentityResolver)
 	now := time.Now().UTC()
 	identityState, err := resolve(identity.IdentityID, "", now)
 	if err != nil || identityState.IdentityID != identity.IdentityID || identityState.Frozen || identityState.HeadHash == "" || !identityState.FreshUntil.After(now) {
@@ -318,10 +321,7 @@ func (s *Server) replicaRestoreAuthority(w http.ResponseWriter, ctx context.Cont
 		writeCodedError(w, http.StatusForbidden, "replica_restore_capability_invalid", "The archive.restore capability is expired, revoked, stale, or invalid.")
 		return nil, authority.Principal{}, nil, nil, false
 	}
-	var verifier lease.Authorizer = lease.DurableAuthority{Store: s.ownerAuthority, Resolve: resolve}
-	if s.identityFederation != nil && s.identityWitness != nil {
-		verifier = lease.FederatedAuthority{Store: s.ownerAuthority, Federation: s.identityFederation, Witness: s.identityWitness, Resolve: resolve}
-	}
+	verifier := lease.FederatedAuthority{Store: s.ownerAuthority, Federation: s.identityFederation, Witness: s.identityWitness, Resolve: resolve}
 	return chain, actor, resolve, verifier, true
 }
 

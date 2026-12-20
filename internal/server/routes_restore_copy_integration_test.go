@@ -22,13 +22,39 @@ import (
 	"github.com/integrated-recorder/core/internal/authn"
 	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
+	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/management"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/replication"
 )
+
+// Reject only the final OwnerSubject refresh after the complete private
+// copy has been staged. A fresh Global Identity alone must not suffice.
+type restorePublicationWitness struct {
+	allowServerIdentityWitness
+	copiesDir string
+	rejected  bool
+}
+
+func (w *restorePublicationWitness) VerifyFreshness(_ context.Context, kind identitywitness.SubjectKind, _, _, _ string, _ time.Time) error {
+	if kind == identitywitness.OwnerSubject {
+		entries, err := os.ReadDir(w.copiesDir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if _, err := os.Stat(filepath.Join(w.copiesDir, entry.Name(), "copy.json")); err == nil {
+				w.rejected = true
+				return identitywitness.ErrQuorum
+			}
+		}
+	}
+	return nil
+}
 
 type restoreRouteSource struct {
 	coordinate archiveindex.Coordinate
@@ -224,6 +250,47 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	if err != nil {
 		t.Fatal(err)
 	}
+	leases := handler.replicaLeases
+	handler.replicaLeases = replicaLeaseSnapshotFixture{}
+	unavailable := httptest.NewRecorder()
+	handler.ServeHTTP(unavailable, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
+	copiesBefore, listErr := restoreCopies.List(context.Background())
+	if unavailable.Code != http.StatusServiceUnavailable || listErr != nil || len(copiesBefore) != 0 {
+		t.Fatalf("restore without distributed freshness: status=%d copies=%d listErr=%v", unavailable.Code, len(copiesBefore), listErr)
+	}
+	transport := &serverAuthorityDirectoryTransport{handlers: map[string]http.Handler{}, failures: map[string]bool{}}
+	for _, host := range []string{"one.example", "two.example"} {
+		directory, err := discovery.OpenDirectory(filepath.Join(t.TempDir(), host))
+		if err != nil {
+			t.Fatal(err)
+		}
+		transport.handlers[host] = discovery.HTTPHandler(directory)
+	}
+	federation, err := discovery.NewFederationClient([]string{"https://one.example", "https://two.example"}, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := owners.ExportFederatedHistory(ownerSubject.ID, resolve, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := federation.PublishOwnerAuthorityHistory(context.Background(), ownerSubject.ID, history); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := globalidentity.OpenHistoryRegistry(filepath.Join(root, "registry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.identityFederation = federation
+	handler.identityWitness = allowServerIdentityWitness{}
+	handler.federatedIdentityResolver = authority.NewFederatedIdentityResolver(registry, federation, handler.identityWitness)
+	capabilities := httptest.NewRecorder()
+	handler.ServeHTTP(capabilities, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com/api/peer-archives/capabilities", "", login))
+	var available peerArchiveCapabilitiesResponse
+	if capabilities.Code != http.StatusOK || json.Unmarshal(capabilities.Body.Bytes(), &available) != nil || len(available.RestoreCapabilities) != 1 || available.RestoreCapabilities[0].GrantHash != grantHash {
+		t.Fatalf("restore capability was not advertised with full trust configuration: %d", capabilities.Code)
+	}
+	handler.replicaLeases = leases
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "replica_restore_tombstoned") {
@@ -233,6 +300,17 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 		t.Fatalf("tombstoned request created plaintext copy: copies=%d err=%v", len(copies), err)
 	}
 	handler.replicaLeases = replicaLeaseSnapshotFixture{}
+	witness := &restorePublicationWitness{copiesDir: filepath.Join(recordingsRoot, ".ir-restored-copies", "copies")}
+	handler.identityWitness = witness
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
+	if !witness.rejected || response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "replica_restore_denied") {
+		t.Fatalf("late witness failure: rejected=%t status=%d", witness.rejected, response.Code)
+	}
+	if entries, err := os.ReadDir(witness.copiesDir); err != nil || len(entries) != 0 {
+		t.Fatalf("plaintext after witness failure: entries=%d err=%v", len(entries), err)
+	}
+	handler.identityWitness = allowServerIdentityWitness{}
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
 	if response.Code != http.StatusOK {

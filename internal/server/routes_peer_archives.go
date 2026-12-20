@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/integrated-recorder/core/internal/archivesnapshot"
+	"github.com/integrated-recorder/core/internal/authn"
 	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
 	"github.com/integrated-recorder/core/internal/peerapi"
@@ -90,7 +91,11 @@ type peerArchiveRestoreCapabilityView struct {
 // addressed to this installation's delegated Node Key. It contains no signed
 // chains or signing material; every actual snapshot request rechecks the
 // durable chain independently in peerArchiveHead.
-func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, r *http.Request) {
+	principal, authenticated := authn.PrincipalFromContext(r.Context())
+	canRestore := authenticated && authn.HasPermission(principal, authn.PermissionRecordingExport) &&
+		secureBrowserRequest(r) && s.restoreCopies != nil && s.replicaCiphertexts != nil && s.replicaLeases != nil &&
+		s.identityFederation != nil && s.identityWitness != nil && s.federatedIdentityResolver != nil
 	response := peerArchiveCapabilitiesResponse{Sessions: []peerapi.SessionInfo{}, Capabilities: []peerArchiveCapabilityView{}, RestoreCapabilities: []peerArchiveRestoreCapabilityView{}}
 	if s.globalIdentity == nil || s.nodeIdentity == nil || s.ownerAuthority == nil {
 		writeJSON(w, http.StatusOK, response)
@@ -150,7 +155,7 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, _ *http.Request)
 				continue
 			}
 			grant := chain[len(chain)-1].Grant
-			if grant.Audience == audience && containsPeerAction(grant.Actions, "archive.restore") &&
+			if _, pending := subject.RekeyRequiredArchives[grant.ArchiveID]; canRestore && !pending && grant.Audience == audience && containsPeerAction(grant.Actions, "archive.restore") &&
 				authority.VerifyGrantChain(verification, chain, audience, grant.ArchiveID, grant.SnapshotID, "archive.restore") == nil {
 				response.RestoreCapabilities = append(response.RestoreCapabilities, peerArchiveRestoreCapabilityView{
 					OwnerSubjectID: subject.Subject.ID, ArchiveID: grant.ArchiveID, SnapshotID: grant.SnapshotID,

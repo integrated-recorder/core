@@ -240,7 +240,7 @@ func TestPeerArchiveHeadUsesCurrentCommittedArchiveCapability(t *testing.T) {
 	})
 	capabilityList := httptest.NewRecorder()
 	handler.ServeHTTP(capabilityList, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com/api/peer-archives/capabilities", "", login))
-	if capabilityList.Code != http.StatusOK || !strings.Contains(capabilityList.Body.String(), grantHash) || !strings.Contains(capabilityList.Body.String(), archiveID) || !strings.Contains(capabilityList.Body.String(), localNode.NodeID) || !strings.Contains(capabilityList.Body.String(), `"restore_capabilities":[{`) {
+	if capabilityList.Code != http.StatusOK || !strings.Contains(capabilityList.Body.String(), grantHash) || !strings.Contains(capabilityList.Body.String(), archiveID) || !strings.Contains(capabilityList.Body.String(), localNode.NodeID) || !strings.Contains(capabilityList.Body.String(), `"restore_capabilities":[]`) {
 		t.Fatalf("recording reader capability list status=%d body=%s", capabilityList.Code, capabilityList.Body.String())
 	}
 	path := "/api/peer-archives/" + remoteNodeID + "/head?owner_subject_id=" + subject.ID + "&archive_id=" + archiveID + "&grant_hash=" + grantHash

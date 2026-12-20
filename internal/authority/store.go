@@ -581,6 +581,17 @@ type PublicationGuard func(func() error) error
 // subject to the freshness of the supplied resolver observation; this is not
 // a distributed consensus primitive.
 func (s *Store) AuthorizeChainAndRun(subjectID string, chain []SignedGrant, resolve AuthorityIdentityResolver, clock func() time.Time, audience Principal, archiveID, snapshotID, action string, guard PublicationGuard, publish func() error) error {
+	return s.AuthorizeChainAtObservation(nil, subjectID, chain, resolve, clock, audience, archiveID, snapshotID, action, guard, publish)
+}
+
+// PublicationObservation binds a federated publication to the witnessed
+// OwnerSubject head and the common validity interval of its receipts.
+type PublicationObservation struct {
+	SubjectID, HeadHash   string
+	ObservedAt, ExpiresAt time.Time
+}
+
+func (s *Store) AuthorizeChainAtObservation(observation *PublicationObservation, subjectID string, chain []SignedGrant, resolve AuthorityIdentityResolver, clock func() time.Time, audience Principal, archiveID, snapshotID, action string, guard PublicationGuard, publish func() error) error {
 	if s == nil || resolve == nil || clock == nil || len(chain) == 0 || guard == nil || publish == nil {
 		return ErrDenied
 	}
@@ -630,6 +641,10 @@ func (s *Store) AuthorizeChainAndRun(subjectID string, chain []SignedGrant, reso
 		checked := clock().UTC()
 		if checked.Before(now) || validateIdentityState(identity, checked) != nil {
 			return ErrStaleIdentity
+		}
+		if observation != nil && (observation.SubjectID != subjectID || observation.HeadHash != state.HeadHash ||
+			observation.ObservedAt.IsZero() || checked.Before(observation.ObservedAt) || !checked.Before(observation.ExpiresAt)) {
+			return ErrAuthorityStale
 		}
 		verification := VerificationContext{
 			Subject: state.Subject, SubjectPolicyEpoch: state.Subject.PolicyEpoch,

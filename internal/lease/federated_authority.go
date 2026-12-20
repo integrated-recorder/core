@@ -30,6 +30,33 @@ func (a FederatedAuthority) Authorize(ctx context.Context, subjectID, archiveID,
 	return (DurableAuthority{Store: a.Store, Resolve: a.Resolve}).Authorize(ctx, subjectID, archiveID, snapshotID, action, audience, chain, now)
 }
 
+// The non-caching verifier alone does not carry a validity deadline
+// across the local locks. Require the actual signed lookup at publication.
+type checkpointLookup interface {
+	Lookup(context.Context, identitywitness.SubjectKind, string, string, string, time.Time) (identitywitness.Checkpoint, []identitywitness.Status, error)
+}
+
+type publicationWitness struct {
+	client      checkpointLookup
+	observation *authority.PublicationObservation
+}
+
+func (w *publicationWitness) VerifyFreshness(ctx context.Context, kind identitywitness.SubjectKind, subject, sequence, head string, now time.Time) error {
+	if kind != identitywitness.OwnerSubject || w.observation != nil {
+		return ErrDenied
+	}
+	checkpoint, _, err := w.client.Lookup(ctx, kind, subject, sequence, head, now)
+	if err != nil || checkpoint.SubjectKind != kind || checkpoint.SubjectID != subject || checkpoint.Sequence != sequence || checkpoint.HeadHash != head {
+		return ErrDenied
+	}
+	expires, err := time.Parse(time.RFC3339, checkpoint.ExpiresAt)
+	if err != nil || !expires.After(now) {
+		return ErrDenied
+	}
+	w.observation = &authority.PublicationObservation{SubjectID: subject, HeadHash: head, ObservedAt: now, ExpiresAt: expires}
+	return nil
+}
+
 // PreparePublication synchronizes federated identity history before the
 // caller acquires any publication locks. The returned DurableAuthority still
 // revalidates the current exact OwnerSubject chain under the durable authority
@@ -39,10 +66,15 @@ func (a FederatedAuthority) PreparePublication(ctx context.Context, subjectID st
 	if ctx == nil || ctx.Err() != nil || subjectID == "" || a.Store == nil || a.Federation == nil || a.Witness == nil || a.Resolve == nil || now.IsZero() {
 		return DurableAuthority{}, ErrDenied
 	}
-	if err := a.Store.SynchronizeFederatedHistory(ctx, subjectID, a.Federation, a.Witness, a.Resolve, now); err != nil {
+	client, ok := a.Witness.(checkpointLookup)
+	if !ok {
 		return DurableAuthority{}, ErrDenied
 	}
-	return DurableAuthority{Store: a.Store, Resolve: a.Resolve}, nil
+	witness := &publicationWitness{client: client}
+	if err := a.Store.SynchronizeFederatedHistory(ctx, subjectID, a.Federation, witness, a.Resolve, now); err != nil || witness.observation == nil {
+		return DurableAuthority{}, ErrDenied
+	}
+	return DurableAuthority{Store: a.Store, Resolve: a.Resolve, observation: witness.observation}, nil
 }
 
 // AuthorizeAndRun refreshes federated identity history and then holds the

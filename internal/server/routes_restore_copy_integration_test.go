@@ -61,6 +61,13 @@ func (w *restorePublicationWitness) VerifyFreshness(_ context.Context, kind iden
 	return nil
 }
 
+func (w *restorePublicationWitness) Lookup(ctx context.Context, kind identitywitness.SubjectKind, subject, sequence, head string, now time.Time) (identitywitness.Checkpoint, []identitywitness.Status, error) {
+	if err := w.VerifyFreshness(ctx, kind, subject, sequence, head, now); err != nil {
+		return identitywitness.Checkpoint{}, nil, err
+	}
+	return identitywitness.Checkpoint{SubjectKind: kind, SubjectID: subject, Sequence: sequence, HeadHash: head, ExpiresAt: now.Add(time.Minute).Format(time.RFC3339)}, nil, nil
+}
+
 type restoreRouteSource struct {
 	coordinate archiveindex.Coordinate
 	payload    []byte
@@ -306,6 +313,13 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	}
 	handler.replicaLeases = replicaLeaseSnapshotFixture{}
 	witness := &restorePublicationWitness{copiesDir: filepath.Join(recordingsRoot, ".ir-restored-copies", "copies")}
+	// A freshness-only verifier cannot supply the validity bound needed
+	// across the publication locks, even if it reports a fresh history.
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
+	if files, err := os.ReadDir(witness.copiesDir); err != nil || len(files) != 0 || response.Code != http.StatusForbidden {
+		t.Fatalf("missing publication deadline: status=%d files=%d err=%v", response.Code, len(files), err)
+	}
 	handler.identityWitness = witness
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
@@ -413,7 +427,7 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	if !permissionRemoved || response.Code != http.StatusForbidden || listErr != nil || len(entries) != 0 {
 		t.Fatalf("post-staging role change: removed=%t status=%d entries=%d err=%v", permissionRemoved, response.Code, len(entries), listErr)
 	}
-	handler.identityWitness = allowServerIdentityWitness{}
+	handler.identityWitness = &restorePublicationWitness{copiesDir: witness.copiesDir, onStaged: func() error { return nil }}
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
 	if response.Code != http.StatusOK {

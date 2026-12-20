@@ -14,8 +14,9 @@ import (
 // Peer-supplied grants are never trusted merely because their signatures are
 // valid; the chain must also be committed in the durable, unfrozen subject log.
 type DurableAuthority struct {
-	Store   *authority.Store
-	Resolve authority.AuthorityIdentityResolver
+	Store       *authority.Store
+	Resolve     authority.AuthorityIdentityResolver
+	observation *authority.PublicationObservation
 }
 
 func (a DurableAuthority) Authorize(ctx context.Context, subjectID, archiveID, snapshotID, action string, audience authority.Principal, chain []authority.SignedGrant, now time.Time) error {
@@ -63,7 +64,7 @@ func (a DurableAuthority) AuthorizeAndRun(ctx context.Context, subjectID, archiv
 	if ctx == nil || ctx.Err() != nil || a.Store == nil || a.Resolve == nil || clock == nil || len(chain) == 0 || publish == nil {
 		return ErrDenied
 	}
-	return a.Store.AuthorizeChainAndRun(subjectID, chain, a.Resolve, clock, audience, archiveID, snapshotID, action, guard, publish)
+	return a.Store.AuthorizeChainAtObservation(a.observation, subjectID, chain, a.Resolve, clock, audience, archiveID, snapshotID, action, guard, publish)
 }
 
 func equalGrantChains(a, b []authority.SignedGrant) bool {

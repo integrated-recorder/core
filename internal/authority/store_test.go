@@ -100,6 +100,33 @@ func TestAuthorizeChainAndRunSerializesRevocationWithPublication(t *testing.T) {
 	if err := store.Apply(issue, resolve, f.now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("witness observation expires while waiting for local authorization", func(t *testing.T) {
+		start := f.now.Add(time.Minute)
+		head := mustHead(t, store, f.subject.ID, resolve, start)
+		for _, tc := range []struct {
+			name, head string
+			elapsed    time.Duration
+			want       bool
+		}{
+			{"valid", head, time.Second, true},
+			{"expired", head, 2 * time.Second, false},
+			{"different-head", issue.Event.PreviousHash, time.Second, false},
+			{"clock-rollback", head, -time.Second, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				current := start
+				observation := PublicationObservation{SubjectID: f.subject.ID, HeadHash: tc.head, ObservedAt: start, ExpiresAt: start.Add(2 * time.Second)}
+				called := false
+				err := store.AuthorizeChainAtObservation(&observation, f.subject.ID, chain, resolve, func() time.Time { return current }, f.delegate, f.archiveID, "", "archive.restore", func(check func() error) error {
+					current = current.Add(tc.elapsed)
+					return check()
+				}, func() error { called = true; return nil })
+				if called != tc.want || (err == nil) != tc.want {
+					t.Fatalf("published=%t err=%v", called, err)
+				}
+			})
+		}
+	})
 	// A request can enter resolution while valid and expire before publication.
 	calls := 0
 	clock := func() time.Time {

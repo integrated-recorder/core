@@ -77,3 +77,7 @@ OwnerSubject mirror는 Global Identity history와 마찬가지로 Discovery tran
 ## 보안 후속 조건
 
 Public deployment 전에는 identity별 publish 권한, hint 열거 위험 처리, independently operated provider federation, per-identity/service quotas 및 operational retention을 확정해야 한다. Authenticated signaling, SDP/ICE replay·cross-node binding·IP leak·ICE restart·TURN credential quota 및 backpressure를 실제 network tests로 검증해야 한다. Local Pion test는 public signaling, 별도 network direct path 또는 TURN relay 시험이 아니다.
+
+### 공유 주소에서의 조회 한도
+
+Discovery 인스턴스별로 같은 원격 IP의 Identity 및 OwnerSubject 공개 이력 조회는 분당 합계 1,200회, 이력 응답 본문 합계 64 MiB로 제한한다. 두 엔드포인트는 같은 예산을 사용한다. 서명 이력 게시·광고·신호 교환 등 일반 요청에는 별도 분당 120회 한도가 적용된다. 429는 권한 또는 최신성 증거가 될 수 없다.

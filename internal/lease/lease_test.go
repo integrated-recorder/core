@@ -1463,3 +1463,86 @@ func mustRead(t *testing.T, path string) []byte {
 	}
 	return b
 }
+
+func TestProviderCapacityNeverAcceptedTerminalOffers(t *testing.T) {
+	for _, mode := range []string{"expired", "tombstoned", "accepted-expired"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newLeaseFixture(t)
+			ctx := context.Background()
+			reserved, err := strconv.ParseUint(f.offer.ReservedBytes, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := Options{Root: f.root, Authorizer: allowAuthority{}, Keys: f.store.keys, Now: f.store.now, ProviderCapacityBytes: reserved, LocalProviderNodeID: f.providerID}
+			offer := f.signedOffer(t, f.offer.LeaseID)
+			if _, err := f.store.IssueOffer(ctx, offer); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "accepted-expired" {
+				if _, err := f.store.Accept(ctx, f.signedAcceptance(t, offer)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "tombstoned" {
+				evidence, err := grantEvidenceHash(f.chain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				decision, err := SignTombstone(Tombstone{Version: TombstoneVersion, ArchiveID: f.offer.ArchiveID, DeletionEpoch: "1", ReasonCode: "owner_requested", IssuedAt: f.now.Add(2 * time.Second).Format(time.RFC3339), AuthorizedEvidence: evidence}, f.offer.OwnerSubjectID, f.owner, f.chain, f.ownerPrivate)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.store.AddTombstone(ctx, decision); err != nil {
+					t.Fatal(err)
+				}
+			} else if ids, err := f.store.Expire(ctx, f.now.Add(25*time.Hour)); err != nil || len(ids) != 1 {
+				t.Fatalf("expiry: %v %v", ids, err)
+			}
+			reopened, err := Open(options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			item, err := reopened.Get(ctx, f.offer.LeaseID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := uint64(0)
+			if mode == "accepted-expired" {
+				want = reserved
+			}
+			if used, err := providerReservedBytes([]Lease{item}, f.providerID); err != nil || used != want {
+				t.Fatalf("reserved=%d want=%d err=%v", used, want, err)
+			}
+			if mode == "expired" {
+				next := f.signedOffer(t, "rl_bbbbbbbbbbbbbbbbbbbbbb")
+				if _, err := reopened.IssueOffer(ctx, next); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := reopened.AcceptProvider(ctx, f.signedAcceptance(t, next)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestProviderConsentRejectsDifferentConfiguredNode(t *testing.T) {
+	f := newLeaseFixture(t)
+	ctx := context.Background()
+	offer := f.signedOffer(t, f.offer.LeaseID)
+	if _, err := f.store.IssueOffer(ctx, offer); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []uint64{0, MaxReservedBytes} {
+		local, err := Open(Options{Root: f.root, Authorizer: allowAuthority{}, Keys: f.store.keys, Now: f.store.now, ProviderCapacityBytes: limit, LocalProviderNodeID: "nd_aaaaaaaaaaaaaaaaaaaaaa"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := local.AcceptProvider(ctx, f.signedAcceptance(t, offer)); !errors.Is(err, ErrProviderIdentity) {
+			t.Fatalf("limit=%d: foreign provider receipt as local consent: %v", limit, err)
+		}
+		if state, err := local.Get(ctx, f.offer.LeaseID); err != nil || state.Status != StatusOffered {
+			t.Fatalf("unexpected transition: %s %v", state.Status, err)
+		}
+	}
+}

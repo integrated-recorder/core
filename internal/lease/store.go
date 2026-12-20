@@ -344,6 +344,11 @@ func (s *Store) AcceptProvider(ctx context.Context, signed SignedAcceptance) (Le
 
 func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProviderCapacity bool) (Lease, error) {
 	a := signed.Acceptance
+	// Match the configured reservation owner even on idempotent retries.
+	if enforceProviderCapacity && (s.localProviderNodeID != "" || s.providerCapacityBytes != 0) &&
+		(!identityprotocol.IsNodeID(s.localProviderNodeID) || a.ProviderNodeID != s.localProviderNodeID) {
+		return Lease{}, ErrProviderIdentity
+	}
 	canonical, err := CanonicalAcceptance(a)
 	if err != nil {
 		return Lease{}, err
@@ -376,9 +381,6 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 			return false, ErrTransition
 		}
 		if enforceProviderCapacity && s.providerCapacityBytes != 0 {
-			if !identityprotocol.IsNodeID(s.localProviderNodeID) {
-				return false, ErrProviderIdentity
-			}
 			used, capacityErr := providerReservedBytes(state.Leases, s.localProviderNodeID)
 			if capacityErr != nil {
 				return false, capacityErr
@@ -407,9 +409,27 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 	return result, err
 }
 
+// An offer starts at revision 1. Expiry or a tombstone can end it at
+// revision 2 without provider consent. No storage was reserved in that
+// transition. Ambiguous states must still count against the cap.
+func neverReserved(item Lease) bool {
+	if item.Acceptance != (SignedAcceptance{}) {
+		return false
+	}
+	if item.Status == StatusOffered {
+		return true
+	}
+	directExpiry := item.Status == StatusExpired && item.FailureCode == ""
+	directTombstone := item.Status == StatusFailed && item.FailureCode == "tombstoned_before_acceptance"
+	return (directExpiry || directTombstone) && item.Revision == "2" &&
+		len(item.Checkpoints) == 0 && len(item.Renewals) == 0 && item.PendingRenewal == nil &&
+		item.DeletionReport == nil && item.TerminationRequestedAt == "" && item.FailureAt == "" &&
+		reflect.DeepEqual(item.Progress, initialProgress(item.Offer.Offer))
+}
+
 // providerReservedBytes conservatively counts every lease that might still
 // occupy this Node's provider storage. Outbound leases belong to the remote
-// provider and must not consume local capacity. Only an unaccepted offered
+// provider and must not consume local capacity. Only a never-accepted
 // lease and a locally deleted lease with a durable report release capacity.
 func providerReservedBytes(leases []Lease, localProviderNodeID string) (uint64, error) {
 	if !identityprotocol.IsNodeID(localProviderNodeID) {
@@ -420,7 +440,7 @@ func providerReservedBytes(leases []Lease, localProviderNodeID string) (uint64, 
 		if current.Offer.Offer.ProviderNodeID != localProviderNodeID {
 			continue
 		}
-		if current.Status == StatusOffered && current.Acceptance.Signature == "" && current.Acceptance.Acceptance == (Acceptance{}) {
+		if neverReserved(current) {
 			continue
 		}
 		if current.Status == StatusDeleted && current.DeletionReport != nil &&

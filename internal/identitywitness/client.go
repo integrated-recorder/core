@@ -287,7 +287,7 @@ func (c *Client) publishEndpoint(ctx context.Context, endpoint witnessEndpoint, 
 	var ack publicationAck
 	decoder := json.NewDecoder(bytes.NewReader(ackBody))
 	decoder.DisallowUnknownFields()
-	if !strictJSONObject(ackBody) || decoder.Decode(&ack) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+	if !strictWitnessObject(ackBody) || decoder.Decode(&ack) != nil || decoder.Decode(&struct{}{}) != io.EOF {
 		result.status.Code = "response_invalid"
 		return result
 	}
@@ -309,6 +309,28 @@ type publicationAck struct {
 // strictJSONObject checks JSON syntax, UTF-8, duplicate keys, a top-level
 // object, trailing data, and bounded nesting before any typed decoding.
 func strictJSONObject(data []byte) bool {
+	return checkJSONObject(data, false)
+}
+
+// encoding/json case-folds struct keys, including Unicode aliases. Witness
+// receipts, acknowledgements and trust configuration use only lowercase
+// ASCII field names. Opaque signed history payloads retain their own schema.
+func strictWitnessObject(data []byte) bool {
+	return checkJSONObject(data, true)
+}
+
+func checkJSONObject(data []byte, witnessFields bool) bool {
+	validKey := func(key string) bool {
+		if !witnessFields {
+			return true
+		}
+		for _, c := range key {
+			if c != '_' && (c < 'a' || c > 'z') {
+				return false
+			}
+		}
+		return key != ""
+	}
 	if len(data) == 0 || !utf8.Valid(data) {
 		return false
 	}
@@ -336,7 +358,7 @@ func strictJSONObject(data []byte) bool {
 					return err
 				}
 				key, ok := keyToken.(string)
-				if !ok {
+				if !ok || !validKey(key) {
 					return ErrInvalid
 				}
 				if _, exists := seen[key]; exists {
@@ -373,7 +395,7 @@ func strictJSONObject(data []byte) bool {
 			return false
 		}
 		key, ok := keyToken.(string)
-		if !ok {
+		if !ok || !validKey(key) {
 			return false
 		}
 		if _, exists := seen[key]; exists {

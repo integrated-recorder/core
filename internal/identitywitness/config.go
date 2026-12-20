@@ -30,7 +30,7 @@ func NewClientFromJSON(raw string, httpClient *http.Client) (*Client, error) {
 	if strings.TrimSpace(raw) == "" || len(raw) > maxClientConfigBytes {
 		return nil, ErrTrustSet
 	}
-	if rejectDuplicateJSONKeys([]byte(raw)) != nil {
+	if !strictWitnessObject([]byte(raw)) {
 		return nil, ErrTrustSet
 	}
 	decoder := json.NewDecoder(bytes.NewBufferString(raw))

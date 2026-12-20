@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"regexp"
 	"sort"
@@ -330,7 +329,7 @@ func ValidateWireJSON(data []byte) (Receipt, error) {
 	if len(data) == 0 || len(data) > 16<<10 {
 		return Receipt{}, ErrInvalid
 	}
-	if err := rejectDuplicateJSONKeys(data); err != nil {
+	if !strictWitnessObject(data) {
 		return Receipt{}, ErrInvalid
 	}
 	var receipt Receipt
@@ -343,62 +342,6 @@ func ValidateWireJSON(data []byte) (Receipt, error) {
 		return Receipt{}, err
 	}
 	return receipt, nil
-}
-
-func rejectDuplicateJSONKeys(data []byte) error {
-	decoder := json.NewDecoder(strings.NewReader(string(data)))
-	decoder.UseNumber()
-	var parse func() error
-	parse = func() error {
-		token, err := decoder.Token()
-		if err != nil {
-			return err
-		}
-		delim, ok := token.(json.Delim)
-		if !ok {
-			return nil
-		}
-		switch delim {
-		case '{':
-			seen := map[string]struct{}{}
-			for decoder.More() {
-				keyToken, err := decoder.Token()
-				if err != nil {
-					return err
-				}
-				key, ok := keyToken.(string)
-				if !ok {
-					return ErrInvalid
-				}
-				if _, found := seen[key]; found {
-					return ErrInvalid
-				}
-				seen[key] = struct{}{}
-				if err := parse(); err != nil {
-					return err
-				}
-			}
-			_, err = decoder.Token()
-			return err
-		case '[':
-			for decoder.More() {
-				if err := parse(); err != nil {
-					return err
-				}
-			}
-			_, err = decoder.Token()
-			return err
-		default:
-			return ErrInvalid
-		}
-	}
-	if err := parse(); err != nil {
-		return err
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return fmt.Errorf("%w: trailing JSON", ErrInvalid)
-	}
-	return nil
 }
 
 // DecodeNonce validates and returns the raw 32-byte challenge value.

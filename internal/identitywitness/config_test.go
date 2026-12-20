@@ -40,6 +40,8 @@ func TestNewClientFromJSONPinsKeysAndRejectsAmbiguousConfiguration(t *testing.T)
 		t.Fatal("duplicate witness trust root accepted")
 	}
 	for _, invalid := range []string{
+		strings.Replace(string(encoded), `"threshold":`, `"Threshold":3,"threshold":`, 1),
+		strings.Replace(string(encoded), `"public_key":`, `"PUBLIC_KEY":`, 1),
 		`{"threshold":2,"witnesses":[],"extra":true}`,
 		`{"threshold":2,"threshold":3,"witnesses":[]}`,
 		`{"threshold":2,"witnesses":[]} {}`,

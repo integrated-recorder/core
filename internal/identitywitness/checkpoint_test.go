@@ -237,6 +237,15 @@ func TestValidateWireJSONRejectsDuplicateUnknownAndTrailingFields(t *testing.T) 
 	if _, err := ValidateWireJSON(wire); err != nil {
 		t.Fatalf("valid receipt rejected: %v", err)
 	}
+	for _, alias := range []string{
+		strings.Replace(string(wire), `"signature":`, `"SIGNATURE":"ignored","signature":`, 1),
+		strings.Replace(string(wire), `"protocol":`, `"Protocol":`, 1),
+		strings.Replace(string(wire), `"sequence":`, `"\u017fequence":"0","sequence":`, 1),
+	} {
+		if _, err := ValidateWireJSON([]byte(alias)); !errors.Is(err, ErrInvalid) {
+			t.Error("noncanonical receipt field accepted")
+		}
+	}
 	duplicate := strings.Replace(string(wire), `"protocol":`, `"protocol":"ignored","protocol":`, 1)
 	if _, err := ValidateWireJSON([]byte(duplicate)); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("duplicate field accepted: %v", err)
@@ -282,4 +291,28 @@ func TestQuorumOnlyCountsCanonicalReceiptsAndReturnsConservativeDeadline(t *test
 	if _, err := VerifyQuorum(trust, []Receipt{later, earlier}, GlobalIdentity, testIdentityID, "7", testHead, testNonce(), now); !errors.Is(err, ErrQuorum) {
 		t.Errorf("noncanonical receipt counted toward threshold: %v", err)
 	}
+}
+
+// A differently spelled field must never override a signed or pinned value.
+func FuzzWitnessFieldNames(f *testing.F) {
+	for _, key := range []string{"accepted", "ACCEPTED", "ſequence", "head_hash", "public_Key", "threshold", ""} {
+		f.Add(key)
+	}
+	f.Fuzz(func(t *testing.T, key string) {
+		if len(key) > 128 {
+			return
+		}
+		encoded, err := json.Marshal(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"accepted", "sequence", "head_hash", "public_key", "threshold"} {
+			payload := []byte(`{"` + name + `":false,` + string(encoded) + `:true}`)
+			nested := append(append([]byte(`{"checkpoint":`), payload...), '}')
+			want := key != "" && !strings.EqualFold(key, name) && strings.Trim(key, "abcdefghijklmnopqrstuvwxyz_") == ""
+			if strictWitnessObject(payload) != want || strictWitnessObject(nested) != want {
+				t.Fatal("unexpected witness property validation")
+			}
+		}
+	})
 }

@@ -167,3 +167,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 
 - M5/M6 — `0e9b04a8`의 `TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability`에서 private stage에 copy.json 생성 후 별도 인증 Store로 로그아웃했다. 기존 200·평문 1개를 재현했고, 수정 후 로그아웃과 사용자 지정 역할의 export 제거 각각 403·잔여 디렉터리 0개다. tombstone → OwnerSubject → 로컬 인증 잠금 아래 최종 grant 시간 검증, rename 및 디렉터리 동기화를 실행한다. 이미 공개한 평문을 원격 회수하지 않는다. macOS authn, authority, lease, server, replication 패키지 race 통과.
 - M9 — `7ea95f2b` [50629853744](https://github.com/integrated-recorder/core/actions/runs/50629853744)에서 설치 완료, Owner·Viewer 세션과 CSRF 사전 검사는 통과했으나 후보 컨테이너 unhealthy로 실패했다. `ff54c78a`의 TestBundledLocalProviderArchiveRoundTrip에 Engine 수집 매니저 재개를 추가하자 기존 합성 fixture에서 recording not found가 재현됐다. RC12 수집기가 초기화하는 LivePresentation과 두 media ordinal을 fixture에 채우고 live slot과 init 참조 검증을 추가해 storage.local 재시작 race 시험을 통과했다. 실제 사용자 데이터 마이그레이션과 구분한다.
+
+### 2026-12-20 설치 완료 이후의 세대 전환과 Provider 용량
+
+- M9 — `57483e570ebc63efa2387ca60529b1557d5d3e0b` [Linux Docker 50632166168](https://github.com/integrated-recorder/core/actions/runs/50632166168) 통과. 설치 완료 RC12의 세대 aae846ec → 후보 ef2138d0(기존 세 핀 일치) → 번들 HLS 변경 후 7d316849(두 이미지 HLS 해시와 각 catalog 일치, storage set·instance 동일)를 구분했다. 최종 검증 실패 후 pending 재개·재생성, Owner/Viewer 세션·CSRF, 격리 archive fixture와 공개 network config 보존을 검증했다. 실제 고객 설치와 외부 witness 통신은 검증하지 않았다.
+- M7 — `17bbaa0a` 수락 없이 종료된 제안이 재개 후에도 24바이트를 차지하던 회귀 및 외부 노드의 영수증을 로컬 수락으로 처리하던 Store 경계를 수정했다. `6fb33955` 실제 staging 가용 블록과 미완료 수신량을 비교한다. macOS에서 ProviderSpace/Capacity 관련 race 10회, lease·replication·peerapi·control-plane 일반 및 race, 전체 vet/build 통과. 파일시스템 조회와 가용량 주입 시험이며 실제 NFS 고갈 시험은 남아 있다.
+- M6/M8 — [50632166358](https://github.com/integrated-recorder/core/actions/runs/50632166358)의 Frontend에서 권한 부여/폐기와 Offer 재개 두 테스트가 5초를 넘겼다. 버튼 검색 범위를 좁히고 역할·표시·접근성 이름을 검증한다. 시간 제한은 유지했다. 로컬 typecheck·lint·306 tests·build 통과. 해당 실행의 same-host 브라우저 통과는 물리 모바일 증거가 아니다.

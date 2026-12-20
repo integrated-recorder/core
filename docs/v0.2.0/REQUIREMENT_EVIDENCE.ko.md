@@ -306,3 +306,10 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `a6d83eee`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50660143258)는 브라우저 작업(직접·중계·이전 포함)과 Go 일반·race, 프런트엔드는 성공했지만 서명 업데이트 3차 반복의 업데이트 전 첫 미디어 범위 요청에서 HTTP 500으로 실패했다. [격리 Docker](https://github.com/integrated-recorder/core/actions/runs/50660143057)는 통과했다. CI의 오류 본문은 13바이트로 잘려 실제 내부 오류까지 확정할 수 없다.
 - `cebb13e4`의 `TestShardedRangeDuringProviderRootPublication`은 20개 미디어를 가진 V2 저장소에서 Stat 직후 유효한 루트로 교체한다. Go overlay로 이전 sharded_archive.go를 사용하면 500 recording storage operation failed, 변경 후 206과 정확한 원본 범위 및 Content-Range를 확인했다. 크기 변경이 재확인된 경우에만 4 KiB 이내의 독립된 새 조회를 한 번 허용한다. 연속 변경 및 비정상 형식은 실패한다. 쓰기·세대·아카이브 포맷은 변경하지 않았다.
 - macOS arm64에서 관련 storage/server 범위 및 형식 시험 race 15회, 두 패키지 short, `go test -count=1 -timeout=30m -run '^TestProductionSignedUpdateAcceptanceE2E$' ./internal/runtimehost/bootstrap` 실제 프로세스 서명 업데이트 3회 반복 통과(238초). 로컬 제어 시험은 원격 실패와 같은 증상의 재현이며 원래 실행의 개별 요청에 대한 추적 증거는 아니다.
+
+### M7 — 손상 복제본의 대체 배치와 동의
+
+- 직전 `2006cc433f83f03ef2634a7e6a540c6cf467f6e4`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50662383551)와 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50662383585)는 성공했다. 아래 변경의 검증과 구분한다.
+- `647127f3ae9852e5126b56a20af64f7805c609ce`에서 macOS arm64, `go test -count=1` 및 `go test -race -count=1`과 `go vet` 대상은 `./cmd/control-plane ./internal/lease ./internal/peerapi`이며 모두 통과했다. `go build ./...` 및 `go test -race -count=5 -run '^TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot$/cross_identity_damaged' ./internal/peerapi` 통과.
+- **LOCALLY VERIFIED**. 세 차례 갱신 및 두 번의 손상 확인 후 저장소를 다시 열고, 공통 배치 정책으로 손상 노드를 제외했다. 대체 노드에서 1바이트 부족 시 서명 수락이 게시되지 않았고, 용량 확보 및 명시적 승인 뒤 전송·역방향 검증·암호문 일치와 기존 실패 이력, 양쪽 삭제 보고의 재개를 확인했다. 중복 후보, 정렬되지 않은 삭제 기록, 잘못된 갱신 만료일도 별도로 검사했다.
+- 같은 프로세스의 Pion 세션과 독립 로컬 저장소를 사용했다. 명시적 Offer와 실제 제품의 자동 Offer 발행 트랜잭션은 별도 시험이다. 외부 Witness와 독립 노드의 자동 재배치, 물리 삭제 보장은 이 증거에 포함되지 않는다.

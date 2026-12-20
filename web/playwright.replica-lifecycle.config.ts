@@ -12,7 +12,8 @@ export default defineConfig({
   reporter: 'list',
   timeout: 240_000,
   expect: { timeout: 15_000 },
-  use: { ...devices['Desktop Chrome'], locale: 'ko-KR', baseURL: 'http://localhost:4173', ignoreHTTPSErrors: true, trace: 'retain-on-failure' },
+  // A trace can retain the one-time restore DEK in the HTTPS request body.
+  use: { ...devices['Desktop Chrome'], locale: 'ko-KR', baseURL: 'http://localhost:4173', ignoreHTTPSErrors: true, trace: 'off' },
   projects: [{ name: 'chromium-replica-lifecycle-process-fixture', use: { ...devices['Desktop Chrome'], ...(browserChannel ? { channel: browserChannel } : {}), locale: 'ko-KR' } }],
   webServer: {
     command: 'exec node e2e/run-backend.mjs',

@@ -247,8 +247,10 @@ test('same-host processes: signed Offer → recipient inbox → explicit import 
     const requestBody = restoreResponse.request().postDataJSON() as {
       archive_id: string; snapshot_id: string; grant_hash: string; confirm_plaintext_restore: boolean; data_key: string
     }
-    expect(requestBody).toMatchObject({ archive_id: archiveID, snapshot_id: offer.lease.snapshot_id, grant_hash: authority.restoreGrantHash, confirm_plaintext_restore: true })
-    expect(requestBody.data_key).toMatch(/^[A-Za-z0-9_-]{43}$/u)
+    const { data_key: dataKey, ...publicFields } = requestBody
+    expect(publicFields).toMatchObject({ archive_id: archiveID, snapshot_id: offer.lease.snapshot_id, grant_hash: authority.restoreGrantHash, confirm_plaintext_restore: true })
+    expect(/^[A-Za-z0-9_-]{43}$/u.test(dataKey)).toBe(true)
+    expect((await restoreResponse.text()).includes(dataKey)).toBe(false)
     const restored = await restoreResponse.json() as { recording_id: string; archive_id: string; snapshot_id: string; read_only: boolean; playlist_url?: string }
     expect(restored).toMatchObject({ archive_id: archiveID, snapshot_id: offer.lease.snapshot_id, read_only: true })
     expect(restored.recording_id).toBeTruthy()
@@ -260,12 +262,14 @@ test('same-host processes: signed Offer → recipient inbox → explicit import 
     const masterURL = new URL(restored.playlist_url, nodeCURL)
     const masterResponse = await c.page.request.get(masterURL.href)
     expect(masterURL.protocol).toBe('https:')
+    expect(masterResponse.headers()['cache-control']).toContain('no-store')
     expect(masterResponse.status()).toBe(200)
     const master = await masterResponse.text()
     const trackPath = master.split(/\r?\n/u).find(line => line.endsWith('.m3u8'))
     expect(trackPath).toBeTruthy()
     const trackURL = new URL(trackPath!, masterURL)
     const trackResponse = await c.page.request.get(trackURL.href)
+    expect(trackResponse.headers()['cache-control']).toContain('no-store')
     expect(trackResponse.status()).toBe(200)
     const trackPlaylist = await trackResponse.text()
     const objectNames = [...trackPlaylist.matchAll(/(?:\.\.\/)?objects\/([^/\s"\r\n]+\.payload)/gu)].map(match => match[1]!)
@@ -275,12 +279,23 @@ test('same-host processes: signed Offer → recipient inbox → explicit import 
       const objectURL = new URL(`../objects/${objectName}`, trackURL)
       expect(objectURL.protocol).toBe('https:')
       const objectResponse = await c.page.request.get(objectURL.href)
+      expect(objectResponse.headers()['cache-control']).toContain('no-store')
       expect(objectResponse.status()).toBe(200)
       restoredHashes.push(createHash('sha256').update(await objectResponse.body()).digest('hex'))
     }
     const expectedHashes = await Promise.all(['init.mp4', 'segment00.m4s', 'segment01.m4s', 'segment02.m4s'].map(async name =>
       createHash('sha256').update(await readFile(resolve(webRoot, 'e2e/fixtures/peer-playback', name))).digest('hex'),
     ))
+    // A known local recording ID and valid playlist URLs convey no access.
+    const anonymous = await browser.newContext({ ignoreHTTPSErrors: true })
+    try {
+      for (const url of [masterURL, trackURL, new URL(`../objects/${objectNames[0]}`, trackURL)]) {
+        const response = await anonymous.request.get(url.href, { maxRedirects: 0 })
+        expect(response.status()).toBe(401)
+      }
+    } finally {
+      await anonymous.close()
+    }
     expect(restoredHashes.sort()).toEqual(expectedHashes.sort())
   } finally {
     await c.context.close()

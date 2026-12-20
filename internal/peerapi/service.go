@@ -1942,9 +1942,17 @@ func (c *Client) RenewReplicaLease(ctx context.Context, destination *lease.Store
 		offer.OwnerSubjectID != c.scope.OwnerSubjectID || offer.ProviderNodeID != c.scope.NodeID || current.OfferHash == "" {
 		return lease.Lease{}, ErrInvalidRequest
 	}
-	request, offerHash, err := c.ReplicaRenewalRequest(ctx, archiveID, snapshotID, leaseID)
-	if err != nil {
-		return current, err
+	// Replay the durable outbox first. Fetching the source's newest
+	// request can skip a receipt whose acknowledgment was lost.
+	var request lease.SignedRenewalRequest
+	offerHash := current.OfferHash
+	if current.Status == lease.StatusRenewing && current.PendingRenewal != nil {
+		request = *current.PendingRenewal
+	} else {
+		request, offerHash, err = c.ReplicaRenewalRequest(ctx, archiveID, snapshotID, leaseID)
+		if err != nil {
+			return current, err
+		}
 	}
 	if offerHash != current.OfferHash || request.Renewal.LeaseID != leaseID || request.Renewal.OfferHash != current.OfferHash ||
 		request.Renewal.OwnerSubjectID != offer.OwnerSubjectID {

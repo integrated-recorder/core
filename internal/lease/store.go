@@ -736,10 +736,7 @@ func (s *Store) Renew(ctx context.Context, signed SignedRenewal) (Lease, error) 
 		return Lease{}, err
 	}
 	if lease.Status == StatusActive && len(lease.Renewals) > 0 && reflect.DeepEqual(lease.Renewals[len(lease.Renewals)-1], signed) {
-		if err := s.verifyPrincipalSignature(ctx, signed.Actor, parseTime(signed.Renewal.IssuedAt), signed.OwnerSignature, renewDomain, canonical); err != nil {
-			return Lease{}, err
-		}
-		return lease, nil
+		return s.CompleteRenewal(ctx, signed)
 	}
 	if _, err := s.BeginRenewal(ctx, request); err != nil {
 		return Lease{}, err
@@ -822,7 +819,16 @@ func (s *Store) CompleteRenewal(ctx context.Context, signed SignedRenewal) (Leas
 	if err != nil {
 		return Lease{}, err
 	}
-	if lease.Status == StatusActive && len(lease.Renewals) > 0 && reflect.DeepEqual(lease.Renewals[len(lease.Renewals)-1], signed) {
+	// An acknowledgement can be lost before the source opens the next
+	// term. Only replay the exact last durable receipt, leaving any newer
+	// pending request untouched.
+	if (lease.Status == StatusActive || lease.Status == StatusRenewing) && len(lease.Renewals) > 0 && reflect.DeepEqual(lease.Renewals[len(lease.Renewals)-1], signed) {
+		if !leaseCommittedExpiry(lease).After(s.now().UTC()) {
+			return Lease{}, ErrDenied
+		}
+		if err := s.authorize(ctx, r.OwnerSubjectID, lease.Offer.Offer.ArchiveID, lease.Offer.Offer.SnapshotID, "archive.replicate", signed.Actor, signed.GrantChain); err != nil {
+			return Lease{}, err
+		}
 		if err := s.verifyNodeSignature(ctx, lease.Offer.Offer.ProviderNodeID, parseTime(r.IssuedAt), signed.ProviderSignature, renewDomain, canonical); err != nil {
 			return Lease{}, err
 		}

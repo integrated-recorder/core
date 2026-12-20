@@ -227,3 +227,7 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - 기존 구현에서 일반 권한 확인은 허용하되 최종 공개 관측을 거절하는 시험으로 갱신 요청 및 수령 서명 저장을 재현했다. 수정 후 자동 갱신은 계획한 OwnerSubject head에 묶고, federated 요청·수령 모두 동기화 후 lease → authority 잠금 순서로 최종 검증부터 쓰기까지 보호한다.
 - 구형 lease 파일 변환을 거부된 후보 상태와 분리했다. 구형 상태를 열어 후보 변경을 거절한 뒤에도 변경이 남던 fault injection이 수정 후 통과했다. 실제 RC12 운영 데이터 시험은 아니다.
 - `go test -race -short -count=1 ./internal/lease ./cmd/control-plane ./internal/peerapi` 통과. 46f0b286 격리 복사본 Chrome 1건, WebKit desktop 3건 및 모바일 에뮬레이션 2건 통과. 실제 iPhone 검증은 남아 있다.
+
+### M7 연속 갱신 중 수령 확인 유실
+- TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot에서 원본의 영수증 저장 직후 제공 노드의 저장소를 다시 열고 다음 갱신까지 겹치게 했다. 같은 신원·다른 신원 모두 수정 전 두 번째 갱신에서 충돌했고, 수정 후 마지막으로 저장된 정확한 서명만 다시 확인해 세 번째 갱신까지 양측이 일치했다.
+- 로컬 Pion 전송, 실제 저장소 재열기 및 관련 세 패키지 race·전체 vet/build 통과. 이 시험은 프로세스 강제 종료, 외부망, 물리 디스크 장애 또는 브라우저에서 장기 갱신을 입증하지 않는다.

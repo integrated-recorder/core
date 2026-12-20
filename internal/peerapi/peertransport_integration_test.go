@@ -495,6 +495,47 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity bool) {
 	if err != nil || renewedSourceRetry.Revision != renewedSource.Revision || len(renewedSourceRetry.Renewals) != 1 {
 		t.Fatalf("completed source renewal retry changed durable state: revision=%s renewals=%d err=%v", renewedSourceRetry.Revision, len(renewedSourceRetry.Renewals), err)
 	}
+	// Lose the next acknowledgement as well, but let the source open
+	// another term before the provider restarts. Neither term may be skipped.
+	for n := 1; n <= 2; n++ {
+		next, err := sourceNode.SignReplicaRenewalRequest(lease.Renewal{
+			Version: lease.ProtocolVersion, LeaseID: offer.Offer.LeaseID, OfferHash: offerHash,
+			OwnerSubjectID: grant.Grant.SubjectID, IssuedAt: renewalNow.Add(time.Duration(n) * time.Second).Format(time.RFC3339),
+			ExpiresAt: renewalNow.Add(time.Duration(n+2) * time.Hour).Format(time.RFC3339),
+		}, []authority.SignedGrant{grant})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sourceLeases.BeginRenewal(ctx, next); err != nil {
+			t.Fatal(err)
+		}
+		if n == 1 {
+			if _, err := localLeases.BeginRenewal(ctx, next); err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := targetNode.SignReplicaRenewalReceipt(next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := providerClient.SubmitReplicaRenewal(ctx, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID, receipt); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	localLeases, err = lease.Open(lease.Options{Root: localLeaseRoot, Keys: keyResolver, Authorizer: authorizer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := 2; n <= 3; n++ {
+		got, err := providerClient.RenewReplicaLease(ctx, localLeases, targetNode, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+		if err != nil || len(got.Renewals) != n || got.Status != lease.StatusActive {
+			t.Fatalf("replay term %d: %v status=%s count=%d", n, err, got.Status, len(got.Renewals))
+		}
+		src, err := sourceLeases.Get(ctx, offer.Offer.LeaseID)
+		if err != nil || len(src.Renewals) != n || src.Renewals[n-1].ProviderSignature != got.Renewals[n-1].ProviderSignature || (n == 2 && (src.Status != lease.StatusRenewing || src.PendingRenewal == nil)) || (n == 3 && src.Status != lease.StatusActive) {
+			t.Fatalf("source lost next request or diverged: %v status=%s", err, src.Status)
+		}
+	}
 	stopSourceServe()
 	select {
 	case serveErr := <-sourceServeResult:

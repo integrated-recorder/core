@@ -287,6 +287,16 @@ func TestLegacyApprovalStateIsBoundToWitnessKeyAndFailsClosedWhenCorrupt(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	digest, err := service.InventoryDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if missing, err := service.InventoryDigest(); err == nil && missing == digest {
+		t.Fatal("missing legacy approval did not change backup inventory")
+	}
 	var record legacyApprovalRecord
 	if json.Unmarshal(encoded, &record) != nil {
 		t.Fatal("approval record could not be decoded")
@@ -298,6 +308,9 @@ func TestLegacyApprovalStateIsBoundToWitnessKeyAndFailsClosedWhenCorrupt(t *test
 	}
 	if err := os.WriteFile(path, corrupt, 0600); err != nil {
 		t.Fatal("could not create malformed approval fixture")
+	}
+	if _, err := service.InventoryDigest(); !errors.Is(err, ErrInventory) {
+		t.Fatalf("corrupt approval admitted to inventory: %v", err)
 	}
 	if _, err := service.ApproveLegacyIdentityTransition(history, transition, now.Add(3*time.Second)); !errors.Is(err, ErrStateUnavailable) {
 		t.Fatalf("malformed approval state was not fail-closed: %v", err)

@@ -36,3 +36,12 @@ Witness checkpoint 저장소의 백업·복구는 보안 신뢰 경계다. 모�
 ## 현재 증거와 미완료
 
 `internal/identitywitness`는 strict receipt profile, key pinning, 명시 quorum, HTTPS endpoint 조회, history 게시 및 nonce-bound receipt 검증을 제공한다. Global Identity resolver, OwnerSubject 동기화·인가, peer/replica/tombstone 경로는 client를 요구하도록 변경됐다. `cmd/identity-witness`는 TLS 전용 standalone daemon, 0600 서명키 검증, 오프라인 Ed25519 키 생성, 제한된 HTTP server 및 복구 키 서명 문서의 로컬 운영자 승인 명령을 제공한다. `internal/witnessservice`는 genesis-only Identity 최초 등록, OwnerSubject subject-create 최초 등록, 검증된 history 전진, fork 동결, strict/bounded HTTP 요청, 재시작 후 store에서 checkpoint 재도출 및 pending→committed legacy-transition approval 복구를 제공한다. Server mutation은 Discovery와 witness quorum 게시를 모두 요구하며 미완료 상태를 표시한다. 일반/race 단위 테스트, 세 개의 별도 HTTPS witness service를 이용한 same-host quorum 통합 및 macOS Chrome 교차 신원 playback E2E는 로컬에서 확인했지만, 실제 독립 witness 운영자 세 곳, 서로 다른 네트워크의 Recorder, 운영 HTTPS endpoint 및 out-of-band trust 설정, 외부 quorum acceptance는 검증하지 않았다. 따라서 freshness는 실제 분산 운영에서 입증되지 않았고 M2/M6는 계속 **PARTIAL / NOT ACCEPTANCE VERIFIED**다.
+
+## Witness 백업과 재가입 전 대조
+
+1. 해당 Witness만 외부 요청에서 격리하고 프로세스를 정지한다. 별도 관리 경로로 기존 `IR_WITNESS_DATA_DIR`, `IR_WITNESS_SIGNING_KEY`(0600 파일 경로)를 지정한다. `identity-witness backup-inventory`의 종료 코드가 0이면 출력한 64자리 SHA-256을 백업과 **별도의 신뢰 가능한 위치**에 보존한다. 같은 정지 시점의 전체 디렉터리와 기존 키를 보호해 백업한다. 키 파일과 원본 이력의 무결성도 별도로 관리한다.
+2. 복구 시 외부 요청을 받지 않는 위치에 전체 상태를 복원한다. 원래 운영자가 고정한 전체 HTTPS endpoint·공개키·threshold 설정을 `IR_IDENTITY_WITNESS_CONFIG`에 제공한다. 복원된 데이터에서 기준 해시를 다시 만들거나 신뢰 설정을 받아들이지 않는다.
+3. `identity-witness verify-restore --expected-inventory "$BACKUP_INVENTORY"`를 실행한다. 이 명령은 백업한 Witness ID, 신원 및 OwnerSubject별 sequence·head·fork 수, 기존 전환 승인 기록을 대조한다. 자기 endpoint를 빼고도 **기존 threshold**를 만족해야 한다. 예를 들어 2-of-3이면 나머지 두 곳이 모두 필요하다. 각 head에 새 nonce를 쓰며 확인 도중 로컬 목록이 바뀌거나 가장 이른 영수증이 만료되면 실패한다. CLI 제한은 1분이다.
+4. 실패하면 격리를 유지한다. 비어 있거나 동결된 상태, 승인 누락, 더 최신인 원격 이력, 충돌, 정족수 부족을 자동으로 해제하지 않는다. 최신의 검증 가능한 백업 및 독립된 신뢰 기준을 확보하고 다시 대조한다. 성공 후에도 운영자가 별도로 기존 키와 endpoint를 확인해 재가입시킨다. 어느 명령도 전환 승인이나 이력 게시, 서버 시작을 수행하지 않는다.
+
+대조는 백업 시점의 알려진 주체에 한정된다. 이후 새로 생긴 주체, 전체 이력 파일의 바이트 동일성, 모든 운영자가 함께 과거로 복구된 경우의 전역 최신성, 검증 이후의 변경까지 보증하지 않는다. 서비스 시작 시 복원 여부를 자동 판정하지 않으므로 격리와 재가입 통제는 운영 절차에 포함한다.

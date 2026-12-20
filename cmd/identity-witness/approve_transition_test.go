@@ -162,3 +162,53 @@ func cliLegacyIdentityFixture(t *testing.T) (globalidentity.HistoryBundle, ed255
 	}
 	return bundle, recoveryKey, identityID, now
 }
+
+func TestOfflineInventoryRequiresExistingHeadsAndExternalTrust(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "priv.pem")
+	if err := os.WriteFile(path, marshalPrivateKey(t, key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("IR_WITNESS_DATA_DIR", dir)
+	t.Setenv("IR_WITNESS_SIGNING_KEY", path)
+	t.Setenv("IR_IDENTITY_WITNESS_CONFIG", "")
+	var out bytes.Buffer
+	if err := run([]string{"backup-inventory"}, &out, &out); err == nil || out.Len() != 0 {
+		t.Fatal("empty recovery inventory accepted")
+	}
+	s, err := witnessservice.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, _, _, _ := cliLegacyIdentityFixture(t)
+	if _, err := s.PublishIdentityHistory(genesis); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := s.InventoryDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"backup-inventory"}, &out, &out); err != nil || out.String() != digest+"\n" {
+		t.Fatal("unexpected inventory output")
+	}
+	out.Reset()
+	if err := run([]string{"verify-restore", "--expected-inventory", digest}, &out, &out); !errors.Is(err, identitywitness.ErrTrustSet) || out.Len() != 0 {
+		t.Fatal("restore accepted without external trust or produced output")
+	}
+}
+
+func TestInventoryDiagnosticsDoNotIncludeUnderlyingErrors(t *testing.T) {
+	for _, err := range []error{identitywitness.ErrConflict, identitywitness.ErrTrustSet, identitywitness.ErrQuorum, identitywitness.ErrExpired, witnessservice.ErrInventory} {
+		msg := inventoryFailure(errors.Join(err, errors.New("/private/secret-key")))
+		if msg == "" || strings.Contains(msg, "private") {
+			t.Fatal("unsafe inventory error")
+		}
+	}
+}

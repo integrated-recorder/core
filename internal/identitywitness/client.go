@@ -485,3 +485,21 @@ func (c *Client) lookupEndpoint(ctx context.Context, endpoint witnessEndpoint, k
 	result.valid = true
 	return result
 }
+
+// ExcludingWitness returns a recovery-only client that cannot count the
+// restored endpoint towards its own verification. The threshold is unchanged.
+func (c *Client) ExcludingWitness(id string) (*Client, error) {
+	if c == nil || c.trust == nil {
+		return nil, ErrTrustSet
+	}
+	peers := make([]witnessEndpoint, 0, len(c.endpoints))
+	for _, endpoint := range c.endpoints {
+		if endpoint.keyID != id {
+			peers = append(peers, endpoint)
+		}
+	}
+	if len(peers) != len(c.endpoints)-1 || len(peers) < c.trust.threshold {
+		return nil, ErrTrustSet
+	}
+	return &Client{trust: c.trust, endpoints: peers, http: c.http}, nil
+}

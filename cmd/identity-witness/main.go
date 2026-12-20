@@ -45,7 +45,11 @@ func main() {
 		interactive = stdinInfo.Mode()&os.ModeCharDevice != 0 && stdoutInfo.Mode()&os.ModeCharDevice != 0
 	}
 	if err := runWithInput(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, interactive); err != nil {
-		fmt.Fprintln(os.Stderr, "identity-witness: operation failed")
+		message := "operation failed"
+		if len(os.Args) > 1 && (os.Args[1] == "backup-inventory" || os.Args[1] == "verify-restore") {
+			message = inventoryFailure(err)
+		}
+		fmt.Fprintln(os.Stderr, "identity-witness:", message)
 		os.Exit(1)
 	}
 }
@@ -55,6 +59,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 }
 
 func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, interactive bool) error {
+	if len(args) > 0 && (args[0] == "backup-inventory" || args[0] == "verify-restore") {
+		return runInventory(args, stdout)
+	}
 	if len(args) > 0 && args[0] == "approve-transition" {
 		return runApproveTransition(args[1:], stdin, stdout, stderr, interactive)
 	}

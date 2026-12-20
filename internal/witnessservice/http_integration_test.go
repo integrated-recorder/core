@@ -52,7 +52,7 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 	})
 
 	var nodes [3]atomic.Pointer[Service]
-	var rejectWrites [3]atomic.Bool
+	var rejectWrites, rejectReads [3]atomic.Bool
 	for i := 0; i < 3; i++ {
 		_, witnessPrivate, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -72,6 +72,10 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 		}
 		nodes[i].Store(witness)
 		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if rejectReads[i].Load() && r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			if rejectWrites[i].Load() && r.Method == http.MethodPut {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -117,6 +121,16 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := client.ExcludingWitness("unconfigured"); !errors.Is(err, identitywitness.ErrTrustSet) {
+		t.Fatalf("unconfigured recovery key: %v", err)
+	}
+	pair, err := identitywitness.NewClient(trust, endpoints[:2], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pair.ExcludingWitness(keys[0].ID); !errors.Is(err, identitywitness.ErrTrustSet) {
+		t.Fatalf("recovery lowered quorum: %v", err)
+	}
 	statuses, err := client.PublishHistory(context.Background(), identitywitness.GlobalIdentity, identityID, genesisSummary.Sequence, genesisSummary.HeadHash, body, now)
 	if err != nil || len(statuses) != 3 {
 		t.Fatalf("publish verified genesis to witness quorum: statuses=%+v err=%v", statuses, err)
@@ -146,6 +160,24 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 	if _, err := old.PublishIdentityHistory(genesis); err != nil {
 		t.Fatal(err)
 	}
+	inventory, err := old.InventoryDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRestore := func(service *Service, expected string, want error) {
+		t.Helper()
+		err := service.VerifyRestore(context.Background(), client, expected)
+		if !errors.Is(err, want) {
+			t.Fatalf("restore check got %v, want %v", err, want)
+		}
+	}
+	checkRestore(old, inventory, nil)
+	checkRestore(old, "untrusted", ErrInventory)
+	// The local endpoint would make this a healthy two-of-three read.
+	// The stopped copy must never be allowed to count its own signing key.
+	rejectReads[0].Store(true)
+	checkRestore(old, inventory, identitywitness.ErrQuorum)
+	rejectReads[0].Store(false)
 	nextBody, err := json.Marshal(successor)
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +206,14 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 	if err := advance(); err != nil {
 		t.Fatalf("retry partial publication: %v", err)
 	}
+	checkRestore(old, inventory, identitywitness.ErrConflict)
 	backup := nodes[2].Load()
+	checkRestore(backup, inventory, ErrInventory)
+	currentInventory, err := backup.InventoryDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRestore(backup, currentInventory, nil)
 	nodes[2].Store(old)
 	if err := client.VerifyFreshness(context.Background(), identitywitness.GlobalIdentity, identityID, "1", nextHead, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
 		t.Fatalf("rolled-back witness did not veto quorum: %v", err)
@@ -262,6 +301,11 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		staleInventory, err := restored.InventoryDigest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkRestore(restored, staleInventory, identitywitness.ErrConflict)
 		nodes[2].Store(restored)
 		if err := client.VerifyFreshness(context.Background(), identitywitness.OwnerSubject, subject.ID, "3", head, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
 			t.Fatalf("restored enabled prefix did not veto: %v", err)
@@ -270,6 +314,11 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 			t.Fatalf("reconcile restored policy: %v", err)
 		}
 
+		reconciled, err := restored.InventoryDigest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkRestore(restored, reconciled, nil)
 		// Present a valid competing sequence 3 to the restored service only.
 		// Even after restart, its frozen state must veto the two matching
 		// witnesses. Replaying the majority branch must not resolve the fork.
@@ -284,6 +333,9 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 		restarted, err := Open(restored.dataRoot, restored.private)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if _, err := restarted.InventoryDigest(); !errors.Is(err, ErrFrozen) {
+			t.Fatalf("frozen owner inventory: %v", err)
 		}
 		nodes[2].Store(restarted)
 		if err := client.VerifyFreshness(context.Background(), identitywitness.OwnerSubject, subject.ID, "3", disabled, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {

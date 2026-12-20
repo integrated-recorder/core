@@ -84,6 +84,63 @@ func TestRestoreCopyIsIdempotentDurableAndReadOnly(t *testing.T) {
 	}
 }
 
+func TestRestoreCopyRetryRequiresDurableParent(t *testing.T) {
+	ctx := context.Background()
+	replica, err := Open(filepath.Join(t.TempDir(), "replica"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, coordinate, payload := snapshotFixture(t)
+	dek, err := cryptoarchive.NewDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dek.Destroy()
+	auth := testAuthorization(&testAuthorizer{})
+	bundle, err := replica.EncryptSnapshot(ctx, snapshot, &mapSource{coordinate: coordinate, payload: payload}, dek, 1, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(t.TempDir(), "copies")
+	copies, err := OpenRestoreCopyStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inGuard := false
+	auth.PublishIfAllowed = func(_ context.Context, publish func() error) error {
+		inGuard = true
+		defer func() { inGuard = false }()
+		return publish()
+	}
+	attempts := 0
+	copies.syncParent = func(path string) error {
+		if !inGuard || path != filepath.Join(root, restoreCopiesDir) {
+			t.Fatal("sync outside publication guard")
+		}
+		attempts++
+		if attempts <= 2 {
+			return errors.New("simulated directory sync failure")
+		}
+		return syncDirectory(path)
+	}
+	path := copies.copyPath(restoredCopyRecordingID(bundle.ArchiveID, bundle.SnapshotID))
+	var original os.FileInfo
+	for i := 1; i <= 3; i++ {
+		got, err := copies.Restore(ctx, replica, snapshot, bundle, dek, auth)
+		if i < 3 && !errors.Is(err, ErrObjectUnavailable) {
+			t.Fatalf("attempt %d acknowledged without directory sync: %v", i, err)
+		}
+		if i == 3 && (err != nil || got.SnapshotID != bundle.SnapshotID) {
+			t.Fatalf("durable retry failed: %v", err)
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil || (original != nil && !os.SameFile(original, info)) || attempts != i {
+			t.Fatalf("retry replaced copy or skipped sync: %v attempts=%d", statErr, attempts)
+		}
+		original = info
+	}
+}
+
 func TestRestoreCopyRechecksAuthorityAndFinalGuardBeforePublication(t *testing.T) {
 	for _, test := range []struct {
 		name            string

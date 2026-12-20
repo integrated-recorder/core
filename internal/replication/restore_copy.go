@@ -59,7 +59,8 @@ type restoreCopyFile struct {
 // dedicated private directory. It intentionally has no mutation or deletion
 // API for already-published copies.
 type RestoreCopyStore struct {
-	root string
+	root       string
+	syncParent func(string) error
 }
 
 // OpenRestoreCopyStore opens or creates a dedicated private copy root.
@@ -78,7 +79,7 @@ func OpenRestoreCopyStore(root string) (*RestoreCopyStore, error) {
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0700 {
 		return nil, ErrInvalid
 	}
-	store := &RestoreCopyStore{root: root}
+	store := &RestoreCopyStore{root: root, syncParent: syncDirectory}
 	if err := ensurePrivateDirectories(root, filepath.Join(root, restoreCopiesDir)); err != nil {
 		return nil, err
 	}
@@ -155,20 +156,38 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 	defer unlock()
 
 	final := s.copyPath(recordingID)
-	if _, err := os.Lstat(final); err == nil {
-		// Idempotent retry may return an existing copy, but the restore request
-		// still must carry current authority and must not cross a durable archive
-		// tombstone. This does not revoke or hide a copy already exposed through
-		// the destination's local recording.read policy.
+	// A prior rename can be visible even though its directory sync failed.
+	// Revalidate the immutable copy first, then require current authority and
+	// repeat the durability barrier inside the same guard as a new publish.
+	verifyExisting := func() (RestoreCopy, error) {
 		if err := authorize(ctx, auth, snapshot, "archive.restore"); err != nil {
 			return RestoreCopy{}, err
 		}
-		if auth.PublishIfAllowed != nil {
-			if err := auth.PublishIfAllowed(ctx, func() error { return nil }); err != nil {
-				return RestoreCopy{}, err
-			}
+		existing, err := s.loadAndVerify(final, recordingID, bundle.ArchiveID, bundle.SnapshotID, snapshot)
+		if err != nil {
+			return RestoreCopy{}, err
 		}
-		return s.loadAndVerify(final, recordingID, bundle.ArchiveID, bundle.SnapshotID, snapshot)
+		syncExisting := func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := s.syncParent(filepath.Dir(final)); err != nil {
+				return ErrObjectUnavailable
+			}
+			return nil
+		}
+		if auth.PublishIfAllowed != nil {
+			err = auth.PublishIfAllowed(ctx, syncExisting)
+		} else if err = authorize(ctx, auth, snapshot, "archive.restore"); err == nil {
+			err = syncExisting()
+		}
+		if err != nil {
+			return RestoreCopy{}, err
+		}
+		return existing, nil
+	}
+	if _, err := os.Lstat(final); err == nil {
+		return verifyExisting()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return RestoreCopy{}, ErrObjectUnavailable
 	}
@@ -227,7 +246,7 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 	// directory. When the product supplies a publication guard, it performs the
 	// final authority check while holding the authority mutation lock and the
 	// tombstone store lock across the atomic visibility operation.
-	renamed := false
+	renamed, collided := false, false
 	publish := func() error {
 		// Both durable guards may have blocked after staging. Honor cancellation
 		// up to the visibility boundary, then always finish syncing a successful rename.
@@ -235,12 +254,13 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 			return err
 		}
 		if err := replicationRenameNoReplace(stage, final); err != nil {
+			collided = errors.Is(err, os.ErrExist)
 			return err
 		}
 		renamed = true
 		// Include the containing-directory durability barrier in the same
 		// tombstone transaction as the visibility rename.
-		if err := syncDirectory(filepath.Join(s.root, restoreCopiesDir)); err != nil {
+		if err := s.syncParent(filepath.Join(s.root, restoreCopiesDir)); err != nil {
 			return ErrObjectUnavailable
 		}
 		return nil
@@ -260,8 +280,8 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 			// a verified retry even if the durability barrier reported failure.
 			committed = true
 		}
-		if errors.Is(err, os.ErrExist) {
-			return s.loadAndVerify(final, recordingID, bundle.ArchiveID, bundle.SnapshotID, snapshot)
+		if collided && errors.Is(err, os.ErrExist) {
+			return verifyExisting()
 		}
 		if errors.Is(err, ErrRestoreTombstoned) || errors.Is(err, ErrUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return RestoreCopy{}, err

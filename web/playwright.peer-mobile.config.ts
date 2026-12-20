@@ -3,7 +3,6 @@ import { defineConfig, devices } from '@playwright/test'
 export default defineConfig({
   testDir: './e2e',
   testMatch: ['peer-playback-webkit.spec.ts'],
-  grep: /WebKit plays and seeks encrypted peer HLS media through MSE/,
   fullyParallel: false,
   workers: 1,
   reporter: 'list',

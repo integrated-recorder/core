@@ -2,18 +2,20 @@ import { expect, test } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
-async function applyPlaybackCSP(page: import('@playwright/test').Page): Promise<void> {
-  await page.route('**/e2e/peer-playback-webkit.html', route => route.continue({
-    headers: {
-      ...route.request().headers(),
-      'Content-Security-Policy': "default-src 'none'; base-uri 'none'; connect-src 'self' blob: ws://127.0.0.1:4174; font-src 'self'; img-src 'self' data:; media-src 'self' blob:; script-src 'self'; style-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; form-action 'self'",
-    },
-  }))
+async function openPlaybackPage(page: import('@playwright/test').Page): Promise<void> {
+  // A request header cannot enforce document CSP. Return the same policy
+  // as the Control Plane on the document response, including for mobile.
+  const policy = "default-src 'none'; base-uri 'none'; connect-src 'self' blob:; font-src 'self'; img-src 'self' data:; media-src 'self' blob:; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; worker-src 'self' blob:; frame-ancestors 'none'; form-action 'self'"
+  await page.route('**/e2e/peer-playback-webkit.html', async route => {
+    const response = await route.fetch()
+    await route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': policy } })
+  })
+  const document = await page.goto('/e2e/peer-playback-webkit.html')
+  expect(document?.headers()['content-security-policy']).toBe(policy)
 }
 
 test('WebKit plays and seeks encrypted peer HLS media through MSE', async ({ page }) => {
-  await applyPlaybackCSP(page)
-  await page.goto('/e2e/peer-playback-webkit.html')
+  await openPlaybackPage(page)
   const result = page.locator('#result')
   await expect.poll(async () => {
     try { return JSON.parse(await result.textContent() ?? '{}').stage } catch { return 'running' }
@@ -47,14 +49,13 @@ test('WebKit plays and seeks encrypted peer HLS media through MSE', async ({ pag
 })
 
 test('WebKit opens the Go-issued Passkey playback envelope only for its bound scope', async ({ page }) => {
-  await applyPlaybackCSP(page)
   const vector = await readFile(resolve(process.cwd(), '../protocol/cryptoarchive-v1/session-key-envelope-test-vector.json'), 'utf8')
   await page.route('**/session-key-envelope-test-vector.json', route => route.fulfill({
     status: 200,
     contentType: 'application/json',
     body: vector,
   }))
-  await page.goto('/e2e/peer-playback-webkit.html')
+  await openPlaybackPage(page)
   const result = await page.evaluate(async () => {
     const testVector = await fetch('/session-key-envelope-test-vector.json').then(response => response.json()) as {
       recipient_private_key_hex: string

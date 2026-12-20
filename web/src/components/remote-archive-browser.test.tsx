@@ -122,7 +122,7 @@ function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlay
     else if (path === '/api/replica-restores') {
       status = restoreStatus
       body = restoreStatus === 200
-        ? { recording_id: 'rec-restored', archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, read_only: true, ...(includePlaylist ? { playlist_url: '/api/restored-archives/rec-restored/play/master.m3u8' } : {}) }
+        ? { recording_id: 'rec_AAAAAAAAAAAAAAAAAAAAAA', archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, read_only: true, ...(includePlaylist ? { playlist_url: '/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/play/index.m3u8' } : {}) }
         : { error_code: 'replica_restore_unavailable', message: 'Restored copy is unavailable.' }
     } else status = 404
     return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -160,8 +160,27 @@ describe('remote archive browser', () => {
     }
   })
 
+  it('never plays a different restored recording or a foreign playlist from a list entry', async () => {
+    const id = 'rec_AAAAAAAAAAAAAAAAAAAAAA'
+    const other = 'rec_BBBBBBBBBBBBBBBBBBBBBA'
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const body = String(input) === '/api/restored-archives'
+        ? { restored_archives: [
+          { recording_id: id, archive_id: archiveID, snapshot_id: 's1', read_only: true, playlist_url: `/api/restored-archives/${other}/play/index.m3u8` },
+          { recording_id: other, archive_id: archiveID, snapshot_id: 's2', read_only: true, playlist_url: 'https://example.invalid/index.m3u8' },
+        ] }
+        : { ...capabilities(), sessions: [], capabilities: [] }
+      return Response.json(body)
+    }))
+    renderBrowser(false)
+    expect(await screen.findAllByText('불변 읽기 전용 복사본')).toHaveLength(2)
+    expect(screen.queryByRole('button', { name: '복원본 재생' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: '복원된 복사본 재생목록 열기' })).not.toBeInTheDocument()
+    expect(document.querySelector('video')).toBeNull()
+  })
+
   it('lists restored copies without a remote view grant and distinguishes playable from byte-only copies', async () => {
-    const playableID = 'rec-playable-copy'
+    const playableID = 'rec_AAAAAAAAAAAAAAAAAAAAAA'
     const byteOnlyID = 'rec-byte-copy'
     const calls: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -177,6 +196,9 @@ describe('remote archive browser', () => {
           : {}
       return new Response(JSON.stringify(body), { status: path === '/api/peer-archives/capabilities' || path === '/api/restored-archives' ? 200 : 404, headers: { 'Content-Type': 'application/json' } })
     }))
+    vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('probably')
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
     renderBrowser(false)
 
     expect(await screen.findByRole('heading', { name: '복원된 스냅샷' })).toBeInTheDocument()
@@ -184,6 +206,13 @@ describe('remote archive browser', () => {
     expect(screen.getByRole('link', { name: '복원된 복사본 재생목록 열기' })).toHaveAttribute('href', `/api/restored-archives/${playableID}/play/index.m3u8`)
     expect(screen.getByText('이 스냅샷은 원본 바이트로 복원됐지만 안전한 재생목록을 재구성할 수 없습니다.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '스냅샷 목록 불러오기' })).not.toBeInTheDocument()
+    const play = screen.getByRole('button', { name: '복원본 재생' })
+    expect(play).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(play)
+    expect(document.querySelector('video')).toHaveAttribute('src', `/api/restored-archives/${playableID}/play/index.m3u8`)
+    expect(calls.some(path => path.startsWith('/api/recordings/'))).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: '복원본 플레이어 닫기' }))
+    expect(document.querySelector('video')).toBeNull()
     expect(calls).toContain('/api/restored-archives')
     expect(screen.queryByText(/\.ir-restored-copies/u)).not.toBeInTheDocument()
   })
@@ -543,7 +572,7 @@ describe('remote archive browser', () => {
       confirm_plaintext_restore: true,
     })
     expect(dek.every(byte => byte === 0)).toBe(true)
-    expect(screen.getByRole('link', { name: '복원된 복사본 재생목록 열기' })).toHaveAttribute('href', '/api/restored-archives/rec-restored/play/master.m3u8')
+    expect(screen.getByRole('link', { name: '복원된 복사본 재생목록 열기' })).toHaveAttribute('href', '/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/play/index.m3u8')
   })
 
   it('clears the transient key and reports a safe error when restore fails', async () => {
@@ -579,7 +608,7 @@ describe('remote archive browser', () => {
     fireEvent.click(screen.getByRole('button', { name: '읽기 전용 복사본 복원' }))
 
     expect(await screen.findByText('이 스냅샷은 원본 바이트로 복원됐지만 안전한 재생목록을 재구성할 수 없습니다.')).toBeInTheDocument()
-    expect(screen.getByText(/rec-restored/u)).toBeInTheDocument()
+    expect(screen.getByText(/rec_AAAAAAAAAAAAAAAAAAAAAA/u)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: '복원된 복사본 재생목록 열기' })).not.toBeInTheDocument()
     expect(dek.every(byte => byte === 0)).toBe(true)
   })

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { globalIdentityAPI, peerArchivesAPI, replicaRestoresAPI } from '@/api'
+import { RecordingPlayer } from '@/components/recording/player'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -22,8 +23,9 @@ function isDocumentHidden() {
 type ArchiveGrant = PeerArchiveCapabilities['capabilities'][number]
 type ResolvedArchiveHead = PeerArchiveHead & { peerIdentityID: string; checkedReplicaCount: number; unavailableReplicaCount: number }
 
-function isSafeRestoredPlaylistURL(value: string | undefined): value is string {
-  return Boolean(value && value.startsWith('/') && !value.startsWith('//') && !value.includes('\\'))
+function isSafeRestoredPlaylistURL(copy: RestoredArchiveCopy) {
+  return /^rec_[A-Za-z0-9_-]{21}[AQgw]$/u.test(copy.recording_id) &&
+    copy.playlist_url === `/api/restored-archives/${copy.recording_id}/play/index.m3u8`
 }
 
 function uniquePeerSessions(sessions: PeerArchiveCapabilities['sessions']) {
@@ -117,6 +119,7 @@ export function RemoteArchiveBrowser() {
   const [restoreConfirmed, setRestoreConfirmed] = useState(false)
   const [restorePending, setRestorePending] = useState(false)
   const [restoreError, setRestoreError] = useState('')
+  const [playingCopy, setPlayingCopy] = useState<string | null>(null)
   const [restoredCopy, setRestoredCopy] = useState<RestoredArchiveCopy | null>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const hlsRef = useRef<{ destroy: () => void } | null>(null)
@@ -211,7 +214,7 @@ export function RemoteArchiveBrowser() {
         confirm_plaintext_restore: true,
       })
       if (result.archive_id !== snapshot.content.archive_id || result.snapshot_id !== snapshot.snapshot_id || result.read_only !== true ||
-        !result.recording_id || (result.playlist_url !== undefined && !isSafeRestoredPlaylistURL(result.playlist_url))) {
+        !result.recording_id || (result.playlist_url !== undefined && !isSafeRestoredPlaylistURL(result))) {
         throw new TypeError('restored archive response is invalid')
       }
       setRestoredCopy(result)
@@ -690,8 +693,17 @@ export function RemoteArchiveBrowser() {
         <p className="break-all">{t('identity.restoredArchiveID')}: <span className="font-mono">{copy.archive_id}</span></p>
         <p className="break-all">{copy.sequence !== undefined ? `#${copy.sequence} · ` : ''}<span className="font-mono">{copy.snapshot_id}</span></p>
         {copy.previous_snapshot_id && <p className="break-all text-muted-foreground">{t('identity.restoredArchivePrevious')}: <span className="font-mono">{copy.previous_snapshot_id}</span></p>}
-        {isSafeRestoredPlaylistURL(copy.playlist_url)
-          ? <a className="text-primary underline" href={copy.playlist_url}>{t('identity.remoteArchiveRestoredPlaylist')}</a>
+        {isSafeRestoredPlaylistURL(copy)
+          ? <>
+            <div className="flex flex-wrap items-center gap-3">
+              <Button type="button" variant="outline" size="sm" aria-expanded={playingCopy === copy.recording_id}
+                onClick={() => setPlayingCopy(current => current === copy.recording_id ? null : copy.recording_id)}>
+                {playingCopy === copy.recording_id ? t('identity.closeRestoredPlayer') : t('identity.playRestoredCopy')}
+              </Button>
+              <a className="text-primary underline" href={copy.playlist_url}>{t('identity.remoteArchiveRestoredPlaylist')}</a>
+            </div>
+            {playingCopy === copy.recording_id && <RecordingPlayer recordingId={copy.recording_id} restored />}
+          </>
           : <p className="text-muted-foreground">{t('identity.remoteArchiveRestorePlaybackUnavailable')}</p>}
       </div>)}
     </CardContent>
@@ -767,7 +779,7 @@ export function RemoteArchiveBrowser() {
       {restoredCopy && <div className="rounded-md border border-border bg-muted/30 p-3 text-xs" role="status">
         <p>{t('identity.remoteArchiveRestored')}</p>
         <p className="break-all font-mono">{restoredCopy.recording_id} · {restoredCopy.snapshot_id}</p>
-        {isSafeRestoredPlaylistURL(restoredCopy.playlist_url)
+        {isSafeRestoredPlaylistURL(restoredCopy)
           ? <a className="text-primary underline" href={restoredCopy.playlist_url}>{t('identity.remoteArchiveRestoredPlaylist')}</a>
           : <p>{t('identity.remoteArchiveRestorePlaybackUnavailable')}</p>}
       </div>}

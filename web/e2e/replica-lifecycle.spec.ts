@@ -535,6 +535,29 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     expect((await rejected.text()).includes('replica_restore_capability_invalid')).toBe(true)
     expect((await c.page.request.get(masterURL.href)).status()).toBe(200)
 
+    // After the global restore grant is gone, the explicitly published
+    // immutable local copy remains playable under this Node's local RBAC.
+    await c.page.goto(`${nodeCURL}/recordings`)
+    await c.page.getByRole('button', { name: '복원본 재생', exact: true }).click()
+    const localVideo = c.page.locator('video')
+    await expect(localVideo).toBeVisible()
+    await localVideo.evaluate(element => {
+      const media = element as HTMLVideoElement
+      media.muted = true
+      void media.play().catch(() => undefined)
+    })
+    await expect.poll(() => localVideo.evaluate(element => (element as HTMLVideoElement).currentTime)).toBeGreaterThan(0)
+    await localVideo.evaluate(element => {
+      const media = element as HTMLVideoElement
+      media.pause()
+      media.currentTime = 2.25
+    })
+    await expect.poll(() => localVideo.evaluate(element => {
+      const media = element as HTMLVideoElement
+      return !media.seeking && !media.error && media.readyState >= 2 && Math.abs(media.currentTime - 2.25) < 0.15
+    })).toBe(true)
+    await c.page.getByRole('button', { name: '복원본 플레이어 닫기', exact: true }).click()
+    await expect(localVideo).toHaveCount(0)
     if (transferScenario) return
 
     // Only the source has the signed delete grant. A receipt ends remote

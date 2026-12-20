@@ -111,7 +111,7 @@ function trackPlaylistURL(recordingId: string, timelineRevision?: number): strin
   return timelineRevision === undefined ? path : `${path}?timeline_revision=${encodeURIComponent(String(timelineRevision))}`
 }
 
-export function RecordingPlayer({ recordingId, active = false, hasCommittedSegments = true, timelineRevision, onVideoRef, onCurrentTime }: { recordingId: string; active?: boolean; hasCommittedSegments?: boolean; timelineRevision?: number; onVideoRef?: (video: HTMLVideoElement | null) => void; onCurrentTime?: (seconds: number) => void }) {
+export function RecordingPlayer({ recordingId, restored = false, active = false, hasCommittedSegments = true, timelineRevision, onVideoRef, onCurrentTime }: { recordingId: string; restored?: boolean; active?: boolean; hasCommittedSegments?: boolean; timelineRevision?: number; onVideoRef?: (video: HTMLVideoElement | null) => void; onCurrentTime?: (seconds: number) => void }) {
   const { locale, t } = useI18n()
   const videoRef = useRef<HTMLVideoElement>(null)
   const restoreRef = useRef<RestorePosition | undefined>(undefined)
@@ -145,13 +145,15 @@ export function RecordingPlayer({ recordingId, active = false, hasCommittedSegme
       video.load()
       return () => { mounted = false; removeBufferingListeners() }
     }
-    const baseSource = active
-      ? `/api/recordings/${encodeURIComponent(recordingId)}/play/live/master.m3u8`
-      : `/api/recordings/${encodeURIComponent(recordingId)}/play/master.m3u8`
-    const source = !active && timelineRevision !== undefined
+    const baseSource = restored
+      ? `/api/restored-archives/${encodeURIComponent(recordingId)}/play/index.m3u8`
+      : active
+        ? `/api/recordings/${encodeURIComponent(recordingId)}/play/live/master.m3u8`
+        : `/api/recordings/${encodeURIComponent(recordingId)}/play/master.m3u8`
+    const source = !restored && !active && timelineRevision !== undefined
       ? `${baseSource}?timeline_revision=${encodeURIComponent(String(timelineRevision))}`
       : baseSource
-    const restore = restoreRef.current?.recordingId === recordingId ? restoreRef.current : undefined
+    const restore = !restored && restoreRef.current?.recordingId === recordingId ? restoreRef.current : undefined
     if (restoreRef.current && !restore) restoreRef.current = undefined
     let metadataLoaded = false
     let restoreTarget: number | undefined
@@ -166,7 +168,8 @@ export function RecordingPlayer({ recordingId, active = false, hasCommittedSegme
     video.addEventListener('loadedmetadata', restorePosition)
 
     let playlistPromise: Promise<PlaylistSegment[] | undefined> | undefined
-    if (!active) {
+    // Immutable copies never follow a mutable recording timeline.
+    if (!active && !restored) {
       const url = trackPlaylistURL(recordingId, timelineRevision)
       playlistPromise = (async () => {
         try {
@@ -203,7 +206,7 @@ export function RecordingPlayer({ recordingId, active = false, hasCommittedSegme
       }).catch(() => { if (mounted) setError('hlsModuleFailed') })
     }
     return () => {
-      if (!active) {
+      if (!active && !restored) {
         const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
         const currentPlaylist = vodPlaylistRef.current?.recordingId === recordingId ? vodPlaylistRef.current.segments : undefined
         restoreRef.current = {
@@ -218,7 +221,7 @@ export function RecordingPlayer({ recordingId, active = false, hasCommittedSegme
       video.removeEventListener('loadedmetadata', restorePosition)
       hls?.destroy(); video.pause(); video.removeAttribute('src'); video.load()
     }
-  }, [recordingId, active, hasCommittedSegments, timelineRevision])
+  }, [recordingId, active, hasCommittedSegments, timelineRevision, restored])
 
   const errorMessage = error === 'hlsUnsupported' ? t('detail.player.hlsUnsupported')
     : error === 'playbackFailed' ? t('detail.player.playbackFailed')

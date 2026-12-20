@@ -535,7 +535,19 @@ func (s *Server) archiveReplicaRekey(w http.ResponseWriter, r *http.Request) {
 	if !s.auditMutation(w, r, "archive_history_rekey_prepared", archiveID) {
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	// Keep the Engine IPC representation private. The browser validates this
+	// commitment against its selected snapshot and recipient before export.
+	v := result.Verification
+	writeJSON(w, http.StatusOK, map[string]any{
+		"key_envelope": result.Envelope,
+		"verification": map[string]string{
+			"archive_id": v.ArchiveID, "previous_key_epoch": v.PreviousKeyEpoch,
+			"new_key_epoch": v.NewKeyEpoch, "snapshot_count": v.SnapshotCount,
+			"head_sequence": v.HeadSequence, "head_snapshot_id": v.HeadSnapshotID,
+			"bundle_set_commitment": v.BundleSetCommitment, "envelope_sha256": v.EnvelopeSHA256,
+			"recipient_key_id": v.RecipientKeyID,
+		},
+	})
 }
 
 func containsArchiveString(values []string, target string) bool {

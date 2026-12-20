@@ -343,15 +343,29 @@ func TestArchiveReplicaRekeyHTTPRouteThroughEngineIPCAndDurableStore(t *testing.
 	if response.Code != http.StatusOK {
 		t.Fatalf("real Engine rekey route status=%d body=%s", response.Code, response.Body.String())
 	}
-	var result recorderengine.RekeyArchiveHistoryResult
+	// Decode the browser contract independently of the Engine IPC type.
+	var result struct {
+		Verification struct {
+			ArchiveID           string `json:"archive_id"`
+			PreviousKeyEpoch    string `json:"previous_key_epoch"`
+			NewKeyEpoch         string `json:"new_key_epoch"`
+			SnapshotCount       string `json:"snapshot_count"`
+			HeadSequence        string `json:"head_sequence"`
+			HeadSnapshotID      string `json:"head_snapshot_id"`
+			BundleSetCommitment string `json:"bundle_set_commitment"`
+			EnvelopeSHA256      string `json:"envelope_sha256"`
+			RecipientKeyID      string `json:"recipient_key_id"`
+		} `json:"verification"`
+		Envelope cryptoarchive.KeyEnvelope `json:"key_envelope"`
+	}
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatalf("decode route rekey result: %v; body=%s", err, response.Body.String())
 	}
-	verification := result.Verification
+	verification := replication.RekeyHistoryVerification(result.Verification)
 	if verification.ArchiveID != archiveID || verification.PreviousKeyEpoch != "1" || verification.NewKeyEpoch != "2" ||
 		verification.HeadSnapshotID != snapshot.SnapshotID || verification.SnapshotCount != "1" ||
 		verification.RecipientKeyID != recipientEnvelope.RecipientKeyID || result.Envelope != recipientEnvelope {
-		t.Fatalf("route returned incomplete durable rekey verification: result=%+v", result)
+		t.Fatal("route returned incomplete durable rekey verification for the browser")
 	}
 	audit := products.Audit(10)
 	if len(audit) != 1 || audit[0].Type != "archive_history_rekey_prepared" || audit[0].ObjectID != archiveID {

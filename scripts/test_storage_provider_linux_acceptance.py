@@ -1145,6 +1145,27 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
 
                     # Install a distinct development candidate from this exact
                     # checkout; it is not represented as a published release.
+                    # Compose --wait has succeeded, but deployment.json is
+                    # still RC12. Reject only the final installer verification.
+                    with mock.patch.object(
+                        install, "wait_for_runtime",
+                        side_effect=install.InstallError("RC12 migration verification fault"),
+                    ):
+                        with self.assertRaisesRegex(install.InstallError, "RC12 migration verification fault"):
+                            install_candidate()
+                    pending = install.read_pending(install_dir / "deployment.pending.json")
+                    self.assertIsNotNone(pending)
+                    self.assertTrue(pending["compose_started"])
+                    self.assertEqual(pending["release"]["commit"], candidate_commit)
+                    self.assertEqual(install.load_metadata(install_dir / "deployment.json"), baseline_metadata)
+                    pending_container = compose_container(install_dir)
+                    activated = assert_running_identity(self, pending_container, tag, candidate_commit)
+                    activated_id = activated["registry"]["active_generation_id"]
+                    self.assertNotEqual(activated_id, baseline_generation_id)
+                    assert_authenticated_session(int(baseline_metadata["port"]), owner_cookie)
+                    run_upgrade_archive_fixture(self, pending_container, "verify", baseline_pins[1])
+
+                    # Forward recovery must adopt the already-active generation.
                     install_candidate()
                     candidate_metadata = install.load_metadata(install_dir / "deployment.json")
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
@@ -1152,6 +1173,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertEqual(candidate_metadata["release"]["commit"], candidate_commit)
                     candidate_container = compose_container(install_dir)
                     migrated = assert_running_identity(self, candidate_container, tag, candidate_commit)
+                    self.assertEqual(migrated["registry"]["active_generation_id"], activated_id)
                     self.assertNotEqual(migrated["registry"]["active_generation_id"], baseline_generation_id)
                     previous_generation = migrated["registry"]["generations"].get(baseline_generation_id)
                     self.assertIsNotNone(previous_generation, "RC12 generation identity was discarded during migration")

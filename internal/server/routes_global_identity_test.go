@@ -39,6 +39,13 @@ func (*recordingWitnessPublisher) VerifyFreshness(context.Context, identitywitne
 	return nil
 }
 
+func (w *recordingWitnessPublisher) Lookup(ctx context.Context, kind identitywitness.SubjectKind, subject, sequence, head string, now time.Time) (identitywitness.Checkpoint, []identitywitness.Status, error) {
+	if w.calls == 0 || w.kind != kind || w.subject != subject || w.sequence != sequence || w.headHash != head {
+		return identitywitness.Checkpoint{}, nil, identitywitness.ErrConflict
+	}
+	return (allowServerIdentityWitness{}).Lookup(ctx, kind, subject, sequence, head, now)
+}
+
 func (w *recordingWitnessPublisher) PublishHistory(_ context.Context, kind identitywitness.SubjectKind, subjectID, sequence, headHash string, body []byte, _ time.Time) ([]identitywitness.Status, error) {
 	w.calls++
 	w.kind, w.subject, w.sequence, w.headHash = kind, subjectID, sequence, headHash

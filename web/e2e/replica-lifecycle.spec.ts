@@ -247,8 +247,8 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
   }
 }
 
-test(transferScenario ? 'real capture → rekey → recipient verification → transfer' : 'same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone → node restart', async ({ browser, request }) => {
-  test.setTimeout(240_000)
+test(transferScenario ? 'real capture → replication → encrypted playback → local restore → rekey → recipient verification → transfer' : 'same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone → node restart', async ({ browser, request }) => {
+  test.setTimeout(transferScenario ? 360_000 : 240_000)
   const dataDir = process.env.IR_E2E_DATA_DIR
   if (!dataDir) throw new Error('isolated E2E data directory is missing')
   const nodeBURL = (await readFile(resolve(dataDir, 'e2e-node-b-https-url'), 'utf8')).trim()
@@ -345,11 +345,6 @@ test(transferScenario ? 'real capture → rekey → recipient verification → t
     expect(offer.manifest.objects).toHaveLength(4)
     const sourceLeases = await (await b.page.request.get(new URL('/api/replica-leases', nodeBURL).href)).json() as { leases: Array<{ lease_id: string; status: string }> }
     expect(sourceLeases.leases.find(item => item.lease_id === offer.lease.lease_id)?.status).toBe('offered')
-
-    if (transferScenario) {
-      await verifyTransfer(browser, b.page, source, authority.ownerSubjectID, archiveID, offer.lease.key_epoch, dataDir)
-      return
-    }
 
     await c.page.goto(`${nodeCURL}/account/security`)
     const before = await (await c.page.request.get(new URL('/api/replica-leases', nodeCURL).href)).json() as { leases: Array<{ lease_id: string }> }
@@ -500,16 +495,20 @@ test(transferScenario ? 'real capture → rekey → recipient verification → t
     }
     expect(restoredHashes.sort()).toEqual(expectedHashes.sort())
 
-    // Revoke only the restore grant through the controller UI. Synchronize
-    // signed history explicitly before checking the recipient's local decision.
+    // Both loss of the controller and explicit revocation must invalidate
+    // the old restore grant, including on retries for a published copy.
     await b.page.goto(`${nodeBURL}/account/security`)
-    await b.page.getByLabel('24개 복구 단어').fill(source.phrase)
-    const grantRow = b.page.locator('div').filter({
-      has: b.page.locator(':scope > span').filter({ hasText: authority.restoreGrantHash }),
-    })
-    b.page.once('dialog', dialog => dialog.accept())
-    await grantRow.getByRole('button', { name: '권한 폐기', exact: true }).click()
-    await expect(b.page.getByText('Capability를 폐기했습니다.', { exact: true })).toBeVisible()
+    if (transferScenario) {
+      await verifyTransfer(browser, b.page, source, authority.ownerSubjectID, archiveID, offer.lease.key_epoch, dataDir)
+    } else {
+      await b.page.getByLabel('24개 복구 단어').fill(source.phrase)
+      const grantRow = b.page.locator('div').filter({
+        has: b.page.locator(':scope > span').filter({ hasText: authority.restoreGrantHash }),
+      })
+      b.page.once('dialog', dialog => dialog.accept())
+      await grantRow.getByRole('button', { name: '권한 폐기', exact: true }).click()
+      await expect(b.page.getByText('Capability를 폐기했습니다.', { exact: true })).toBeVisible()
+    }
     await c.page.goto(`${nodeCURL}/account/security`)
     await c.page.getByLabel('동기화할 OwnerSubject ID').fill(authority.ownerSubjectID)
     await c.page.getByRole('button', { name: '서명 이력 동기화' }).click()
@@ -517,7 +516,7 @@ test(transferScenario ? 'real capture → rekey → recipient verification → t
     const refreshed = await c.page.request.get(capabilityResponse.url())
     expect(refreshed.status()).toBe(200)
     const grants = await refreshed.json() as typeof capabilityState
-    expect(grants.capabilities.some(item => item.archive_id === archiveID)).toBe(true)
+    expect(grants.capabilities.some(item => item.archive_id === archiveID)).toBe(!transferScenario)
     expect(grants.restore_capabilities.some(item => item.grant_hash === authority.restoreGrantHash)).toBe(false)
 
     // An idempotent retry for the existing copy must still pass current
@@ -529,6 +528,8 @@ test(transferScenario ? 'real capture → rekey → recipient verification → t
     expect(rejected.status()).toBe(403)
     expect((await rejected.text()).includes('replica_restore_capability_invalid')).toBe(true)
     expect((await c.page.request.get(masterURL.href)).status()).toBe(200)
+
+    if (transferScenario) return
 
     // Only the source has the signed delete grant. A receipt ends remote
     // replication authority without recalling an explicitly published copy.

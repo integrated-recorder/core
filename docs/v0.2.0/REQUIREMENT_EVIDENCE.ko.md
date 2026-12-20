@@ -197,3 +197,8 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `2773f7fe`의 TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability를 macOS에서 race 2회 실행했다. 평문이 비공개 스테이징에 준비된 뒤 별도 핸들에서 두 신원이 서명한 이전을 확정하면 403, 서명된 Tombstone을 영속화하고 암호문 1개와 번들 1개를 실제 삭제하면 409였다. 두 경우 모두 임시 파일 및 공개 복원본 0개. 선형화 지점은 로컬 Tombstone → OwnerSubject → 사용자 세션 잠금 안의 덮어쓰기 없는 rename이다. 게시된 평문의 원격 회수나 매체 소거는 입증하지 않는다.
 - `47e3359b`에서 수집 중 만료된 Checkpoint 거부를 race 10회 확인. `71ca1a64`는 15초 Witness 수명이 5분으로 확장되던 오류를 수정하고 로컬 노드 폐기 및 원격 registry 갱신과 관측이 겹칠 때 거부한다. 이력 게시 테스트의 기존 모의 Witness는 기한을 제공하지 않아 409로 실패했다. 실제로 게시된 exact head에만 응답하도록 fixture를 수정하고 해당 시험을 race 2회 통과했다. 2-of-3은 운영자 독립성이나 모든 저장소의 동시 rollback 방지를 보증하지 않는다.
 - `9711f8f5`: HTTP localhost의 secure context에서 DEK를 전송할 수 있던 브라우저 경로 재현 후 차단. 키 전달은 HTTPS same-origin, redirect error. HTTP 기반 모의 환경을 쓰던 HTTPS 성공 시험 3건은 HTTPS origin으로 수정하고 HTTP 거부를 별도로 검증했다. typecheck·lint·Vitest 61파일 310건·격리 출력 빌드 성공.
+
+### M7 — 만료 처리와 승인 경합 (LOCALLY VERIFIED)
+
+- `internal/lease/store.go`에서 만료 스캔 전에 도착한 수락·신규 갱신, 서명 검증과 권한 조회 중 기한이 지난 갱신 영수증을 저장 잠금 안에서 거부한다. 기한 내 기록된 pending 요청의 기존 복구 기한과 완료 영수증의 멱등 재전송은 유지한다.
+- 수정 전 세 시나리오 모두 만료 시점에 성공을 반환했다. 수정 후 `go test ./internal/lease -count=1` 및 `go test -race ./internal/lease -run 'BeforeExpirySweep|RenewalExpiresWhile|TransferReadbackRestartRenew' -count=10` 통과. 테스트용 시계와 실제 파일 저장소를 사용한 패키지 검증으로, 노드 간 시계 오차·망 분할 검증은 별도다.

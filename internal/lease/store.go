@@ -405,7 +405,9 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 			}
 		}
 		acceptedAt := parseTime(a.AcceptedAt)
-		if acceptedAt.Before(parseTime(lease.Offer.Offer.IssuedAt)) || acceptedAt.After(s.now().UTC().Add(2*time.Minute)) || !acceptedAt.Before(parseTime(lease.Offer.Offer.ExpiresAt)) {
+		now, expires := s.now().UTC(), parseTime(lease.Offer.Offer.ExpiresAt)
+		if !expires.After(now) || acceptedAt.Before(parseTime(lease.Offer.Offer.IssuedAt)) ||
+			acceptedAt.After(now.Add(2*time.Minute)) || !acceptedAt.Before(expires) {
 			return false, ErrDenied
 		}
 		lease.Acceptance = cloneAcceptance(signed)
@@ -777,6 +779,11 @@ func (s *Store) CompleteRenewal(ctx context.Context, signed SignedRenewal) (Leas
 		if current.Status != StatusRenewing || current.Revision != lease.Revision || current.PendingRenewal == nil || !renewalRequestMatches(*current.PendingRenewal, signed) {
 			return ErrConflict
 		}
+		// Federation checks and lock contention can outlive the signed
+		// deadline. Revalidate under the same lock as the state transition.
+		if err := validateRenewalForLease(*current, *current.PendingRenewal, s.now().UTC()); err != nil {
+			return err
+		}
 		current.Renewals = append(current.Renewals, cloneRenewal(signed))
 		current.PendingRenewal = nil
 		current.Status = StatusActive
@@ -787,7 +794,10 @@ func (s *Store) CompleteRenewal(ctx context.Context, signed SignedRenewal) (Leas
 func validateRenewalForLease(lease Lease, request SignedRenewalRequest, now time.Time) error {
 	r := request.Renewal
 	issued, expires := parseTime(r.IssuedAt), parseTime(r.ExpiresAt)
+	// Expiry reconciliation is asynchronous. Only an already durable pending
+	// request may bridge the previous deadline while waiting for its receipt.
 	if lease.Status != StatusActive && lease.Status != StatusRenewing ||
+		lease.Status == StatusActive && !leaseCommittedExpiry(lease).After(now) ||
 		lease.OfferHash != r.OfferHash || lease.Offer.Offer.OwnerSubjectID != r.OwnerSubjectID ||
 		request.Actor.ID == "" || issued.After(now.Add(2*time.Minute)) ||
 		!issued.After(parseTime(lease.Acceptance.Acceptance.AcceptedAt)) || !expires.After(now) || expires.Sub(issued) > MaxLeaseDuration ||

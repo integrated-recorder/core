@@ -1603,3 +1603,99 @@ func TestProviderSpaceIncludesPendingWritesAcrossRestart(t *testing.T) {
 		t.Fatalf("remaining after checkpoint: %d, %v", n, err)
 	}
 }
+
+type advanceAfterAuthorization struct {
+	advance func()
+}
+
+func (a advanceAfterAuthorization) Authorize(ctx context.Context, subject, archive, snapshot, action string, actor authority.Principal, chain []authority.SignedGrant, at time.Time) error {
+	if err := (allowAuthority{}).Authorize(ctx, subject, archive, snapshot, action, actor, chain, at); err != nil {
+		return err
+	}
+	a.advance()
+	return nil
+}
+
+func TestRenewalExpiresWhileAuthorizingReceipt(t *testing.T) {
+	f, active := activeOutboundLease(t)
+	ctx := context.Background()
+	deadline := f.now.Add(48 * time.Hour)
+	req, err := SignRenewalRequest(Renewal{
+		Version: ProtocolVersion, LeaseID: f.offer.LeaseID, OfferHash: active.OfferHash,
+		OwnerSubjectID: f.offer.OwnerSubjectID, IssuedAt: f.now.Add(3 * time.Second).Format(time.RFC3339),
+		ExpiresAt: deadline.Format(time.RFC3339),
+	}, f.owner, f.chain, f.ownerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := f.store.BeginRenewal(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := SignRenewalReceipt(req, f.providerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := deadline.Add(-time.Second)
+	f.store.now = func() time.Time { return now }
+	f.store.authorizer = advanceAfterAuthorization{func() { now = deadline }}
+	if _, err := f.store.CompleteRenewal(ctx, receipt); !errors.Is(err, ErrDenied) || now != deadline {
+		t.Fatalf("expired receipt at commit: err=%v atDeadline=%t", err, now == deadline)
+	}
+	got, err := f.store.Get(ctx, f.offer.LeaseID)
+	if err != nil || !reflect.DeepEqual(got, pending) {
+		t.Fatalf("pending state changed: %v", err)
+	}
+	expired, err := f.store.Expire(ctx, now)
+	if err != nil || len(expired) != 1 || expired[0] != f.offer.LeaseID {
+		t.Fatalf("expiry: %v %v", expired, err)
+	}
+}
+
+func TestExpiredOfferCannotReserveCapacityBeforeExpirySweep(t *testing.T) {
+	for _, provider := range []bool{false, true} {
+		f := newLeaseFixture(t)
+		ctx := context.Background()
+		offer := f.signedOffer(t, f.offer.LeaseID)
+		before, err := f.store.IssueOffer(ctx, offer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accept := f.store.Accept
+		if provider {
+			accept = f.store.AcceptProvider
+		}
+		now := f.now
+		f.store.now = func() time.Time { return now }
+		f.store.authorizer = advanceAfterAuthorization{func() { now = parseTime(offer.Offer.ExpiresAt) }}
+		if _, err := accept(ctx, f.signedAcceptance(t, offer)); !errors.Is(err, ErrDenied) {
+			t.Fatalf("late acceptance provider=%t err=%v", provider, err)
+		}
+		got, err := f.store.Get(ctx, f.offer.LeaseID)
+		if err != nil || !reflect.DeepEqual(got, before) {
+			t.Fatalf("offer mutated: %v", err)
+		}
+	}
+}
+
+func TestExpiredActiveLeaseCannotStartRenewalBeforeExpirySweep(t *testing.T) {
+	f, active := activeOutboundLease(t)
+	ctx := context.Background()
+	now := leaseCommittedExpiry(active)
+	f.store.now = func() time.Time { return now }
+	req, err := SignRenewalRequest(Renewal{
+		Version: ProtocolVersion, LeaseID: f.offer.LeaseID, OfferHash: active.OfferHash,
+		OwnerSubjectID: f.offer.OwnerSubjectID, IssuedAt: now.Format(time.RFC3339),
+		ExpiresAt: now.Add(time.Hour).Format(time.RFC3339),
+	}, f.owner, f.chain, f.ownerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.BeginRenewal(ctx, req); !errors.Is(err, ErrDenied) {
+		t.Fatalf("renewal after expiry: %v", err)
+	}
+	got, err := f.store.Get(ctx, f.offer.LeaseID)
+	if err != nil || !reflect.DeepEqual(got, active) {
+		t.Fatalf("expired active lease changed: %v", err)
+	}
+}

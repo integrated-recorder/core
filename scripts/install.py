@@ -640,8 +640,9 @@ class GitHub:
     def __init__(self) -> None:
         # Respect the operator's ordinary HTTPS proxy configuration for GitHub.
         self.opener = urllib.request.build_opener()
-        self.api_token = os.environ.get("IR_INSTALL_GITHUB_API_TOKEN", "").strip()
-        if self.api_token and not re.fullmatch(r"[A-Za-z0-9_-]+", self.api_token):
+        self.api_token = os.environ.get("IR_INSTALL_GITHUB_API_TOKEN", "")
+        # RFC 6750 b64token. GitHub tokens are opaque, not identifiers.
+        if self.api_token and not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", self.api_token):
             raise InstallError("IR_INSTALL_GITHUB_API_TOKEN has an invalid format.")
         # A credentialed API request must never follow a redirect to a release
         # asset host. Release downloads continue to use the anonymous opener.

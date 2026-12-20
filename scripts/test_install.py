@@ -104,7 +104,7 @@ class ReleaseSelectionTests(unittest.TestCase):
         anonymous_opener = mock.MagicMock()
         anonymous_opener.open.return_value = anonymous_response
 
-        with mock.patch.dict(os.environ, {"IR_INSTALL_GITHUB_API_TOKEN": "github-actions-token_123"}), \
+        with mock.patch.dict(os.environ, {"IR_INSTALL_GITHUB_API_TOKEN": "github-actions-token_123.a~+/=="}), \
              mock.patch.object(install.urllib.request, "build_opener", side_effect=[anonymous_opener, api_opener]):
             api = install.GitHub()
             api.read(install.API_ROOT + "/releases")
@@ -114,7 +114,7 @@ class ReleaseSelectionTests(unittest.TestCase):
             api.read("https://api.github.com/repos/integrated-recorder/core/../other/repository/releases")
 
         api_request = api_opener.open.call_args_list[0].args[0]
-        self.assertEqual(api_request.get_header("Authorization"), "Bearer github-actions-token_123")
+        self.assertEqual(api_request.get_header("Authorization"), "Bearer github-actions-token_123.a~+/==")
         self.assertIsNone(install._NoRedirectHandler().redirect_request(
             api_request, None, 302, "Found", {},
             "https://github.com/integrated-recorder/core/releases/download/v1.2.3/release.json",
@@ -123,6 +123,12 @@ class ReleaseSelectionTests(unittest.TestCase):
         for call in anonymous_opener.open.call_args_list:
             request = call.args[0]
             self.assertIsNone(request.get_header("Authorization"))
+
+    def test_api_token_rejects_header_injection_and_invalid_padding(self):
+        for token in ("abc\r\nX-Test: x", "a=b", "abc def", "abc\n"):
+            with self.subTest(token=token), mock.patch.dict(os.environ, {"IR_INSTALL_GITHUB_API_TOKEN": token}):
+                with self.assertRaises(install.InstallError):
+                    install.GitHub()
 
     def test_api_token_is_not_inherited_by_build_or_git_commands(self):
         with mock.patch.dict(os.environ, {"IR_INSTALL_GITHUB_API_TOKEN": "sentinel"}), \

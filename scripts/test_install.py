@@ -248,8 +248,8 @@ class ReleaseSelectionTests(unittest.TestCase):
         self.assertEqual(state, "committed")
         self.assertEqual(run_command.call_args.args[0][-2:], ["archiver", "/data/runtime/state/generations.json"])
 
-    def test_post_activation_readiness_failure_keeps_pending_candidate_and_retries_without_rollback(self):
-        for generation_state in ("committed", "unknown"):
+    def test_readiness_failure_restores_previous_only_before_activation_and_retries(self):
+        for generation_state in ("committed", "unknown", "uncommitted"):
             with self.subTest(generation_state=generation_state), tempfile.TemporaryDirectory(
                 prefix=f"installer {generation_state} activation retry "
             ) as root:
@@ -349,11 +349,13 @@ class ReleaseSelectionTests(unittest.TestCase):
                         "architecture_manifest": "amd64", "manifest_identity_checked": True,
                         "manifest_signature_independently_verified": False,
                     })
-                    self.assertFalse(any(
+                    previous_restarted = any(
                         len(call) > 2 and call[0] == "docker" and call[1] == "compose"
                         and str(old_compose.resolve()) in call and "up" in call
                         for call in run_calls
-                    ), "previous Compose was restarted after activation was committed or unknown")
+                    )
+                    self.assertEqual(previous_restarted, generation_state == "uncommitted",
+                                     "previous Compose may restart only before activation")
                     pending_after_failure = install.read_pending(pending_path)
                     self.assertTrue(pending_after_failure["compose_started"])
                     self.assertEqual(pending_after_failure["release"], candidate_release)

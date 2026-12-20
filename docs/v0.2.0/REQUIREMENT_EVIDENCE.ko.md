@@ -356,3 +356,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - 같은 SHA의 [Linux Docker 50674855463](https://github.com/integrated-recorder/core/actions/runs/50674855463) RC12 전환, 독립 볼륨 복원, Viewer VOD 및 제한된 tmpfs에서 ENOSPC 발생 후 암호문 재개와 평문 복원 재시도 통과. 다른 조건의 4개 작업은 제외됐다. 실제 사용자 백업·NFS·물리 노드가 아니다.
 - 같은 SHA에서 macOS arm64 Playwright WebKit 데스크톱 3건·모바일 에뮬레이션 2건과 setup 3건, installer 55건(로컬 Docker 1건 제외), RC12 계정·아카이브·설정 회귀 race 통과. `FuzzParseSignedGrant`, `FuzzParseAuthorityEvent`, `FuzzWitnessFieldNames`, `FuzzParseSnapshotCanonicalRoundTrip` 각각 30초씩 통과했다. 실제 iPhone과 독립 보안 검토는 남아 있다.
 - `57f9187c`는 실행 중 Control Plane이 읽은 한도와 다음 시작에 적용할 한도를 분리한다. 저장 가능 범위는 0~2^50 바이트의 정규 십진 문자열이다. 0은 계약상 상한만 없애며 디스크 여유 검사와 명시적 동의는 유지된다. 설정 API와 UI 회귀시험, 프런트엔드 317건·빌드·lint·타입 검사, Go vet·빌드·관련 race 통과. `21776fb8`의 Docker 검사는 RC12에서 넘어온 Viewer 쓰기 거부, 관리자 저장 전후와 재기동·오프라인 복원 후의 설정값을 구분한다. 실제 복제 수락에서의 용량 차감은 별도의 lease 시험 범위다.
+
+### M5·M8·M9 — 중단된 평문 복원과 대규모 목록
+
+- 이전 후보 `99537346d1d5e0a667d36fe7508ef6268f38f437`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50676566251) 5개 작업 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50676566286) RC12 전환 작업 통과. Docker의 조건부 작업 4개는 제외됐다.
+- `f488795be4cef5aa5d50ea5db4f22848db101fc4` (LOCALLY VERIFIED, macOS). 수정 전 임시 디렉터리 1,025개에서 목록 오류와 재기동 뒤 잔여 24개를 재현했다. 수정 후 잠금 없는 식별 가능한 임시 작업만 전수 정리한다. 영구 복사본을 삭제하거나 활성 작업 및 구형 익명 작업을 정리하지 않는다. 1,003개 합성 ID에서 32개씩 정렬·누락·중복을 검증했다. 페이지 도중 앞쪽에 추가된 ID는 새 조회에서 보인다. 실제 1,003개 아카이브의 부하 시험은 아니다.
+- `go test -race -count=1 -run 'ReplicaRestore|Restored|Restore' ./internal/replication ./internal/server`, 복제 패키지 일반 시험, 전체 Go vet/build, 웹 typecheck/lint/318건/build 통과. 같은 호스트 Chrome의 `IR_E2E_REKEY_TRANSFER=1 npm run test:e2e:replica-lifecycle`은 수집·복제·재생·복원·재키잉·소유권 이전을 통과했다. 별도 장비, NFS 및 iPhone 시험은 포함하지 않는다.

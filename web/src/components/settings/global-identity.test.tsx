@@ -579,6 +579,8 @@ describe('global identity account panel', () => {
     render(<QueryClientProvider client={queryClient}><GlobalIdentityPanel /></QueryClientProvider>)
 
     expect(await screen.findByText(/^연결됨:/u)).toBeInTheDocument()
+    expect(screen.getByText('연결 경로 미확인')).toBeInTheDocument()
+    expect(screen.queryByText('직접 연결')).not.toBeInTheDocument()
     expect(screen.getByText(/다른 신원과는 현재 서명된 OwnerSubject 권한/u)).toBeInTheDocument()
     expect(screen.getByLabelText('상대 Global Identity ID')).toBeInTheDocument()
     expect(screen.getByLabelText('상대 Node ID')).toBeInTheDocument()

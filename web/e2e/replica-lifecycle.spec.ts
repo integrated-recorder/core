@@ -316,22 +316,22 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
       expect(sessions.ok(), `Node ${label} peer manager readiness: ${sessions.status()}`).toBe(true)
     }
     await connectSameIdentityPeer(c.page, source.identityID, source.nodeID)
+    const expectedRoute = process.env.IR_E2E_RELAY_ONLY === '1' ? 'relay' : 'direct'
+    type ObservedSessions = { sessions: Array<{ identity_id: string; node_id: string; ice_route?: string }> }
     await expect.poll(async () => {
       const [sourceResponse, targetResponse] = await Promise.all([
         b.page.request.get(new URL('/api/peer-sessions', nodeBURL).href),
         c.page.request.get(new URL('/api/peer-sessions', nodeCURL).href),
       ])
       if (!sourceResponse.ok() || !targetResponse.ok()) return false
-      const [sourceState, targetState] = await Promise.all([sourceResponse.json(), targetResponse.json()]) as [
-        { sessions: Array<{ identity_id: string; node_id: string }> },
-        { sessions: Array<{ identity_id: string; node_id: string }> },
-      ]
-      return sourceState.sessions.some(item => item.identity_id === source.identityID && item.node_id === cNode.node.node_id) &&
-        targetState.sessions.some(item => item.identity_id === source.identityID && item.node_id === source.nodeID)
+      const [sourceState, targetState] = await Promise.all([sourceResponse.json(), targetResponse.json()]) as [ObservedSessions, ObservedSessions]
+      return sourceState.sessions.some(item => item.identity_id === source.identityID && item.node_id === cNode.node.node_id && item.ice_route === expectedRoute) &&
+        targetState.sessions.some(item => item.identity_id === source.identityID && item.node_id === source.nodeID && item.ice_route === expectedRoute)
     }, { timeout: 20_000 }).toBe(true)
 
     await b.page.goto(`${nodeBURL}/account/security`)
     await b.page.getByLabel('24개 복구 단어').fill(source.phrase)
+    await expect(b.page.getByText(expectedRoute === 'relay' ? 'TURN 중계' : '직접 연결', { exact: true }).first()).toBeVisible()
     await b.page.getByLabel('암호화할 녹화 ID').fill(recordingID)
     await b.page.getByRole('button', { name: '봉인된 스냅샷 확인' }).click()
     await expect(b.page.getByText(new RegExp(`${archiveID} · snap_`, 'u'))).toBeVisible()

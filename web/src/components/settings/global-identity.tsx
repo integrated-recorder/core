@@ -1612,7 +1612,9 @@ export function GlobalIdentityPanel() {
           <div><p className="text-sm font-medium">{t('identity.peerSessions')}</p><p className="text-xs text-muted-foreground">{t('identity.peerSessionsHelp')}</p></div>
           {peerSessions.error && <p role="alert" className="text-xs text-destructive">{t('identity.peerUnavailable')}: {errorMessage(peerSessions.error)}</p>}
           {peerSessions.data?.sessions.length ? <ul className="space-y-2">{peerSessions.data.sessions.map(item => <li key={item.node_id} className="flex flex-wrap items-center justify-between gap-2 rounded bg-muted/40 p-2 text-xs">
-            <span className="min-w-0"><span className="block break-all font-mono">{item.identity_id} · {item.node_id}</span><span className="text-muted-foreground">{t('identity.peerConnectedAt', { time: new Date(item.connected_at).toLocaleString() })}</span></span>
+            <span className="min-w-0"><span className="block break-all font-mono">{item.identity_id} · {item.node_id}</span><span className="text-muted-foreground">{t('identity.peerConnectedAt', { time: new Date(item.connected_at).toLocaleString() })}</span>
+              <span className="block text-muted-foreground">{t(item.ice_route === 'relay' ? 'identity.peerRelay' : item.ice_route === 'direct' ? 'identity.peerDirect' : 'identity.peerRouteUnknown')}</span>
+            </span>
           </li>)}</ul> : !peerSessions.isLoading && !peerSessions.error ? <p className="text-xs text-muted-foreground">{t('identity.peerSessionsEmpty')}</p> : null}
           <div className="space-y-2 rounded-md border border-border p-3">
             <p className="text-xs text-muted-foreground">{t('identity.peerCrossIdentityHelp')}</p>

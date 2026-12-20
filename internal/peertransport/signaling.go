@@ -67,6 +67,37 @@ type EstablishedPeer struct {
 	InitiatorNodeID string
 }
 
+// SelectedRelay reports only the route class observed on the selected ICE
+// pair. Configuration and successful signaling alone do not prove a route.
+// Never return candidate addresses, credentials or raw transport errors.
+func (p *EstablishedPeer) SelectedRelay() (relayed, known bool) {
+	if p == nil || p.PeerConnection == nil || p.PeerConnection.ConnectionState() != webrtc.PeerConnectionStateConnected {
+		return false, false
+	}
+	sctp := p.PeerConnection.SCTP()
+	if sctp == nil || sctp.Transport() == nil || sctp.Transport().ICETransport() == nil {
+		return false, false
+	}
+	pair, err := sctp.Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
+		return false, false
+	}
+	return selectedRelay(pair.Local.Typ, pair.Remote.Typ)
+}
+
+func selectedRelay(local, remote webrtc.ICECandidateType) (relayed, known bool) {
+	for _, kind := range []webrtc.ICECandidateType{local, remote} {
+		switch kind {
+		case webrtc.ICECandidateTypeRelay:
+			relayed = true
+		case webrtc.ICECandidateTypeHost, webrtc.ICECandidateTypeSrflx, webrtc.ICECandidateTypePrflx:
+		default:
+			return false, false
+		}
+	}
+	return relayed, true
+}
+
 // MonitorConnection watches an already authenticated peer connection. A brief
 // ICE disconnect is recoverable; a persistent disconnect or terminal Pion
 // state ends the session so the owner can perform a fresh authenticated dial.

@@ -72,6 +72,14 @@ func (s *SessionManagerSlot) List() []SessionInfo {
 	return manager.List()
 }
 
+func (s *SessionManagerSlot) ListWithRoutes() []SessionInfo {
+	manager, err := s.ensure()
+	if err != nil || manager == nil {
+		return []SessionInfo{}
+	}
+	return manager.ListWithRoutes()
+}
+
 func (s *SessionManagerSlot) Connect(ctx context.Context, identityID, nodeID string) error {
 	manager, err := s.ensure()
 	if err != nil {

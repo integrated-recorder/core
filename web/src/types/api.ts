@@ -334,7 +334,7 @@ export type GlobalIdentityStatus = { initialized: boolean; identity: GlobalIdent
 export type GlobalIdentitySession = { authenticated: boolean; identity_id?: string; global_csrf_token?: string; playback_key_bound?: boolean }
 export type NodeIdentityInfo = { node_id: string; public_key: string }
 export type NodeIdentityStatus = { created: boolean; node: NodeIdentityInfo | null }
-export type PeerSessionInfo = { identity_id: string; node_id: string; connected_at: string }
+export type PeerSessionInfo = { ice_route?: 'direct' | 'relay'; identity_id: string; node_id: string; connected_at: string }
 export type PeerSessions = { sessions: PeerSessionInfo[] }
 export type PeerArchiveHead = {
   node_id: string

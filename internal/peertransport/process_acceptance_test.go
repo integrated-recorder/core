@@ -408,6 +408,9 @@ func runPeerTransportProcessHelper(t *testing.T) {
 	if peer.Data.Remote().ID != config.RemoteNodeID {
 		t.Fatal("authenticated peer Node ID does not match configured remote")
 	}
+	if relay, known := peer.SelectedRelay(); !known || relay {
+		t.Fatal("direct connection not reported")
+	}
 	pair, err := peer.PeerConnection.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
 	if err != nil || pair == nil || pair.Local.Typ == webrtc.ICECandidateTypeRelay || pair.Remote.Typ == webrtc.ICECandidateTypeRelay ||
 		pair.Local.Protocol != webrtc.ICEProtocolUDP || pair.Remote.Protocol != webrtc.ICEProtocolUDP {

@@ -201,6 +201,9 @@ func TestEncryptedSignalingEstablishesMutuallyAuthenticatedPeer(t *testing.T) {
 		t.Fatalf("both endpoints must bind the deterministic session owner to the signed initiator: outgoing=%q incoming=%q want=%q", initiatorPeer.InitiatorNodeID, responderPeer.InitiatorNodeID, initiatorNode.NodeID)
 	}
 	for _, connection := range []*EstablishedPeer{initiatorPeer, responderPeer} {
+		if relay, known := connection.SelectedRelay(); !known || !relay {
+			t.Fatal("active TURN pair was not reported as relayed")
+		}
 		pair, err := connection.PeerConnection.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
 		if err != nil || pair == nil || pair.Local.Typ != webrtc.ICECandidateTypeRelay || pair.Remote.Typ != webrtc.ICECandidateTypeRelay {
 			t.Fatalf("relay-only peer selected non-TURN candidate pair: pair=%+v err=%v", pair, err)
@@ -395,4 +398,24 @@ func startTestDiscoveryTLSServer(t *testing.T, hostname string, directory *disco
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	return server, server.Listener.Addr().String()
+}
+
+func TestSelectedRelayRequiresKnownCandidateTypes(t *testing.T) {
+	for _, tc := range []struct {
+		local, remote webrtc.ICECandidateType
+		relay, known  bool
+	}{
+		{webrtc.ICECandidateTypeHost, webrtc.ICECandidateTypePrflx, false, true},
+		{webrtc.ICECandidateTypeSrflx, webrtc.ICECandidateTypeRelay, true, true},
+		{webrtc.ICECandidateTypeRelay, webrtc.ICECandidateTypeHost, true, true},
+		{webrtc.ICECandidateTypeUnknown, webrtc.ICECandidateTypeHost, false, false},
+		{webrtc.ICECandidateTypeRelay, webrtc.ICECandidateType(255), false, false},
+	} {
+		if relay, known := selectedRelay(tc.local, tc.remote); relay != tc.relay || known != tc.known {
+			t.Fatalf("local=%d remote=%d relay=%t known=%t", tc.local, tc.remote, relay, known)
+		}
+	}
+	if _, known := (&EstablishedPeer{}).SelectedRelay(); known {
+		t.Fatal("unconnected transport reported a route")
+	}
 }

@@ -26,7 +26,13 @@ func (s *Server) peerSessionsList(w http.ResponseWriter, r *http.Request) {
 		writeCodedError(w, http.StatusServiceUnavailable, "peer_sessions_unavailable", "Peer networking is not configured on this Control Plane.")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.peerSessions.List()})
+	list := s.peerSessions.List
+	if principal, ok := authn.PrincipalFromContext(r.Context()); ok && authn.HasPermission(principal, authn.PermissionSystemSettings) {
+		if observer, ok := s.peerSessions.(interface{ ListWithRoutes() []peerapi.SessionInfo }); ok {
+			list = observer.ListWithRoutes
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": list()})
 }
 
 func (s *Server) peerSessionsConnect(w http.ResponseWriter, r *http.Request) {

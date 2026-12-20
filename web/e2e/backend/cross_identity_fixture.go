@@ -635,6 +635,14 @@ type e2eDiagnosticPeerSession struct {
 	side string
 }
 
+func (s e2eDiagnosticPeerSession) SelectedRelay() (bool, bool) {
+	observer, ok := s.PeerSession.(peerapi.RouteObserver)
+	if !ok {
+		return false, false
+	}
+	return observer.SelectedRelay()
+}
+
 func (s e2eDiagnosticPeerSession) ReceiveAuthorizedCommand(ctx context.Context, resolve peerprotocol.IdentityResolver, authorizer peerprotocol.CommandAuthorizer, replay peertransport.PeerCommandReplayConsumer, identityID, nodeID string) (peerprotocol.Command, error) {
 	command, err := s.PeerSession.ReceiveAuthorizedCommand(ctx, resolve, authorizer, replay, identityID, nodeID)
 	if err != nil {

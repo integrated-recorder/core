@@ -135,7 +135,12 @@ type managedPeer struct {
 	requestGate chan struct{}
 }
 
+type RouteObserver interface {
+	SelectedRelay() (relayed, known bool)
+}
+
 type SessionInfo struct {
+	ICERoute    string    `json:"ice_route,omitempty"`
 	IdentityID  string    `json:"identity_id"`
 	NodeID      string    `json:"node_id"`
 	SessionID   string    `json:"-"`
@@ -257,15 +262,41 @@ func (m *SessionManager) Disconnect(nodeID string) error {
 }
 
 func (m *SessionManager) List() []SessionInfo {
+	return m.list(false)
+}
+
+// ListWithRoutes samples Pion only for the management view. Do not hold
+// the session lifecycle lock during transport calls or use ICE as authority.
+func (m *SessionManager) ListWithRoutes() []SessionInfo {
+	return m.list(true)
+}
+
+func (m *SessionManager) list(routes bool) []SessionInfo {
 	if m == nil {
 		return []SessionInfo{}
 	}
 	m.mu.RLock()
 	result := make([]SessionInfo, 0, len(m.peers))
+	var observers []RouteObserver
 	for _, peer := range m.peers {
 		result = append(result, SessionInfo{IdentityID: peer.identity, NodeID: peer.node, SessionID: peer.session.SessionID(), ConnectedAt: peer.connected})
+		if routes {
+			observer, _ := peer.session.(RouteObserver)
+			observers = append(observers, observer)
+		}
 	}
 	m.mu.RUnlock()
+	for i, observer := range observers {
+		if observer == nil {
+			continue
+		}
+		if relayed, known := observer.SelectedRelay(); known {
+			result[i].ICERoute = "direct"
+			if relayed {
+				result[i].ICERoute = "relay"
+			}
+		}
+	}
 	sort.Slice(result, func(i, j int) bool { return result[i].NodeID < result[j].NodeID })
 	return result
 }

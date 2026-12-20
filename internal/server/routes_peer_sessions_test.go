@@ -23,6 +23,13 @@ type peerSessionManagerFixture struct {
 func (m *peerSessionManagerFixture) List() []peerapi.SessionInfo {
 	return append([]peerapi.SessionInfo(nil), m.sessions...)
 }
+func (m *peerSessionManagerFixture) ListWithRoutes() []peerapi.SessionInfo {
+	sessions := m.List()
+	for i := range sessions {
+		sessions[i].ICERoute = "relay"
+	}
+	return sessions
+}
 func (m *peerSessionManagerFixture) Connect(_ context.Context, identity, node string) error {
 	m.identity, m.node = identity, node
 	if m.connectErr != nil {
@@ -87,8 +94,14 @@ func TestPeerSessionAPIRequiresPermissionAndCSRFAndConnectsExactTarget(t *testin
 
 	listed := httptest.NewRecorder()
 	handler.ServeHTTP(listed, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com/api/peer-sessions", "", owner))
-	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), manager.identity) || !strings.Contains(listed.Body.String(), manager.node) {
+	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"ice_route":"relay"`) || !strings.Contains(listed.Body.String(), manager.identity) || !strings.Contains(listed.Body.String(), manager.node) {
 		t.Fatalf("session list status=%d body=%s", listed.Code, listed.Body.String())
+	}
+
+	reader := httptest.NewRecorder()
+	handler.ServeHTTP(reader, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com/api/peer-sessions", "", memberSession))
+	if reader.Code != http.StatusOK || !strings.Contains(reader.Body.String(), manager.node) || strings.Contains(reader.Body.String(), "ice_route") {
+		t.Fatal("reader list must retain peer identity without route diagnostics")
 	}
 
 	disconnected := httptest.NewRecorder()

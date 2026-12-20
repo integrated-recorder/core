@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import hashlib
+import http.client
 import http.cookies
 import json
 import os
@@ -181,6 +182,44 @@ def run_upgrade_archive_fixture(test: unittest.TestCase, container_id: str, acti
     ])
     test.assertIn("PASS", result.stdout)
     test.assertNotIn("FAIL", result.stdout)
+
+
+def check_upgrade_vod(test: unittest.TestCase, port: int, viewer: str) -> None:
+    """Read TestDockerImageUpgradeArchiveFixture through the installed viewer API."""
+    base = "/api/recordings/8a6c9c2e9d5140a8b7f00ce67a00c001/play/"
+
+    def read(path: str, *, partial=False) -> bytes:
+        # Keep the disposable session on loopback. Never follow redirects or
+        # send a request to a URL supplied by the playlist.
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        try:
+            headers = {"Cookie": viewer}
+            if partial:
+                headers["Range"] = "bytes=2-7"
+            connection.request("GET", path, headers=headers)
+            with connection.getresponse() as response:
+                test.assertEqual(response.status, 206 if partial else 200, path)
+                data = response.read(65537)
+                test.assertLessEqual(len(data), 65536)
+                return data
+        finally:
+            connection.close()
+
+    master = read(base + "master.m3u8").decode().splitlines()
+    track = base + "tracks/main/playlist.m3u8"
+    test.assertIn(track, master)
+    lines = read(track).decode().splitlines()
+    test.assertEqual(lines[-1], "#EXT-X-ENDLIST")
+    init = base + "segments/init-upgrade-fixture"
+    test.assertIn(f'#EXT-X-MAP:URI="{init}"', lines)
+    test.assertEqual(read(init), b"upgrade-fixture-init-segment")
+    media = [base + f"segments/seg-{index:020d}" for index in (1, 2)]
+    test.assertEqual([line for line in lines if line and not line.startswith("#")], media)
+    for path, suffix in zip(media, (b"one", b"two")):
+        payload = b"upgrade-fixture-media-segment-" + suffix
+        test.assertEqual(read(path), payload)
+        test.assertEqual(read(path, partial=True), payload[2:8])
+    print("Installed VOD PASS: viewer session, init, ordered media and byte ranges")
 
 
 def bootstrap_and_capture_session(port: int) -> str:
@@ -1267,6 +1306,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         'test "$(cat /data/recordings/rc12-v020-archive-marker)" = archive-preserved'])
                 assert_storage_pin(self, container, pins[1])
                 run_upgrade_archive_fixture(self, container, "verify", pins[1])
+                check_upgrade_vod(self, int(restored["port"]), viewer)
                 docker(["exec", container, "/opt/integrated-recorder/initial/control-plane", "--check-peer-turn"])
                 print("Offline restore PASS: independent volume, archive bind, provider pins, sessions and relay file")
         finally:
@@ -1392,6 +1432,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     owner_cookie = bootstrap_and_capture_session(int(baseline_metadata["port"]))
                     viewer_cookie, accounts = prepare_installed_accounts(int(baseline_metadata["port"]), owner_cookie)
                     run_upgrade_archive_fixture(self, baseline_container, "create", baseline_pins[1])
+                    check_upgrade_vod(self, int(baseline_metadata["port"]), viewer_cookie)
                     before_release_dirs = release_directories(baseline_container)
 
                     # Ready installations may reconcile plugins while the next image
@@ -1484,6 +1525,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertNotEqual(activated_id, baseline_generation_id)
                     self.assertEqual(installed_accounts(int(baseline_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     run_upgrade_archive_fixture(self, pending_container, "verify", baseline_pins[1])
+                    check_upgrade_vod(self, int(baseline_metadata["port"]), viewer_cookie)
 
                     # Forward recovery must adopt the already-active generation.
                     install_candidate()
@@ -1506,6 +1548,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertTrue(before_release_dirs.issubset(release_directories(candidate_container)))
                     assert_storage_pin(self, candidate_container, baseline_pins[1])
                     run_upgrade_archive_fixture(self, candidate_container, "verify", baseline_pins[1])
+                    check_upgrade_vod(self, int(candidate_metadata["port"]), viewer_cookie)
                     self.assertEqual(install.wait_for_runtime(
                         int(candidate_metadata["port"]), candidate_metadata["release"], timeout=30,
                         bind=candidate_metadata["bind"],
@@ -1548,6 +1591,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         )), migrated_pins,
                     )
                     run_upgrade_archive_fixture(self, restarted, "verify", baseline_pins[1])
+                    check_upgrade_vod(self, int(candidate_metadata["port"]), viewer_cookie)
                     self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
                     self.check_node_key(restarted, port, owner_cookie, node)

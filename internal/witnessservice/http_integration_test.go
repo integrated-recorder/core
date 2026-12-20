@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/integrated-recorder/core/internal/authority"
+	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identitywitness"
 )
@@ -28,7 +30,7 @@ import (
 // witness has a distinct key, hostname, HTTPS endpoint, and state directory.
 func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	genesis, successor, _, identityID := testIdentityHistory(t, 0x61, 0x71, now)
+	genesis, successor, recovery, identityID := testIdentityHistory(t, 0x61, 0x71, now)
 	genesisSummary, err := globalidentity.SummarizeHistoryBundle(genesis)
 	if err != nil {
 		t.Fatal(err)
@@ -172,6 +174,7 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 	if err := advance(); err != nil {
 		t.Fatalf("retry partial publication: %v", err)
 	}
+	backup := nodes[2].Load()
 	nodes[2].Store(old)
 	if err := client.VerifyFreshness(context.Background(), identitywitness.GlobalIdentity, identityID, "1", nextHead, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
 		t.Fatalf("rolled-back witness did not veto quorum: %v", err)
@@ -179,6 +182,118 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 	if err := advance(); err != nil {
 		t.Fatalf("resynchronize restored witness: %v", err)
 	}
+
+	t.Run("owner policy disable survives partial publication and stale restart", func(t *testing.T) {
+		at := time.Now().UTC().Truncate(time.Second)
+		state, err := nodes[0].Load().identityResolver(at)(identityID, "", at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subject, err := authority.NewPersonOwnerSubject(identityID, "1", at, rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		history := discovery.OwnerAuthorityHistoryBundle{Version: 1, Identity: identityID, Subject: subject.ID}
+		head := ""
+		appendEvent := func(op string, payload any) {
+			t.Helper()
+			seq := strconv.Itoa(len(history.Events) + 1)
+			event, err := authority.NewAuthorityEvent(subject.ID, seq, head, op, payload, state, at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signed, err := authority.SignAuthorityEvent(event, recovery)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(signed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			history.Events = append(history.Events, encoded)
+			head, err = authority.AuthorityEventHash(event)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		publish := func() error {
+			t.Helper()
+			body, err := json.Marshal(history)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.PublishHistory(context.Background(), identitywitness.OwnerSubject, subject.ID, strconv.Itoa(len(history.Events)), head, body, time.Now().UTC())
+			return err
+		}
+		appendEvent(authority.AuthorityCreateSubject, authority.SubjectCreatePayload{Subject: subject})
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
+		// A separate state directory under the third witness's same key
+		// retains only the enabled prefix while all live witnesses advance.
+		if _, err := backup.PublishOwnerAuthorityHistory(history, at); err != nil {
+			t.Fatal(err)
+		}
+		policy := authority.DefaultReplicationPolicy()
+		policy.MinimumReplicas = "1"
+		appendEvent(authority.AuthoritySetReplicationPolicy, authority.ReplicationPolicyPayload{Policy: policy})
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := backup.PublishOwnerAuthorityHistory(history, at); err != nil {
+			t.Fatal(err)
+		}
+		enabled := head
+		appendEvent(authority.AuthoritySetReplicationPolicy, authority.ReplicationPolicyPayload{Policy: authority.DefaultReplicationPolicy()})
+		rejectWrites[1].Store(true)
+		rejectWrites[2].Store(true)
+		if err := publish(); !errors.Is(err, identitywitness.ErrQuorum) {
+			t.Fatalf("partial disable: %v", err)
+		}
+		if err := client.VerifyFreshness(context.Background(), identitywitness.OwnerSubject, subject.ID, "2", enabled, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
+			t.Fatalf("stale enabled majority not vetoed: %v", err)
+		}
+		rejectWrites[1].Store(false)
+		rejectWrites[2].Store(false)
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
+		restored, err := Open(backup.dataRoot, backup.private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes[2].Store(restored)
+		if err := client.VerifyFreshness(context.Background(), identitywitness.OwnerSubject, subject.ID, "3", head, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
+			t.Fatalf("restored enabled prefix did not veto: %v", err)
+		}
+		if err := publish(); err != nil {
+			t.Fatalf("reconcile restored policy: %v", err)
+		}
+
+		// Present a valid competing sequence 3 to the restored service only.
+		// Even after restart, its frozen state must veto the two matching
+		// witnesses. Replaying the majority branch must not resolve the fork.
+		disabled, accepted := head, history
+		history.Events = history.Events[:2:2]
+		head = enabled
+		policy.MinimumReplicas = "2"
+		appendEvent(authority.AuthoritySetReplicationPolicy, authority.ReplicationPolicyPayload{Policy: policy})
+		if _, err := restored.PublishOwnerAuthorityHistory(history, time.Now().UTC()); !errors.Is(err, ErrFrozen) {
+			t.Fatalf("competing signed policy: %v", err)
+		}
+		restarted, err := Open(restored.dataRoot, restored.private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes[2].Store(restarted)
+		if err := client.VerifyFreshness(context.Background(), identitywitness.OwnerSubject, subject.ID, "3", disabled, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
+			t.Fatalf("frozen witness lost its veto after restart: %v", err)
+		}
+		history, head = accepted, disabled
+		if err := publish(); !errors.Is(err, identitywitness.ErrConflict) {
+			t.Fatalf("majority replay bypassed freeze: %v", err)
+		}
+	})
 
 	// One healthy witness cannot satisfy the configured 2-of-3 threshold.
 	servers[1].Close()

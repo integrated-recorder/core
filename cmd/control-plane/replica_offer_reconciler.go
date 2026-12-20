@@ -76,7 +76,7 @@ type replicaOfferArchiveCatalog interface {
 }
 
 type replicaOfferCiphertextStore interface {
-	KeyEpochs(archivesnapshot.Snapshot) ([]uint64, error)
+	LatestBundleEpoch(archivesnapshot.Snapshot) (uint64, error)
 	LoadKeyEnvelope(archivesnapshot.Snapshot, uint64, string) (cryptoarchive.KeyEnvelope, error)
 }
 
@@ -229,23 +229,23 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 			if len(eligibleProviders) == 0 {
 				continue
 			}
-			// Preflight with one byte prevents expensive encryption when the target
-			// is already met, all providers have pending offers, or no capacity is
-			// available. The exact manifest size is checked again before signing.
-			if plan, planErr := planAutomaticReplicaOffers(owner.ReplicationPolicy, owner.Subject.ID, archiveID,
-				snapshot.SnapshotID, localNode.NodeID, leaseItems, tombstones, eligibleProviders, now, 1, 1); planErr != nil {
-				markFailed("policy_plan")
-				continue
-			} else if len(plan) == 0 {
-				continue
-			}
-
 			epoch, envelope, ok := r.preparedRecoveryEnvelope(snapshot, identityState, localIdentity, leaseItems, owner.Subject.ID)
 			if !ok {
 				// A Node cannot manufacture Owner recovery authority. First-time
 				// archive encryption remains an explicit Owner browser operation.
 				continue
 			}
+			// Preflight with one byte prevents expensive encryption when the target
+			// is already met, all providers have pending offers, or no capacity is
+			// available. The exact manifest size is checked again before signing.
+			if plan, planErr := planAutomaticReplicaOffers(owner.ReplicationPolicy, owner.Subject.ID, archiveID,
+				snapshot.SnapshotID, localNode.NodeID, epoch, leaseItems, tombstones, eligibleProviders, now, 1, 1); planErr != nil {
+				markFailed("policy_plan")
+				continue
+			} else if len(plan) == 0 {
+				continue
+			}
+
 			manifest, encryptErr := r.manager.EncryptArchiveSnapshot(ctx, recorderengine.EncryptArchiveSnapshotRequest{
 				RecordingID: recordingID, SnapshotID: snapshot.SnapshotID, SubjectID: owner.Subject.ID,
 				GrantChain: chain, KeyEpoch: epoch, UseStoredKey: true, KeyEnvelope: envelope,
@@ -260,7 +260,7 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 				continue
 			}
 			plan, planErr := planAutomaticReplicaOffers(owner.ReplicationPolicy, owner.Subject.ID, archiveID,
-				snapshot.SnapshotID, localNode.NodeID, leaseItems, tombstones, eligibleProviders, now,
+				snapshot.SnapshotID, localNode.NodeID, epoch, leaseItems, tombstones, eligibleProviders, now,
 				maxPerPass-created, reservedBytes)
 			if planErr != nil {
 				markFailed("policy_plan")
@@ -407,39 +407,33 @@ func (r *replicaOfferReconciler) preparedRecoveryEnvelope(snapshot archivesnapsh
 	if err != nil || len(recipientPublic) != 32 || keyErr != nil {
 		return 0, cryptoarchive.KeyEnvelope{}, false
 	}
-	epochSet := make(map[uint64]struct{})
-	if epochs, epochErr := r.ciphertext.KeyEpochs(snapshot); epochErr == nil {
-		for _, epoch := range epochs {
-			if epoch > 0 {
-				epochSet[epoch] = struct{}{}
-			}
-		}
+	// A new envelope can disappear independently of its lease or bundle.
+	// Never choose an older DEK just because it can still be opened.
+	epoch, err := r.ciphertext.LatestBundleEpoch(snapshot)
+	if err != nil {
+		return 0, cryptoarchive.KeyEnvelope{}, false
 	}
 	for _, item := range leases {
 		offer := item.Offer.Offer
 		if offer.OwnerSubjectID != ownerSubjectID || offer.ArchiveID != snapshot.Content.ArchiveID {
 			continue
 		}
-		epoch, parseErr := strconv.ParseUint(offer.KeyEpoch, 10, 64)
-		if parseErr == nil && epoch > 0 && strconv.FormatUint(epoch, 10) == offer.KeyEpoch {
-			epochSet[epoch] = struct{}{}
+		candidate, parseErr := strconv.ParseUint(offer.KeyEpoch, 10, 64)
+		if parseErr != nil || candidate == 0 || strconv.FormatUint(candidate, 10) != offer.KeyEpoch {
+			return 0, cryptoarchive.KeyEnvelope{}, false
 		}
+		epoch = max(epoch, candidate)
 	}
-	epochs := make([]uint64, 0, len(epochSet))
-	for epoch := range epochSet {
-		epochs = append(epochs, epoch)
+	if epoch == 0 {
+		return 0, cryptoarchive.KeyEnvelope{}, false
 	}
-	sort.Slice(epochs, func(i, j int) bool { return epochs[i] > epochs[j] })
-	for _, epoch := range epochs {
-		envelope, loadErr := r.ciphertext.LoadKeyEnvelope(snapshot, epoch, cryptoarchive.RecipientKeyID(recipientPublic))
-		if loadErr != nil || envelope.ArchiveID != snapshot.Content.ArchiveID || envelope.KeyEpoch != strconv.FormatUint(epoch, 10) ||
-			envelope.RecipientPublicKeySHA256 != cryptoarchive.RecipientPublicKeyHash(recipientPublic) ||
-			envelope.SignerKeyID != rootKeyID || cryptoarchive.VerifyKeyEnvelopeSignature(envelope, rootPublic) != nil {
-			continue
-		}
-		return epoch, envelope, true
+	envelope, loadErr := r.ciphertext.LoadKeyEnvelope(snapshot, epoch, cryptoarchive.RecipientKeyID(recipientPublic))
+	if loadErr != nil || envelope.ArchiveID != snapshot.Content.ArchiveID || envelope.KeyEpoch != strconv.FormatUint(epoch, 10) ||
+		envelope.RecipientPublicKeySHA256 != cryptoarchive.RecipientPublicKeyHash(recipientPublic) ||
+		envelope.SignerKeyID != rootKeyID || cryptoarchive.VerifyKeyEnvelopeSignature(envelope, rootPublic) != nil {
+		return 0, cryptoarchive.KeyEnvelope{}, false
 	}
-	return 0, cryptoarchive.KeyEnvelope{}, false
+	return epoch, envelope, true
 }
 
 func automaticReplicaProviders(localNodeID string, sourceState authority.IdentityState, resolve authority.AuthorityIdentityResolver,
@@ -473,10 +467,10 @@ func automaticReplicaProviders(localNodeID string, sourceState authority.Identit
 	return result
 }
 
-func planAutomaticReplicaOffers(policy authority.ReplicationPolicy, ownerSubjectID, archiveID, snapshotID, sourceNodeID string,
+func planAutomaticReplicaOffers(policy authority.ReplicationPolicy, ownerSubjectID, archiveID, snapshotID, sourceNodeID string, epoch uint64,
 	leases []lease.Lease, tombstones []lease.TombstoneRecord, providers []string, now time.Time, limit int, newOfferBytes uint64) ([]string, error) {
 	if !authority.ValidReplicationPolicy(policy) || ownerSubjectID == "" || archiveID == "" || snapshotID == "" || sourceNodeID == "" ||
-		now.IsZero() || limit <= 0 || newOfferBytes == 0 || replicaArchiveTombstoned(archiveID, tombstones) {
+		epoch == 0 || now.IsZero() || limit <= 0 || newOfferBytes == 0 || replicaArchiveTombstoned(archiveID, tombstones) {
 		return nil, nil
 	}
 	minimum, _ := strconv.ParseUint(policy.MinimumReplicas, 10, 64)
@@ -512,10 +506,10 @@ func planAutomaticReplicaOffers(policy authority.ReplicationPolicy, ownerSubject
 			continue
 		}
 		// Replication targets and relocation grace are evaluated for the exact
-		// immutable snapshot being planned. A terminal lease for an older (or
+		// immutable snapshot and key epoch being planned. A terminal lease for an older (or
 		// otherwise different) snapshot must not delay a newly sealed snapshot;
 		// capacity accounting above intentionally remains OwnerSubject-wide.
-		if offer.SnapshotID != snapshotID {
+		if offer.SnapshotID != snapshotID || offer.KeyEpoch != strconv.FormatUint(epoch, 10) {
 			continue
 		}
 		if replicaLeaseTerminal(item.Status) {

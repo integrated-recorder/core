@@ -35,17 +35,32 @@ func TestReplicaOfferPlannerCountsActiveAndPendingOnceAndTargetsLatestSnapshot(t
 	policy := authority.ReplicationPolicy{MinimumReplicas: "2", GracePeriodSeconds: "0", CapacityLimitBytes: "0", RelocateAfterGrace: true}
 	base := replicaOfferPlanningLease("rl_0000000000000000000001", "owner", "archive", "snapshot-current", "provider-a", lease.StatusActive, "20", now.Add(time.Hour))
 	duplicatePending := replicaOfferPlanningLease("rl_0000000000000000000002", "owner", "archive", "snapshot-current", "provider-a", lease.StatusOffered, "20", now.Add(time.Hour))
-	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot-current", "source",
+	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot-current", "source", 1,
 		[]lease.Lease{base, duplicatePending}, nil, []string{"provider-a"}, now, 2, 10); err != nil || len(got) != 0 {
 		t.Fatalf("duplicate active/pending provider created extra offer: providers=%v err=%v", got, err)
 	}
 	// A provider holding an older immutable snapshot may be offered the new
 	// snapshot. Content-addressed ciphertext import can reuse matching objects.
 	oldSnapshotLease := replicaOfferPlanningLease("rl_0000000000000000000003", "owner", "archive", "snapshot-old", "provider-b", lease.StatusActive, "20", now.Add(time.Hour))
-	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot-current", "source",
+	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot-current", "source", 1,
 		[]lease.Lease{base, oldSnapshotLease}, nil, []string{"provider-a", "provider-b", "provider-c"}, now, 2, 10)
 	if err != nil || !reflect.DeepEqual(got, []string{"provider-b"}) {
 		t.Fatalf("latest snapshot plan=%v err=%v, want provider-b only", got, err)
+	}
+}
+
+func TestReplicaOfferPlannerDoesNotCountPreRotationLeasesAsCoverage(t *testing.T) {
+	now := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
+	policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "60", CapacityLimitBytes: "100", RelocateAfterGrace: true}
+	for _, status := range []lease.Status{lease.StatusActive, lease.StatusOffered} {
+		old := replicaOfferPlanningLease("rl_0000000000000000000001", "owner", "archive", "snapshot", "provider", status, "90", now.Add(time.Hour))
+		for _, size := range []uint64{10, 11} {
+			got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 2,
+				[]lease.Lease{old}, nil, []string{"provider"}, now, 1, size)
+			if err != nil || (size == 10 && !reflect.DeepEqual(got, []string{"provider"})) || (size == 11 && len(got) != 0) {
+				t.Fatalf("old status=%s bytes=%d plan=%v err=%v", status, size, got, err)
+			}
+		}
 	}
 }
 
@@ -53,27 +68,27 @@ func TestReplicaOfferPlannerEnforcesSubjectCapacityAndRelocationGrace(t *testing
 	now := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
 	policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "60", CapacityLimitBytes: "100", RelocateAfterGrace: true}
 	otherArchive := replicaOfferPlanningLease("rl_0000000000000000000001", "owner", "other-archive", "old", "provider-x", lease.StatusActive, "90", now.Add(time.Hour))
-	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
+	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1,
 		[]lease.Lease{otherArchive}, nil, []string{"provider-a"}, now, 2, 11); err != nil || len(got) != 0 {
 		t.Fatalf("subject-wide capacity overcommit plan=%v err=%v", got, err)
 	}
-	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
+	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1,
 		[]lease.Lease{otherArchive}, nil, []string{"provider-a", "provider-b"}, now, 2, 10); err != nil || !reflect.DeepEqual(got, []string{"provider-a"}) {
 		t.Fatalf("capacity-limited plan=%v err=%v, want one provider", got, err)
 	}
 
 	expired := replicaOfferPlanningLease("rl_0000000000000000000002", "owner", "archive", "snapshot", "provider-old", lease.StatusExpired, "20", now.Add(-30*time.Second))
 	policy.CapacityLimitBytes = "0"
-	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
+	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1,
 		[]lease.Lease{expired}, nil, []string{"provider-new"}, now, 1, 10); err != nil || len(got) != 0 {
 		t.Fatalf("relocation occurred inside grace: providers=%v err=%v", got, err)
 	}
-	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
+	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1,
 		[]lease.Lease{expired}, nil, []string{"provider-new"}, now.Add(31*time.Second), 1, 10); err != nil || !reflect.DeepEqual(got, []string{"provider-new"}) {
 		t.Fatalf("relocation after grace=%v err=%v", got, err)
 	}
 	policy.RelocateAfterGrace = false
-	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
+	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1,
 		[]lease.Lease{expired}, nil, []string{"provider-new"}, now.Add(time.Hour), 1, 10); err != nil || len(got) != 0 {
 		t.Fatalf("disabled relocation produced offer: providers=%v err=%v", got, err)
 	}
@@ -85,17 +100,17 @@ func TestReplicaOfferPlannerRelocatesReadbackMismatchAfterFailureGrace(t *testin
 	damaged := replicaOfferPlanningLease("rl_0000000000000000000011", "owner", "archive", "snapshot", "provider-bad", lease.StatusFailed, "20", now.Add(24*time.Hour))
 	damaged.FailureCode = "ciphertext_readback_mismatch"
 	damaged.FailureAt = now.Add(-30 * time.Second).Format(time.RFC3339)
-	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
+	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1,
 		[]lease.Lease{damaged}, nil, []string{"provider-bad", "provider-good"}, now, 2, 10); err != nil || len(got) != 0 {
 		t.Fatalf("relocation bypassed configured grace: providers=%v err=%v", got, err)
 	}
-	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
+	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1,
 		[]lease.Lease{damaged}, nil, []string{"provider-bad", "provider-good"}, now.Add(31*time.Second), 2, 10)
 	if err != nil || !reflect.DeepEqual(got, []string{"provider-good"}) {
 		t.Fatalf("relocation after observed mismatch=%v err=%v, want only provider-good", got, err)
 	}
 	policy.CapacityLimitBytes = "20"
-	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
+	if got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1,
 		[]lease.Lease{damaged}, nil, []string{"provider-bad", "provider-good"}, now.Add(31*time.Second), 2, 10); err != nil || !reflect.DeepEqual(got, []string{"provider-good"}) {
 		t.Fatalf("valid replacement was blocked by failed lease or returned to damaged provider: providers=%v err=%v", got, err)
 	}
@@ -109,14 +124,14 @@ func TestReplicaOfferPlannerDoesNotApplyOldSnapshotGraceToNewSnapshot(t *testing
 		lease.StatusExpired, "20", now.Add(-time.Minute),
 	)
 
-	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot-new", "source",
+	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot-new", "source", 1,
 		[]lease.Lease{oldSnapshotExpired}, nil, []string{"provider-new"}, now, 1, 10)
 	if err != nil || !reflect.DeepEqual(got, []string{"provider-new"}) {
 		t.Fatalf("old snapshot grace blocked a new snapshot offer: providers=%v err=%v", got, err)
 	}
 
 	// The grace remains in force when replanning the exact failed snapshot.
-	got, err = planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot-old", "source",
+	got, err = planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot-old", "source", 1,
 		[]lease.Lease{oldSnapshotExpired}, nil, []string{"provider-new"}, now, 1, 10)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("same-snapshot relocation bypassed grace: providers=%v err=%v", got, err)
@@ -127,7 +142,7 @@ func TestReplicaOfferPlannerNeverReintroducesTombstonedArchive(t *testing.T) {
 	now := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
 	policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "0", CapacityLimitBytes: "0", RelocateAfterGrace: true}
 	tombstone := lease.TombstoneRecord{Signed: lease.SignedTombstone{Tombstone: lease.Tombstone{ArchiveID: "archive"}}}
-	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", nil,
+	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1, nil,
 		[]lease.TombstoneRecord{tombstone}, []string{"provider"}, now, 1, 1)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("tombstoned archive plan=%v err=%v", got, err)
@@ -137,7 +152,7 @@ func TestReplicaOfferPlannerNeverReintroducesTombstonedArchive(t *testing.T) {
 func TestReplicaOfferPlannerHonorsBoundedPassAndProviderGrantScope(t *testing.T) {
 	now := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
 	policy := authority.ReplicationPolicy{MinimumReplicas: "4", GracePeriodSeconds: "0", CapacityLimitBytes: "0", RelocateAfterGrace: true}
-	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source",
+	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1,
 		nil, nil, []string{"provider-a", "provider-b", "provider-c", "provider-d"}, now, 2, 10)
 	if err != nil || !reflect.DeepEqual(got, []string{"provider-a", "provider-b"}) {
 		t.Fatalf("bounded per-pass plan=%v err=%v", got, err)
@@ -340,6 +355,15 @@ func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetry
 	if len(leases.issued) != 2 || manager.encryptCalls != 2 {
 		t.Fatalf("pending offers were duplicated: offers=%d encrypt calls=%d", len(leases.issued), manager.encryptCalls)
 	}
+	// A known newer epoch cannot be bypassed by falling back to a still
+	// readable older envelope when its replacement is missing.
+	localIdentity, _, _ := reconciler.identity.Snapshot()
+	newer := leases.issued[0]
+	newer.Offer.Offer.KeyEpoch = "2"
+	if epoch, _, ok := reconciler.preparedRecoveryEnvelope(snapshot, state, localIdentity, []lease.Lease{newer}, ownerID); ok {
+		t.Fatalf("downgraded to epoch %d after losing the current envelope", epoch)
+	}
+
 }
 
 type replicaOfferTestLeaseStore struct {
@@ -401,8 +425,8 @@ func (c replicaOfferTestCatalog) Head(_ context.Context, archiveID string) (arch
 
 type replicaOfferTestCiphertext struct{ envelope cryptoarchive.KeyEnvelope }
 
-func (c replicaOfferTestCiphertext) KeyEpochs(archivesnapshot.Snapshot) ([]uint64, error) {
-	return []uint64{1}, nil
+func (c replicaOfferTestCiphertext) LatestBundleEpoch(archivesnapshot.Snapshot) (uint64, error) {
+	return 1, nil
 }
 func (c replicaOfferTestCiphertext) LoadKeyEnvelope(_ archivesnapshot.Snapshot, epoch uint64, _ string) (cryptoarchive.KeyEnvelope, error) {
 	if epoch != 1 {
@@ -432,7 +456,7 @@ func (m *replicaOfferTestManager) EncryptArchiveSnapshot(_ context.Context, requ
 
 func replicaOfferPlanningLease(id, ownerID, archiveID, snapshotID, providerID string, status lease.Status, reserved string, expires time.Time) lease.Lease {
 	return lease.Lease{Offer: lease.SignedOffer{Offer: lease.Offer{
-		LeaseID: id, OwnerSubjectID: ownerID, ArchiveID: archiveID, SnapshotID: snapshotID,
+		LeaseID: id, OwnerSubjectID: ownerID, ArchiveID: archiveID, SnapshotID: snapshotID, KeyEpoch: "1",
 		ProviderNodeID: providerID, ReservedBytes: reserved, ExpiresAt: expires.UTC().Format(time.RFC3339),
 	}}, Status: status}
 }
@@ -523,7 +547,7 @@ func TestReplicaOfferPlannerUnconfirmedRenewalDoesNotProveCoverage(t *testing.T)
 		} {
 			t.Run(string(status)+"/"+tc.name, func(t *testing.T) {
 				policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "60", CapacityLimitBytes: tc.capacity, RelocateAfterGrace: tc.relocate}
-				got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", []lease.Lease{item}, nil, []string{"provider-a", "provider-b"}, deadline.Add(tc.since), 1, 10)
+				got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1, []lease.Lease{item}, nil, []string{"provider-a", "provider-b"}, deadline.Add(tc.since), 1, 10)
 				if err != nil || (tc.want && !reflect.DeepEqual(got, []string{"provider-b"})) || (!tc.want && len(got) != 0) {
 					t.Fatalf("planned %v, want relocation %v, err=%v", got, tc.want, err)
 				}
@@ -534,7 +558,7 @@ func TestReplicaOfferPlannerUnconfirmedRenewalDoesNotProveCoverage(t *testing.T)
 	item.Renewals = []lease.SignedRenewal{{Renewal: renewal}}
 	item.PendingRenewal = nil
 	policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "60", CapacityLimitBytes: "30", RelocateAfterGrace: true}
-	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", []lease.Lease{item}, nil, []string{"provider-b"}, deadline.Add(time.Hour), 1, 10)
+	got, err := planAutomaticReplicaOffers(policy, "owner", "archive", "snapshot", "source", 1, []lease.Lease{item}, nil, []string{"provider-b"}, deadline.Add(time.Hour), 1, 10)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("committed renewal not honored: %v %v", got, err)
 	}

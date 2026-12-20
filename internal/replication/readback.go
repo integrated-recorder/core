@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"strconv"
 	"strings"
@@ -17,6 +18,27 @@ import (
 // Only (false, nil) establishes two complete mismatches. A failed, short,
 // or canceled read cannot establish damage, even after a first mismatch.
 func ConfirmCiphertextReadback(ctx context.Context, object lease.EncryptedObject, open func(offset, length int64) (io.ReadCloser, error)) (bool, error) {
+	return new(CiphertextReadback).Confirm(ctx, object, open)
+}
+
+// CiphertextReadback checkpoints complete ranges in memory only. The caller
+// must scope this state to a single lease revision and reauthorize each pass.
+// The zero value starts an independent scan. Not safe for concurrent use.
+type CiphertextReadback struct {
+	object lease.EncryptedObject
+	digest hash.Hash
+	offset int64
+}
+
+// Confirm resumes an interrupted read. No partial range contributes to the
+// digest, and neither a failed read nor an incomplete scan establishes damage.
+func (scan *CiphertextReadback) Confirm(ctx context.Context, object lease.EncryptedObject, open func(offset, length int64) (io.ReadCloser, error)) (bool, error) {
+	if scan == nil {
+		return false, ErrInvalid
+	}
+	if object != scan.object {
+		*scan = CiphertextReadback{object: object}
+	}
 	if ctx == nil || open == nil {
 		return false, ErrInvalid
 	}
@@ -30,36 +52,50 @@ func ConfirmCiphertextReadback(ctx context.Context, object lease.EncryptedObject
 	}
 	// A range scan can span an atomic replacement. Confirm the same
 	// object twice, never two unrelated mismatches in separate scans.
+	var buf []byte
+	// A retry may resume a prefix but never inherits a mismatch verdict.
+	// The confirming pass must read the whole object in this invocation.
 	for attempt := 0; attempt < 2; attempt++ {
-		hasher := sha256.New()
-		for offset := int64(0); offset < size; {
+		if scan.digest == nil {
+			scan.digest = sha256.New()
+		}
+		for scan.offset < size {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			length := int64(MaxCiphertextChunkBytes)
-			if remaining := size - offset; remaining < length {
-				length = remaining
-			}
-			reader, openErr := open(offset, length)
-			if openErr != nil {
-				return false, openErr
+			length := min(MaxCiphertextChunkBytes, size-scan.offset)
+			reader, err := open(scan.offset, length)
+			if err != nil {
+				return false, err
 			}
 			if reader == nil {
 				return false, ErrObjectUnavailable
 			}
-			written, copyErr := io.CopyN(hasher, reader, length)
+			if int64(cap(buf)) < length {
+				buf = make([]byte, length)
+			}
+			_, readErr := io.ReadFull(reader, buf[:length])
 			closeErr := reader.Close()
-			if copyErr != nil || closeErr != nil || written != length {
+			if readErr != nil || closeErr != nil {
 				return false, errors.New("replica object readback incomplete")
 			}
-			offset += length
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			scan.digest.Write(buf[:length])
+			scan.offset += length
 		}
 		if err := ctx.Err(); err != nil {
+			*scan = CiphertextReadback{}
 			return false, err
 		}
-		if bytes.Equal(hasher.Sum(nil), expectedDigest) {
+		if bytes.Equal(scan.digest.Sum(nil), expectedDigest) {
+			*scan = CiphertextReadback{}
 			return true, nil
 		}
+		scan.offset = 0
+		scan.digest.Reset()
 	}
+	*scan = CiphertextReadback{}
 	return false, nil
 }

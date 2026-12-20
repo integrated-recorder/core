@@ -41,6 +41,7 @@ type replicaIntegrityCheck struct {
 	offerHash  string
 	revision   string
 	nextObject int
+	readback   replication.CiphertextReadback
 	attempted  time.Time
 	retryAfter time.Duration
 }
@@ -297,7 +298,7 @@ func (progress *replicaIntegrityCheck) verifyRemoteReplicaObjects(ctx context.Co
 	}
 	for ; progress.nextObject < len(offer.EncryptedObjectSet); progress.nextObject++ {
 		object := offer.EncryptedObjectSet[progress.nextObject]
-		matches, err := replication.ConfirmCiphertextReadback(ctx, object, func(offset, length int64) (io.ReadCloser, error) {
+		matches, err := progress.readback.Confirm(ctx, object, func(offset, length int64) (io.ReadCloser, error) {
 			return peers.OpenCiphertextRange(ctx, session.NodeID, scope, offer.SnapshotID, object.ObjectID, keyEpoch, offset, length)
 		})
 		if err != nil || !matches {

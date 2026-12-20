@@ -146,6 +146,20 @@ func TestVerifyRemoteReplicaObjectsReadsBoundedExactRanges(t *testing.T) {
 	if peers.calls < 2 {
 		t.Fatalf("large ciphertext was not read in bounded ranges: calls=%d", peers.calls)
 	}
+	// A link that can deliver only one full range per pass must eventually
+	// complete the same authenticated object without restarting from zero.
+	progress := new(replicaIntegrityCheck)
+	peers = &replicaIntegrityRangeFixture{data: data, responses: [][]byte{data, nil}}
+	scan := func() (bool, error) {
+		return progress.verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
+			"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, []authority.SignedGrant{{}}, time.Now)
+	}
+	if ok, err := scan(); ok || err == nil || peers.calls != 2 {
+		t.Fatalf("interrupted scan: %t %v %d", ok, err, peers.calls)
+	}
+	if ok, err := scan(); !ok || err != nil || peers.calls != 3 {
+		t.Fatalf("resume: %t %v calls=%d, want 3", ok, err, peers.calls)
+	}
 }
 
 func TestVerifyRemoteReplicaObjectsDistinguishesMismatchFromUnavailable(t *testing.T) {
@@ -340,12 +354,18 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 		t.Fatalf("unrelated transient mismatches: failures=%d calls=%d err=%v", leaseStore.failures, peers.calls, err)
 	}
 	// A bounded scan can repeatedly exhaust its time budget on large
-	// archives. Retry at the interrupted object, never inside it or past it.
+	// archives. Only a complete range under the same offer and revision
+	// survives a timeout. A new scan must re-read both objects from zero.
+	large := make([]byte, replication.MaxCiphertextChunkBytes+1)
+	largeDigest := sha256.Sum256(large)
+	second.CiphertextSize = strconv.Itoa(len(large))
+	second.CiphertextSHA256 = "sha256:" + hex.EncodeToString(largeDigest[:])
+	leaseStore.items[0].Offer.Offer.EncryptedObjectSet = []lease.EncryptedObject{object, second}
 	for _, change := range []string{"none", "revision", "offer", "restart"} {
 		scan := buildReconciler()
 		peers.calls = 0
-		peers.responses = [][]byte{expected, nil, expected, expected}
-		if err := scan.Reconcile(t.Context(), now); err == nil || peers.calls != 2 || leaseStore.failures != 0 {
+		peers.responses = [][]byte{expected, large, nil}
+		if err := scan.Reconcile(t.Context(), now); err == nil || peers.calls != 3 || leaseStore.failures != 0 {
 			t.Fatalf("partial read: %v calls=%d", err, peers.calls)
 		}
 		switch change {
@@ -356,21 +376,26 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 		case "restart":
 			scan = buildReconciler()
 		}
+		peers.calls = 0
+		peers.responses = [][]byte{large}
+		if change != "none" {
+			peers.responses = [][]byte{expected, large, large}
+		}
 		peers.objects = nil
 		if err := scan.Reconcile(t.Context(), now.Add(replicaIntegrityRetryInterval)); err != nil {
 			t.Fatal(err)
 		}
 		want := []string{second.ObjectID}
 		if change != "none" {
-			want = []string{object.ObjectID, second.ObjectID}
+			want = []string{object.ObjectID, second.ObjectID, second.ObjectID}
 		}
 		if !slices.Equal(peers.objects, want) {
 			t.Fatalf("change=%s resumed %v want %v", change, peers.objects, want)
 		}
 		peers.objects = nil
 		peers.calls = 0
-		peers.responses = [][]byte{expected, expected}
-		if err := scan.Reconcile(t.Context(), now.Add(2*time.Hour)); err != nil || !slices.Equal(peers.objects, []string{object.ObjectID, second.ObjectID}) {
+		peers.responses = [][]byte{expected, large, large}
+		if err := scan.Reconcile(t.Context(), now.Add(2*time.Hour)); err != nil || !slices.Equal(peers.objects, []string{object.ObjectID, second.ObjectID, second.ObjectID}) {
 			t.Fatalf("next full scan: %v err=%v", peers.objects, err)
 		}
 		leaseStore.items[0].Revision = item.Revision

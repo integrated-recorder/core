@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -314,6 +315,58 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	if entries, err := os.ReadDir(witness.copiesDir); err != nil || len(entries) != 0 {
 		t.Fatalf("plaintext after witness failure: entries=%d err=%v", len(entries), err)
 	}
+	// Keep the success case independent. Replay the same signed history in
+	// another target store, then revoke through a second handle at the final
+	// freshness check. The remote directories still serve the older head.
+	t.Run("local revocation after plaintext staging", func(t *testing.T) {
+		dir := t.TempDir()
+		target, err := authority.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range []authority.SignedAuthorityEvent{createSigned, grantEventSigned} {
+			if err := target.Apply(event, resolve, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writer, err := authority.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := writer.Snapshot(ownerSubject.ID, resolve, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revoke, err := authority.NewAuthorityEvent(ownerSubject.ID, "3", head.HeadHash, authority.AuthorityRevokeGrant, authority.GrantRevokePayload{GrantHash: grantHash}, identityState, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision, err := authority.SignAuthorityEvent(revoke, rootKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler.ownerAuthority = target
+		defer func() { handler.ownerAuthority = owners; witness.onStaged = nil }()
+		committed := false
+		witness.onStaged = func() error {
+			if !committed {
+				if err := writer.Apply(decision, resolve, time.Now().UTC()); err != nil {
+					return err
+				}
+				committed = true
+			}
+			return nil
+		}
+		reply := httptest.NewRecorder()
+		handler.ServeHTTP(reply, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
+		files, err := os.ReadDir(witness.copiesDir)
+		if !committed || reply.Code != http.StatusForbidden || err != nil || len(files) != 0 {
+			t.Fatalf("revocation committed=%t status=%d entries=%d err=%v", committed, reply.Code, len(files), err)
+		}
+		if err := target.AuthorizeChain(ownerSubject.ID, []authority.SignedGrant{signedGrant}, resolve, time.Now().UTC(), grant.Audience, archiveID, snapshot.SnapshotID, "archive.restore"); !errors.Is(err, authority.ErrRevoked) {
+			t.Fatalf("stale directory erased revocation: %v", err)
+		}
+	})
 	// End this separate session after plaintext staging, before publication.
 	revoked, err := users.LoginAs("restore-owner", "restore-owner-secure-password")
 	if err != nil {

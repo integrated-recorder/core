@@ -166,6 +166,13 @@ class ReleaseSelectionTests(unittest.TestCase):
             ("resume-pending", pending),
         )
 
+        # A newer release may appear while the already activated candidate
+        # is pending. Repeating --upgrade must not resolve another target.
+        self.assertEqual(
+            install.pinned_release_decision(current, pending, None, True),
+            ("resume-pending", pending),
+        )
+
     def test_tag_commit_channel_architecture_roles_and_timestamp_are_checked(self):
         selected = release("v0.1.0-rc.8", True)
         candidate = manifest("v0.1.0-rc.8", COMMIT, "prerelease", "arm64")
@@ -868,6 +875,20 @@ class ComposeAndInstallSafetyTests(unittest.TestCase):
                 self.assertTrue((install_dir / "compose.pending.yaml").is_file())
                 self.assertEqual(source_marker.read_text(encoding="utf-8"), "exact pinned release source")
                 self.assertEqual(archive_marker.read_bytes(), b"recording bytes survive retry")
+
+                # A failed preflight on a retry must not forget that Compose
+                # already started and may have persisted credentials or keys.
+                with mock.patch.object(install, "verify_image_labels", side_effect=install.InstallError("label mismatch")):
+                    with self.assertRaisesRegex(install.InstallError, "label mismatch"):
+                        install.install(args)
+                self.assertIs(install.read_pending(pending_path).get("compose_started"), True)
+                verify_volume.side_effect = install.InstallError("state volume missing")
+                with mock.patch.object(install, "run") as docker:
+                    with self.assertRaisesRegex(install.InstallError, "state volume missing"):
+                        install.install(args)
+                    docker.assert_not_called()
+                verify_volume.assert_called_with(True)
+                verify_volume.side_effect = None
 
                 install.install(args)
 

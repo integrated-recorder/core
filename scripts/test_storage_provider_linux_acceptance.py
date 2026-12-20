@@ -1535,8 +1535,14 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     run_upgrade_archive_fixture(self, pending_container, "verify", baseline_pins[1])
                     check_upgrade_vod(self, int(baseline_metadata["port"]), viewer_cookie)
 
-                    # Forward recovery must adopt the already-active generation.
-                    install_candidate()
+                    # An unversioned retry must resume the exact active candidate,
+                    # even if a newer release is now available.
+                    with mock.patch.object(args_candidate, "version", None), mock.patch.object(
+                        install, "prepare_release", side_effect=AssertionError("retry re-selected the release"),
+                    ), mock.patch.object(
+                        install, "prepare_source", return_value=(Path.cwd().resolve(), candidate_time),
+                    ):
+                        install.install(args_candidate)
                     candidate_metadata = install.load_metadata(install_dir / "deployment.json")
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
                     self.assertEqual(candidate_metadata["release"]["version"], version)

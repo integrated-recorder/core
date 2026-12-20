@@ -90,7 +90,7 @@ Do not use `docker compose down -v`, `docker volume prune`, or global Docker cle
 
 ## Release pinning and upgrades
 
-Re-running the installer without `--upgrade` keeps the version in `deployment.json`; it does not ask GitHub for a newer application version or replace the pinned release. An interrupted fresh installation resumes its pending release. If an explicitly requested upgrade was interrupted, repeat it with `--upgrade` (and the same `--version` if one was specified) to resume; a routine rerun refuses to finish a different pending version. The configured recording directory is also pinned and cannot be changed by a routine rerun.
+Re-running the installer without `--upgrade` keeps the version in `deployment.json`; it does not ask GitHub for a newer application version or replace the pinned release. An interrupted fresh installation resumes its pending release. If an explicitly requested upgrade was interrupted, repeat it with `--upgrade` (and the same `--version` if one was specified) to resume; a routine rerun refuses to finish a different pending version. The configured recording directory is also pinned and cannot be changed by a routine rerun. Retrying `--upgrade` without a version keeps the pending tag and commit even if another release appears. Once Compose has been started, retries require the existing state volume even after an intervening image verification failure.
 
 To explicitly select a newer official release, run the maintained installer from an up-to-date official repository checkout:
 

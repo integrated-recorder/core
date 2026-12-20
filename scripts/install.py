@@ -131,7 +131,7 @@ def pinned_release_decision(
             raise InstallError("A previous application upgrade is pending; pass --upgrade to resume it.")
         if requested_version and requested_version != pending.get("tag") and not upgrade:
             raise InstallError("A different version is pending; pass --upgrade to select another release.")
-        if not upgrade or requested_version == pending.get("tag"):
+        if not upgrade or not requested_version or requested_version == pending_tag:
             return "resume-pending", pending
     if current is not None and not upgrade:
         if requested_version and requested_version != current.get("tag"):
@@ -955,6 +955,8 @@ def load_metadata(path: Path) -> dict[str, Any] | None:
         raise InstallError(f"Installation metadata is unreadable or malformed: {path}") from None
     if not isinstance(value, dict) or value.get("schema_version") != 1 or not isinstance(value.get("release"), dict):
         raise InstallError("Installation metadata version is unsupported; existing data was left untouched.")
+    if "compose_started" in value and not isinstance(value["compose_started"], bool):
+        raise InstallError("Invalid Compose startup marker; existing data was left untouched.")
     release = value["release"]
     try:
         validate_release_tag(release["tag"])
@@ -1156,6 +1158,12 @@ def write_compose(path: Path, config: dict[str, Any]) -> None:
 
 def write_metadata(path: Path, metadata: dict[str, Any]) -> None:
     atomic_write(path, (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode("utf-8"), 0o600)
+    # Persist the renamed marker before starting Compose or dropping pending.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def get_setup_status(port: int, bind: str = "127.0.0.1") -> dict[str, Any]:
@@ -1454,6 +1462,10 @@ def install(args: argparse.Namespace) -> None:
         "peer_ice": selected_peer_ice,
         "identity_network": selected_network,
     }
+    # Once Compose may have written application state, every later attempt
+    # must require that volume, even if a retry stops during image preflight.
+    if pending and pending.get("compose_started"):
+        candidate["compose_started"] = True
     if bundle_upgrade_from is not None:
         candidate["bundle_upgrade_from"] = bundle_upgrade_from
     old_compose = install_dir / "compose.yaml"

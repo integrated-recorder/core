@@ -90,7 +90,7 @@ curl -fsS http://127.0.0.1:<선택한-port>/api/setup/status
 
 ## Version pinning과 upgrade
 
-`--upgrade` 없이 Installer를 다시 실행하면 `deployment.json`에 기록된 version을 유지하며 최신 version으로 교체하지 않습니다. 중단된 신규 설치는 pending release를 재개합니다. 명시적으로 요청한 upgrade가 중단되면 `--upgrade`를 다시 지정해 재개하세요. 버전을 지정했던 경우 같은 `--version`도 지정해야 합니다. 일반 재실행은 현재 pin과 다른 pending version의 적용을 거부합니다. Recording directory도 고정되며 일반 재실행으로 변경할 수 없습니다.
+`--upgrade` 없이 Installer를 다시 실행하면 `deployment.json`에 기록된 version을 유지하며 최신 version으로 교체하지 않습니다. 중단된 신규 설치는 pending release를 재개합니다. 명시적으로 요청한 upgrade가 중단되면 `--upgrade`를 다시 지정해 재개하세요. 버전을 지정했던 경우 같은 `--version`도 지정해야 합니다. 일반 재실행은 현재 pin과 다른 pending version의 적용을 거부합니다. Recording directory도 고정되며 일반 재실행으로 변경할 수 없습니다. 버전을 지정하지 않고 `--upgrade`를 재시도해도 진행 중인 릴리스의 태그와 커밋을 유지합니다. Compose를 한 번이라도 시작했다면 재시도 도중 이미지 검증이 실패해도 기존 상태 볼륨이 필요합니다.
 
 새 공식 release로 upgrade하려면 최신 공식 repository checkout에서 유지되는 Installer를 명시적으로 실행합니다.
 

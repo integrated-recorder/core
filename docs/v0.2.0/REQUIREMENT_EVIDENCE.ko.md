@@ -385,3 +385,8 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `ed5aa5225cfc72619180eb3cfe51412a43c9f414` [CI](https://github.com/integrated-recorder/core/actions/runs/50682769637) 5개 작업 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50682769646) RC12 전환·격리 브리지 두 경로 통과. 이 결과는 다음 두 변경의 검증으로 승계하지 않는다.
 - `6d5e1deeeb330b66a8e8bec3cb021adae2c84c90` macOS에서 `go test -count=1 ./internal/lease ./internal/peerapi ./internal/replication` 및 같은 범위 `-race` 통과. 수정 전 동일 신원·교차 신원 Pion 세 사례에서 활성 계약 재요청이 전송 전이 오류로 거부됐고, 전이 처리만 고치면 활성 체크포인트 응답이 거부됐다. 수정 후 양쪽 revision 불변, 일반 전송의 active 응답 거부 및 확정된 갱신 기한 경계를 확인했다.
 - `116bf66346aaf21b060ad8e9fe2c5f2bba0d3024` macOS 로컬 `web` typecheck·lint·320 tests·build 통과. 격리 소스에서 `IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 1건 통과. 활성 계약 재시도 성공 → 수신 객체 마지막 바이트 변조 → 재검증 502 및 손상 파일 유지 → UI에서 같은 키 세대의 새 Offer 생성(키 전송 없음) → 수신자 재동의 → 암호문 SHA-256 및 파일 목록 복구 → 재생·복원·폐기·두 계약 삭제 상태·재시작을 확인했다. 자동 재배치나 독립 운영 환경의 실증은 아니다.
+
+### M7 — 복제 파일 게시 및 읽기 불확실성
+
+- `eb9d870ee2b50d246ca06ecfa8376fd0255d3a21`에서 암호문 최초 게시, 손상 파일 교체 및 최종 Snapshot·Bundle 기록은 수신 노드의 복제 저장소 잠금 아래 Lease 잠금을 획득한다. 이력 revision·Offer·상태·확정 기한·Tombstone을 검사하고 파일 게시까지 Lease 잠금을 유지한다. 이 경계는 해당 노드의 정상적인 저장소 사용자를 직렬화한다. 원격 권한 변경의 동시 전파나 로컬 관리자에 의한 임의의 파일 교체를 차단한다는 보장은 없다.
+- macOS `go test -race -count=1 ./internal/replication ./internal/lease` 및 관련 세 패키지 vet 통과. 수정 전 읽기 중 EIO, 마지막 바이트 직후 EIO, stat보다 짧거나 긴 읽기 모두 손상으로 오인했다. 수정 후 네 경우 모두 교체 근거로 사용되지 않는다. `TestRepairRechecksConsentAndObservedFileAfterStaging`은 승인 거부와 inode 교체에서 대상·임시 파일을 확인한다. `TestReplicaPublicationHoldsLeaseLockAndRejectsStaleState`는 별도 파일 핸들의 비차단 잠금 실패, 오래된 revision·다른 Offer hash·만료·삭제 결정을 확인한다. 실제 NFS 오류는 주입하지 않았다.

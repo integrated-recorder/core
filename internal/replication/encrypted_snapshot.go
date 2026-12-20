@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/integrated-recorder/core/internal/archiveindex"
@@ -343,6 +344,7 @@ type transferPartialFile interface {
 // on every open; symlinks are rejected.
 type Store struct {
 	root        string
+	hasSpace    func(string, int64) bool
 	openPartial func(string, int64) (transferPartialFile, bool, error)
 }
 
@@ -363,7 +365,18 @@ func Open(root string) (*Store, error) {
 			return nil, ErrInvalid
 		}
 	}
-	return &Store{root: root, openPartial: openTransferPartial}, nil
+	return &Store{root: root, openPartial: openTransferPartial, hasSpace: transferSpaceAvailable}, nil
+}
+
+// This is admission backpressure, not a reservation. Other processes or
+// quotas can still exhaust capacity, so writes and fsync must still succeed.
+func transferSpaceAvailable(dir string, remaining int64) bool {
+	var fs syscall.Statfs_t
+	if remaining <= 0 || syscall.Statfs(dir, &fs) != nil || fs.Bsize <= 0 || fs.Bavail > fs.Blocks {
+		return false
+	}
+	// Round the outstanding bytes up without multiplying kernel counters.
+	return uint64(fs.Bavail) >= 1+uint64(remaining-1)/uint64(fs.Bsize)
 }
 
 // PersistArchiveDEK stores an immutable source-node copy of a DEK protected by
@@ -891,6 +904,9 @@ func (s *Store) ImportCiphertextChunk(ctx context.Context, authorization LeaseIm
 	}
 
 	partialPath := s.transferPartialPath(authorization.LeaseID, object.ObjectID)
+	if !s.hasSpace(filepath.Dir(partialPath), size-requestedOffset) {
+		return lease.SignedCheckpoint{}, ErrObjectUnavailable
+	}
 	partial, created, err := s.openPartial(partialPath, requestedOffset)
 	if err != nil {
 		return lease.SignedCheckpoint{}, err

@@ -1079,6 +1079,20 @@ func TestCiphertextImportResumesFromDurableProviderCheckpoint(t *testing.T) {
 	if err != nil || firstReceipt.Checkpoint.CommittedOffset != strconv.Itoa(split) {
 		t.Fatalf("first chunk receipt=%+v err=%v", firstReceipt, err)
 	}
+	// Space must be checked on the staging filesystem before opening
+	// the partial file. Only the uncommitted suffix needs new capacity.
+	probe := importer.hasSpace
+	importer.hasSpace = func(dir string, remaining int64) bool {
+		if dir != filepath.Dir(state.checkpointPath) || remaining != int64(len(ciphertext)-split) {
+			t.Fatalf("wrong staging capacity probe: %s, %d", dir, remaining)
+		}
+		return false
+	}
+	tail := bytes.NewReader(ciphertext[split:])
+	if _, err := importer.ImportCiphertextChunk(ctx, authorization, snapshot, manifest, object, strconv.Itoa(split), tail, provider); !errors.Is(err, ErrObjectUnavailable) || tail.Len() != len(ciphertext)-split || len(state.current.Checkpoints) != 1 {
+		t.Fatalf("insufficient capacity consumed data or advanced transfer: %v", err)
+	}
+	importer.hasSpace = probe
 	// Inject ENOSPC after an already checkpointed prefix. Only the new tail may
 	// be discarded; the committed prefix and provider checkpoint must survive.
 	openPartial := importer.openPartial

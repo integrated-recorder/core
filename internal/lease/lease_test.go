@@ -1096,6 +1096,51 @@ func verifyingOutboundLease(t *testing.T) leaseFixture {
 	return f
 }
 
+func TestCheckpointBeforeAcceptanceCannotCorruptStore(t *testing.T) {
+	f := newLeaseFixture(t)
+	ctx := context.Background()
+	offer := f.signedOffer(t, f.offer.LeaseID)
+	if _, err := f.store.IssueOffer(ctx, offer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.Accept(ctx, f.signedAcceptance(t, offer)); err != nil {
+		t.Fatal(err)
+	}
+	before, err := f.store.BeginTransfer(ctx, f.offer.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := SignCheckpoint(Checkpoint{
+		Version: ProtocolVersion, LeaseID: f.offer.LeaseID, OfferHash: f.offerHash,
+		ProviderNodeID: f.providerID, ObjectID: f.offer.EncryptedObjectSet[0].ObjectID,
+		CommittedOffset: "1", RecordedAt: f.now.Format(time.RFC3339),
+	}, f.providerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.Checkpoint(ctx, checkpoint); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("checkpoint before acceptance: %v", err)
+	}
+	after, err := f.store.Get(ctx, f.offer.LeaseID)
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("store changed after rejected checkpoint: %v", err)
+	}
+	// The protocol has second precision. The first chunk may commit in
+	// the same second as consent.
+	valid := checkpoint.Checkpoint
+	valid.RecordedAt = before.Acceptance.Acceptance.AcceptedAt
+	signed, err := SignCheckpoint(valid, f.providerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.Checkpoint(ctx, signed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.Get(ctx, f.offer.LeaseID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAuthorizationLostDuringReplicaReadback(t *testing.T) {
 	f := verifyingOutboundLease(t)
 	ctx := t.Context()

@@ -667,7 +667,10 @@ func (s *Store) Checkpoint(ctx context.Context, signed SignedCheckpoint) (Lease,
 		}
 		limit, _ := strconv.ParseUint(object.CiphertextSize, 10, 64)
 		offset, _ := strconv.ParseUint(c.CommittedOffset, 10, 64)
-		if offset > limit || offset == 0 || parseTime(c.RecordedAt).After(s.now().UTC().Add(2*time.Minute)) {
+		recordedAt := parseTime(c.RecordedAt)
+		// Persisted checkpoints must not predate provider consent. Reject
+		// before publication so the next state validation can still succeed.
+		if offset > limit || offset == 0 || recordedAt.Before(parseTime(lease.Acceptance.Acceptance.AcceptedAt)) || recordedAt.After(s.now().UTC().Add(2*time.Minute)) {
 			return ErrInvalid
 		}
 		for i := range lease.Progress {

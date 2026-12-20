@@ -338,6 +338,36 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	if entries, err := os.ReadDir(witness.copiesDir); err != nil || len(entries) != 0 {
 		t.Fatalf("plaintext after witness failure: entries=%d err=%v", len(entries), err)
 	}
+	t.Run("local node revoked after staging before publication", func(t *testing.T) {
+		local, err := globalidentity.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.CreateGenesis(genesis, signature, handle, credential, challenge); err != nil {
+			t.Fatal(err)
+		}
+		if err := local.ApplyNodeEvent(delegation, delegationSignature); err != nil {
+			t.Fatal(err)
+		}
+		revoke, sig := signedTestNodeRevocation(t, rootKey, identityID, "2", identityState.HeadHash, localNode.NodeID, now.Add(time.Second))
+		handler.globalIdentity = local
+		defer func() { handler.globalIdentity = identity; witness.onStaged = nil }()
+		revoked := false
+		witness.onStaged = func() error {
+			if !revoked {
+				if err := local.ApplyNodeEvent(revoke, sig); err != nil {
+					return err
+				}
+				revoked = true
+			}
+			return nil
+		}
+		reply := httptest.NewRecorder()
+		handler.ServeHTTP(reply, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
+		if files, err := os.ReadDir(witness.copiesDir); !revoked || err != nil || len(files) != 0 || reply.Code != http.StatusForbidden {
+			t.Fatalf("local node revoked=%t status=%d copies=%d err=%v", revoked, reply.Code, len(files), err)
+		}
+	})
 	t.Run("signed tombstone commits after staging before publication", func(t *testing.T) {
 		options := lease.Options{
 			Root: filepath.Join(t.TempDir(), "leases"), Keys: replicaTombstoneKeys{identityID: identityID, resolve: resolve},

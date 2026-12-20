@@ -87,7 +87,7 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 		writeCodedError(w, http.StatusServiceUnavailable, "replica_restore_unavailable", "Local immutable restore storage is unavailable.")
 		return
 	}
-	chain, actor, _, verifier, ok := s.replicaRestoreAuthority(w, r.Context(), request)
+	chain, actor, refreshTarget, verifier, ok := s.replicaRestoreAuthority(w, r.Context(), request)
 	if !ok {
 		return
 	}
@@ -135,11 +135,27 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	copy, err := s.restoreCopies.Restore(ctx, s.replicaCiphertexts, snapshot, bundle, dek, replication.Authorization{
 		SubjectID: request.OwnerSubjectID, Actor: actor, Chain: chain, Verifier: verifier,
-		PublishIfAllowed: replicaRestorePublisher(s.replicaLeases, request.ArchiveID, request.OwnerSubjectID, request.SnapshotID, actor, chain, verifier, func(check func() error) error {
-			// Lock order: tombstone, OwnerSubject, local authentication.
-			// The last grant expiry check and visibility rename run under all three.
-			return s.auth.WithSessionPermission(authn.SessionToken(r), principal.UserID, authn.PermissionRecordingExport, check)
-		}),
+		PublishIfAllowed: func(ctx context.Context, publish func() error) error {
+			// Decryption may outlast the initial witness observation. Refresh
+			// before taking any publication locks, including for a foreign owner.
+			target, err := refreshTarget()
+			if err != nil {
+				return replication.ErrUnauthorized
+			}
+			guard := func(check func() error) error {
+				// Tombstone -> OwnerSubject -> local identity -> local session.
+				return s.globalIdentity.WithDelegatedNode(target.IdentityID, target.HeadHash, actor.ID, func() error {
+					return s.auth.WithSessionPermission(authn.SessionToken(r), principal.UserID, authn.PermissionRecordingExport, func() error {
+						now := time.Now().UTC()
+						if now.Before(target.VerifiedAt) || !now.Before(target.FreshUntil) || ctx.Err() != nil {
+							return replication.ErrUnauthorized
+						}
+						return check()
+					})
+				})
+			}
+			return replicaRestorePublisher(s.replicaLeases, request.ArchiveID, request.OwnerSubjectID, request.SnapshotID, actor, chain, verifier, guard)(ctx, publish)
+		},
 	})
 	if err != nil {
 		switch {
@@ -307,7 +323,7 @@ func replicaArchiveRestoreBlockedByTombstone(ctx context.Context, store replicaL
 	return false, nil
 }
 
-func (s *Server) replicaRestoreAuthority(w http.ResponseWriter, ctx context.Context, request replicaRestoreRequest) ([]authority.SignedGrant, authority.Principal, authority.AuthorityIdentityResolver, lease.Authorizer, bool) {
+func (s *Server) replicaRestoreAuthority(w http.ResponseWriter, ctx context.Context, request replicaRestoreRequest) ([]authority.SignedGrant, authority.Principal, func() (authority.IdentityState, error), lease.Authorizer, bool) {
 	if ctx == nil || s.globalIdentity == nil || s.nodeIdentity == nil || s.ownerAuthority == nil {
 		writeCodedError(w, http.StatusServiceUnavailable, "replica_restore_authority_unavailable", "Current Node and archive authority are not configured.")
 		return nil, authority.Principal{}, nil, nil, false
@@ -365,7 +381,15 @@ func (s *Server) replicaRestoreAuthority(w http.ResponseWriter, ctx context.Cont
 		return nil, authority.Principal{}, nil, nil, false
 	}
 	verifier := lease.FederatedAuthority{Store: s.ownerAuthority, Federation: s.identityFederation, Witness: s.identityWitness, Resolve: resolve}
-	return chain, actor, resolve, verifier, true
+	refreshTarget := func() (authority.IdentityState, error) {
+		fresh, err := resolve(identity.IdentityID, "", time.Now().UTC())
+		if err != nil || fresh.Frozen || fresh.IdentityID != identity.IdentityID || fresh.HeadHash != identityState.HeadHash ||
+			!equalPeerPublicKey(fresh.CurrentKeys[authority.PrincipalNode+":"+node.NodeID], publicKey) {
+			return authority.IdentityState{}, replication.ErrUnauthorized
+		}
+		return fresh, nil
+	}
+	return chain, actor, refreshTarget, verifier, true
 }
 
 func (s *Server) restoredCopiesList(w http.ResponseWriter, r *http.Request) {

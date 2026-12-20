@@ -40,6 +40,12 @@
 | Fork ambiguity | two valid successors have same previous hash | freeze; preserve both; authorized explicit fork resolution only | deterministic two-node fork harness |
 | Local availability | Discovery/identity service offline during capture | local ingest path independent of identity network; defer high-risk remote actions | network-disconnected capture acceptance |
 
+## 위임 폐기와 평문 공개
+
+- 공격자가 오래된 요청을 재시도하거나 복호화가 진행되는 동안 대상 Node 위임이 폐기될 수 있다. 수신자 신원과 OwnerSubject의 controller는 다를 수 있으므로 한쪽 검증만으로 다른 쪽의 현재 권한을 추정하지 않는다.
+- 명시적인 복원에서 대상의 최초 검증된 신원 head와 Node 공개키를 고정한다. 복호화 후 대상 신원의 witness 관측을 갱신한다. Tombstone, OwnerSubject, 로컬 신원, 로컬 세션 순으로 잠근 상태에서 위임과 관측 유효기간, `archive.restore`, `recording.export`를 검사하고 복사본을 원자적으로 공개한다. 신원 head가 변경되면 새 요청으로 다시 검증해야 한다.
+- 이 경계는 해당 노드에서의 공개와 로컬 폐기를 순서화한다. 관측되지 않은 원격 폐기의 즉시 반영, 이전에 공개한 평문의 원격 회수, 임시 파일의 물리적 완전 삭제는 보장하지 않는다. 공개된 불변 복사본의 열람은 로컬 `recording.read`로 제어한다.
+
 ## 공격자 가정과 잔여 위험
 
 원격 peer, discovery operator, TURN provider, public network, user-supplied HLS/metadata, third-party source plugin은 적극적으로 악의적일 수 있다. Local OS/container administrator와 control하는 browser origin을 장악한 공격자는 이 모델로 차단하지 못한다. 여러 registry의 독립성은 설정으로 확인해야 하며, “두 provider”라는 숫자만으로 Sybil 저항이나 quorum은 성립하지 않는다.

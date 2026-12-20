@@ -204,6 +204,11 @@ test('same-host processes: signed Offer → recipient inbox → import → encry
     const targetLeases = await (await c.page.request.get(new URL('/api/replica-leases', nodeCURL).href)).json() as { leases: Array<{ lease_id: string; status: string; object_count: number; completed_objects: number }> }
     expect(targetLeases.leases.find(item => item.lease_id === offer.lease.lease_id)).toMatchObject({ status: 'active', object_count: offer.manifest.objects.length, completed_objects: offer.manifest.objects.length })
 
+    const leasePanel = c.page.getByRole('region', { name: '복제 계약 현황' })
+    await expect(leasePanel.getByText('활성', { exact: true })).toBeVisible()
+    await expect(leasePanel.getByText('전송 완료 객체 4 / 4')).toBeVisible()
+    await expect(leasePanel).toContainText(offer.lease.lease_id)
+
     // Exercise the actual recipient product UI. The archive.view grant above
     // authorizes encrypted playback; the separately signed archive.restore
     // grant authorizes only this destination Node to publish a plaintext copy.

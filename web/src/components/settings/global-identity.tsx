@@ -1,3 +1,4 @@
+import { ReplicaLeaseStatus } from './replica-lease-status'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fingerprint, KeyRound, Download, LogOut, UserPlus } from 'lucide-react'
@@ -1662,6 +1663,9 @@ export function GlobalIdentityPanel() {
           </div>}
           <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" disabled={identity.frozen || !isSecurePasskeyContext() || pending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void addPasskey()}><UserPlus className="h-4 w-4" />{t('identity.addPasskey')}</Button>{identity.credential_ids.map(id => <Button type="button" key={id} variant="ghost" size="sm" disabled={identity.frozen || pending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void revokePasskey(id)}>{t('identity.revokePasskey')}</Button>)}</div>
         </div>
+        {mayManage && mayReadRecordings && localNodeID && replicaState.isSuccess && (
+          <ReplicaLeaseStatus leases={replicaState.data.leases} localNodeID={localNodeID} />
+        )}
         <div className="space-y-3 rounded-md border border-border p-3">
           <div><p className="text-sm font-medium">{t('identity.replicaTitle')}</p><p className="text-xs text-muted-foreground">{t('identity.replicaHelp')}</p></div>
           <label className="block space-y-1.5 text-sm">{t('identity.replicaRecording')}<Input value={replicaRecordingID} onChange={event => { setReplicaRecordingID(event.target.value); setReplicaSnapshot(null); setReplicaManifest(null); setReplicaLease(null); setReplicaRetryIntent(null); setReplicaGrantHash('') }} autoComplete="off" spellCheck={false} /></label>
@@ -1682,7 +1686,7 @@ export function GlobalIdentityPanel() {
           {replicaRetryIntent && canRetryReplicaWithStoredKey && !replicaLease && !durableRetryLeaseExists && replicaState.isSuccess && !replicaState.isFetching && <Button type="button" variant="ghost" disabled={pending} onClick={resetReplicaRetry}>{t('identity.replicaRetryFresh')}</Button>}
           {window.location.protocol !== 'https:' && <p className="text-xs text-amber-700 dark:text-amber-400">{t('identity.replicaHTTPSRequired')}</p>}
           {replicaManifest && <div role="status" className="rounded bg-muted/40 p-2 text-xs"><p>{t('identity.replicaEncrypted', { count: replicaManifest.objects.length, epoch: replicaManifest.key_epoch })}</p><p className="break-all font-mono">{replicaManifest.snapshot_id}</p></div>}
-          {replicaLease && <div role="status" className="rounded bg-muted/40 p-2 text-xs"><p>{t('identity.replicaLeasePending', { status: replicaLease.status })}</p><p className="break-all font-mono">{replicaLease.lease_id} → {replicaLease.provider_node_id}</p></div>}
+          {replicaLease && !replicaState.data?.leases.some(item => item.lease_id === replicaLease.lease_id) && <div role="status" className="rounded bg-muted/40 p-2 text-xs"><p>{t('identity.replicaLeasePending', { status: replicaLease.status })}</p><p className="break-all font-mono">{replicaLease.lease_id} → {replicaLease.provider_node_id}</p></div>}
           {replicaLease && <p className="break-all text-xs text-muted-foreground">{t('identity.replicaTransferReference', { subject: selectedReplicaSubject?.subject.subject_id ?? '', grant: replicaGrantHash || usableReplicaGrants[0]?.grant_hash || '', archive: replicaLease.archive_id, snapshot: replicaLease.snapshot_id })}</p>}
           <div className="space-y-3 border-t border-border pt-3">
             <div><p className="text-sm font-medium">{t('identity.replicaImportTitle')}</p><p className="text-xs text-muted-foreground">{t('identity.replicaImportHelp')}</p></div>

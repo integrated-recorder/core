@@ -525,6 +525,33 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     expect(encryptedObjects.length).toBeGreaterThan(0)
     expect(encryptedObjects.every(item => item.status === 200 && item.url.startsWith('https://'))).toBe(true)
 
+    if (!transferScenario && expectedRoute === 'direct') {
+      // Inject one missing-session observation only. The network is still
+      // connected. Reauthorization, fetch and decryption are real.
+      await c.page.route('**/api/peer-archives/capabilities', async route => {
+        const response = await route.fetch()
+        expect(response.ok()).toBe(true)
+        await route.fulfill({ response, json: { ...await response.json(), sessions: [] } })
+      }, { times: 1 })
+      await expect(c.page.getByText('Recorder 연결이 끊겨', { exact: false })).toBeVisible({ timeout: 15_000 })
+      await expect(video).toBeHidden()
+      await expect(c.page.getByText('Recorder 연결이 복구됐습니다.', { exact: false })).toBeVisible({ timeout: 15_000 })
+      await expect(video).toBeHidden()
+      const beforeResume = encryptedObjects.length
+      await c.page.getByLabel('Global Identity 복구 문구').fill(source.phrase)
+      const [renewedEnvelope] = await Promise.all([
+        c.page.waitForResponse(r => new URL(r.url()).pathname.endsWith(`/snapshots/${offer.lease.snapshot_id}/key-envelope`)),
+        c.page.getByRole('button', { name: '복호화 재생' }).click(),
+      ])
+      expect(renewedEnvelope.status()).toBe(200)
+      await expect(video).toBeVisible()
+      await expect.poll(() => video.evaluate(element => {
+        const media = element as HTMLVideoElement
+        return !media.seeking && !media.error && media.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && Math.abs(media.currentTime - 2.25) < 0.15
+      }), { timeout: 20_000 }).toBe(true)
+      expect(encryptedObjects.length).toBeGreaterThan(beforeResume)
+    }
+
     await c.page.getByRole('checkbox', { name: '이 장치에 평문 복사본을 저장하는 것을 확인합니다.' }).check()
     const restoreResponsePromise = c.page.waitForResponse(response =>
       response.url().endsWith('/api/replica-restores') && response.request().method() === 'POST',

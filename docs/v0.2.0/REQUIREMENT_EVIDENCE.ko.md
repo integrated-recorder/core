@@ -409,3 +409,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - `e357d18a`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50689508033) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50689508030)는 통과했다. 복구 CLI의 current·wrong-inventory·stale-head·caught-up 네 하위 시험이 모두 Linux에서 실행됐다.
 - 그 이후 `scripts/test_install.py`의 `test_ice_uri_contract_matches_peer_runtime`에서 기존 검증이 URI 경로, 빈 쿼리 값 등을 허용하고 잘못된 IPv6에서 예외를 노출함을 재현했다. Control Plane의 장기 설정과 세션 검증도 같은 URI 검사를 사용하도록 했다. 지원하지 않는 STUN TLS를 평문으로 대체하지 않는다.
 - macOS에서 installer 56건 통과·Docker 전용 1건 제외. `internal/peertransport`·`cmd/control-plane` vet 및 일반·race 통과. `TestConfiguredICEURIsReachPion`과 `TestTURNAuthConfig` 계열 race 30회 통과. Pion PeerConnection 생성은 주소 형식 호환성만 확인한다. 외부 TURN 서버 도달성, TLS 신뢰 및 실제 WAN 경로는 별도 검증이 필요하다.
+
+### M8 원격 재생 재인증과 위치 복구
+
+- 직전 후보 `9e608684`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50691235456) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50691235476) 통과. 이후 변경의 원격 결과와 구분한다.
+- `remote-archive-browser.test.tsx`에서 트랙 변경 후 폐기된 플레이어의 오류가 현재 키까지 지우는 현상을 재현했다. 현재 인스턴스의 오류만 처리한다. 연결이 끊기면 키를 폐기하며 재인증 후 신원·노드·소유 주체·권한·아카이브·스냅샷·키 세대가 모두 일치할 때만 트랙과 위치를 이어간다.
+- macOS 프런트엔드 321건, 타입 검사·린트·빌드 통과. `replica-lifecycle.spec.ts` Chromium 동일 호스트 다중 프로세스 direct 경로에서 세션 목록 한 번을 빈 응답으로 대체한 뒤 재인증 및 암호화 VOD 위치 복구 통과. 실제 네트워크 단절·외부 TURN·물리 iPhone 검증은 별도다.

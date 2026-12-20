@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { globalIdentityAPI, peerArchivesAPI } from '@/api'
+import { createPeerPlaybackPlan } from '@/identity/peer-playback'
 import { openArchiveDEK } from '@/identity/cryptoarchive'
 import { RemoteArchiveBrowser } from './remote-archive-browser'
 
@@ -39,12 +40,17 @@ vi.mock('@/identity/peer-playback', () => ({
   decryptPeerPlaybackObject: vi.fn(),
 }))
 
+const players = vi.hoisted(() => [] as { startPosition?: number; fatal: () => void }[])
+
 vi.mock('hls.js', () => ({
   default: class MockHls {
     static Events = { ERROR: 'error' }
     static isSupported() { return true }
     attachMedia() {}
-    on() {}
+    constructor(readonly options: { startPosition?: number }) {}
+    on(_name: string, handler: (event: string, error: { fatal: boolean }) => void) {
+      players.push({ startPosition: this.options.startPosition, fatal: () => handler('error', { fatal: true }) })
+    }
     loadSource() {}
     destroy() {}
   },
@@ -132,7 +138,7 @@ function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlay
 }
 
 describe('remote archive browser', () => {
-  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
+  afterEach(() => { players.length = 0; vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
   it('checks connected authorized replicas and chooses a source only when immutable heads agree', async () => {
     const calls: string[] = []
@@ -485,6 +491,45 @@ describe('remote archive browser', () => {
       expect(thirdDEK.every(byte => byte === 0)).toBe(true)
       expect(screen.getByRole('alert')).toHaveTextContent('아카이브 권한이 만료되거나 철회되어 재생을 중지하고 복호화 키를 지웠습니다.')
     })
+  })
+
+  it('resumes only after reauthorization and isolates callbacks from retired tracks', async () => {
+    const original = new Uint8Array(32).fill(7)
+    prepareRestoreBrowser(original)
+    const plan = { tracks: ['main', 'alternate'], objects: new Map(), playlist: () => '#EXTM3U' }
+    vi.mocked(createPeerPlaybackPlan).mockReturnValueOnce(plan).mockReturnValueOnce(plan)
+    const client = renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    const authenticate = async () => {
+      fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+      fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+      await screen.findByText('확인된 키 Epoch: 7')
+    }
+    await authenticate()
+    const video = document.querySelector('video')!
+    video.currentTime = 1.25
+    fireEvent.change(screen.getByLabelText('트랙'), { target: { value: 'alternate' } })
+    await waitFor(() => expect(players).toHaveLength(2))
+    act(() => players[0]!.fatal())
+    expect(original[0]).toBe(7)
+    expect(players[1]?.startPosition).toBe(1.25)
+    video.currentTime = 2.25
+    client.setQueryData(['peerArchives', 'capabilities'], { ...capabilities(), sessions: [] })
+    await waitFor(() => expect(original.every(byte => byte === 0)).toBe(true))
+    client.setQueryData(['peerArchives', 'capabilities'], capabilities())
+    expect(await screen.findByRole('status')).toHaveTextContent('Recorder 연결이 복구됐습니다.')
+    expect(players).toHaveLength(2)
+    const fresh = new Uint8Array(32).fill(8)
+    vi.mocked(openArchiveDEK).mockResolvedValueOnce(fresh)
+    await authenticate()
+    expect(screen.getByLabelText('트랙')).toHaveValue('alternate')
+    expect(players[2]?.startPosition).toBe(2.25)
+    act(() => players[1]!.fatal())
+    expect(fresh[0]).toBe(8)
+    act(() => players[2]!.fatal())
+    expect(fresh.every(byte => byte === 0)).toBe(true)
+    expect(screen.queryByText('확인된 키 Epoch: 7')).not.toBeInTheDocument()
   })
 
   it('uses Passkey-bound ephemeral key delivery without recovery input', async () => {

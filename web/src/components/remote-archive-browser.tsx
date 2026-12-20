@@ -20,6 +20,21 @@ function isDocumentHidden() {
   return document.visibilityState === 'hidden'
 }
 
+type PlaybackScope = {
+  identityID: string
+  nodeID: string
+  ownerSubjectID: string
+  archiveID: string
+  grantHash: string
+  snapshotID: string
+  keyEpoch: string
+}
+type PlaybackBookmark = PlaybackScope & { track: string; position: number }
+
+function playbackPosition(video: HTMLVideoElement | null) {
+  return video && !video.ended && Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : 0
+}
+
 type ArchiveGrant = PeerArchiveCapabilities['capabilities'][number]
 type ResolvedArchiveHead = PeerArchiveHead & { peerIdentityID: string; checkedReplicaCount: number; unavailableReplicaCount: number }
 
@@ -129,8 +144,9 @@ export function RemoteArchiveBrowser() {
   const playbackAttemptRef = useRef(0)
   const recoveryKeysRef = useRef<Awaited<ReturnType<typeof deriveRecoveryKeys>> | null>(null)
   const sessionKeyPairRef = useRef<ReturnType<typeof createSessionDEKKeyPair> | null>(null)
-  const playbackScopeRef = useRef<{ identityID: string; nodeID: string; ownerSubjectID: string; archiveID: string; grantHash: string } | null>(null)
-  const peerRecoveryScopeRef = useRef<{ identityID: string; nodeID: string; ownerSubjectID: string; archiveID: string; grantHash: string } | null>(null)
+  const playbackScopeRef = useRef<PlaybackScope | null>(null)
+  const peerRecoveryScopeRef = useRef<PlaybackBookmark | null>(null)
+  const trackPlayerRef = useRef<((track: string, position: number) => void) | null>(null)
   const headRequestRef = useRef(0)
   const capabilities = useQuery({
     queryKey: ['peerArchives', 'capabilities'],
@@ -176,8 +192,10 @@ export function RemoteArchiveBrowser() {
     setRestorePending(false)
     playbackAttemptRef.current++
     playbackScopeRef.current = null
-    hlsRef.current?.destroy()
+    trackPlayerRef.current = null
+    const previous = hlsRef.current
     hlsRef.current = null
+    previous?.destroy()
     if (videoRef.current) {
       videoRef.current.pause()
       videoRef.current.removeAttribute('src')
@@ -244,7 +262,7 @@ export function RemoteArchiveBrowser() {
 
   useEffect(() => {
     const clearSensitivePlayback = () => {
-      const hasPlaybackState = Boolean(playbackScopeRef.current || dekRef.current || recoveryKeysRef.current || sessionKeyPairRef.current)
+      const hasPlaybackState = Boolean(peerRecoveryScopeRef.current || playbackScopeRef.current || dekRef.current || recoveryKeysRef.current || sessionKeyPairRef.current)
       if (hasPlaybackState || recoveryPhrase.length > 0 || recoveryFile !== null) {
         clearPlayback()
         setPlaybackMessage('')
@@ -272,8 +290,10 @@ export function RemoteArchiveBrowser() {
   useEffect(() => {
     const scope = playbackScopeRef.current
     if (!scope) {
-      if (peerRecoveryPending) {
+      if (peerRecoveryScopeRef.current) {
         if (capabilities.error) {
+          peerRecoveryScopeRef.current = null
+          setPeerRecoveryPending(false)
           setPlaybackError(t('identity.remotePlaybackAuthorizationUnavailable'))
           return
         }
@@ -292,9 +312,8 @@ export function RemoteArchiveBrowser() {
           setPeerRecoveryPending(false)
           peerRecoveryScopeRef.current = null
           setPlaybackError(t('identity.remotePlaybackPeerAmbiguous'))
-        } else if (peerReturned) {
+        } else if (peerReturned && peerRecoveryPending) {
           setPeerRecoveryPending(false)
-          peerRecoveryScopeRef.current = null
           setPlaybackError('')
           setPlaybackMessage(t('identity.remotePlaybackPeerReconnected'))
         }
@@ -320,18 +339,19 @@ export function RemoteArchiveBrowser() {
       setPeerRecoveryPending(false)
       setPlaybackError(t('identity.remotePlaybackGrantEnded'))
     } else if (!peerStillConnected) {
+      const position = playbackPosition(videoRef.current)
       clearPlayback()
       setPlaybackMessage('')
       if (hasPeerSessions) {
         setPeerRecoveryPending(false)
         setPlaybackError(t('identity.remotePlaybackPeerAmbiguous'))
       } else {
-        peerRecoveryScopeRef.current = scope
+        peerRecoveryScopeRef.current = { ...scope, track: trackID, position }
         setPeerRecoveryPending(true)
         setPlaybackError(t('identity.remotePlaybackPeerDisconnected'))
       }
     }
-  }, [capabilities.data, capabilities.dataUpdatedAt, capabilities.error, clearPlayback, peerRecoveryPending, playbackPlan, t])
+  }, [capabilities.data, capabilities.dataUpdatedAt, capabilities.error, clearPlayback, peerRecoveryPending, playbackPlan, t, trackID])
 
   useEffect(() => {
     const scope = playbackScopeRef.current
@@ -354,7 +374,10 @@ export function RemoteArchiveBrowser() {
     restoreRequest.current = null
     headRequestRef.current++
     playbackAttemptRef.current++
-    hlsRef.current?.destroy()
+    trackPlayerRef.current = null
+    const previous = hlsRef.current
+    hlsRef.current = null
+    previous?.destroy()
     if (videoRef.current) { videoRef.current.pause(); videoRef.current.removeAttribute('src') }
     if (playlistURLRef.current) URL.revokeObjectURL(playlistURLRef.current)
     dekRef.current?.fill(0)
@@ -412,7 +435,7 @@ export function RemoteArchiveBrowser() {
       .finally(() => { if (requestID === headRequestRef.current) setSnapshotLoading(false) })
   }
 
-  const installPlayback = async (dek: Uint8Array, epoch: string, attemptID: number, verifiedManifest?: ReplicaManifest, keySource: 'recovery' | 'passkey' = 'recovery') => {
+  const installPlayback = async (dek: Uint8Array, epoch: string, attemptID: number, bookmark: PlaybackBookmark | null, verifiedManifest?: ReplicaManifest, keySource: 'recovery' | 'passkey' = 'recovery') => {
     const assertCurrentAttempt = () => {
       if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) {
         throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
@@ -432,6 +455,7 @@ export function RemoteArchiveBrowser() {
     assertCurrentAttempt()
     if (!HlsModule.isSupported()) throw new Error(t('identity.remotePlaybackMSEUnsupported'))
     const scope = {
+      identityID: selectedSnapshot.peerIdentityID,
       nodeID,
       ownerSubjectID: grant.owner_subject_id,
       archiveID: grant.archive_id,
@@ -447,35 +471,48 @@ export function RemoteArchiveBrowser() {
         return peerArchivesAPI.ciphertextRange(scope.nodeID, scope.ownerSubjectID, scope.archiveID, scope.grantHash, scope.snapshotID, scope.keyEpoch, objectID, offset, length, abortSignal)
       }, signal)
     }
-    const hls = new HlsModule({ enableWorker: true, lowLatencyMode: false, maxBufferLength: 20, fLoader: createPeerArchiveFragmentLoader(loadObject) })
-    const playlistURL = URL.createObjectURL(new Blob([plan.playlist(firstTrack)], { type: 'application/vnd.apple.mpegurl' }))
-    playlistURLRef.current = playlistURL
-    dekRef.current = dek
-    playbackScopeRef.current = {
-      identityID: selectedSnapshot.peerIdentityID,
-      nodeID,
-      ownerSubjectID: grant.owner_subject_id,
-      archiveID: grant.archive_id,
-      grantHash: grant.grant_hash,
+    // Only retain a position across disconnects. Never retain the old DEK
+    // or reuse a bookmark for a different provider, grant, snapshot or epoch.
+    const resume = bookmark && bookmark.nodeID === nodeID && bookmark.identityID === scope.identityID &&
+      bookmark.ownerSubjectID === scope.ownerSubjectID && bookmark.archiveID === scope.archiveID &&
+      bookmark.grantHash === scope.grantHash && bookmark.snapshotID === scope.snapshotID &&
+      bookmark.keyEpoch === epoch && plan.tracks.includes(bookmark.track) ? bookmark : null
+    const playTrack = (track: string, position: number) => {
+      assertCurrentAttempt()
+      if (playbackScopeRef.current !== scope || dekRef.current !== dek || !plan.tracks.includes(track)) return
+      const previous = hlsRef.current
+      hlsRef.current = null
+      previous?.destroy()
+      if (playlistURLRef.current) URL.revokeObjectURL(playlistURLRef.current)
+      playlistURLRef.current = URL.createObjectURL(new Blob([plan.playlist(track)], { type: 'application/vnd.apple.mpegurl' }))
+      const hls = new HlsModule({
+        enableWorker: true, lowLatencyMode: false, maxBufferLength: 20, startPosition: position,
+        fLoader: createPeerArchiveFragmentLoader(loadObject),
+      })
+      hlsRef.current = hls
+      setTrackID(track)
+      hls.on(HlsModule.Events.ERROR, (_event, data) => {
+        if (!data.fatal || hlsRef.current !== hls) return
+        clearPlayback()
+        setPlaybackMessage('')
+        setPlaybackError(t('identity.remotePlaybackFailed'))
+      })
+      hls.attachMedia(video)
+      if (hlsRef.current === hls) hls.loadSource(playlistURLRef.current)
     }
+    dekRef.current = dek
+    playbackScopeRef.current = scope
     setPlaybackKeyEpoch(epoch)
     setPlaybackPlan(plan)
-    setTrackID(firstTrack)
-    hlsRef.current = hls
-    hls.attachMedia(video)
-    hls.on(HlsModule.Events.ERROR, (_event, data) => {
-      if (data.fatal) {
-        dekRef.current?.fill(0)
-        dekRef.current = null
-        setPlaybackError(t('identity.remotePlaybackFailed'))
-      }
-    })
-    hls.loadSource(playlistURL)
+    trackPlayerRef.current = playTrack
+    playTrack(resume?.track ?? firstTrack, resume?.position ?? 0)
+    if (playbackScopeRef.current !== scope) return
     setPlaybackMessage(t(keySource === 'passkey' ? 'identity.remotePlaybackPasskeyReady' : 'identity.remotePlaybackReady'))
   }
 
   const startPlayback = async () => {
     if (!canStartPlayback || !nodeID || !selectedGrant || !selectedSnapshot) return
+    const bookmark = peerRecoveryScopeRef.current
     clearPlayback()
     const attemptID = playbackAttemptRef.current
     setPlaybackError('')
@@ -546,13 +583,16 @@ export function RemoteArchiveBrowser() {
         }
       }
       if (!manifest || !dek || !epoch) throw new Error(t('identity.remotePlaybackNoKeyEpoch'))
-      await installPlayback(dek, epoch, attemptID, manifest)
+      await installPlayback(dek, epoch, attemptID, bookmark, manifest)
       dek = null
       setRecoveryPhrase('')
       setRecoveryFile(null)
     } catch (cause) {
-      setPlaybackError(cause instanceof Error && cause.message.startsWith('remote archive')
-        ? t('identity.remotePlaybackFailed') : errorMessage(cause))
+      if (attemptID === playbackAttemptRef.current) {
+        clearPlayback()
+        setPlaybackError(cause instanceof Error && cause.message.startsWith('remote archive')
+          ? t('identity.remotePlaybackFailed') : errorMessage(cause))
+      }
       const failedDEK = dek as Uint8Array | null
       failedDEK?.fill(0)
       dek = null
@@ -567,6 +607,7 @@ export function RemoteArchiveBrowser() {
 
   const startPlaybackWithPasskey = async () => {
     if (!canStartPlayback || !nodeID || !selectedGrant || !selectedSnapshot) return
+    const bookmark = peerRecoveryScopeRef.current
     clearPlayback()
     const attemptID = playbackAttemptRef.current
     setPlaybackError('')
@@ -636,11 +677,14 @@ export function RemoteArchiveBrowser() {
         throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
       }
       dekRef.current = dek
-      await installPlayback(dek, epoch, attemptID, manifest, 'passkey')
+      await installPlayback(dek, epoch, attemptID, bookmark, manifest, 'passkey')
       dek = null
     } catch (cause) {
-      setPlaybackError(cause instanceof Error && cause.message.startsWith('remote archive')
-        ? t('identity.remotePlaybackFailed') : errorMessage(cause))
+      if (attemptID === playbackAttemptRef.current) {
+        clearPlayback()
+        setPlaybackError(cause instanceof Error && cause.message.startsWith('remote archive')
+          ? t('identity.remotePlaybackFailed') : errorMessage(cause))
+      }
       const failedDEK = dek as Uint8Array | null
       failedDEK?.fill(0)
       dek = null
@@ -653,42 +697,13 @@ export function RemoteArchiveBrowser() {
   }
 
   const changeTrack = (value: string) => {
-    if (!playbackPlan || !dekRef.current || !videoRef.current) return
-    setPlaybackError('')
-    hlsRef.current?.destroy()
-    hlsRef.current = null
-    if (playlistURLRef.current) URL.revokeObjectURL(playlistURLRef.current)
-    const playlistURL = URL.createObjectURL(new Blob([playbackPlan.playlist(value)], { type: 'application/vnd.apple.mpegurl' }))
-    playlistURLRef.current = playlistURL
-    void import('hls.js').then(({ default: HlsModule }) => {
-      if (!dekRef.current || !videoRef.current) return
-      const selectedGrantNow = selectedGrant
-      const snapshotNow = selectedSnapshot?.snapshot
-      if (!selectedGrantNow || !snapshotNow) return
-      const scope = { nodeID, ownerSubjectID: selectedGrantNow.owner_subject_id, archiveID: selectedGrantNow.archive_id, grantHash: selectedGrantNow.grant_hash, snapshotID: snapshotNow.snapshot_id, keyEpoch: playbackKeyEpoch }
-      const loadObject = (objectID: string, signal: AbortSignal) => {
-        const object = playbackPlan.objects.get(objectID)
-        const currentDEK = dekRef.current
-        if (!object || !currentDEK) throw new TypeError('remote archive object is unavailable')
-        return decryptPeerPlaybackObject(object, currentDEK, (requestedID, offset, length, abortSignal) => {
-          if (requestedID !== objectID) throw new TypeError('remote archive object reference changed')
-          return peerArchivesAPI.ciphertextRange(scope.nodeID, scope.ownerSubjectID, scope.archiveID, scope.grantHash, scope.snapshotID, scope.keyEpoch, objectID, offset, length, abortSignal)
-        }, signal)
-      }
-      if (!HlsModule.isSupported()) { setPlaybackError(t('identity.remotePlaybackMSEUnsupported')); return }
-      const hls = new HlsModule({ enableWorker: true, lowLatencyMode: false, maxBufferLength: 20, fLoader: createPeerArchiveFragmentLoader(loadObject) })
-      hlsRef.current = hls
-      hls.attachMedia(videoRef.current)
-      hls.on(HlsModule.Events.ERROR, (_event, data) => {
-        if (data.fatal) {
-          dekRef.current?.fill(0)
-          dekRef.current = null
-          setPlaybackError(t('identity.remotePlaybackFailed'))
-        }
-      })
-      hls.loadSource(playlistURL)
-    }).catch(() => setPlaybackError(t('identity.remotePlaybackFailed')))
-    setTrackID(value)
+    try {
+      trackPlayerRef.current?.(value, playbackPosition(videoRef.current))
+    } catch {
+      clearPlayback()
+      setPlaybackMessage('')
+      setPlaybackError(t('identity.remotePlaybackFailed'))
+    }
   }
 
   const restoredArchives = restoredCopiesQuery.data?.pages.flatMap(page => page.restored_archives) ?? []

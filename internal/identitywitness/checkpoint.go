@@ -166,6 +166,8 @@ func VerifyQuorum(trust *TrustSet, receipts []Receipt, kind SubjectKind, subject
 	}
 	seen := make(map[string]struct{}, len(receipts))
 	var accepted *Checkpoint
+	var earliest time.Time
+	matching := 0
 	sawReplay := false
 	for _, receipt := range receipts {
 		checkpoint := receipt.Checkpoint
@@ -201,35 +203,21 @@ func VerifyQuorum(trust *TrustSet, receipts []Receipt, kind SubjectKind, subject
 		if checkpoint.Sequence != sequence || checkpoint.HeadHash != headHash {
 			return Checkpoint{}, ErrConflict
 		}
-		if accepted == nil {
-			copy := checkpoint
-			accepted = &copy
-		} else if !sameCheckpoint(*accepted, checkpoint) {
+		if accepted != nil && !sameCheckpoint(*accepted, checkpoint) {
 			return Checkpoint{}, ErrConflict
 		}
-	}
-	if accepted == nil {
-		if sawReplay {
-			return Checkpoint{}, ErrReplay
-		}
-		return Checkpoint{}, ErrQuorum
-	}
-	// Duplicate IDs were rejected above; count signatures which actually
-	// verified and matched the common checkpoint, not merely configured IDs.
-	matching := 0
-	for _, receipt := range receipts {
-		checkpoint := receipt.Checkpoint
-		publicKey, ok := trust.keys[checkpoint.WitnessID]
-		if !ok || !sameCheckpoint(*accepted, checkpoint) {
-			continue
-		}
-		signature, err := base64.RawURLEncoding.DecodeString(receipt.Signature)
-		canonical, canonicalErr := CanonicalCheckpoint(checkpoint)
-		if err == nil && canonicalErr == nil && len(signature) == ed25519.SignatureSize && ed25519.Verify(publicKey, append([]byte(signDomain), canonical...), signature) {
-			matching++
+		// Count once, only after every canonical wire, signature, challenge
+		// and history check. Keep the earliest signed expiry so a caller
+		// cannot extend freshness by changing receipt arrival order.
+		matching++
+		expiry, _ := parseCanonicalTime(checkpoint.ExpiresAt)
+		if accepted == nil || expiry.Before(earliest) {
+			copy := checkpoint
+			accepted = &copy
+			earliest = expiry
 		}
 	}
-	if matching < trust.threshold {
+	if accepted == nil || matching < trust.threshold {
 		if sawReplay {
 			return Checkpoint{}, ErrReplay
 		}

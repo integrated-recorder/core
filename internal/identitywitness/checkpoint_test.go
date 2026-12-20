@@ -268,3 +268,18 @@ func bytesOf(value byte) []byte {
 }
 
 func jsonMarshal(value any) ([]byte, error) { return json.Marshal(value) }
+
+func TestQuorumOnlyCountsCanonicalReceiptsAndReturnsConservativeDeadline(t *testing.T) {
+	trust, fixtures := newTestTrust(t, 2)
+	now := time.Now().UTC().Truncate(time.Second)
+	earlier := receiptFor(t, fixtures[0], GlobalIdentity, testIdentityID, "7", testHead, testNonce(), now.Add(-10*time.Second))
+	later := receiptFor(t, fixtures[1], GlobalIdentity, testIdentityID, "7", testHead, testNonce(), now)
+	checkpoint, err := VerifyQuorum(trust, []Receipt{later, earlier}, GlobalIdentity, testIdentityID, "7", testHead, testNonce(), now)
+	if err != nil || checkpoint != earlier.Checkpoint {
+		t.Errorf("expected earliest verified expiry, got %s err=%v", checkpoint.ExpiresAt, err)
+	}
+	earlier.Signature += "\n"
+	if _, err := VerifyQuorum(trust, []Receipt{later, earlier}, GlobalIdentity, testIdentityID, "7", testHead, testNonce(), now); !errors.Is(err, ErrQuorum) {
+		t.Errorf("noncanonical receipt counted toward threshold: %v", err)
+	}
+}

@@ -305,10 +305,25 @@ func (s *Store) PendingOffersForProvider(ctx context.Context, providerNodeID, ow
 	return append([]PendingOffer(nil), items[offset:end]...), len(items), nil
 }
 
-// IssueOffer persists one owner-authorized offer. Duplicate delivery of the
+// IssueOffer records an incoming offer or a standalone lease. A production
+// source must use IssueSourceOffer or IssuePlannedOffer. Duplicate delivery of the
 // byte-identical offer is idempotent; a lease ID cannot be rebound.
 func (s *Store) IssueOffer(ctx context.Context, signed SignedOffer) (Lease, error) {
+	if s.lockSourceEpoch != nil && signed.Offer.ProviderNodeID != s.providerID() {
+		return Lease{}, ErrDenied
+	}
 	return s.issueOffer(ctx, signed, "", nil)
+}
+
+// IssueSourceOffer publishes an explicit user request, including a retry,
+// under the same witnessed head and source epoch lock as automatic placement.
+// It does not require an automatic replication policy.
+func (s *Store) IssueSourceOffer(ctx context.Context, signed SignedOffer, head string) (Lease, error) {
+	if head == "" || signed.Actor.Kind != authority.PrincipalNode || signed.Actor.ID == "" ||
+		signed.Actor.ID != s.providerID() || signed.Actor.ID == signed.Offer.ProviderNodeID {
+		return Lease{}, ErrDenied
+	}
+	return s.issueOffer(ctx, signed, head, nil)
 }
 
 // IssuePlannedOffer binds automatic placement to the exact witnessed
@@ -355,6 +370,16 @@ func (s *Store) issueOffer(ctx context.Context, signed SignedOffer, head string,
 		}
 		defer unlock()
 	}
+	// Both a new publication and an exact source retry may have waited
+	// behind an epoch change or a lease writer. Recheck at the boundary.
+	confirm := func(commit func() error) error {
+		return guard(func() error {
+			if ctx.Err() != nil || !expires.After(s.now().UTC()) {
+				return ErrDenied
+			}
+			return commit()
+		})
+	}
 	var result Lease
 	err = s.withLocked(ctx, func(state *snapshot) (bool, error) {
 		if tomb := findTombstone(state.Tombstones, signed.Offer.ArchiveID); tomb != nil {
@@ -363,14 +388,17 @@ func (s *Store) issueOffer(ctx context.Context, signed SignedOffer, head string,
 			}
 			return false, ErrDenied
 		}
-		for _, existing := range state.Leases {
-			if existing.Offer.Offer.LeaseID == signed.Offer.LeaseID {
-				if existing.OfferHash == hash {
-					result = cloneLease(existing)
-					return false, nil
-				}
+		if existing, index := findLease(state.Leases, signed.Offer.LeaseID); index >= 0 {
+			if existing.OfferHash != hash {
 				return false, ErrConflict
 			}
+			if head != "" {
+				if err := confirm(func() error { return nil }); err != nil {
+					return false, err
+				}
+			}
+			result = existing
+			return false, nil
 		}
 		if check != nil {
 			items := make([]Lease, len(state.Leases))
@@ -387,12 +415,7 @@ func (s *Store) issueOffer(ctx context.Context, signed SignedOffer, head string,
 		lease := Lease{Offer: cloneSignedOffer(signed), OfferHash: hash, Status: StatusOffered, Revision: "1", Progress: initialProgress(signed.Offer)}
 		state.Leases = append(state.Leases, lease)
 		sort.Slice(state.Leases, func(i, j int) bool { return state.Leases[i].Offer.Offer.LeaseID < state.Leases[j].Offer.Offer.LeaseID })
-		err := guard(func() error {
-			if ctx.Err() != nil || !expires.After(s.now().UTC()) {
-				return ErrDenied
-			}
-			return s.writeState(*state)
-		})
+		err := confirm(func() error { return s.writeState(*state) })
 		if err != nil {
 			return false, err
 		}

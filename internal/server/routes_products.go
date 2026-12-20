@@ -205,7 +205,7 @@ func (s *Server) archiveReplicaOffer(w http.ResponseWriter, r *http.Request) {
 
 type replicaLeaseIssuer interface {
 	Get(context.Context, string) (lease.Lease, error)
-	IssueOffer(context.Context, lease.SignedOffer) (lease.Lease, error)
+	IssueSourceOffer(context.Context, lease.SignedOffer, string) (lease.Lease, error)
 }
 
 func (s *Server) archiveReplicaEncryptMode(w http.ResponseWriter, r *http.Request, createOffer bool) {
@@ -323,7 +323,7 @@ func (s *Server) archiveReplicaEncryptMode(w http.ResponseWriter, r *http.Reques
 				writeCodedError(w, http.StatusConflict, "replica_lease_id_conflict", "This lease request ID is already bound to a different replication operation.")
 				return
 			}
-			confirmed, issueErr := issuer.IssueOffer(r.Context(), existing.Offer)
+			confirmed, issueErr := issuer.IssueSourceOffer(r.Context(), existing.Offer, authoritySnapshot.HeadHash)
 			if issueErr != nil {
 				writeCodedError(w, http.StatusForbidden, "archive_replication_denied", "The existing replica offer is no longer authorized.")
 				return
@@ -385,7 +385,7 @@ func (s *Server) archiveReplicaEncryptMode(w http.ResponseWriter, r *http.Reques
 			writeCodedError(w, http.StatusServiceUnavailable, "node_identity_unavailable", "The local Node could not sign the replica offer.")
 			return
 		}
-		created, issueErr := issuer.IssueOffer(r.Context(), signed)
+		created, issueErr := issuer.IssueSourceOffer(r.Context(), signed, authoritySnapshot.HeadHash)
 		if issueErr != nil {
 			if errors.Is(issueErr, lease.ErrDenied) || errors.Is(issueErr, lease.ErrFrozen) {
 				writeCodedError(w, http.StatusForbidden, "archive_replication_denied", "The current OwnerSubject authority does not authorize this replica lease.")

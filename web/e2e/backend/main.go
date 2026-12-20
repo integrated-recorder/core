@@ -303,16 +303,16 @@ func run() error {
 		if archiveErr != nil {
 			return fmt.Errorf("prepare encrypted cross-identity archive fixture: %w", archiveErr)
 		}
-		crossReplicaLeases, crossReplicaCiphertexts, archive.authorizer, _, err = newE2ECrossLeaseState(filepath.Join(dataDir, "cross-replica"), identityStore, identityRegistry, ownerAuthorityStore, nodeIdentityStore, identityFederation, identityWitness)
+		crossArchiveCatalog, err = newE2ECrossArchiveCatalog(filepath.Join(dataDir, "cross-replica", "archive-catalog"), archive)
+		if err != nil {
+			return fmt.Errorf("prepare cross-identity archive catalog: %w", err)
+		}
+		crossReplicaLeases, crossReplicaCiphertexts, archive.authorizer, _, err = newE2ECrossLeaseState(filepath.Join(dataDir, "cross-replica"), crossArchiveCatalog, identityStore, identityRegistry, ownerAuthorityStore, nodeIdentityStore, identityFederation, identityWitness)
 		if err != nil {
 			return fmt.Errorf("prepare durable cross-identity replica state: %w", err)
 		}
 		archive.replicas = crossReplicaCiphertexts
 		archive.leases = crossReplicaLeases
-		crossArchiveCatalog, err = newE2ECrossArchiveCatalog(filepath.Join(dataDir, "cross-replica", "archive-catalog"), archive)
-		if err != nil {
-			return fmt.Errorf("prepare cross-identity archive catalog: %w", err)
-		}
 		crossPeerSessions, err = newE2ECrossPeerSlot("node-a", identityStore, identityRegistry, ownerAuthorityStore, nodeIdentityStore, identityFederation, identityWitness, archive)
 		if err != nil {
 			return fmt.Errorf("prepare authenticated cross-identity peer session: %w", err)
@@ -773,7 +773,7 @@ func runIdentityPeerProcess() error {
 				return err
 			}
 		}
-		replicaLeases, replicaCiphertexts, archive.authorizer, _, err = newE2ECrossLeaseState(filepath.Join(dataDir, "cross-replica"), identity, registry, ownerAuthority, node, identityFederation, identityWitness)
+		replicaLeases, replicaCiphertexts, archive.authorizer, _, err = newE2ECrossLeaseState(filepath.Join(dataDir, "cross-replica"), replicaCatalog, identity, registry, ownerAuthority, node, identityFederation, identityWitness)
 		if err != nil {
 			return fmt.Errorf("prepare durable identity peer replica state: %w", err)
 		}

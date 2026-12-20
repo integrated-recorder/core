@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -495,6 +496,7 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		}
 		clock := now
 		planned, err := lease.Open(lease.Options{
+			LocalProviderNodeID: sourceNode.NodeID,
 			LockSourceEpoch: func(ctx context.Context, o lease.Offer) (func(), error) {
 				return sourceCiphertexts.LockSourceEpoch(ctx, snapshot, o.KeyEpoch)
 			},
@@ -533,6 +535,43 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		saved, err := planned.Get(ctx, leaseID)
 		if err != nil || saved.Status != lease.StatusOffered {
 			t.Fatalf("planned offer not durable: %v", err)
+		}
+		// A UI request can finish encryption just before a second publisher
+		// commits a newer bundle for the same snapshot. Both signatures remain
+		// valid, but neither a new placement nor a retry may use the old epoch.
+		manual := offer.Offer
+		manual.LeaseID = "rl_" + strings.Repeat("D", 22)
+		signed, err := sourceNodeStore.SignReplicaOffer(manual, []authority.SignedGrant{sourceGrant})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := planned.IssueSourceOffer(ctx, signed, "stale"); !errors.Is(err, lease.ErrDenied) {
+			t.Fatalf("manual offer with stale authority: %v", err)
+		}
+		if retry, err := planned.IssueSourceOffer(ctx, offer, current.HeadHash); err != nil || retry.Revision != saved.Revision {
+			t.Fatalf("fresh manual replay: %v", err)
+		}
+		next, err := cryptoarchive.NewDEK()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer next.Destroy()
+		if _, err := sourceCiphertexts.EncryptSnapshot(ctx, snapshot, replicaInboxCanonicalObject{coordinate: coordinate, data: canonical}, next, 2, sourceAuth); err != nil {
+			t.Fatal(err)
+		}
+		if epoch, err := sourceCiphertexts.LatestBundleEpoch(snapshot); err != nil || epoch != 2 {
+			t.Fatalf("new bundle epoch=%d err=%v", epoch, err)
+		}
+		for _, old := range []lease.SignedOffer{signed, offer} {
+			if _, err := planned.IssueOffer(ctx, old); !errors.Is(err, lease.ErrDenied) {
+				t.Fatalf("outbound offer via inbox: %v", err)
+			}
+			if _, err := planned.IssueSourceOffer(ctx, old, current.HeadHash); !errors.Is(err, lease.ErrDenied) {
+				t.Fatalf("manual publication after epoch advance: %v", err)
+			}
+		}
+		if items, _, err := planned.Snapshot(ctx); err != nil || len(items) != 1 || items[0].OfferHash != saved.OfferHash || items[0].Revision != saved.Revision {
+			t.Fatalf("stale publication changed durable state: %d %v", len(items), err)
 		}
 	})
 	t.Run("witness lifetime fences both renewal writes", func(t *testing.T) {

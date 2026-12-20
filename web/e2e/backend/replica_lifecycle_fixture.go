@@ -37,23 +37,30 @@ import (
 // instead of bypassing its path validation.
 const e2eReplicaRecordingID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 
-func newE2ECrossLeaseState(root string, identity *globalidentity.Store, registry *globalidentity.HistoryRegistry, owner *authority.Store, node *nodeidentity.Store, federation *discovery.FederationClient, witness identitywitness.FreshnessVerifier) (*lease.Store, *replication.Store, lease.Authorizer, authority.AuthorityIdentityResolver, error) {
-	if identity == nil || registry == nil || owner == nil || node == nil || federation == nil || witness == nil {
+func newE2ECrossLeaseState(root string, catalog *archivecatalog.Store, identity *globalidentity.Store, registry *globalidentity.HistoryRegistry, owner *authority.Store, node *nodeidentity.Store, federation *discovery.FederationClient, witness identitywitness.FreshnessVerifier) (*lease.Store, *replication.Store, lease.Authorizer, authority.AuthorityIdentityResolver, error) {
+	if catalog == nil || identity == nil || registry == nil || owner == nil || node == nil || federation == nil || witness == nil {
 		return nil, nil, nil, nil, errors.New("E2E replica lifecycle state is unavailable")
 	}
 	resolve := authority.IdentityStateResolverFromFederated(identity, authority.NewFederatedIdentityResolver(registry, federation, witness))
 	authorizer := lease.FederatedAuthority{Store: owner, Federation: federation, Witness: witness, Resolve: resolve}
+	ciphertexts, err := replication.Open(root + "/ciphertexts")
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 	leases, err := lease.Open(lease.Options{
+		LockSourceEpoch: func(ctx context.Context, o lease.Offer) (func(), error) {
+			snapshot, err := catalog.Snapshot(ctx, o.ArchiveID, o.SnapshotID)
+			if err != nil {
+				return nil, err
+			}
+			return ciphertexts.LockSourceEpoch(ctx, snapshot, o.KeyEpoch)
+		},
 		Root: root + "/leases", Keys: lease.HistoryKeyResolver{Identity: identity, Registry: registry},
 		Authorizer: authorizer, ReadLocalProviderID: node.LocalProviderID,
 		ProviderSpaceAvailable: func(needed uint64) bool { return replication.ProviderSpaceAvailable(root+"/ciphertexts", needed) },
 		Diagnostic: func(stage string) {
 			log.Printf("[replica-e2e] durable lease validation failed stage=%s", stage)
 		}})
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-	ciphertexts, err := replication.Open(root + "/ciphertexts")
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}

@@ -261,7 +261,9 @@ test('real Go backend: recoverable identity, independent Node enrollment and rev
   // in-process fixture, while authorization, key issuance, ciphertext range
   // retrieval, browser decryption, HLS playback, and seeking use production
   // code paths.
+  const catalog = page.waitForResponse(r => new URL(r.url()).pathname === '/api/restored-archives')
   await page.goto('/recordings')
+  expect((await catalog).status()).toBe(200)
   const ciphertextResponses: Array<{ path: string; status: number }> = []
   page.on('response', response => {
     const path = new URL(response.url()).pathname

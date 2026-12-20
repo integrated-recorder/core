@@ -10,7 +10,7 @@ export default defineConfig({
   workers: 1,
   reporter: 'list',
   timeout: 90_000,
-  use: { ...devices['Desktop Chrome'], locale: 'ko-KR', baseURL: 'http://localhost:4173', trace: 'retain-on-failure' },
+  use: { ...devices['Desktop Chrome'], locale: 'ko-KR', baseURL: 'http://localhost:4173', trace: 'off' },
   projects: [{ name: 'chromium-passkey', use: { ...devices['Desktop Chrome'], channel: 'chrome', locale: 'ko-KR' } }],
   webServer: {
     command: 'exec node e2e/run-backend.mjs',

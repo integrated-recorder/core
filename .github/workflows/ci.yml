@@ -74,7 +74,16 @@ jobs:
       - working-directory: web
         env:
           IR_E2E_BROWSER_CHANNEL: chrome
+        name: Chrome replica lifecycle
         run: npm run test:e2e:replica-lifecycle
+      - name: Chrome Passkey recovery and node revocation
+        working-directory: web
+        run: npm run test:e2e:identity
+      - name: Chrome cross-identity playback
+        working-directory: web
+        env:
+          IR_E2E_BROWSER_CHANNEL: chrome
+        run: npm run test:e2e:cross-identity
 
   go:
     name: Fast Go checks

@@ -12,7 +12,7 @@ export default defineConfig({
   reporter: 'list',
   timeout: 180_000,
   expect: { timeout: 15_000 },
-  use: { ...devices['Desktop Chrome'], locale: 'ko-KR', baseURL: 'http://localhost:4173', ignoreHTTPSErrors: true, trace: 'retain-on-failure' },
+  use: { ...devices['Desktop Chrome'], locale: 'ko-KR', baseURL: 'http://localhost:4173', ignoreHTTPSErrors: true, trace: 'off' },
   projects: [{ name: 'chromium-cross-identity-process-fixture', use: { ...devices['Desktop Chrome'], ...(browserChannel ? { channel: browserChannel } : {}), locale: 'ko-KR' } }],
   webServer: {
     command: 'exec node e2e/run-backend.mjs',

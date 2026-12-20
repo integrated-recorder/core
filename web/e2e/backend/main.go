@@ -311,8 +311,15 @@ func run() error {
 		}
 		defer crossPeerSessions.Close()
 	}
+	// The recordings screen always loads the local read-only copy catalog,
+	// including when the peer transport is the in-process playback fixture.
+	restoreCopies, err := replication.OpenRestoreCopyStore(filepath.Join(dataDir, "recordings", ".ir-restored-copies"))
+	if err != nil {
+		return fmt.Errorf("prepare browser restore catalog: %w", err)
+	}
 	serverOptions := server.Options{
-		Management: products, Integrity: integrityService, Derivatives: exportService,
+		RestoreCopies: restoreCopies,
+		Management:    products, Integrity: integrityService, Derivatives: exportService,
 		Previews: previewService, Watches: watchService,
 		Auth: auth, GlobalIdentity: identityStore, GlobalIdentityRegistry: identityRegistry, OwnerAuthority: ownerAuthorityStore, NodeIdentity: nodeIdentityStore, Settings: settings, InitialIntegrityConcurrency: startupSettings.Integrity.Concurrency, InitialStorageSettings: &startupSettings.Storage,
 		IdentityFederation: identityFederation, IdentityWitness: identityWitness,

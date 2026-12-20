@@ -665,20 +665,24 @@ func summarizeReplicaLease(current lease.Lease) replicaLeaseSummary {
 		// exact persisted offer after a browser reload.
 		grantHash, _ = authority.GrantHash(grants[len(grants)-1].Grant)
 	}
+	// An owner request alone does not extend committed provider coverage.
+	expiresAt := offer.ExpiresAt
+	if n := len(current.Renewals); n != 0 {
+		expiresAt = current.Renewals[n-1].Renewal.ExpiresAt
+	}
+	// The durable Lease Store validates Progress against the exact ordered
+	// object set. Keep polling linear even for large snapshots.
 	completed := 0
-	for _, object := range offer.EncryptedObjectSet {
-		for _, progress := range current.Progress {
-			if progress.ObjectID == object.ObjectID && progress.CommittedOffset == object.CiphertextSize {
-				completed++
-				break
-			}
+	for i, object := range offer.EncryptedObjectSet {
+		if i < len(current.Progress) && current.Progress[i].ObjectID == object.ObjectID && current.Progress[i].CommittedOffset == object.CiphertextSize {
+			completed++
 		}
 	}
 	return replicaLeaseSummary{
 		LeaseID: offer.LeaseID, ArchiveID: offer.ArchiveID, SnapshotID: offer.SnapshotID,
 		KeyEpoch: offer.KeyEpoch, OwnerSubjectID: offer.OwnerSubjectID, GrantHash: grantHash,
 		ProviderNodeID: offer.ProviderNodeID, Status: current.Status, Revision: current.Revision,
-		ExpiresAt: offer.ExpiresAt, ReservedBytes: offer.ReservedBytes,
+		ExpiresAt: expiresAt, ReservedBytes: offer.ReservedBytes,
 		ObjectCount: len(offer.EncryptedObjectSet), CompletedObject: completed,
 	}
 }

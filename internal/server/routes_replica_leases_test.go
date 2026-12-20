@@ -321,3 +321,20 @@ func TestReplicaImportRequiresOwnerPermissionHTTPSAndConfiguredState(t *testing.
 func leaseActorFixture() authority.Principal {
 	return authority.Principal{Kind: authority.PrincipalNode, ID: "nd_CCCCCCCCCCCCCCCCCCCCCC"}
 }
+
+func TestReplicaLeaseSummaryUsesLastCommittedRenewal(t *testing.T) {
+	item := lease.Lease{Status: lease.StatusRenewing, Offer: lease.SignedOffer{Offer: lease.Offer{
+		ExpiresAt:          "2026-11-01T00:00:00Z",
+		EncryptedObjectSet: []lease.EncryptedObject{{ObjectID: "a", CiphertextSize: "50"}, {ObjectID: "b", CiphertextSize: "60"}},
+	}}, Progress: []lease.Progress{{ObjectID: "a", CommittedOffset: "50"}, {ObjectID: "b", CommittedOffset: "60"}},
+		PendingRenewal: &lease.SignedRenewalRequest{Renewal: lease.Renewal{ExpiresAt: "2026-11-04T00:00:00Z"}}}
+	if got := summarizeReplicaLease(item); got.ExpiresAt != item.Offer.Offer.ExpiresAt || got.CompletedObject != 2 {
+		t.Fatal("pending request extended committed coverage or lost progress")
+	}
+	for _, expiry := range []string{"2026-11-02T00:00:00Z", "2026-11-03T00:00:00Z"} {
+		item.Renewals = append(item.Renewals, lease.SignedRenewal{Renewal: lease.Renewal{ExpiresAt: expiry}})
+		if got := summarizeReplicaLease(item); got.ExpiresAt != expiry {
+			t.Fatalf("summary expiry=%s want committed=%s", got.ExpiresAt, expiry)
+		}
+	}
+}

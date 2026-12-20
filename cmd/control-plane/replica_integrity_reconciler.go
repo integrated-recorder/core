@@ -217,7 +217,15 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 					firstErr = replicaIntegrityReconcileError{stage: "readback"}
 				}
 			} else if !rechecked {
-				if _, failErr := r.leases.FailReadbackMismatch(ctx, offer.LeaseID, item.OfferHash, item.Revision, now); failErr != nil &&
+				// Relocation grace starts at confirmation, not at the start of
+				// a potentially long multi-lease scan. Leave expired leases to
+				// expiry reconciliation and do not backdate after clock rollback.
+				observed := clock().UTC().Truncate(time.Second)
+				if observed.Before(now) || !replicaLeaseCommittedExpiry(item).After(observed) || checkCtx.Err() != nil {
+					if firstErr == nil {
+						firstErr = replicaIntegrityReconcileError{stage: "readback"}
+					}
+				} else if _, failErr := r.leases.FailReadbackMismatch(checkCtx, offer.LeaseID, item.OfferHash, item.Revision, observed); failErr != nil &&
 					!errors.Is(failErr, lease.ErrConflict) && !errors.Is(failErr, lease.ErrTransition) && firstErr == nil {
 					firstErr = replicaIntegrityReconcileError{stage: "failure_persist"}
 				}

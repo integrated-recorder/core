@@ -288,7 +288,12 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 	}
 	peers.calls = 0
 	peers.responses = [][]byte{data, data}
-	if err := buildReconciler().Reconcile(context.Background(), now); err != nil {
+	observed := now
+	peers.clock = &observed
+	peers.advance = 2 * time.Minute
+	scan := buildReconciler()
+	scan.clock = func() time.Time { return observed }
+	if err := scan.Reconcile(context.Background(), now); err != nil {
 		if diagnostic, ok := err.(replicaIntegrityReconcileError); ok {
 			t.Fatalf("integrity reconcile stage=%s: %v", diagnostic.stage, err)
 		}
@@ -299,6 +304,21 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 	}
 	if peers.calls != 2 {
 		t.Fatalf("expected the mismatching object to be read twice before marking failed, got %d", peers.calls)
+	}
+	if got, want := leaseStore.items[0].FailureAt, now.Add(4*time.Minute).UTC().Format(time.RFC3339); got != want {
+		t.Fatalf("relocation grace started before confirmed damage: got %s want %s", got, want)
+	}
+	for _, offset := range []time.Duration{-5 * time.Minute, 24*time.Hour - 4*time.Minute} {
+		leaseStore.items[0] = item
+		leaseStore.failures = 0
+		peers.calls = 0
+		peers.responses = [][]byte{data, data}
+		observed = now.Add(offset)
+		retry := buildReconciler()
+		retry.clock = func() time.Time { return observed }
+		if err := retry.Reconcile(context.Background(), now); err == nil || peers.calls != 2 || leaseStore.failures != 0 || leaseStore.items[0].Status != lease.StatusActive {
+			t.Fatalf("unsafe damage transition at %s: err=%v reads=%d failures=%d", observed, err, peers.calls, leaseStore.failures)
+		}
 	}
 	// A later transport failure is uncertainty and must leave a fresh active
 	// lease unchanged; only two complete mismatching reads may fail it.

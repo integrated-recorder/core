@@ -17,13 +17,25 @@ import (
 	"github.com/integrated-recorder/core/internal/authn"
 	"github.com/integrated-recorder/core/internal/management"
 	"github.com/integrated-recorder/core/internal/runtimehost/bootstrap"
+	"github.com/integrated-recorder/core/internal/runtimehost/tlsserver"
 )
 
 func main() {
-	if len(os.Args) == 3 && os.Args[1] == "reset-password" {
+	if len(os.Args) == 3 && (os.Args[1] == "reset-password" || os.Args[1] == "https-probe-trust") {
 		dataDir := os.Getenv("DATA_DIR")
 		if dataDir == "" {
 			dataDir = "/data"
+		}
+		if os.Args[1] == "https-probe-trust" {
+			trust, err := tlsserver.ProbeTrust(dataDir, os.Args[2])
+			if err != nil {
+				log.Print("runtime-host: HTTPS probe trust unavailable")
+				os.Exit(1)
+			}
+			if _, err := os.Stdout.Write(trust); err != nil {
+				os.Exit(1)
+			}
+			return
 		}
 		if err := resetPasswordFromLocalConsole(dataDir, os.Args[2], os.Stdin, os.Stdout); err != nil {
 			log.Printf("runtime-host: password recovery failed; check the local recovery instructions")
@@ -32,7 +44,7 @@ func main() {
 		return
 	}
 	if len(os.Args) != 1 {
-		log.Printf("runtime-host: supported command: reset-password <login>")
+		log.Printf("runtime-host: supported commands: reset-password <login>, https-probe-trust <host>")
 		os.Exit(2)
 	}
 	config, err := bootstrap.ConfigFromEnv(os.Getenv)

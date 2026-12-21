@@ -1573,7 +1573,15 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 verify_restored_role_revocation(int(restored["port"]), owner, viewer, accounts)
                 check_upgrade_vod(self, int(restored["port"]), viewer)
                 docker(["exec", container, "/opt/integrated-recorder/initial/control-plane", "--check-peer-turn"])
-                print("Offline restore PASS: independent volume, archive bind, provider pins, sessions and relay file")
+                # Only on the detached restore, after verifying original leaf continuity.
+                changed = installed_api(int(restored["port"]), owner, "/api/runtime/https", "PUT",
+                                        {"hosts": ["127.0.0.1"], "redirect_http": True})
+                self.assertTrue(changed["redirect_active"])
+                self.assertEqual(install.wait_for_runtime(
+                    int(restored["port"]), release, timeout=30, bind=restored["bind"],
+                    compose_file=compose, https_port=int(restored["https_port"]),
+                )["state"], "ready")
+                print("Offline restore PASS: volume, archive, pins, sessions, relay, HTTPS certificate and 307 readiness")
         finally:
             if compose.exists():
                 docker(["compose", "--project-name", project, "--file", str(compose), "down"])

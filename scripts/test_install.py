@@ -923,8 +923,10 @@ class ComposeAndInstallSafetyTests(unittest.TestCase):
 
             verify_volume.assert_called_with(True)
             wait_runtime.assert_has_calls([
-                mock.call(18080, mock.ANY, bind="100.78.57.60"),
-                mock.call(18080, mock.ANY, bind="100.78.57.60"),
+                mock.call(18080, mock.ANY, bind="100.78.57.60",
+                          compose_file=install_dir.resolve() / "compose.pending.yaml", https_port=18443),
+                mock.call(18080, mock.ANY, bind="100.78.57.60",
+                          compose_file=install_dir.resolve() / "compose.pending.yaml", https_port=18443),
             ])
             self.assertIsNone(install.read_pending(pending_path))
             current = install.load_metadata(install_dir / "deployment.json")
@@ -1023,6 +1025,29 @@ class ComposeAndInstallSafetyTests(unittest.TestCase):
             )
             setup_status.assert_called_once_with(18080, bind)
             verify_ui.assert_called_once_with(18080, bind)
+
+    def test_runtime_redirect_does_not_dial_unverified_destinations(self):
+        for url in ("http://127.0.0.1:8443/api/setup/status", "https://127.0.0.1:7777/api/setup/status",
+                    "https://user@127.0.0.1:8443/api/setup/status", "https://[::1]:8443/other",
+                    "https://localhost:8443/api/setup/status?redirect=1", "https://[invalid"):
+            with self.subTest(url=url), mock.patch.object(install, "run") as run, self.assertRaises(install.InstallError):
+                install._check_redirected_runtime(url, "127.0.0.1", 8443, Path("compose"))
+            run.assert_not_called()
+        with mock.patch.object(install, "run", return_value=subprocess.CompletedProcess([], 1)) as run, \
+                mock.patch.object(install.socket, "create_connection") as dial, self.assertRaises(install.InstallError):
+            install._check_redirected_runtime("https://other.test:8443/api/setup/status", "::", 8443, Path("compose"))
+        self.assertEqual(run.call_args.args[0][-2:], ["https-probe-trust", "other.test"])
+        dial.assert_not_called()
+
+    def test_legacy_https_redirect_keeps_system_trust_and_dials_only_bound_address(self):
+        old = subprocess.CompletedProcess([], 2, "", "runtime-host: supported command: reset-password <login>\n")
+        with mock.patch.object(install, "run", return_value=old), \
+                mock.patch.object(install.ssl, "create_default_context") as pki, \
+                mock.patch.object(install.socket, "create_connection", side_effect=OSError) as dial, \
+                self.assertRaises(install.InstallError):
+            install._check_redirected_runtime("https://recorder.test:8443/api/setup/status", "::", 8443, Path("compose"))
+        pki.assert_called_once_with()
+        dial.assert_called_once_with(("::1", 8443), timeout=5)
 
     def test_probe_addresses_follow_ipv4_ipv6_and_wildcard_bind_semantics(self):
         for bind, expected in (

@@ -6,13 +6,15 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
-import json
+import http.client
 import ipaddress
+import json
 import mmap
 import os
 import re
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -1166,13 +1168,79 @@ def write_metadata(path: Path, metadata: dict[str, Any]) -> None:
         os.close(directory)
 
 
+class _RuntimeRedirect(InstallError):
+    def __init__(self, location: str):
+        super().__init__("Runtime Host requires HTTPS setup verification.")
+        self.location = location
+
+
+def _check_redirected_runtime(location: str, bind: str, port: int, compose_file: Path | None) -> dict[str, Any]:
+    # Never dial the Location hostname. It is only a TLS/HTTP name, which must
+    # match the running container's local policy. Connect to the published bind.
+    try:
+        target = urllib.parse.urlsplit(location)
+        host = target.hostname
+        if (target.scheme != "https" or not host or target.username is not None or
+                (target.port if target.port is not None else 443) != port or
+                target.path != "/api/setup/status" or target.query or target.fragment or
+                not re.fullmatch(r"[a-zA-Z0-9.:-]{1,253}", host)):
+            raise ValueError
+    except ValueError:
+        raise InstallError("Unexpected Runtime Host HTTPS redirect.") from None
+    if compose_file is None:
+        raise InstallError("Cannot verify HTTPS without the deployment Compose file.")
+    trust = run(compose_command(compose_file, "exec", "-T", "archiver", "runtime-host",
+                                "https-probe-trust", host), check=False)
+    # Pre-v0.2 images know only the password recovery command. Keep their
+    # existing PKI requirement; never trust a self-signed leaf from the network.
+    legacy = trust.returncode == 2 and trust.stderr.strip().endswith(
+        "runtime-host: supported command: reset-password <login>")
+    if trust.returncode and not legacy:
+        raise InstallError("The Runtime Host cannot confirm HTTPS probe trust. Check its HTTPS settings and image version.")
+    try:
+        if legacy or trust.stdout.strip() == "system-roots":
+            context = ssl.create_default_context()
+            leaf = None
+        else:
+            leaf = ssl.PEM_cert_to_DER_cert(trust.stdout)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cadata=trust.stdout)
+            context.verify_flags |= getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+
+        def read(path, accept, limit):
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            conn.auto_open = False
+            try:
+                with socket.create_connection((runtime_probe_host(bind), port), timeout=5) as sock:
+                    conn.sock = context.wrap_socket(sock, server_hostname=host)
+                    if leaf is not None and conn.sock.getpeercert(binary_form=True) != leaf:
+                        raise InstallError("Runtime HTTPS certificate does not match the installed certificate.")
+                    conn.request("GET", path, headers={"Accept": accept, "Host": target.netloc})
+                    with conn.getresponse() as response:
+                        if response.status != 200 or response.headers.get_content_type() != accept:
+                            raise InstallError("Unexpected Runtime Host HTTPS response.")
+                        return response.read(limit)
+            finally:
+                conn.close()
+
+        status = json.loads(read("/api/setup/status", "application/json", 64 * 1024))
+        if not isinstance(status, dict) or b'id="root"' not in read("/setup", "text/html", 256 * 1024):
+            raise InstallError("Invalid Runtime Host HTTPS setup or browser UI.")
+        return status
+    except (OSError, ValueError, http.client.HTTPException):
+        raise InstallError("Runtime Host HTTPS certificate, setup status or UI verification failed.") from None
+
+
 def get_setup_status(port: int, bind: str = "127.0.0.1") -> dict[str, Any]:
     url = runtime_probe_url(bind, port, "/api/setup/status")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     try:
         with opener.open(url, timeout=5) as response:
             value = json.loads(response.read(64 * 1024).decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if exc.code == 307:
+            exc.close()
+            raise _RuntimeRedirect(exc.headers.get("Location", "")) from None
         raise InstallError(f"Runtime Host setup-status endpoint returned HTTP {exc.code}.") from None
     except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError):
         raise InstallError("Runtime Host did not return a valid setup-status response.") from None
@@ -1182,7 +1250,7 @@ def get_setup_status(port: int, bind: str = "127.0.0.1") -> dict[str, Any]:
 
 
 def verify_browser_ui(port: int, bind: str = "127.0.0.1") -> None:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     request = urllib.request.Request(runtime_probe_url(bind, port, "/setup"), headers={"Accept": "text/html"})
     try:
         with opener.open(request, timeout=5) as response:
@@ -1201,8 +1269,9 @@ def wait_for_runtime(
     release: dict[str, Any],
     timeout: int = 180,
     bind: str = "127.0.0.1",
+    *, compose_file: Path | None = None, https_port: int = CONTAINER_HTTPS_PORT,
 ) -> dict[str, Any]:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     deadline = time.monotonic() + timeout
     last_error = "not ready"
     while time.monotonic() < deadline:
@@ -1210,9 +1279,13 @@ def wait_for_runtime(
             with opener.open(runtime_probe_url(bind, port, "/healthz"), timeout=3) as response:
                 health = json.loads(response.read(8192).decode("utf-8"))
             if isinstance(health, dict) and health.get("status") == "ok":
-                status = get_setup_status(port, bind)
+                try:
+                    status = get_setup_status(port, bind)
+                except _RuntimeRedirect as redirect:
+                    status = _check_redirected_runtime(redirect.location, bind, https_port, compose_file)
+                else:
+                    verify_browser_ui(port, bind)
                 validate_setup_status(status, release)
-                verify_browser_ui(port, bind)
                 return status
         except InstallError as exc:
             last_error = str(exc)
@@ -1483,7 +1556,8 @@ def install(args: argparse.Namespace) -> None:
         candidate["compose_started"] = True
         write_metadata(pending_path, candidate)
         run(compose_command(candidate_compose, "up", "-d", "--no-build", "--wait", "--wait-timeout", "180", "--remove-orphans", "archiver"), capture=False)
-        setup_status = wait_for_runtime(selected_port, release_data, bind=selected_bind)
+        setup_status = wait_for_runtime(selected_port, release_data, bind=selected_bind,
+                                        compose_file=candidate_compose, https_port=selected_https_port)
     except InstallError:
         generation_state = candidate_generation_state(candidate_compose, release_data) if current is not None else "unknown"
         if generation_state == "committed":

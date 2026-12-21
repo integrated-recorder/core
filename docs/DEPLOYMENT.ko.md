@@ -65,6 +65,8 @@ HTTPS 화면에서 DNS 도메인 하나에 대해 공개 ACME 인증서를 요�
 
 HTTPS 상태는 저장된 HTTP redirect 선호와 실제 redirect 동작을 따로 표시합니다. HTTPS를 끄면 TLS listener와 HTTP redirect가 중지되지만 인증서 방식, 호스트, 인증서·개인키와 redirect 선호는 보존됩니다. 설정 화면은 현재 브라우저를 공개된 HTTP 포트로 이동시키며 기존 로그인 세션과 CSRF token을 유지합니다. **저장된 HTTPS 설정 다시 켜기**는 기존 설정을 재사용합니다. 유효한 인증서는 그대로 쓰고, 자체 서명 인증서는 기존 만료 정책에 따라 필요할 때 갱신하며, 만료된 사용자 인증서는 안전하게 거부합니다. 비활성화 상태는 Runtime Host 재시작 후에도 유지됩니다.
 
+HTTPS 리다이렉트가 활성화된 경우 v0.2 설치기는 지정한 바인딩 주소와 공개 TLS 포트에서 설정 상태와 HTML을 확인합니다. 로컬 Runtime Host는 Docker Compose를 통해 설정된 호스트명을 확인하고 자체 서명 또는 직접 등록한 인증서의 공개 인증서만 전달합니다. 개인키는 컨테이너 밖으로 내보내지 않습니다. ACME와 구버전 이미지는 시스템의 인증서 신뢰 설정이 필요합니다. 인증서 불일치 등으로 검증에 실패하면 기존 Generation 상태에 따른 재시도 정책이 적용됩니다.
+
 ## 일반 운영
 
 Installer는 생성된 Compose 파일을 참조하는 정확한 project/file command prefix를 출력합니다. 모든 동작에 그 prefix를 사용하세요.

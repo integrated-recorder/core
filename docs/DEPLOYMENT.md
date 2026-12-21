@@ -65,6 +65,8 @@ Existing installs retain their release pin, data volume, archive path and bind s
 
 The HTTPS status separates the saved HTTP redirect preference from whether redirects are currently active. Disabling HTTPS stops the TLS listener and HTTP redirects while preserving the certificate mode, hosts, certificate/private key, and redirect preference. The settings page moves the current browser from the HTTPS URL to the published HTTP port and preserves the authenticated session and CSRF token. **Re-enable saved HTTPS settings** starts the existing configuration again; it reuses a valid certificate, renews a near-expiry self-signed certificate under the existing policy, and refuses an expired custom certificate. A disabled configuration remains disabled after Runtime Host restart.
 
+When HTTPS redirection is active, the v0.2 installer checks setup status and HTML on the configured bind address and published TLS port. The local Runtime Host confirms the configured name and supplies the public leaf for self-signed or uploaded certificates through Docker Compose. Private keys stay inside the container. ACME and older images require system certificate trust. A certificate mismatch or failed verification leaves the normal generation-aware retry policy in effect.
+
 ## Normal operation
 
 The installer prints the exact project/file command prefix for the generated Compose file. Use that prefix for each operation:

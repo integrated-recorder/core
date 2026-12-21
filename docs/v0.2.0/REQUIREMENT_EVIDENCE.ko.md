@@ -19,6 +19,8 @@
 
 ## 실행 증거
 
+- `135afda5` [Linux WebKit 수신 시험](https://github.com/integrated-recorder/core/actions/runs/50747116433/job/156595353593), Chrome 다중 프로세스, Go race, 프런트엔드, Production E2E 성공. 일반 Go에서 `TestReplicaSourceCapture`의 수명주기 충돌이 발생했다. 변경 전 Mac 100회에서 자연 재현되지는 않았다. `a4b22c86`에서 ENDLIST 완료와 워커 종료 사이를 모사했다. 기존 10초 이내 단독 충돌만 다시 확인하며 영속화 오류는 즉시 반환한다. 실제 HLS 캡처·봉인 및 모사 시험 일반 100회, race 20회 통과. 제품 봉인 조건은 변경하지 않았다.
+
 - M8 `48506a78` [Linux WebKit](https://github.com/integrated-recorder/core/actions/runs/50745485137/job/156590188691)에서 HTTPS 수신 브라우저가 Credential Management API 없이 제안 조회와 복제에 성공했다. 재생 위치 0초에서 실패했다. 시험이 기존에 무시하던 play() 거부를 전달하고 미디어 준비 후 재생을 시작하도록 변경했다. Mac WebKit 직접 및 로컬 TURN에서 재생·탐색·재접속·복원·폐기·재시작을 확인했다.
 
 - M7/M8 `427b1244` [CI](https://github.com/integrated-recorder/core/actions/runs/50743876622)에서 RC12 일반·race 및 Chrome 제품 경로 통과. 별도 Linux WebKit 작업은 복제 제안 조회 응답을 받지 못했다. `66bba7b8`에서 HTTPS 수신에만 불필요한 Credential Management API 의존성을 제거했다. 신원 위임, 대상 권한, 명시적 동의, Passkey 등록·로그인 조건은 유지한다. 해당 API가 없는 경우와 안전하지 않은 컨텍스트를 포함한 프런트엔드 350개 시험 및 Mac WebKit 직접·로컬 TURN 통과. Mac 엔진은 이 API를 제공하므로 API 부재는 단위시험에서 별도로 재현했다.

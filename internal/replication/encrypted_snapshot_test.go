@@ -25,6 +25,7 @@ import (
 	"github.com/integrated-recorder/core/internal/archivesnapshot"
 	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
+	"github.com/integrated-recorder/core/internal/domain"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
@@ -791,7 +792,7 @@ func TestRestoreSnapshotRebuildsInitMapAndVODOrderWithoutChangingBytes(t *testin
 	initCoordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: "main", SourceEpoch: 1, DiscontinuitySequence: 1, Sequence: 1, Kind: archiveindex.ObjectInit}
 	repeatedInitCoordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: "main", SourceEpoch: 1, DiscontinuitySequence: 1, Sequence: 2, Kind: archiveindex.ObjectInit}
 	firstCoordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: "main", SourceEpoch: 1, DiscontinuitySequence: 1, Sequence: 1, Kind: archiveindex.ObjectMedia}
-	secondCoordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: "main", SourceEpoch: 1, DiscontinuitySequence: 1, Sequence: 2, Kind: archiveindex.ObjectMedia}
+	secondCoordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: "main", SourceEpoch: 1, DiscontinuitySequence: 2, Sequence: 2, Kind: archiveindex.ObjectMedia}
 	apply := func(coordinate archiveindex.Coordinate, claimID string, payload []byte, duration float64, initIdentity string) {
 		t.Helper()
 		digest := sha256.Sum256(payload)
@@ -800,6 +801,7 @@ func TestRestoreSnapshotRebuildsInitMapAndVODOrderWithoutChangingBytes(t *testin
 			AcquiredAt: time.Date(2026, 11, 3, 1, 0, 0, 0, time.UTC), PayloadPath: "recordings/private/" + claimID,
 			Size: int64(len(payload)), SHA256: hex.EncodeToString(digest[:]), Verification: archiveindex.VerificationVerified,
 			Duration: duration, InitIdentity: initIdentity,
+			ByteRange: &domain.ByteRange{Offset: 128, Length: uint64(len(payload))},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -845,6 +847,11 @@ func TestRestoreSnapshotRebuildsInitMapAndVODOrderWithoutChangingBytes(t *testin
 	trackPlaylist, err := os.ReadFile(filepath.Join(destination, filepath.FromSlash(manifest.TrackPlaylists[0].Path)))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !bytes.Contains(trackPlaylist, []byte("#EXT-X-MEDIA-SEQUENCE:0\n")) ||
+		!bytes.Contains(trackPlaylist, []byte("#EXT-X-DISCONTINUITY\n#EXTINF:2.5,")) ||
+		bytes.Contains(trackPlaylist, []byte("BYTERANGE")) {
+		t.Fatalf("invalid restored timeline or repeated source range: %s", trackPlaylist)
 	}
 	initPath := objects[initCoordinate].Path
 	firstPath := objects[firstCoordinate].Path

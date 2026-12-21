@@ -146,11 +146,18 @@ func buildRestoredMediaPlaylist(track string, media []archivesnapshot.Object, by
 	output.WriteString(strconv.FormatInt(targetDuration, 10))
 	output.WriteByte('\n')
 	output.WriteString("#EXT-X-MEDIA-SEQUENCE:")
-	output.WriteString(strconv.FormatUint(media[0].Coordinate.Sequence, 10))
+	output.WriteString(strconv.FormatUint(media[0].TimelineOrdinal-1, 10))
 	output.WriteByte('\n')
 	lastInit := ""
-	for _, object := range media {
-		if object.Discontinuity {
+	for i, object := range media {
+		discontinuity := object.Discontinuity
+		if i > 0 {
+			prev, cur := media[i-1].Coordinate, object.Coordinate
+			discontinuity = discontinuity || prev.SourceEpoch != cur.SourceEpoch ||
+				prev.DiscontinuitySequence != cur.DiscontinuitySequence ||
+				(cur.Sequence > prev.Sequence && cur.Sequence-prev.Sequence > 1)
+		}
+		if discontinuity {
 			output.WriteString("#EXT-X-DISCONTINUITY\n")
 		}
 		if object.InitIdentity != lastInit {

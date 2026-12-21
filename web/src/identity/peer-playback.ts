@@ -92,7 +92,7 @@ export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], ma
   }
 
   const snapshotObjects = snapshot.content.objects
-  const initIDs = new Map<string, string>()
+  const initByTrack = new Map<string, Map<string, PeerPlaybackObject>>()
   const objects = new Map<string, PeerPlaybackObject>()
   for (const object of snapshotObjects) {
     const key = coordinateKey(object.coordinate)
@@ -107,9 +107,17 @@ export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], ma
     encrypted.descriptor.plaintextSha256 = object.plaintext_sha256
     if (object.coordinate.kind === 'init') {
       if (!object.init_identity) throw new TypeError('remote archive init object has no stable identity')
-      const previous = initIDs.get(object.init_identity)
-      if (previous && previous !== encrypted.objectID) throw new TypeError('remote archive init identity is ambiguous')
-      initIDs.set(object.init_identity, encrypted.objectID)
+      const track = object.coordinate.track_id
+      const maps = initByTrack.get(track) ?? new Map<string, PeerPlaybackObject>()
+      const previous = maps.get(object.init_identity)
+      if (previous && (previous.descriptor.plaintextSha256 !== object.plaintext_sha256
+        || previous.descriptor.plaintextSize !== object.plaintext_size)) {
+        throw new TypeError('remote archive init identity is ambiguous')
+      }
+      // Keep every encrypted coordinate, but reference the first identical
+      // map in canonical snapshot order, just like the restored VOD view.
+      if (!previous) maps.set(object.init_identity, encrypted)
+      initByTrack.set(track, maps)
     }
     objects.set(encrypted.objectID, encrypted)
   }
@@ -146,12 +154,12 @@ export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], ma
         const key = coordinateKey(item.coordinate)
         const encrypted = manifestObjects.get(key)
         if (!encrypted || !objects.has(encrypted.objectID)) throw new TypeError('remote archive media object is unavailable')
-        if (previous && (item.coordinate.source_epoch !== previous.coordinate.source_epoch
+        if (item.discontinuity || (previous && (item.coordinate.source_epoch !== previous.coordinate.source_epoch
           || item.coordinate.discontinuity_sequence !== previous.coordinate.discontinuity_sequence
-          || item.coordinate.sequence !== previous.coordinate.sequence + 1
-          || item.discontinuity)) entries.push('#EXT-X-DISCONTINUITY')
+          || item.coordinate.sequence !== previous.coordinate.sequence + 1))) entries.push('#EXT-X-DISCONTINUITY')
+        if (previousInit && !item.init_identity) throw new TypeError('remote archive cannot clear a previous init map')
         if (item.init_identity && item.init_identity !== previousInit) {
-          const initObjectID = initIDs.get(item.init_identity)
+          const initObjectID = initByTrack.get(trackID)?.get(item.init_identity)?.objectID
           if (!initObjectID || !objects.has(initObjectID)) throw new TypeError('remote archive init object is unavailable')
           entries.push(`#EXT-X-MAP:URI="${PEER_OBJECT_URL}${encodeURIComponent(initObjectID)}"`)
           previousInit = item.init_identity
@@ -166,7 +174,7 @@ export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], ma
         previous = item
       }
       return ['#EXTM3U', '#EXT-X-VERSION:7', `#EXT-X-TARGETDURATION:${targetDuration}`,
-        `#EXT-X-MEDIA-SEQUENCE:${media[0].coordinate.sequence}`, '#EXT-X-PLAYLIST-TYPE:VOD', ...entries, '#EXT-X-ENDLIST', ''].join('\n')
+        `#EXT-X-MEDIA-SEQUENCE:${media[0].timeline_ordinal - 1}`, '#EXT-X-PLAYLIST-TYPE:VOD', ...entries, '#EXT-X-ENDLIST', ''].join('\n')
     },
   }
 }

@@ -104,6 +104,47 @@ describe('encrypted peer HLS playback', () => {
     expect(playlist).toContain('#EXT-X-ENDLIST')
   })
 
+  it('uses playback ordinals and emits a single marker for each timeline boundary', () => {
+    const { snapshot, manifest } = fixture()
+    snapshot.content.objects[1].discontinuity = true
+    snapshot.content.objects[2].discontinuity = true
+    snapshot.content.objects[2].coordinate.discontinuity_sequence = 1
+    manifest.objects[2].coordinate.discontinuity_sequence = 1
+    const playlist = createPeerPlaybackPlan(snapshot, manifest).playlist('main')
+    expect(playlist).toContain('#EXT-X-MEDIA-SEQUENCE:0\n')
+    expect(playlist).toContain('#EXT-X-DISCONTINUITY\n#EXT-X-MAP:')
+    expect(playlist).toContain('#EXT-X-DISCONTINUITY\n#EXTINF:3,')
+    expect(playlist.match(/#EXT-X-DISCONTINUITY\n/gu)).toHaveLength(2)
+  })
+
+  it('retains the first byte-identical init in a track and rejects conflicting map bytes', () => {
+    const { snapshot, manifest } = fixture()
+    const init = snapshot.content.objects[0]
+    const coordinate = { ...init.coordinate, kind: 'init' as const, sequence: 7 }
+    const repeated = { ...init, coordinate }
+    snapshot.content.objects.splice(1, 0, repeated)
+    const repeatedID = `ob_${'G'.repeat(43)}`
+    manifest.objects.push({ ...manifest.objects[0], coordinate, object_id: repeatedID })
+    const plan = createPeerPlaybackPlan(snapshot, manifest)
+    expect(plan.objects.size).toBe(4)
+    expect(plan.playlist('main')).toContain(initID)
+    expect(plan.playlist('main')).not.toContain(repeatedID)
+    repeated.plaintext_size++
+    expect(() => createPeerPlaybackPlan(snapshot, manifest)).toThrow('ambiguous')
+    repeated.plaintext_size--
+    repeated.plaintext_sha256 = `sha256:${'7'.repeat(64)}`
+    expect(() => createPeerPlaybackPlan(snapshot, manifest)).toThrow('ambiguous')
+  })
+
+  it('never carries an init map into unmapped media or borrows one from another track', () => {
+    const { snapshot, manifest } = fixture()
+    snapshot.content.objects[2].init_identity = ''
+    expect(() => createPeerPlaybackPlan(snapshot, manifest).playlist('main')).toThrow('init')
+    snapshot.content.objects[0].coordinate.track_id = 'audio'
+    manifest.objects[0].coordinate.track_id = 'audio'
+    expect(() => createPeerPlaybackPlan(snapshot, manifest).playlist('main')).toThrow('init')
+  })
+
   it('fails closed when a media object references an unavailable init map', () => {
     const { snapshot, manifest } = fixture()
     manifest.objects = manifest.objects.filter(object => object.object_id !== initID)

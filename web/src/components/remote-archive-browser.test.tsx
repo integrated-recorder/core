@@ -747,6 +747,41 @@ describe('remote archive browser', () => {
     expect(dek.every(byte => byte === 0)).toBe(true)
   })
 
+  it.each(['only B', 'A now usable', 'epoch changed', 'B empty', 'B timeout'])('pins reconnect authorization to the previous provider and epoch when %s', async change => {
+    const { start, dek, epochs, client, requests } = prepareProviderPlayback()
+    await start()
+    await screen.findByText('확인된 키 Epoch: 7')
+    document.querySelector('video')!.currentTime = 2.5
+    const key = ['peerArchives', 'capabilities']
+    client.setQueryData(key, { ...capabilitiesWithRestore(), sessions: [] })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Recorder 연결이 끊겨')
+    expect(dek.every(byte => byte === 0)).toBe(true)
+    const next = capabilitiesWithRestore()
+    if (change === 'only B') next.sessions = next.sessions.filter(peer => peer.node_id === nodeB)
+    client.setQueryData(key, next)
+    expect(await screen.findByRole('status')).toHaveTextContent('Recorder 연결이 복구됐습니다.')
+    epochs.mockClear().mockImplementation(async node => {
+      if (node === nodeB && change === 'B timeout') throw new APIError(504, 'timeout', undefined, 'peer_archive_timeout')
+      return {
+        node_id: node, archive_id: archiveID, snapshot_id: scopedID,
+        key_epochs: node === nodeB && change === 'B empty' ? [] : change === 'epoch changed' ? ['8', '7'] : ['7'],
+      }
+    })
+    requests.length = 0
+    vi.mocked(openArchiveDEK).mockResolvedValue(new Uint8Array(32).fill(9))
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    if (change === 'only B' || change === 'A now usable') {
+      await screen.findByText('확인된 키 Epoch: 7')
+      expect(players[1]?.startPosition).toBe(2.5)
+    } else {
+      await screen.findByRole('alert')
+      expect(players).toHaveLength(1)
+      expect(requests.some(({ path }) => path.includes('/manifest?') || path.includes('/key-envelope?'))).toBe(false)
+    }
+    expect(epochs.mock.calls).toEqual([[nodeB, ownerSubjectID, archiveID, grantHash, scopedID]])
+  })
+
   it('discards late epochs when the replacement session changes identity during discovery', async () => {
     const { start, epochs, requests, client } = prepareProviderPlayback()
     let release!: () => void

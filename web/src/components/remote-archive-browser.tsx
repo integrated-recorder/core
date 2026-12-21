@@ -520,9 +520,17 @@ export function RemoteArchiveBrowser() {
   // Only discovery can move to another metadata-agreeing provider. Once an
   // epoch is selected, all reads and key material belong to that one scope.
   const selectProvider = async (source: ResolvedArchiveHead, grant: ArchiveGrant, attemptID: number,
-    lookup: typeof peerArchivesAPI.keyEpochs, recoveryIdentity?: string): Promise<PlaybackScope> => {
+    lookup: typeof peerArchivesAPI.keyEpochs, bookmark: PlaybackBookmark | null, recoveryIdentity?: string): Promise<PlaybackScope> => {
     const snapshotID = source.snapshot.snapshot_id
-    const providers = source.providers.filter(peer => recoveryIdentity === undefined || peer.identity_id === recoveryIdentity)
+    // Reauthorizing a bookmark must never silently start a different playback session.
+    if (bookmark && (bookmark.ownerSubjectID !== grant.owner_subject_id || bookmark.archiveID !== grant.archive_id ||
+      bookmark.grantHash !== grant.grant_hash || bookmark.snapshotID !== snapshotID ||
+      bookmark.nodeID !== source.node_id || bookmark.identityID !== source.peerIdentityID)) {
+      throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
+    }
+    const providers = source.providers.filter(peer =>
+      (!bookmark || (peer.node_id === bookmark.nodeID && peer.identity_id === bookmark.identityID)) &&
+      (recoveryIdentity === undefined || peer.identity_id === recoveryIdentity))
     if (!providers.length) throw new Error(t('identity.remotePlaybackWrongRecovery'))
     for (const peer of providers) {
       const scope = {
@@ -554,6 +562,7 @@ export function RemoteArchiveBrowser() {
         previous = BigInt(epoch)
       }
       const keyEpoch = response.key_epochs[0]
+      if (bookmark && keyEpoch !== bookmark.keyEpoch) throw new Error(t('identity.remotePlaybackNoKeyEpoch'))
       if (!keyEpoch) continue
       setSelectedSnapshot({ ...source, node_id: scope.nodeID, peerIdentityID: scope.identityID })
       setNodeID(scope.nodeID)
@@ -648,7 +657,7 @@ export function RemoteArchiveBrowser() {
       recoveryKeysRef.current = keys
       entropy.fill(0)
       entropy = null
-      const scope = await selectProvider(selectedSnapshot, selectedGrant, attemptID, peerArchivesAPI.keyEpochs, keys.identityId)
+      const scope = await selectProvider(selectedSnapshot, selectedGrant, attemptID, peerArchivesAPI.keyEpochs, bookmark, keys.identityId)
       assertProvider(scope, attemptID)
       const { nodeID: supplier, ownerSubjectID, archiveID, grantHash: hash, snapshotID, keyEpoch } = scope
       const [manifest, envelope] = await Promise.all([
@@ -713,7 +722,7 @@ export function RemoteArchiveBrowser() {
       }
 
       const snapshot = selectedSnapshot.snapshot
-      const scope = await selectProvider(selectedSnapshot, selectedGrant, attemptID, globalIdentityAPI.sessionKeyEpochs)
+      const scope = await selectProvider(selectedSnapshot, selectedGrant, attemptID, globalIdentityAPI.sessionKeyEpochs, bookmark)
       assertProvider(scope, attemptID)
       const { nodeID: supplier, keyEpoch: epoch } = scope
       const [manifest, envelope] = await Promise.all([

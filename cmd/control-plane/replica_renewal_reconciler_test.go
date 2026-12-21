@@ -175,6 +175,16 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 		t.Fatalf("renewed retired epoch: signed=%t err=%v", store.request.OwnerSignature != "", err)
 	}
 	currentEpoch = 1
+	// Both earlier keys authorize replication but cannot extend the six-hour reservation.
+	for key, short := range map[string]authority.Grant{"early-source": grant.Grant, "early-provider": providerGrant} {
+		short.ExpiresAt = item.Offer.Offer.ExpiresAt
+		short.Nonce = base64.RawURLEncoding.EncodeToString([]byte(stringsRepeat(key, 4)[:32]))
+		signed, err := authority.SignGrant(short, identityPrivate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner.Grants[key] = []authority.SignedGrant{signed}
+	}
 	if err := reconciler.Reconcile(context.Background(), now); err != nil {
 		t.Fatalf("owner-approved renewal pass: %v", err)
 	}
@@ -188,6 +198,9 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 	if err != nil || !ed25519.Verify(ed25519.PublicKey(nodePublic), append([]byte("IR/replica-lease/v1/renew\x00"), canonical...), mustDecodeSignature(t, request.OwnerSignature)) {
 		t.Fatalf("renewal request signature is invalid: %v", err)
 	}
+
+	delete(owner.Grants, "early-source")
+	delete(owner.Grants, "early-provider")
 
 	// The second lease can expire during the first peer exchange.
 	second := item

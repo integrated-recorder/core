@@ -223,9 +223,13 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 	if strconv.FormatUint(epoch, 10) != offer.KeyEpoch {
 		return nil
 	}
+	currentExpiry := item.ReservationExpiry()
 	grantFor := func(id string) []authority.SignedGrant {
 		return replicaRenewalGrant(owner, id, offer.ArchiveID, offer.SnapshotID,
 			func(candidate []authority.SignedGrant) error {
+				if !replicaTermDeadline(now, candidate, nil).After(currentExpiry) {
+					return errors.New("grant cannot extend replica reservation")
+				}
 				return r.owners.AuthorizeChain(offer.OwnerSubjectID, candidate, r.resolve, now,
 					authority.Principal{Kind: authority.PrincipalNode, ID: id}, offer.ArchiveID, offer.SnapshotID, "archive.replicate")
 			})
@@ -235,7 +239,7 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 		return nil
 	}
 	expiresAt := replicaTermDeadline(now, chain, providerChain)
-	if !expiresAt.After(item.ReservationExpiry()) {
+	if !expiresAt.After(currentExpiry) {
 		return nil
 	}
 	renewal := lease.Renewal{

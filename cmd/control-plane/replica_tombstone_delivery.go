@@ -20,6 +20,7 @@ import (
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
 	"github.com/integrated-recorder/core/internal/peerprotocol"
+	"github.com/integrated-recorder/core/internal/replicacoordinator"
 )
 
 const (
@@ -220,9 +221,9 @@ func (r *replicaTombstoneDeliveryReconciler) Reconcile(ctx context.Context, now 
 			tombstone := target.tombstone
 			decision := tombstone.Signed.Tombstone
 			passCtx, cancel := context.WithTimeout(ctx, tombstoneDeliveryTimeout)
-			if !peerSessionConnected(r.peers.List(), target.identityID, target.targetNodeID) {
+			if !replicacoordinator.SessionConnected(r.peers.List(), target.identityID, target.targetNodeID) {
 				connectErr := r.peers.Connect(passCtx, target.identityID, target.targetNodeID)
-				if connectErr != nil && !peerSessionConnected(r.peers.List(), target.identityID, target.targetNodeID) {
+				if connectErr != nil && !replicacoordinator.SessionConnected(r.peers.List(), target.identityID, target.targetNodeID) {
 					cancel()
 					pending = true
 					continue
@@ -436,15 +437,6 @@ func replicaTombstoneProviderTargets(
 		}
 	}
 	return byArchive, unresolved
-}
-
-func peerSessionConnected(sessions []peerapi.SessionInfo, identityID, nodeID string) bool {
-	for _, session := range sessions {
-		if session.IdentityID == identityID && session.NodeID == nodeID {
-			return true
-		}
-	}
-	return false
 }
 
 func containsArchiveID(archives []string, archiveID string) bool {

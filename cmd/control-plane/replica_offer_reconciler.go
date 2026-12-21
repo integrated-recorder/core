@@ -24,11 +24,11 @@ import (
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
 	"github.com/integrated-recorder/core/internal/recorderengine"
+	"github.com/integrated-recorder/core/internal/replicacoordinator"
 	"github.com/integrated-recorder/core/internal/replication"
 )
 
 const (
-	automaticReplicaOfferTTL      = 7 * 24 * time.Hour
 	maxAutomaticReplicaOffersPass = 2
 	maxAutomaticReplicaProviders  = 128
 )
@@ -133,7 +133,7 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 		return errors.New("replica offer identity is unavailable")
 	}
 	identityState, err := r.resolve(localIdentity.IdentityID, "", now)
-	if err != nil || !replicaOfferIdentityUsable(identityState, localIdentity.IdentityID, now) {
+	if err != nil || !replicacoordinator.IdentityUsable(identityState, localIdentity.IdentityID, now) {
 		return errors.New("replica offer identity is stale or frozen")
 	}
 	localNode, err := r.node.Info()
@@ -307,7 +307,7 @@ owners:
 					markFailed("lease_id")
 					break
 				}
-				expiresAt := replicaTermDeadline(issuedAt, chain, providerChain)
+				expiresAt := replicacoordinator.TermDeadline(issuedAt, chain, providerChain)
 				if !expiresAt.After(clock().UTC()) {
 					continue
 				}
@@ -375,7 +375,7 @@ func (r *replicaOfferReconciler) refreshOffer(ctx context.Context, owner authori
 		return nil, authority.ErrDenied
 	}
 	current, err := r.resolve(source.IdentityID, "", now)
-	if err != nil || !replicaOfferIdentityUsable(current, source.IdentityID, now) || current.HeadHash != source.HeadHash {
+	if err != nil || !replicacoordinator.IdentityUsable(current, source.IdentityID, now) || current.HeadHash != source.HeadHash {
 		return nil, authority.ErrDenied
 	}
 	connected := automaticReplicaProviders(localID, current, r.resolve, r.peers.List(), now)
@@ -396,15 +396,6 @@ func (r *replicaOfferReconciler) refreshOffer(ctx context.Context, owner authori
 	return r.authorizedReplicaOfferChain(fresh, now, providerID, archiveID, snapshot.SnapshotID), nil
 }
 
-func replicaOfferIdentityUsable(state authority.IdentityState, identityID string, now time.Time) bool {
-	if !peerapi.IdentityHeadFresh(state, identityID, now) {
-		return false
-	}
-	rootPublic := state.CurrentKeys[authority.PrincipalIdentity+":"+identityID]
-	derivedIdentity, err := identityprotocol.IdentityID(rootPublic)
-	return err == nil && derivedIdentity == identityID
-}
-
 func (r *replicaOfferReconciler) authorizedReplicaOfferChain(owner authority.AuthoritySnapshot, now time.Time, localNodeID, archiveID, snapshotID string) []authority.SignedGrant {
 	hashes := make([]string, 0, len(owner.Grants))
 	for hash := range owner.Grants {
@@ -413,7 +404,7 @@ func (r *replicaOfferReconciler) authorizedReplicaOfferChain(owner authority.Aut
 	sort.Strings(hashes)
 	for _, hash := range hashes {
 		chain := owner.Grants[hash]
-		if !replicaGrantTargets(chain, authority.Principal{Kind: authority.PrincipalNode, ID: localNodeID}, archiveID, snapshotID) {
+		if !replicacoordinator.GrantTargets(chain, authority.Principal{Kind: authority.PrincipalNode, ID: localNodeID}, archiveID, snapshotID) {
 			continue
 		}
 		if r.authority.AuthorizeChain(owner.Subject.ID, chain, r.resolve, now,
@@ -439,7 +430,7 @@ func (r *replicaOfferReconciler) authorizedReplicaProviders(owner authority.Auth
 		principal := authority.Principal{Kind: authority.PrincipalNode, ID: providerID}
 		for _, hash := range hashes {
 			chain := owner.Grants[hash]
-			if !replicaGrantTargets(chain, principal, archiveID, snapshotID) {
+			if !replicacoordinator.GrantTargets(chain, principal, archiveID, snapshotID) {
 				continue
 			}
 			if r.authority.AuthorizeChain(owner.Subject.ID, chain, r.resolve, now, principal,
@@ -451,23 +442,6 @@ func (r *replicaOfferReconciler) authorizedReplicaProviders(owner authority.Auth
 	}
 	sort.Strings(result)
 	return result
-}
-
-func replicaGrantTargets(chain []authority.SignedGrant, audience authority.Principal, archiveID, snapshotID string) bool {
-	if len(chain) == 0 {
-		return false
-	}
-	grant := chain[len(chain)-1].Grant
-	if grant.Audience != audience || grant.ArchiveID != archiveID ||
-		(grant.SnapshotID != "" && grant.SnapshotID != snapshotID) {
-		return false
-	}
-	for _, action := range grant.Actions {
-		if action == "archive.replicate" {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *replicaOfferReconciler) preparedRecoveryEnvelope(snapshot archivesnapshot.Snapshot, state authority.IdentityState,
@@ -517,7 +491,7 @@ func automaticReplicaProviders(localNodeID string, sourceState authority.Identit
 		state := sourceState
 		if session.IdentityID != sourceState.IdentityID {
 			resolved, err := resolve(session.IdentityID, "", now)
-			if err != nil || !replicaOfferIdentityUsable(resolved, session.IdentityID, now) {
+			if err != nil || !replicacoordinator.IdentityUsable(resolved, session.IdentityID, now) {
 				continue
 			}
 			state = resolved

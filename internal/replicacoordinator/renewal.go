@@ -1,14 +1,18 @@
-package main
+// Package replicacoordinator schedules owner-authorized replica maintenance.
+package replicacoordinator
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/integrated-recorder/core/internal/archivecatalog"
 	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
@@ -20,9 +24,10 @@ import (
 )
 
 const (
-	replicaRenewalLeadTime = 24 * time.Hour
-	maxReplicaRenewalsPass = 2
-	replicaRenewalTimeout  = 30 * time.Second
+	automaticReplicaOfferTTL = 7 * 24 * time.Hour
+	replicaRenewalLeadTime   = 24 * time.Hour
+	maxReplicaRenewalsPass   = 2
+	replicaRenewalTimeout    = 30 * time.Second
 )
 
 type replicaRenewalLeaseStore interface {
@@ -37,7 +42,7 @@ type replicaRenewalNode interface {
 	peerapi.PeerCommandSigner
 }
 
-type replicaRenewalPeers interface {
+type RenewalPeers interface {
 	List() []peerapi.SessionInfo
 	Connect(context.Context, string, string) error
 	RenewReplicaLease(context.Context, string, peerapi.RequestScope, *lease.Store, *replication.Store, peerapi.ReplicaRenewalSigner, string, string, string) (lease.Lease, error)
@@ -54,7 +59,7 @@ type replicaRenewalReconciler struct {
 		AuthorizeChain(string, []authority.SignedGrant, authority.AuthorityIdentityResolver, time.Time, authority.Principal, string, string, string) error
 	}
 	node        replicaRenewalNode
-	peers       replicaRenewalPeers
+	peers       RenewalPeers
 	store       *lease.Store
 	ciphertexts *replication.Store
 	maxPerPass  int
@@ -63,6 +68,38 @@ type replicaRenewalReconciler struct {
 
 	mu       sync.Mutex
 	cursorID string
+}
+
+// RenewalConfig wires the same maintenance pass on source and provider.
+type RenewalConfig struct {
+	Leases      *lease.Store
+	Identity    *globalidentity.Store
+	Resolve     authority.AuthorityIdentityResolver
+	Owners      *authority.Store
+	Node        *nodeidentity.Store
+	Peers       RenewalPeers
+	Catalog     *archivecatalog.Store
+	Ciphertexts *replication.Store
+}
+
+// NewRenewalPass rejects incomplete wiring before converting store pointers
+// into interfaces, where a typed nil could otherwise pass the runtime checks.
+func NewRenewalPass(c RenewalConfig) lease.MaintenancePass {
+	if c.Leases == nil || c.Identity == nil || c.Resolve == nil || c.Owners == nil ||
+		c.Node == nil || c.Peers == nil || c.Catalog == nil || c.Ciphertexts == nil {
+		return func(context.Context, time.Time) error { return lease.ErrDenied }
+	}
+	reconciler := &replicaRenewalReconciler{
+		sourceEpoch: func(ctx context.Context, archiveID, snapshotID string) (uint64, error) {
+			snapshot, err := c.Catalog.Snapshot(ctx, archiveID, snapshotID)
+			if err != nil {
+				return 0, err
+			}
+			return c.Ciphertexts.LatestBundleEpoch(snapshot)
+		},
+		leases: c.Leases, identity: c.Identity, resolve: c.Resolve, owners: c.Owners, node: c.Node, peers: c.Peers, store: c.Leases, ciphertexts: c.Ciphertexts,
+	}
+	return reconciler.Reconcile
 }
 
 // Reconcile begins owner-authorized renewals on source leases and completes
@@ -81,7 +118,7 @@ func (r *replicaRenewalReconciler) Reconcile(ctx context.Context, at time.Time) 
 		return errors.New("replica renewal identity is unavailable")
 	}
 	identityState, err := r.resolve(localIdentity.IdentityID, "", now)
-	if err != nil || !replicaOfferIdentityUsable(identityState, localIdentity.IdentityID, now) {
+	if err != nil || !IdentityUsable(identityState, localIdentity.IdentityID, now) {
 		return errors.New("replica renewal identity is stale or frozen")
 	}
 	info, err := r.node.Info()
@@ -91,7 +128,7 @@ func (r *replicaRenewalReconciler) Reconcile(ctx context.Context, at time.Time) 
 	localPublic, err := base64.RawURLEncoding.DecodeString(info.PublicKey)
 	localID, idErr := identityprotocol.NodeID(localPublic)
 	if err != nil || idErr != nil || localID != info.NodeID ||
-		!equalPublicKey(identityState.CurrentKeys[authority.PrincipalNode+":"+info.NodeID], localPublic) {
+		!bytes.Equal(identityState.CurrentKeys[authority.PrincipalNode+":"+info.NodeID], localPublic) {
 		return errors.New("replica renewal Node is not currently delegated")
 	}
 	items, tombstones, err := r.leases.Snapshot(ctx)
@@ -153,8 +190,8 @@ func (r *replicaRenewalReconciler) Reconcile(ctx context.Context, at time.Time) 
 		if current.After(now) {
 			now = current
 			identityState, err = r.resolve(localIdentity.IdentityID, "", now)
-			if err != nil || !replicaOfferIdentityUsable(identityState, localIdentity.IdentityID, now) ||
-				!equalPublicKey(identityState.CurrentKeys[authority.PrincipalNode+":"+info.NodeID], localPublic) {
+			if err != nil || !IdentityUsable(identityState, localIdentity.IdentityID, now) ||
+				!bytes.Equal(identityState.CurrentKeys[authority.PrincipalNode+":"+info.NodeID], localPublic) {
 				return errors.New("replica renewal delegation is no longer current")
 			}
 		}
@@ -204,7 +241,7 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 	owner, err := r.owners.Snapshot(offer.OwnerSubjectID, r.resolve, now)
 	if err != nil || owner.Frozen || owner.Subject.ID != offer.OwnerSubjectID ||
 		owner.Subject.Controller != (authority.Principal{Kind: authority.PrincipalIdentity, ID: identityID}) ||
-		!containsArchiveID(owner.ArchiveIDs, offer.ArchiveID) || !authority.ValidReplicationPolicy(owner.ReplicationPolicy) ||
+		!slices.Contains(owner.ArchiveIDs, offer.ArchiveID) || !authority.ValidReplicationPolicy(owner.ReplicationPolicy) ||
 		owner.ReplicationPolicy.MinimumReplicas == "0" {
 		return nil
 	}
@@ -227,7 +264,7 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 	grantFor := func(id string) []authority.SignedGrant {
 		return replicaRenewalGrant(owner, id, offer.ArchiveID, offer.SnapshotID,
 			func(candidate []authority.SignedGrant) error {
-				if !replicaTermDeadline(now, candidate, nil).After(currentExpiry) {
+				if !TermDeadline(now, candidate, nil).After(currentExpiry) {
 					return errors.New("grant cannot extend replica reservation")
 				}
 				return r.owners.AuthorizeChain(offer.OwnerSubjectID, candidate, r.resolve, now,
@@ -238,7 +275,7 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 	if len(chain) == 0 || len(providerChain) == 0 {
 		return nil
 	}
-	expiresAt := replicaTermDeadline(now, chain, providerChain)
+	expiresAt := TermDeadline(now, chain, providerChain)
 	if !expiresAt.After(currentExpiry) {
 		return nil
 	}
@@ -261,14 +298,14 @@ func (r *replicaRenewalReconciler) beginSourceRenewal(ctx context.Context, now t
 }
 
 // Neither initial placement nor an extension can outlive either grant chain.
-func replicaTermDeadline(now time.Time, chain, providerChain []authority.SignedGrant) time.Time {
+func TermDeadline(now time.Time, chain, providerChain []authority.SignedGrant) time.Time {
 	expiresAt := now.Add(automaticReplicaOfferTTL)
 	if maximum := now.Add(lease.MaxLeaseDuration); expiresAt.After(maximum) {
 		expiresAt = maximum
 	}
 	for _, grants := range [][]authority.SignedGrant{chain, providerChain} {
 		for _, signed := range grants {
-			grantExpiry := parseReplicaExpiry(signed.Grant.ExpiresAt)
+			grantExpiry, _ := time.Parse(time.RFC3339, signed.Grant.ExpiresAt)
 			if grantExpiry.Before(expiresAt) {
 				expiresAt = grantExpiry
 			}
@@ -286,7 +323,7 @@ func replicaRenewalGrant(owner authority.AuthoritySnapshot, nodeID, archiveID, s
 	sort.Strings(keys)
 	for _, key := range keys {
 		chain := owner.Grants[key]
-		if replicaGrantTargets(chain, authority.Principal{Kind: authority.PrincipalNode, ID: nodeID}, archiveID, snapshotID) && authorize(chain) == nil {
+		if GrantTargets(chain, authority.Principal{Kind: authority.PrincipalNode, ID: nodeID}, archiveID, snapshotID) && authorize(chain) == nil {
 			return chain
 		}
 	}
@@ -298,7 +335,7 @@ func (r *replicaRenewalReconciler) completeProviderRenewal(ctx context.Context, 
 	offer := item.Offer.Offer
 	owner, err := r.owners.Snapshot(offer.OwnerSubjectID, r.resolve, now)
 	if err != nil || owner.Frozen || owner.Subject.ID != offer.OwnerSubjectID ||
-		!containsArchiveID(owner.ArchiveIDs, offer.ArchiveID) {
+		!slices.Contains(owner.ArchiveIDs, offer.ArchiveID) {
 		return nil
 	}
 	sourceIdentityID := owner.Subject.Controller.ID
@@ -306,7 +343,7 @@ func (r *replicaRenewalReconciler) completeProviderRenewal(ctx context.Context, 
 		return nil
 	}
 	sourceState, err := r.resolve(sourceIdentityID, "", now)
-	if err != nil || !replicaOfferIdentityUsable(sourceState, sourceIdentityID, now) {
+	if err != nil || !IdentityUsable(sourceState, sourceIdentityID, now) {
 		return nil
 	}
 	sourceKey := sourceState.CurrentKeys[authority.PrincipalNode+":"+offerActorID(item)]
@@ -317,7 +354,7 @@ func (r *replicaRenewalReconciler) completeProviderRenewal(ctx context.Context, 
 	if err != nil || derivedSource != offerActorID(item) {
 		return nil
 	}
-	if !replicaOfferIdentityUsable(localState, identityID, now) {
+	if !IdentityUsable(localState, identityID, now) {
 		return nil
 	}
 	ownerGrant := replicaRenewalGrant(owner, localNodeID, offer.ArchiveID, offer.SnapshotID,
@@ -329,11 +366,11 @@ func (r *replicaRenewalReconciler) completeProviderRenewal(ctx context.Context, 
 		return nil
 	}
 	sourceNodeID := offerActorID(item)
-	if !peerSessionConnected(r.peers.List(), sourceIdentityID, sourceNodeID) {
+	if !SessionConnected(r.peers.List(), sourceIdentityID, sourceNodeID) {
 		connectCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		connectErr := r.peers.Connect(connectCtx, sourceIdentityID, sourceNodeID)
 		cancel()
-		if connectErr != nil && !peerSessionConnected(r.peers.List(), sourceIdentityID, sourceNodeID) {
+		if connectErr != nil && !SessionConnected(r.peers.List(), sourceIdentityID, sourceNodeID) {
 			return errors.New("replica renewal source is unavailable")
 		}
 	}
@@ -358,3 +395,38 @@ func (r *replicaRenewalReconciler) completeProviderRenewal(ctx context.Context, 
 }
 
 func offerActorID(item lease.Lease) string { return item.Offer.Actor.ID }
+
+func IdentityUsable(state authority.IdentityState, identityID string, now time.Time) bool {
+	if !peerapi.IdentityHeadFresh(state, identityID, now) {
+		return false
+	}
+	rootPublic := state.CurrentKeys[authority.PrincipalIdentity+":"+identityID]
+	derivedIdentity, err := identityprotocol.IdentityID(rootPublic)
+	return err == nil && derivedIdentity == identityID
+}
+
+func GrantTargets(chain []authority.SignedGrant, audience authority.Principal, archiveID, snapshotID string) bool {
+	if len(chain) == 0 {
+		return false
+	}
+	grant := chain[len(chain)-1].Grant
+	if grant.Audience != audience || grant.ArchiveID != archiveID ||
+		(grant.SnapshotID != "" && grant.SnapshotID != snapshotID) {
+		return false
+	}
+	for _, action := range grant.Actions {
+		if action == "archive.replicate" {
+			return true
+		}
+	}
+	return false
+}
+
+func SessionConnected(sessions []peerapi.SessionInfo, identityID, nodeID string) bool {
+	for _, session := range sessions {
+		if session.IdentityID == identityID && session.NodeID == nodeID {
+			return true
+		}
+	}
+	return false
+}

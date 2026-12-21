@@ -1,4 +1,4 @@
-package main
+package replicacoordinator
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,7 +31,7 @@ func (s *renewalTestLeaseStore) Snapshot(context.Context) ([]lease.Lease, []leas
 }
 
 func (s *renewalTestLeaseStore) BeginPlannedRenewal(_ context.Context, request lease.SignedRenewalRequest, head string) (lease.Lease, error) {
-	if head != "sha256:"+stringsRepeat("e", 64) {
+	if head != "sha256:"+strings.Repeat("e", 64) {
 		return lease.Lease{}, lease.ErrDenied
 	}
 	s.request = request
@@ -87,10 +88,10 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerID := "os_" + stringsRepeat("a", 22)
-	archiveID := "arc_" + stringsRepeat("b", 22)
-	snapshotID := "snap_" + stringsRepeat("a", 64)
-	providerID := "nd_" + stringsRepeat("c", 22)
+	ownerID := "os_" + strings.Repeat("a", 22)
+	archiveID := "arc_" + strings.Repeat("b", 22)
+	snapshotID := "snap_" + strings.Repeat("a", 64)
+	providerID := "nd_" + strings.Repeat("c", 22)
 	identityKeyID, err := identityprotocol.KeyID(identityPublic)
 	if err != nil {
 		t.Fatal(err)
@@ -108,14 +109,14 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 		t.Fatal(err)
 	}
 	state := authority.IdentityState{
-		IdentityID: identityID, HeadHash: "sha256:" + stringsRepeat("b", 64),
+		IdentityID: identityID, HeadHash: "sha256:" + strings.Repeat("b", 64),
 		VerifiedAt: now.Add(-time.Minute), FreshUntil: now.Add(4 * time.Minute),
 		CurrentKeys: map[string]ed25519.PublicKey{
 			authority.PrincipalIdentity + ":" + identityID: identityPublic,
 			authority.PrincipalNode + ":" + info.NodeID:    nodePublic,
 		},
 	}
-	owner := authority.AuthoritySnapshot{HeadHash: "sha256:" + stringsRepeat("e", 64),
+	owner := authority.AuthoritySnapshot{HeadHash: "sha256:" + strings.Repeat("e", 64),
 		Subject:           authority.OwnerSubject{ID: ownerID, Controller: authority.Principal{Kind: authority.PrincipalIdentity, ID: identityID}},
 		ReplicationPolicy: authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "0", CapacityLimitBytes: "0", RelocateAfterGrace: true},
 		ArchiveIDs:        []string{archiveID}, Grants: map[string][]authority.SignedGrant{"renew": {grant}},
@@ -123,11 +124,11 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 	item := lease.Lease{
 		Offer: lease.SignedOffer{
 			Actor: authority.Principal{Kind: authority.PrincipalNode, ID: info.NodeID},
-			Offer: lease.Offer{LeaseID: "rl_" + stringsRepeat("d", 22), OwnerSubjectID: ownerID,
+			Offer: lease.Offer{LeaseID: "rl_" + strings.Repeat("d", 22), OwnerSubjectID: ownerID,
 				ArchiveID: archiveID, SnapshotID: snapshotID, ProviderNodeID: providerID,
 				KeyEpoch: "1", RenewalPolicy: "owner_approval", ExpiresAt: now.Add(6 * time.Hour).Format(time.RFC3339)},
 		},
-		OfferHash: "sha256:" + stringsRepeat("c", 64), Status: lease.StatusActive,
+		OfferHash: "sha256:" + strings.Repeat("c", 64), Status: lease.StatusActive,
 	}
 	if _, err := nodeStore.SignReplicaRenewalRequest(lease.Renewal{
 		Version: lease.ProtocolVersion, LeaseID: item.Offer.Offer.LeaseID, OfferHash: item.OfferHash,
@@ -164,7 +165,7 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 	providerGrant := grant.Grant
 	providerGrant.Audience.ID = providerID
 	providerGrant.ExpiresAt = now.Add(12 * time.Hour).Format(time.RFC3339)
-	providerGrant.Nonce = base64.RawURLEncoding.EncodeToString([]byte(stringsRepeat("p", 32)))
+	providerGrant.Nonce = base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("p", 32)))
 	signedProvider, err := authority.SignGrant(providerGrant, identityPrivate)
 	if err != nil {
 		t.Fatal(err)
@@ -178,7 +179,7 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 	// Both earlier keys authorize replication but cannot extend the six-hour reservation.
 	for key, short := range map[string]authority.Grant{"early-source": grant.Grant, "early-provider": providerGrant} {
 		short.ExpiresAt = item.Offer.Offer.ExpiresAt
-		short.Nonce = base64.RawURLEncoding.EncodeToString([]byte(stringsRepeat(key, 4)[:32]))
+		short.Nonce = base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat(key, 4)[:32]))
 		signed, err := authority.SignGrant(short, identityPrivate)
 		if err != nil {
 			t.Fatal(err)
@@ -204,7 +205,7 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 
 	// The second lease can expire during the first peer exchange.
 	second := item
-	second.Offer.Offer.LeaseID = "rl_" + stringsRepeat("e", 22)
+	second.Offer.Offer.LeaseID = "rl_" + strings.Repeat("e", 22)
 	for _, tc := range []struct {
 		name            string
 		delta, lifetime time.Duration
@@ -281,8 +282,8 @@ func TestReplicaRenewalDueUsesBoundedLeadWindow(t *testing.T) {
 
 func TestReplicaRenewalSelectionResumesProviderOutboxStates(t *testing.T) {
 	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
-	localNode := "nd_" + stringsRepeat("a", 22)
-	sourceNode := "nd_" + stringsRepeat("b", 22)
+	localNode := "nd_" + strings.Repeat("a", 22)
+	sourceNode := "nd_" + strings.Repeat("b", 22)
 	base := lease.Lease{Offer: lease.SignedOffer{
 		Actor: authority.Principal{Kind: authority.PrincipalNode, ID: sourceNode},
 		Offer: lease.Offer{ProviderNodeID: localNode, RenewalPolicy: "owner_approval", ExpiresAt: now.Add(72 * time.Hour).Format(time.RFC3339)},
@@ -351,14 +352,6 @@ func (renewalTestOwner) AuthorizeChain(string, []authority.SignedGrant, authorit
 	return nil
 }
 
-func stringsRepeat(value string, count int) string {
-	result := ""
-	for i := 0; i < count; i++ {
-		result += value
-	}
-	return result
-}
-
 func mustDecodeSignature(t *testing.T, encoded string) []byte {
 	t.Helper()
 	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
@@ -366,4 +359,19 @@ func mustDecodeSignature(t *testing.T, encoded string) []byte {
 		t.Fatal(err)
 	}
 	return decoded
+}
+
+type fakeIdentitySnapshotReader struct {
+	snapshot globalidentity.Snapshot
+	found    bool
+}
+
+func (f fakeIdentitySnapshotReader) Snapshot() (globalidentity.Snapshot, bool, error) {
+	return f.snapshot, f.found, nil
+}
+
+func TestReplicaRenewalIncompleteWiringDenied(t *testing.T) {
+	if err := NewRenewalPass(RenewalConfig{})(t.Context(), time.Now()); !errors.Is(err, lease.ErrDenied) {
+		t.Fatalf("incomplete renewal configuration: %v", err)
+	}
 }

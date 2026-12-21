@@ -11,6 +11,7 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -246,14 +247,14 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 		t.Fatal(err)
 	}
 	localState := authority.IdentityState{
-		IdentityID: localIdentityID, HeadHash: "sha256:" + stringsRepeat("a", 64), VerifiedAt: now.Add(-time.Minute), FreshUntil: now.Add(10 * time.Minute),
+		IdentityID: localIdentityID, HeadHash: "sha256:" + strings.Repeat("a", 64), VerifiedAt: now.Add(-time.Minute), FreshUntil: now.Add(10 * time.Minute),
 		CurrentKeys: map[string]ed25519.PublicKey{
 			authority.PrincipalIdentity + ":" + localIdentityID: localRootPublic,
 			authority.PrincipalNode + ":" + localNode.NodeID:    localNodePublic,
 		},
 	}
 	providerState := authority.IdentityState{
-		IdentityID: providerIdentityID, HeadHash: "sha256:" + stringsRepeat("b", 64), VerifiedAt: now.Add(-time.Minute), FreshUntil: now.Add(10 * time.Minute),
+		IdentityID: providerIdentityID, HeadHash: "sha256:" + strings.Repeat("b", 64), VerifiedAt: now.Add(-time.Minute), FreshUntil: now.Add(10 * time.Minute),
 		CurrentKeys: map[string]ed25519.PublicKey{
 			authority.PrincipalIdentity + ":" + providerIdentityID: providerRootPublic,
 			authority.PrincipalNode + ":" + providerNodeID:         providerNodePublic,
@@ -293,7 +294,7 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 			GrantChain: []authority.SignedGrant{{Signature: []byte("current")}},
 			Renewal:    lease.Renewal{ExpiresAt: now.Add(24 * time.Hour).Format(time.RFC3339)},
 		}},
-		OfferHash: "sha256:" + stringsRepeat("c", 64), Status: lease.StatusActive, Revision: "1",
+		OfferHash: "sha256:" + strings.Repeat("c", 64), Status: lease.StatusActive, Revision: "1",
 	}
 	leaseStore := &replicaIntegrityLeaseFixture{items: []lease.Lease{item}}
 	peers := &replicaIntegrityRangeFixture{data: data, responses: [][]byte{data, expected}, nodeID: providerNodeID, sourceID: localNode.NodeID, wantGrant: "current",
@@ -410,7 +411,7 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 		case "revision":
 			leaseStore.items[0].Revision = "2"
 		case "offer":
-			leaseStore.items[0].OfferHash = "sha256:" + stringsRepeat("b", 64)
+			leaseStore.items[0].OfferHash = "sha256:" + strings.Repeat("b", 64)
 		case "restart":
 			scan = buildReconciler()
 		}

@@ -27,6 +27,7 @@ import (
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
 	"github.com/integrated-recorder/core/internal/recorderengine"
+	"github.com/integrated-recorder/core/internal/replicacoordinator"
 	"github.com/integrated-recorder/core/internal/replication"
 )
 
@@ -162,22 +163,22 @@ func TestReplicaOfferPlannerHonorsBoundedPassAndProviderGrantScope(t *testing.T)
 		ArchiveID: "archive", Actions: []string{"archive.replicate"},
 	}
 	chain := []authority.SignedGrant{{Grant: grant}}
-	if !replicaGrantTargets(chain, grant.Audience, "archive", "snapshot") {
+	if !replicacoordinator.GrantTargets(chain, grant.Audience, "archive", "snapshot") {
 		t.Fatal("matching provider/archive grant was rejected")
 	}
-	if replicaGrantTargets(chain, authority.Principal{Kind: authority.PrincipalNode, ID: "provider-b"}, "archive", "snapshot") ||
-		replicaGrantTargets(chain, grant.Audience, "other-archive", "snapshot") {
+	if replicacoordinator.GrantTargets(chain, authority.Principal{Kind: authority.PrincipalNode, ID: "provider-b"}, "archive", "snapshot") ||
+		replicacoordinator.GrantTargets(chain, grant.Audience, "other-archive", "snapshot") {
 		t.Fatal("provider grant was accepted outside its audience or archive scope")
 	}
 	grant.Actions = []string{"archive.view"}
 	chain[0].Grant = grant
-	if replicaGrantTargets(chain, grant.Audience, "archive", "snapshot") {
+	if replicacoordinator.GrantTargets(chain, grant.Audience, "archive", "snapshot") {
 		t.Fatal("non-replication grant authorized an offer")
 	}
 	grant.Actions = []string{"archive.replicate"}
 	grant.SnapshotID = "snapshot-exact"
 	chain[0].Grant = grant
-	if replicaGrantTargets(chain, grant.Audience, "archive", "snapshot") || !replicaGrantTargets(chain, grant.Audience, "archive", "snapshot-exact") {
+	if replicacoordinator.GrantTargets(chain, grant.Audience, "archive", "snapshot") || !replicacoordinator.GrantTargets(chain, grant.Audience, "archive", "snapshot-exact") {
 		t.Fatal("snapshot-scoped provider grant was widened")
 	}
 }

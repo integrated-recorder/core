@@ -42,6 +42,7 @@ import (
 	"github.com/integrated-recorder/core/internal/plugintrust"
 	"github.com/integrated-recorder/core/internal/preview"
 	"github.com/integrated-recorder/core/internal/recorderengine"
+	"github.com/integrated-recorder/core/internal/replicacoordinator"
 	"github.com/integrated-recorder/core/internal/replication"
 	"github.com/integrated-recorder/core/internal/runtimehost/installation"
 	"github.com/integrated-recorder/core/internal/runtimehost/resources"
@@ -854,18 +855,10 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 			catalog: archiveCatalogStore, ciphertext: replicaCiphertexts, manager: manager,
 		}
 		replicaOfferPass = offerReconciler.Reconcile
-		renewalReconciler := &replicaRenewalReconciler{
-			sourceEpoch: func(ctx context.Context, archiveID, snapshotID string) (uint64, error) {
-				snapshot, err := archiveCatalogStore.Snapshot(ctx, archiveID, snapshotID)
-				if err != nil {
-					return 0, err
-				}
-				return replicaCiphertexts.LatestBundleEpoch(snapshot)
-			},
-			leases: replicaLeaseStore, identity: globalIdentityStore, resolve: identityResolver,
-			owners: ownerAuthorityStore, node: nodeIdentityStore, peers: peerSessions, store: replicaLeaseStore, ciphertexts: replicaCiphertexts,
-		}
-		replicaRenewalPass = renewalReconciler.Reconcile
+		replicaRenewalPass = replicacoordinator.NewRenewalPass(replicacoordinator.RenewalConfig{
+			Leases: replicaLeaseStore, Identity: globalIdentityStore, Resolve: identityResolver, Owners: ownerAuthorityStore,
+			Node: nodeIdentityStore, Peers: peerSessions, Catalog: archiveCatalogStore, Ciphertexts: replicaCiphertexts,
+		})
 	}
 	api := server.NewWithOptions(manager, adapters, configs, server.Options{
 		Storage: store, Management: products, Integrity: integrityService, Derivatives: exportService,

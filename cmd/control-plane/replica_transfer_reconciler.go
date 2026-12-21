@@ -15,6 +15,7 @@ import (
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
 	"github.com/integrated-recorder/core/internal/peerprotocol"
+	"github.com/integrated-recorder/core/internal/replicacoordinator"
 	"github.com/integrated-recorder/core/internal/replication"
 )
 
@@ -210,14 +211,14 @@ func (r *replicaTransferReconciler) resumeOne(
 		return scope, checkCtx.Err()
 	}
 	sourceNodeID := current.Offer.Actor.ID
-	if !peerSessionConnected(r.peers.List(), sourceIdentityID, sourceNodeID) {
+	if !replicacoordinator.SessionConnected(r.peers.List(), sourceIdentityID, sourceNodeID) {
 		if _, err := checkScope(ctx); err != nil {
 			return err
 		}
 		connectCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		connectErr := r.peers.Connect(connectCtx, sourceIdentityID, sourceNodeID)
 		cancel()
-		if connectErr != nil && !peerSessionConnected(r.peers.List(), sourceIdentityID, sourceNodeID) {
+		if connectErr != nil && !replicacoordinator.SessionConnected(r.peers.List(), sourceIdentityID, sourceNodeID) {
 			return errors.New("replica source peer is unavailable")
 		}
 	}

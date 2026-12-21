@@ -17,6 +17,7 @@ import (
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
 	"github.com/integrated-recorder/core/internal/peerprotocol"
+	"github.com/integrated-recorder/core/internal/replicacoordinator"
 	"github.com/integrated-recorder/core/internal/replication"
 )
 
@@ -102,7 +103,7 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 		return replicaIntegrityReconcileError{stage: "identity"}
 	}
 	identityState, err := r.resolve(identity.IdentityID, "", now)
-	if err != nil || !replicaOfferIdentityUsable(identityState, identity.IdentityID, now) {
+	if err != nil || !replicacoordinator.IdentityUsable(identityState, identity.IdentityID, now) {
 		return replicaIntegrityReconcileError{stage: "identity"}
 	}
 	info, err := r.node.Info()
@@ -151,7 +152,7 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 		if current.After(now) {
 			now = current
 			state, resolveErr := r.resolve(identity.IdentityID, "", now)
-			if resolveErr != nil || !replicaOfferIdentityUsable(state, identity.IdentityID, now) ||
+			if resolveErr != nil || !replicacoordinator.IdentityUsable(state, identity.IdentityID, now) ||
 				!equalPublicKey(state.CurrentKeys[authority.PrincipalNode+":"+info.NodeID], publicKey) {
 				return replicaIntegrityReconcileError{stage: "identity"}
 			}
@@ -234,7 +235,7 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 		if session == nil {
 			continue
 		}
-		if !peerSessionConnected(sessions, session.IdentityID, session.NodeID) {
+		if !replicacoordinator.SessionConnected(sessions, session.IdentityID, session.NodeID) {
 			continue
 		}
 		progress.attempted, progress.retryAfter = now, replicaIntegrityRetryInterval
@@ -291,7 +292,7 @@ func replicaIntegritySession(sessions []peerapi.SessionInfo, providerNodeID stri
 			continue
 		}
 		state, err := resolve(session.IdentityID, "", now)
-		if err != nil || !replicaOfferIdentityUsable(state, session.IdentityID, now) {
+		if err != nil || !replicacoordinator.IdentityUsable(state, session.IdentityID, now) {
 			continue
 		}
 		publicKey := state.CurrentKeys[authority.PrincipalNode+":"+providerNodeID]

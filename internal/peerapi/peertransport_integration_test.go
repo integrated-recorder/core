@@ -34,17 +34,51 @@ import (
 
 func TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot(t *testing.T) {
 	t.Run("same_identity", func(t *testing.T) {
-		runAuthenticatedPionLeaseLifecycle(t, false, false)
+		runAuthenticatedPionLeaseLifecycle(t, false, false, "")
 	})
 	t.Run("cross_identity", func(t *testing.T) {
-		runAuthenticatedPionLeaseLifecycle(t, true, false)
+		runAuthenticatedPionLeaseLifecycle(t, true, false, "")
 	})
 	t.Run("cross_identity_damaged_after_renewal", func(t *testing.T) {
-		runAuthenticatedPionLeaseLifecycle(t, true, true)
+		runAuthenticatedPionLeaseLifecycle(t, true, true, "")
 	})
+	for _, phase := range []string{"during_readback", "before_receipt", "after_receipt"} {
+		t.Run("rotate_"+phase, func(t *testing.T) {
+			runAuthenticatedPionLeaseLifecycle(t, true, false, phase)
+		})
+	}
 }
 
-func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool) {
+type rotatingReadback struct {
+	*lease.Store
+	rotate func() error
+	result chan error
+}
+
+type rotateReader struct {
+	lease.ObjectReader
+	rotate func() error
+}
+
+func (r rotateReader) OpenCiphertext(ctx context.Context, provider, leaseID, id string) (io.ReadCloser, error) {
+	stream, err := r.ObjectReader.OpenCiphertext(ctx, provider, leaseID, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.rotate(); err != nil {
+		stream.Close()
+		return nil, err
+	}
+	return stream, nil
+}
+
+func (s rotatingReadback) VerifyReplica(ctx context.Context, id string, reader lease.ObjectReader) (lease.Lease, error) {
+	result, err := s.Store.VerifyReplica(ctx, id, rotateReader{reader, s.rotate})
+	s.result <- err
+	return result, err
+}
+
+func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool, rotate string) {
 	t.Helper()
 	identityPublic, identityPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -384,7 +418,35 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		Resolve: resolve, Replay: nodeidentity.PeerCommandReplayConsumer{NodeStore: sourceNode}, Signer: sourceNode,
 		Now: func() time.Time { return time.Now().UTC() },
 	}
+	rotateKey := func() error {
+		next, err := cryptoarchive.NewDEK()
+		if err != nil {
+			return err
+		}
+		defer next.Destroy()
+		if _, err := ciphertextStore.EncryptSnapshot(ctx, snapshot, canonicalSource, next, 2, archiveAuthorization); err != nil {
+			return err
+		}
+		return nil
+	}
+	reopenSource := func() *lease.Store {
+		t.Helper()
+		pinned, err := lease.Open(lease.Options{Root: sourceLeaseRoot, Keys: keyResolver, Authorizer: authorizer, LocalProviderNodeID: sourceInfo.NodeID,
+			LockSourceEpoch: func(ctx context.Context, o lease.Offer) (func(), error) {
+				return ciphertextStore.LockSourceEpoch(ctx, snapshot, o.KeyEpoch)
+			}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pinned
+	}
+	readbackDone := make(chan error, 1)
+	if rotate == "during_readback" {
+		pinned := reopenSource()
+		sourceService.Leases = rotatingReadback{pinned, rotateKey, readbackDone}
+	}
 	sourceServeCtx, stopSourceServe := context.WithCancel(ctx)
+	defer stopSourceServe()
 	sourceServeResult := make(chan error, 1)
 	go func() { sourceServeResult <- sourceService.Serve(sourceServeCtx, sourceSession) }()
 	providerClient, err := NewScopedClient(targetSession, MaxPeerResponseBytes, RequestScope{
@@ -440,6 +502,21 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	}
 	imported, err := providerClient.ImportReplicaFromPeer(ctx, localLeases, providerReplicaStore, targetNode, targetNode,
 		snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+	if rotate == "during_readback" {
+		select {
+		case result := <-readbackDone:
+			if err == nil || !errors.Is(result, lease.ErrDenied) {
+				t.Fatalf("retired epoch readback: import=%v verify=%v", err, result)
+			}
+		default:
+			t.Fatalf("source did not verify readback: %v", err)
+		}
+		current, getErr := sourceLeases.Get(ctx, offer.Offer.LeaseID)
+		if getErr != nil || current.Status != lease.StatusVerifying {
+			t.Fatalf("source activated retired replica: %s %v", current.Status, getErr)
+		}
+		return
+	}
 	importedManifestHash, importedHashErr := replication.ReplicaManifestHash(snapshot, imported.Manifest)
 	expectedManifestHash, expectedHashErr := replication.ReplicaManifestHash(snapshot, providerManifest)
 	if err != nil || importedHashErr != nil || expectedHashErr != nil || importedManifestHash != expectedManifestHash || len(imported.Bundle.Objects) != 1 ||
@@ -613,6 +690,36 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	providerReceipt, err := targetNode.SignReplicaRenewalReceipt(requestAtProvider)
 	if err != nil {
 		t.Fatalf("sign provider renewal receipt before crash: %v", err)
+	}
+	if rotate == "before_receipt" || rotate == "after_receipt" {
+		// Reopen with the production source epoch lock after the provider
+		// has signed but before the source sees the receipt (or its replay).
+		pinned := reopenSource()
+		if rotate == "after_receipt" {
+			if _, err := pinned.CompleteRenewal(ctx, providerReceipt); err != nil {
+				t.Fatalf("current epoch rejected: %v", err)
+			}
+		}
+		before, err := pinned.Get(ctx, offer.Offer.LeaseID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rotateKey(); err != nil {
+			t.Fatal(err)
+		}
+		replayed, err := pinned.CompleteRenewal(ctx, providerReceipt)
+		if rotate == "before_receipt" {
+			if !errors.Is(err, lease.ErrDenied) {
+				t.Errorf("retired epoch receipt not denied: %v", err)
+			}
+		} else if err != nil || !reflect.DeepEqual(replayed, before) {
+			t.Fatalf("committed receipt acknowledgement changed after rotation: %v", err)
+		}
+		after, err := sourceLeases.Get(ctx, offer.Offer.LeaseID)
+		if err != nil || !reflect.DeepEqual(before, after) {
+			t.Fatalf("receipt changed durable state after rotation: %v", err)
+		}
+		return
 	}
 	if err := providerClient.SubmitReplicaRenewal(ctx, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID, providerReceipt); err != nil {
 		t.Fatalf("source did not durably accept provider receipt before crash: %v", err)

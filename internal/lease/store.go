@@ -834,8 +834,8 @@ func (s *Store) verifyReplica(ctx context.Context, leaseID string, reader Object
 		}
 	}
 	// Readback may span a revocation, transfer or witness expiry. Prepare
-	// authority after streaming, then hold both locks through activation.
-	return s.mutateAuthorizedLease(ctx, lease.Offer.Offer, lease.Offer.Actor, lease.Offer.GrantChain, "", func(current *Lease) error {
+	// authority after streaming, then pin the source epoch through activation.
+	return s.mutateAuthorizedLease(ctx, lease, lease.Offer.Actor, lease.Offer.GrantChain, "", false, func(current *Lease) error {
 		if current.Revision != lease.Revision || current.Status != StatusVerifying || !allTransferred(*current) || !leaseExpiry(*current).After(s.now().UTC()) {
 			return ErrConflict
 		}
@@ -912,7 +912,7 @@ func (s *Store) beginRenewal(ctx context.Context, request SignedRenewalRequest, 
 			return Lease{}, err
 		}
 	}
-	return s.mutateAuthorizedLease(ctx, lease.Offer.Offer, request.Actor, request.GrantChain, head, func(current *Lease) error {
+	return s.mutateAuthorizedLease(ctx, lease, request.Actor, request.GrantChain, head, completed, func(current *Lease) error {
 		// Even a no-op can authorize a provider signature. Check the
 		// signed deadline after federation and lock acquisition.
 		if current.Status == StatusRenewing && current.PendingRenewal != nil && reflect.DeepEqual(*current.PendingRenewal, request) {
@@ -961,7 +961,7 @@ func (s *Store) CompleteRenewal(ctx context.Context, signed SignedRenewal) (Leas
 		if err := s.verifyNodeSignature(ctx, lease.Offer.Offer.ProviderNodeID, parseTime(r.IssuedAt), signed.ProviderSignature, renewDomain, canonical); err != nil {
 			return Lease{}, err
 		}
-		return s.mutateAuthorizedLease(ctx, lease.Offer.Offer, signed.Actor, signed.GrantChain, "", func(current *Lease) error {
+		return s.mutateAuthorizedLease(ctx, lease, signed.Actor, signed.GrantChain, "", true, func(current *Lease) error {
 			if current.Revision != lease.Revision || current.OfferHash != lease.OfferHash {
 				return ErrConflict
 			}
@@ -983,7 +983,7 @@ func (s *Store) CompleteRenewal(ctx context.Context, signed SignedRenewal) (Leas
 	if err := s.verifyNodeSignature(ctx, lease.Offer.Offer.ProviderNodeID, parseTime(r.IssuedAt), signed.ProviderSignature, renewDomain, canonical); err != nil {
 		return Lease{}, err
 	}
-	return s.mutateAuthorizedLease(ctx, lease.Offer.Offer, signed.Actor, signed.GrantChain, "", func(current *Lease) error {
+	return s.mutateAuthorizedLease(ctx, lease, signed.Actor, signed.GrantChain, "", false, func(current *Lease) error {
 		if current.Status != StatusRenewing || current.Revision != lease.Revision || current.PendingRenewal == nil || !renewalRequestMatches(*current.PendingRenewal, signed) {
 			return ErrConflict
 		}
@@ -1411,12 +1411,29 @@ type publicationPreparer interface {
 
 // Resolve remote history before taking the lease lock. Recheck the observed
 // head, grant and freshness under the authority lock through the disk write.
-func (s *Store) mutateAuthorizedLease(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string, mutate func(*Lease) error) (Lease, error) {
+// A provider holds ciphertext only. The source must pin its current epoch
+// through activation after readback and every new term after a round trip.
+// An acknowledgement replay cannot extend the term and survives key rotation.
+func (s *Store) mutateAuthorizedLease(ctx context.Context, lease Lease, actor authority.Principal, chain []authority.SignedGrant, head string, completed bool, mutate func(*Lease) error) (Lease, error) {
+	pin := head != ""
+	if !completed && s.lockSourceEpoch != nil {
+		id := s.providerID()
+		if id == "" {
+			return Lease{}, ErrDenied
+		}
+		if id != lease.Offer.Offer.ProviderNodeID {
+			if lease.Offer.Actor.Kind != authority.PrincipalNode || lease.Offer.Actor.ID != id {
+				return Lease{}, ErrDenied
+			}
+			pin = true
+		}
+	}
+	o := lease.Offer.Offer
 	guard, err := s.replicationGuard(ctx, o, actor, chain, head, nil)
 	if err != nil {
 		return Lease{}, err
 	}
-	if head != "" {
+	if pin {
 		unlock, err := s.pinSource(ctx, o)
 		if err != nil {
 			return Lease{}, err

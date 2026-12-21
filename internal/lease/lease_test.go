@@ -2217,3 +2217,45 @@ func TestRenewalReplayCannotCrossDeadlineOrDeletion(t *testing.T) {
 		})
 	}
 }
+
+func TestRenewalRequiresKnownLocalRoleAndProviderNeedsNoSourceKey(t *testing.T) {
+	f, active := activeOutboundLease(t)
+	ctx := t.Context()
+	req, err := SignRenewalRequest(Renewal{
+		Version: ProtocolVersion, LeaseID: f.offer.LeaseID, OfferHash: active.OfferHash,
+		OwnerSubjectID: f.offer.OwnerSubjectID, IssuedAt: f.now.Add(3 * time.Second).Format(time.RFC3339),
+		ExpiresAt: f.now.Add(48 * time.Hour).Format(time.RFC3339),
+	}, f.owner, f.chain, f.ownerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := SignRenewalReceipt(req, f.providerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.lockSourceEpoch = func(context.Context, Offer) (func(), error) {
+		t.Fatal("provider must not require source key material")
+		return nil, ErrDenied
+	}
+	f.store.localProviderNodeID = ""
+	if _, err = f.store.BeginRenewal(ctx, req); !errors.Is(err, ErrDenied) {
+		t.Fatalf("unknown local node: %v", err)
+	}
+	f.store.localProviderNodeID = f.providerID
+	pending, err := f.store.BeginRenewal(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.localProviderNodeID = ""
+	if _, err = f.store.CompleteRenewal(ctx, receipt); !errors.Is(err, ErrDenied) {
+		t.Fatalf("lost local identity: %v", err)
+	}
+	current, err := f.store.Get(ctx, req.Renewal.LeaseID)
+	if err != nil || current.Revision != pending.Revision || current.Status != StatusRenewing {
+		t.Fatalf("pending state lost: %v", err)
+	}
+	f.store.localProviderNodeID = f.providerID
+	if _, err = f.store.CompleteRenewal(ctx, receipt); err != nil {
+		t.Fatal(err)
+	}
+}

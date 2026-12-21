@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { globalIdentityAPI, peerArchivesAPI } from '@/api'
 import { createPeerPlaybackPlan } from '@/identity/peer-playback'
-import { openArchiveDEK } from '@/identity/cryptoarchive'
+import { createSessionDEKKeyPair, openArchiveDEK } from '@/identity/cryptoarchive'
 import { RemoteArchiveBrowser } from './remote-archive-browser'
 
 vi.mock('@/identity/recovery', () => ({
@@ -459,6 +459,12 @@ describe('remote archive browser', () => {
     queryClient.setQueryData(['peerArchives', 'capabilities'], capabilities())
     expect(await screen.findByRole('status')).toHaveTextContent('Recorder 연결이 복구됐습니다.')
     expect(screen.getByRole('button', { name: 'Passkey로 재생 키 받기' })).toBeEnabled()
+    // A second loss before reauthorization must invalidate the ready message.
+    queryClient.setQueryData(['peerArchives', 'capabilities'], { ...capabilities(), sessions: [] })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Recorder 연결이 끊겨')
+    expect(screen.queryByText(/Recorder 연결이 복구됐습니다/u)).not.toBeInTheDocument()
+    queryClient.setQueryData(['peerArchives', 'capabilities'], capabilities())
+    expect(await screen.findByRole('status')).toHaveTextContent('Recorder 연결이 복구됐습니다.')
     const secondDEK = new Uint8Array(32).fill(0x5a)
     vi.mocked(openArchiveDEK).mockResolvedValue(secondDEK)
     fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
@@ -530,6 +536,84 @@ describe('remote archive browser', () => {
     act(() => players[2]!.fatal())
     expect(fresh.every(byte => byte === 0)).toBe(true)
     expect(screen.queryByText('확인된 키 Epoch: 7')).not.toBeInTheDocument()
+  })
+
+  it('discards the position if a grant disappears while waiting for reauthorization', async () => {
+    prepareRestoreBrowser(new Uint8Array(32).fill(5))
+    const client = renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    const authenticate = async () => {
+      fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+      fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+      await screen.findByText('확인된 키 Epoch: 7')
+    }
+    await authenticate()
+    document.querySelector('video')!.currentTime = 2
+    const key = ['peerArchives', 'capabilities']
+    client.setQueryData(key, { ...capabilities(), sessions: [] })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Recorder 연결이 끊겨')
+    client.setQueryData(key, capabilities())
+    expect(await screen.findByRole('status')).toHaveTextContent('Recorder 연결이 복구됐습니다.')
+    client.setQueryData(key, { ...capabilities(), capabilities: [] })
+    expect(await screen.findByRole('alert')).toHaveTextContent('아카이브 권한이 만료되거나 철회되어')
+    expect(screen.queryByText(/Recorder 연결이 복구됐습니다/u)).not.toBeInTheDocument()
+    client.setQueryData(key, capabilities())
+    vi.mocked(openArchiveDEK).mockResolvedValueOnce(new Uint8Array(32).fill(6))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Passkey로 재생 키 받기' })).toBeEnabled())
+    await authenticate()
+    expect(players[1]?.startPosition).toBe(0)
+  })
+
+  it.each(['disconnected', 'revoked'])('retires a late DEK when authorization is %s during unwrap', async reason => {
+    const dek = new Uint8Array(32).fill(9)
+    prepareRestoreBrowser(dek)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const unwrap = vi.fn(async () => { await gate; return dek })
+    vi.mocked(openArchiveDEK).mockImplementationOnce(unwrap)
+    const client = renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    await waitFor(() => expect(unwrap).toHaveBeenCalledOnce())
+    const key = ['peerArchives', 'capabilities']
+    client.setQueryData(key, { ...capabilities(), [reason === 'disconnected' ? 'sessions' : 'capabilities']: [] })
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      reason === 'disconnected' ? 'Recorder 연결이 끊겨' : '아카이브 권한이 만료되거나 철회되어',
+    )
+    // Even if the original view returns, the old operation must not publish.
+    client.setQueryData(key, capabilities())
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Passkey로 재생 키 받기' })).toBeEnabled())
+    await act(async () => { release() })
+    await waitFor(() => expect(dek.every(byte => byte === 0)).toBe(true))
+    expect(players).toHaveLength(0)
+  })
+
+  it('destroys the ephemeral key and ignores late Passkey options after revocation', async () => {
+    prepareRestoreBrowser(new Uint8Array(32))
+    const prompt = vi.fn()
+    vi.stubGlobal('navigator', { credentials: { get: prompt } })
+    const pair = createSessionDEKKeyPair()
+    vi.mocked(createSessionDEKKeyPair).mockReturnValueOnce(pair)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const options = vi.spyOn(globalIdentityAPI, 'loginOptions').mockImplementationOnce(async () => {
+      await gate
+      return { publicKey: { challenge: 'AQID' } }
+    })
+    const client = renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.click(screen.getByRole('button', { name: 'Passkey로 재생 키 받기' }))
+    await waitFor(() => expect(options).toHaveBeenCalledOnce())
+    client.setQueryData(['peerArchives', 'capabilities'], { ...capabilities(), capabilities: [] })
+    await waitFor(() => expect(pair.destroy).toHaveBeenCalledOnce())
+    await act(async () => { release() })
+    expect(prompt).not.toHaveBeenCalled()
+    expect(pair.destroy).toHaveBeenCalledOnce()
+    expect(players).toHaveLength(0)
   })
 
   it('uses Passkey-bound ephemeral key delivery without recovery input', async () => {

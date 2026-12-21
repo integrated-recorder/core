@@ -415,3 +415,9 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - 직전 후보 `9e608684`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50691235456) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50691235476) 통과. 이후 변경의 원격 결과와 구분한다.
 - `remote-archive-browser.test.tsx`에서 트랙 변경 후 폐기된 플레이어의 오류가 현재 키까지 지우는 현상을 재현했다. 현재 인스턴스의 오류만 처리한다. 연결이 끊기면 키를 폐기하며 재인증 후 신원·노드·소유 주체·권한·아카이브·스냅샷·키 세대가 모두 일치할 때만 트랙과 위치를 이어간다.
 - macOS 프런트엔드 321건, 타입 검사·린트·빌드 통과. `replica-lifecycle.spec.ts` Chromium 동일 호스트 다중 프로세스 direct 경로에서 세션 목록 한 번을 빈 응답으로 대체한 뒤 재인증 및 암호화 VOD 위치 복구 통과. 실제 네트워크 단절·외부 TURN·물리 iPhone 검증은 별도다.
+
+### M3·M5·M8 — 재생 키 획득 도중 권한 변경 및 실제 세션 종료
+
+- 직전 후보 `cd2cd910`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50693098722) 5개 작업 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50693098703) 대상 2개 작업 통과. 이 후보의 브라우저 단절 시험은 응답 대체 방식이었다.
+- 이후 `remote-archive-browser.test.tsx`에서 키를 여는 동안 세션 또는 grant가 사라졌다가 돌아올 때 이전 DEK가 남는 문제와 재인증 전 두 번째 단절에서 잘못된 안내를 재현했다. 첫 비동기 작업 전부터 권한을 추적하고, 브라우저가 관찰한 철회·만료·모호한 신원·단절은 진행 중인 요청도 취소한다. 뒤늦은 키 반환 및 Passkey 옵션, 재인증 전 권한 소실을 포함한 25건 통과. macOS 전체 325건·타입 검사·린트·빌드 통과.
+- `replica-lifecycle.spec.ts`는 원본 프로세스의 인증된 DELETE로 실제 세션을 종료한다. 수신 측에서 단절과 영상 숨김을 관찰하고 새 연결을 명시적으로 요청한다. 양쪽 ICE 경로와 재인증·새 키 봉투·암호문 재요청·재생 위치를 검증한다. 직접 및 loopback TURN 경로를 동일 호스트에서 실행한다. 외부망 NAT 장애·자동 재접속이나 브라우저가 관찰하지 못한 권한 변화에 대한 증거로 사용하지 않는다.

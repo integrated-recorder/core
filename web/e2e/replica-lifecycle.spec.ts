@@ -336,7 +336,7 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     await connectSameIdentityPeer(c.page, source.identityID, source.nodeID)
     const expectedRoute = process.env.IR_E2E_RELAY_ONLY === '1' ? 'relay' : 'direct'
     type ObservedSessions = { sessions: Array<{ identity_id: string; node_id: string; ice_route?: string }> }
-    await expect.poll(async () => {
+    const expectConnected = () => expect.poll(async () => {
       const [sourceResponse, targetResponse] = await Promise.all([
         b.page.request.get(new URL('/api/peer-sessions', nodeBURL).href),
         c.page.request.get(new URL('/api/peer-sessions', nodeCURL).href),
@@ -347,6 +347,7 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
         targetState.sessions.some(item => item.identity_id === source.identityID && item.node_id === source.nodeID && item.ice_route === expectedRoute)
     }, { timeout: 20_000 }).toBe(true)
 
+    await expectConnected()
     await b.page.goto(`${nodeBURL}/account/security`)
     await b.page.getByLabel('24개 복구 단어').fill(source.phrase)
     await expect(b.page.getByText(expectedRoute === 'relay' ? 'TURN 중계' : '직접 연결', { exact: true }).first()).toBeVisible()
@@ -525,16 +526,20 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     expect(encryptedObjects.length).toBeGreaterThan(0)
     expect(encryptedObjects.every(item => item.status === 200 && item.url.startsWith('https://'))).toBe(true)
 
-    if (!transferScenario && expectedRoute === 'direct') {
-      // Inject one missing-session observation only. The network is still
-      // connected. Reauthorization, fetch and decryption are real.
-      await c.page.route('**/api/peer-archives/capabilities', async route => {
-        const response = await route.fetch()
-        expect(response.ok()).toBe(true)
-        await route.fulfill({ response, json: { ...await response.json(), sessions: [] } })
-      }, { times: 1 })
-      await expect(c.page.getByText('Recorder 연결이 끊겨', { exact: false })).toBeVisible({ timeout: 15_000 })
+    if (!transferScenario) {
+      // Close the actual WebRTC session from the source. The receiver must
+      // observe transport loss independently, before a new handshake.
+      const closed = await b.page.evaluate(async nodeID => {
+        const auth = await fetch('/api/auth/session').then(r => r.json()) as { csrf_token: string }
+        return (await fetch('/api/peer-sessions/' + encodeURIComponent(nodeID), {
+          method: 'DELETE', headers: { 'X-CSRF-Token': auth.csrf_token },
+        })).status
+      }, cNode.node.node_id)
+      expect(closed).toBe(204)
+      await expect(c.page.getByText('Recorder 연결이 끊겨', { exact: false })).toBeVisible({ timeout: 20_000 })
       await expect(video).toBeHidden()
+      await connectSameIdentityPeer(c.page, source.identityID, source.nodeID)
+      await expectConnected()
       await expect(c.page.getByText('Recorder 연결이 복구됐습니다.', { exact: false })).toBeVisible({ timeout: 15_000 })
       await expect(video).toBeHidden()
       const beforeResume = encryptedObjects.length
@@ -550,6 +555,7 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
         return !media.seeking && !media.error && media.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && Math.abs(media.currentTime - 2.25) < 0.15
       }), { timeout: 20_000 }).toBe(true)
       expect(encryptedObjects.length).toBeGreaterThan(beforeResume)
+      expect(encryptedObjects.slice(beforeResume).every(item => item.status === 200 && item.url.startsWith('https://'))).toBe(true)
     }
 
     await c.page.getByRole('checkbox', { name: '이 장치에 평문 복사본을 저장하는 것을 확인합니다.' }).check()

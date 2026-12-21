@@ -16,6 +16,8 @@ function checkTarget(sha, route) {
 }
 
 export function parseArgs(args) {
+  const bundled = args[0] === '--bundled'
+  if (bundled) args = args.slice(1)
   check(args.length === 4)
   const [sha, route, ...origins] = args
   checkTarget(sha, route)
@@ -25,7 +27,7 @@ export function parseArgs(args) {
     return url.origin
   })
   check(urls[0] !== urls[1])
-  return { sha, route, urls }
+  return { sha, route, urls, bundled }
 }
 
 function timestamp(value) {
@@ -38,10 +40,26 @@ function timestamp(value) {
 const nodePattern = /^nd_[A-Za-z0-9_-]{22}$/
 const identityPattern = /^gi_[A-Za-z0-9_-]{22}$/
 
-export function validatePair(pair, sha, route, now) {
+// Bundled candidates have the same build in every role. A separately
+// updated application may intentionally differ from its host.
+function bundledGeneration(system, runtime, sha) {
+  const { active_control: control, default_engine: engine, active_generations: rows } = runtime
+  check(Array.isArray(rows) && rows.length === 1)
+  check(matches(system.version, /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]+)?$/))
+  check(matches(control.id, /^(?:[a-f0-9]{32,64}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/i))
+  for (const role of [control, engine, rows[0]]) {
+    check(role.id === control.id && role.state === 'active')
+  }
+  for (const build of [runtime.host, runtime.application, control, engine, rows[0]]) {
+    check(build.commit === sha && build.version === system.version)
+  }
+  return [control.id, system.version]
+}
+
+export function validatePair(pair, sha, route, now, bundled = false) {
   checkTarget(sha, route)
   check(Array.isArray(pair) && pair.length === 2 && Number.isFinite(now))
-  return pair.map(({ system, node, global, peers }, index) => {
+  return pair.map(({ system, node, global, peers, runtime }, index) => {
     const local = node.node.node_id
     const identity = global.identity
     const remote = pair[1 - index].node.node.node_id
@@ -68,11 +86,16 @@ export function validatePair(pair, sha, route, now) {
     check(session.identity_id === other.identity_id && session.ice_route === route)
     const connected = timestamp(session.connected_at)
     check(connected >= timestamp(system.started_at) && connected <= now)
-    return [local, identity.identity_id, identity.head_hash, system.started_at, session.connected_at]
+    const stable = [local, identity.identity_id, identity.head_hash, system.started_at, session.connected_at]
+    if (bundled) {
+      check(system.version === pair[1 - index].system.version)
+      stable.push(...bundledGeneration(system, runtime, sha))
+    }
+    return stable
   })
 }
 
-export async function acquire(request, origin) {
+export async function acquire(request, origin, bundled = false) {
   async function read(path) {
     const url = origin + '/api/' + path
     const response = await request.get(url, {
@@ -88,25 +111,26 @@ export async function acquire(request, origin) {
       await response.dispose()
     }
   }
-  const [system, node, global, peers] = await Promise.all([
+  const [system, node, global, peers, runtime] = await Promise.all([
     read('system/info'), read('node-identity/status'), read('global-identity/status'), read('peer-sessions'),
+    bundled ? read('runtime/update') : undefined,
   ])
-  return { system, node, global, peers }
+  return { system, node, global, peers, ...(bundled && { runtime }) }
 }
 
-export async function observe(sample, sha, route, pause = delay) {
+export async function observe(sample, sha, route, pause = delay, bundled = false) {
   let baseline
   for (let i = 0; i < 3; i++) {
     if (i) await pause(5000)
     const pair = await sample()
-    const snapshot = JSON.stringify(validatePair(pair, sha, route, Date.now()))
+    const snapshot = JSON.stringify(validatePair(pair, sha, route, Date.now(), bundled))
     baseline ??= snapshot
     check(snapshot === baseline)
   }
 }
 
 async function main() {
-  const { sha, route, urls } = parseArgs(process.argv.slice(2))
+  const { sha, route, urls, bundled } = parseArgs(process.argv.slice(2))
   check(process.stdin.isTTY && process.stdout.isTTY)
   const { chromium } = await import('@playwright/test')
   const browser = await chromium.launch({ headless: false })
@@ -125,11 +149,11 @@ async function main() {
     } finally {
       terminal.close()
     }
-    await observe(() => Promise.all(requests.map((request, i) => acquire(request, urls[i]))), sha, route)
+    await observe(() => Promise.all(requests.map((request, i) => acquire(request, urls[i], bundled))), sha, route, delay, bundled)
   } finally {
     await browser.close()
   }
-  console.log(JSON.stringify({ observed_at: new Date().toISOString(), commit: sha, reciprocal_route: route, samples: 3 }))
+  console.log(JSON.stringify({ observed_at: new Date().toISOString(), commit: sha, reciprocal_route: route, samples: 3, bundled_generation_checked: bundled }))
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

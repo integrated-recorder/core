@@ -95,4 +95,6 @@ node scripts/observe-peer-route.mjs "$SHA" relay "$ORIGIN_A" "$ORIGIN_B"
 
 매번 열린 두 격리 브라우저에서 주소를 확인하고 시스템 조회와 설정 권한이 있는 계정으로 로그인한다. 제품 UI에서 두 노드를 연결한 뒤 터미널에 READY를 입력한다. 릴레이 시험 전에는 별도 시험망에서 직접 경로를 차단하고 외부 TURN을 거쳐 재연결한다. 강제 릴레이 시험과 실제 직접 연결 실패 후 대체 경로 시험을 구분한다.
 
-도구는 5초 간격으로 3회 두 노드의 빌드 커밋, 신원·위임 목록, 상대 세션 및 ICE 경로를 대조한다. 성공 시 시각·커밋·경로·표본 수만 출력한다. 단일 호스트에서도 이 검사는 통과할 수 있다. 물리 장비 분리, NAT 구성, TURN 실제 중계량, Witness 최신성, 재생 성공은 별도 증거가 필요하다.
+두 노드가 동일한 번들 이미지로 기동하는 시험은 `node scripts/observe-peer-route.mjs --bundled "$SHA" relay "$ORIGIN_A" "$ORIGIN_B"`처럼 실행한다. 직접 경로는 `direct`를 사용한다. 이 모드에서는 별도 QA 계정에 `system.update.manage`가 있어야 한다. `GET /api/runtime/update`에서 Host와 application, 활성 Control과 기본 Engine의 버전·커밋을 대조한다. 각 노드에서 두 역할의 세대 ID가 유일한 활성 세대와 같고 세 표본 동안 유지되어야 한다. 서로 다른 노드의 세대 ID는 달라도 된다. Host와 application을 별도로 업데이트한 환경에는 이 조건을 적용하지 않는다. 기본 모드에서는 Control Plane의 빌드만 확인한다.
+
+도구는 5초 간격으로 3회 두 노드의 빌드 커밋, 신원·위임 목록, 상대 세션 및 ICE 경로를 대조한다. 성공 시 시각·커밋·경로·표본 수와 번들 세대 대조 여부만 출력한다. 단일 호스트에서도 이 검사는 통과할 수 있다. 물리 장비 분리, NAT 구성, TURN 실제 중계량, Witness 최신성, 재생 성공은 별도 증거가 필요하다.

@@ -1203,9 +1203,14 @@ def _check_redirected_runtime(location: str, bind: str, port: int, compose_file:
             leaf = None
         else:
             leaf = ssl.PEM_cert_to_DER_cert(trust.stdout)
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+            else:
+                # Python 3.9 needs issuer roots for a non-self-signed leaf.
+                # The exact leaf comparison still applies before sending HTTP.
+                context = ssl.create_default_context()
             context.load_verify_locations(cadata=trust.stdout)
-            context.verify_flags |= getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
 
         def read(path, accept, limit):
             conn = http.client.HTTPConnection(host, port, timeout=5)

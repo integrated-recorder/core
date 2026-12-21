@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import ssl
+import sys
 import subprocess
 import tempfile
 import threading
@@ -1577,6 +1578,10 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 changed = installed_api(int(restored["port"]), owner, "/api/runtime/https", "PUT",
                                         {"hosts": ["127.0.0.1"], "redirect_http": True})
                 self.assertTrue(changed["redirect_active"])
+                with self.assertRaises(install._RuntimeRedirect) as redirected:
+                    install.get_setup_status(int(restored["port"]), restored["bind"])
+                self.assertEqual(redirected.exception.location,
+                                 f"https://127.0.0.1:{restored['https_port']}/api/setup/status")
                 self.assertEqual(install.wait_for_runtime(
                     int(restored["port"]), release, timeout=30, bind=restored["bind"],
                     compose_file=compose, https_port=int(restored["https_port"]),
@@ -1708,7 +1713,8 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     installed_api(int(baseline_metadata["port"]), owner_cookie, "/api/runtime/https", "PUT",
                                   {"hosts": ["127.0.0.1"], "redirect_http": False})
                     # Anonymous first contact only on the runner's isolated loopback port.
-                    certificate = ssl.get_server_certificate(("127.0.0.1", int(baseline_metadata["https_port"])), timeout=10)
+                    tls_address = ("127.0.0.1", int(baseline_metadata["https_port"]))
+                    certificate = ssl.get_server_certificate(tls_address, **({"timeout": 10} if sys.version_info >= (3, 10) else {}))
                     check_pinned_https(baseline_container, baseline_metadata, owner_cookie, certificate)
                     run_upgrade_archive_fixture(self, baseline_container, "create", baseline_pins[1])
                     check_upgrade_vod(self, int(baseline_metadata["port"]), viewer_cookie)

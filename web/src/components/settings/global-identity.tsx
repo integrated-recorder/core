@@ -1172,6 +1172,10 @@ export function GlobalIdentityPanel() {
     setMessage(t('identity.replicaRetryReset'))
   }
 
+  // Receiving ciphertext uses a delegated Node and an authenticated
+  // HTTPS session. It does not call the browser credential manager.
+  const secureReplicaReceiver = window.isSecureContext && window.location.protocol === 'https:'
+
   const importEncryptedReplica = () => run(async () => {
     const sourceNodeID = incomingReplicaSourceNodeID.trim()
     const archiveID = incomingReplicaArchiveID.trim()
@@ -1179,7 +1183,7 @@ export function GlobalIdentityPanel() {
     const leaseID = incomingReplicaLeaseID.trim()
     const subject = incomingReplicaSubjects.find(item => item.subject.subject_id === incomingReplicaSubjectID) ?? incomingReplicaSubjects[0]
     const grant = subject?.grants.find(item => item.grant_hash === incomingReplicaGrantHash) ?? usableIncomingReplicaGrants[0]
-    if (!identity || identity.frozen || !ownNodeDelegated || !localNodeID || !connectedReplicaSources.some(peer => peer.nodeID === sourceNodeID) || !archiveID || !snapshotID || !leaseID || !isSecurePasskeyContext() || window.location.protocol !== 'https:') {
+    if (!identity || identity.frozen || !ownNodeDelegated || !localNodeID || !connectedReplicaSources.some(peer => peer.nodeID === sourceNodeID) || !archiveID || !snapshotID || !leaseID || !secureReplicaReceiver) {
       throw new Error(t('identity.replicaImportPrerequisites'))
     }
     if (!subject || subject.frozen || !grant || grant.revoked || Date.parse(grant.expires_at) <= Date.now() ||
@@ -1214,7 +1218,7 @@ export function GlobalIdentityPanel() {
     const subject = incomingReplicaSubjects.find(item => item.subject.subject_id === incomingReplicaSubjectID) ?? incomingReplicaSubjects[0]
     const archiveID = incomingReplicaArchiveID || subject?.archive_ids[0] || ''
     if (!identity || identity.frozen || !ownNodeDelegated || !localNodeID || !connectedReplicaSources.some(peer => peer.nodeID === sourceNodeID) || !subject ||
-      !subject.archive_ids.includes(archiveID) || !isSecurePasskeyContext() || window.location.protocol !== 'https:') {
+      !subject.archive_ids.includes(archiveID) || !secureReplicaReceiver) {
       throw new Error(t('identity.replicaImportPrerequisites'))
     }
     setIncomingReplicaArchiveID(archiveID)
@@ -1750,7 +1754,7 @@ export function GlobalIdentityPanel() {
             {ambiguousReplicaSourceSessions && <p role="alert" className="text-xs text-amber-700 dark:text-amber-400">{t('identity.replicaSourceAmbiguous')}</p>}
             {incomingReplicaSubjects.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.capabilitySubject')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={incomingReplicaSubjectID || incomingReplicaSubjects[0].subject.subject_id} onChange={event => { const subject = incomingReplicaSubjects.find(item => item.subject.subject_id === event.target.value); setIncomingReplicaSubjectID(event.target.value); setIncomingReplicaArchiveID(subject?.archive_ids[0] ?? ''); setIncomingReplicaOffers([]); setIncomingReplicaOffersFetched(false); setIncomingReplicaGrantHash(''); setIncomingReplicaResult(null) }}>{incomingReplicaSubjects.map(item => <option key={item.subject.subject_id} value={item.subject.subject_id}>{item.subject.subject_id} · {item.subject.controller.id}</option>)}</select></label>}
             <label className="block space-y-1.5 text-sm">{t('identity.replicaArchiveID')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={selectedIncomingReplicaArchiveID} onChange={event => { setIncomingReplicaArchiveID(event.target.value); setIncomingReplicaOffers([]); setIncomingReplicaOffersFetched(false); setIncomingReplicaSnapshotID(''); setIncomingReplicaLeaseID(''); setIncomingReplicaResult(null); setIncomingReplicaGrantHash('') }}><option value="">{t('identity.replicaArchiveSelect')}</option>{(selectedIncomingReplicaSubject?.archive_ids ?? []).map(archiveID => <option key={archiveID} value={archiveID}>{archiveID}</option>)}</select></label>
-            <Button type="button" variant="outline" disabled={pending || window.location.protocol !== 'https:' || !incomingReplicaSourceNodeID || !selectedIncomingReplicaArchiveID || !selectedIncomingReplicaSubject} onClick={() => void findIncomingReplicaOffers()}>{t('identity.replicaFindOffers')}</Button>
+            <Button type="button" variant="outline" disabled={pending || !secureReplicaReceiver || !incomingReplicaSourceNodeID || !selectedIncomingReplicaArchiveID || !selectedIncomingReplicaSubject} onClick={() => void findIncomingReplicaOffers()}>{t('identity.replicaFindOffers')}</Button>
             {incomingReplicaOffers.length > 0 && (
               <div className="space-y-2" role="list" aria-label={t('identity.replicaPendingOffers')}>
                 {incomingReplicaOffers.map(offer => (
@@ -1776,7 +1780,7 @@ export function GlobalIdentityPanel() {
             <label className="block space-y-1.5 text-sm">{t('identity.replicaLeaseID')}<Input value={incomingReplicaLeaseID} onChange={event => { setIncomingReplicaLeaseID(event.target.value); setIncomingReplicaResult(null) }} autoComplete="off" spellCheck={false} /></label>
             {usableIncomingReplicaGrants.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.replicaGrant')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={incomingReplicaGrantHash || usableIncomingReplicaGrants[0].grant_hash} onChange={event => setIncomingReplicaGrantHash(event.target.value)}>{usableIncomingReplicaGrants.map(item => <option key={item.grant_hash} value={item.grant_hash}>{item.grant_hash}</option>)}</select></label>}
             <p className="text-xs text-muted-foreground">{t('identity.replicaOfferConsent')}</p>
-            <Button type="button" variant="outline" disabled={pending || window.location.protocol !== 'https:' || !incomingReplicaSourceNodeID || !incomingReplicaArchiveID.trim() || !incomingReplicaSnapshotID.trim() || !incomingReplicaLeaseID.trim() || usableIncomingReplicaGrants.length === 0} onClick={() => void importEncryptedReplica()}>{t('identity.replicaImport')}</Button>
+            <Button type="button" variant="outline" disabled={pending || !secureReplicaReceiver || !incomingReplicaSourceNodeID || !incomingReplicaArchiveID.trim() || !incomingReplicaSnapshotID.trim() || !incomingReplicaLeaseID.trim() || usableIncomingReplicaGrants.length === 0} onClick={() => void importEncryptedReplica()}>{t('identity.replicaImport')}</Button>
             {window.location.protocol !== 'https:' && <p className="text-xs text-amber-700 dark:text-amber-400">{t('identity.replicaHTTPSRequired')}</p>}
             {incomingReplicaResult && <div role="status" className="rounded bg-muted/40 p-2 text-xs"><p>{t('identity.replicaImported', { count: incomingReplicaResult.objects, id: incomingReplicaResult.lease.lease_id })}</p><p>{incomingReplicaResult.lease.status} · {incomingReplicaResult.snapshot_id}</p></div>}
           </div>

@@ -479,7 +479,11 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     await c.page.goto(`${nodeCURL}/account/security`)
     const before = await (await c.page.request.get(new URL('/api/replica-leases', nodeCURL).href)).json() as { leases: Array<{ lease_id: string }> }
     expect(before.leases.some(item => item.lease_id === offer.lease.lease_id)).toBe(false)
-    console.info('replica lifecycle: offer persisted, selecting source')
+    const features = await c.page.evaluate(() => ({
+      secure: window.isSecureContext, credentials: 'credentials' in navigator,
+    }))
+    console.info('replica lifecycle: offer persisted, receiver features', features)
+    expect(features.secure).toBe(true)
     await c.page.getByLabel('복제본 원본 Node').selectOption(source.nodeID)
     await c.page.getByLabel('수신 Archive ID').selectOption(archiveID)
     const inboxPromise = c.page.waitForResponse(response => response.url().includes(`/api/peer-archives/${source.nodeID}/replica-offers?`) && response.request().method() === 'GET')

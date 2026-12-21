@@ -7,7 +7,7 @@ import { GlobalIdentityPanel } from './global-identity'
 describe('replica offer inbox UI', () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
-  it('finds scoped pending offers and only fills the explicit import form after selection', async () => {
+  it.each(['credentials', 'no credentials', 'insecure'])('requires secure transport and explicit consent, independent of Passkey API support (%s)', async mode => {
     const identityID = `gi_${'I'.repeat(22)}`
     const sourceIdentityID = `gi_${'X'.repeat(22)}`
     const localNodeID = `nd_${'L'.repeat(22)}`
@@ -22,10 +22,12 @@ describe('replica offer inbox UI', () => {
     let ambiguousPeerSession = false
     const browserWindow = window
     Object.defineProperty(browserWindow, 'isSecureContext', { configurable: true, value: true })
-    Object.defineProperty(navigator, 'credentials', { configurable: true, value: {} })
+    vi.stubGlobal('navigator', new Proxy(navigator, {
+      has: (target, key) => key === 'credentials' ? mode === 'credentials' : Reflect.has(target, key),
+    }))
     vi.stubGlobal('window', new Proxy(browserWindow, {
       get(target, property) {
-        if (property === 'isSecureContext') return true
+        if (property === 'isSecureContext') return mode !== 'insecure'
         if (property === 'location') return { ...target.location, protocol: 'https:' }
         return Reflect.get(target, property, target)
       },
@@ -72,7 +74,13 @@ describe('replica offer inbox UI', () => {
     await screen.findByRole('option', { name: `${sourceIdentityID} · ${sourceNodeID}` })
     fireEvent.change(await screen.findByLabelText('복제본 원본 Node'), { target: { value: sourceNodeID } })
     expect(screen.getByLabelText('복제본 원본 Node')).toHaveDisplayValue(`${sourceIdentityID} · ${sourceNodeID}`)
-    fireEvent.click(screen.getByRole('button', { name: '선택한 Node에서 대기 중인 Offer 찾기' }))
+    const find = screen.getByRole('button', { name: '선택한 Node에서 대기 중인 Offer 찾기' })
+    if (mode === 'insecure') {
+      expect(find).toBeDisabled()
+      expect(offerRequests).toHaveLength(0)
+      return
+    }
+    fireEvent.click(find)
 
     expect(await screen.findByText(leaseID)).toBeInTheDocument()
     expect(offerRequests).toHaveLength(1)

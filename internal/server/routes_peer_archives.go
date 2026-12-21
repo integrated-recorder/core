@@ -117,7 +117,7 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, r *http.Request)
 	}
 	identityState, err := resolve(localIdentity.IdentityID, "", now)
 	publicKey, decodeErr := base64.RawURLEncoding.DecodeString(node.PublicKey)
-	if err != nil || decodeErr != nil || identityState.Frozen || identityState.HeadHash == "" ||
+	if err != nil || decodeErr != nil || !peerapi.DelegatesNode(identityState, localIdentity.IdentityID, node.NodeID, now) ||
 		!equalPeerPublicKey(identityState.CurrentKeys[authority.PrincipalNode+":"+node.NodeID], publicKey) {
 		writeJSON(w, http.StatusOK, response)
 		return
@@ -132,13 +132,37 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	audience := authority.Principal{Kind: authority.PrincipalNode, ID: node.NodeID}
+	// Resolve each eligible former controller at most once per response.
+	// Do not look up arbitrary identities supplied by the transport.
+	formerControllers := make(map[string]authority.IdentityState)
+	formerController := func(id string) authority.IdentityState {
+		if state, known := formerControllers[id]; known {
+			return state
+		}
+		state, err := resolve(id, "", now)
+		if err != nil {
+			state = authority.IdentityState{}
+		}
+		formerControllers[id] = state
+		return state
+	}
+	// Keep the session list for diagnostics, but never advertise a node
+	// associated with conflicting identities as a playback source.
+	connected := make(map[string]string)
+	for _, peer := range response.Sessions {
+		if previous, seen := connected[peer.NodeID]; seen && previous != peer.IdentityID {
+			connected[peer.NodeID] = ""
+		} else {
+			connected[peer.NodeID] = peer.IdentityID
+		}
+	}
 	for _, subject := range subjects {
 		if subject.Frozen || subject.Subject.Controller.Kind != authority.PrincipalIdentity {
 			continue
 		}
 		controller, controllerErr := resolve(subject.Subject.Controller.ID, "", now)
-		if controllerErr != nil || controller.Frozen || controller.IdentityID != subject.Subject.Controller.ID ||
-			controller.HeadHash == "" || !controller.FreshUntil.After(now) {
+		if controllerErr != nil || !peerapi.IdentityHeadFresh(controller, subject.Subject.Controller.ID, now) ||
+			(controller.IdentityID == localIdentity.IdentityID && controller.HeadHash != identityState.HeadHash) {
 			continue
 		}
 		verification := authority.VerificationContext{
@@ -171,20 +195,34 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, r *http.Request)
 			}
 			if _, known := suppliers[grant.ArchiveID]; !known {
 				set := supplierSet{deadlines: make(map[string]time.Time)}
-				for _, peer := range response.Sessions {
+				for peerNode, peerID := range connected {
+					if peerNode == node.NodeID || peerID == "" {
+						continue
+					}
 					until := controller.FreshUntil
-					if peer.IdentityID != controller.IdentityID {
+					supplier := controller
+					if peerID != controller.IdentityID {
 						if localIdentity.IdentityID != controller.IdentityID || s.federatedIdentityResolver == nil {
 							continue
 						}
-						_, until = peerapi.TransferredArchiveBinding(subject, controller, peer.IdentityID, peer.NodeID, grant.ArchiveID, now)
+						_, until = peerapi.TransferredArchiveBinding(subject, controller, peerID, peerNode, grant.ArchiveID, now)
+						if until.IsZero() {
+							continue
+						}
+						supplier = formerController(peerID)
+					}
+					if !peerapi.DelegatesNode(supplier, peerID, peerNode, now) {
+						continue
+					}
+					if supplier.FreshUntil.Before(until) {
+						until = supplier.FreshUntil
 					}
 					if identityState.FreshUntil.Before(until) {
 						until = identityState.FreshUntil
 					}
 					if until.After(now) {
-						set.ids = append(set.ids, peer.NodeID)
-						set.deadlines[peer.NodeID] = until
+						set.ids = append(set.ids, peerNode)
+						set.deadlines[peerNode] = until
 					}
 				}
 				sort.Strings(set.ids)
@@ -473,6 +511,20 @@ func (s *Server) peerArchiveCiphertextRange(w http.ResponseWriter, r *http.Reque
 	}
 }
 
+// pinArchiveController keeps the post-sync session check and the binding
+// decision on the same controller head. Resolve current state each time;
+// asking for the pinned hash directly would allow a historical answer.
+func pinArchiveController(resolve authority.AuthorityIdentityResolver, controller authority.IdentityState) authority.AuthorityIdentityResolver {
+	return func(id, head string, now time.Time) (authority.IdentityState, error) {
+		state, err := resolve(id, head, now)
+		if err == nil && id == controller.IdentityID && head == "" &&
+			(!peerapi.IdentityHeadFresh(state, id, now) || state.HeadHash != controller.HeadHash) {
+			return authority.IdentityState{}, authority.ErrStaleIdentity
+		}
+		return state, err
+	}
+}
+
 func (s *Server) peerArchiveRequestScope(w http.ResponseWriter, r *http.Request) (string, peerapi.RequestScope, bool) {
 	query := r.URL.Query()
 	subjectID, archiveID, grantHash := query.Get("owner_subject_id"), query.Get("archive_id"), query.Get("grant_hash")
@@ -520,7 +572,8 @@ func (s *Server) peerArchiveRequestScope(w http.ResponseWriter, r *http.Request)
 	}
 	controllerID := ownerState.Subject.Controller.ID
 	controller, err := resolve(controllerID, "", now)
-	if err != nil || controller.Frozen || controller.IdentityID != controllerID || controller.HeadHash == "" || !controller.FreshUntil.After(now) {
+	if err != nil || !peerapi.IdentityHeadFresh(controller, controllerID, now) ||
+		(controllerID == localIdentity.IdentityID && controller.HeadHash != identityState.HeadHash) {
 		writeCodedError(w, http.StatusForbidden, "peer_archive_authority_denied", "The OwnerSubject controller identity is stale or frozen.")
 		return "", peerapi.RequestScope{}, false
 	}
@@ -533,6 +586,7 @@ func (s *Server) peerArchiveRequestScope(w http.ResponseWriter, r *http.Request)
 		defer cancel()
 		if s.federatedIdentityResolver != nil && s.ownerAuthority.SynchronizeFederatedHistory(ctx, subjectID, s.identityFederation, s.identityWitness, resolve, now) == nil {
 			now = time.Now().UTC()
+			resolve = pinArchiveController(resolve, controller)
 			current, readErr := s.ownerAuthority.Snapshot(subjectID, resolve, now)
 			if readErr == nil && current.HeadHash == ownerState.HeadHash &&
 				peerapi.AuthorizeSession(controllerID, node.NodeID, connectedIdentity, nodeID, resolve, s.ownerAuthority, now) == nil {
@@ -540,7 +594,9 @@ func (s *Server) peerArchiveRequestScope(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	if !connected || (connectedIdentity != controllerID && binding == nil) {
+	if !connected || nodeID == node.NodeID ||
+		(connectedIdentity == controllerID && !peerapi.DelegatesNode(controller, connectedIdentity, nodeID, now)) ||
+		(connectedIdentity != controllerID && binding == nil) {
 		writeCodedError(w, http.StatusConflict, "peer_session_not_connected", "The requested Recorder Node has no active authenticated session for this OwnerSubject controller.")
 		return "", peerapi.RequestScope{}, false
 	}
@@ -676,7 +732,7 @@ func connectedPeerIdentityForNode(sessions []peerapi.SessionInfo, nodeID string)
 		if session.NodeID != nodeID {
 			continue
 		}
-		if identityID != "" && identityID != session.IdentityID {
+		if session.IdentityID == "" || (identityID != "" && identityID != session.IdentityID) {
 			return "", false
 		}
 		identityID = session.IdentityID

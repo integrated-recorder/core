@@ -151,6 +151,27 @@ func TestPeerArchiveHeadUsesCurrentCommittedArchiveCapability(t *testing.T) {
 		t.Fatalf("delegate local Node: %v", err)
 	}
 
+	remote, err := nodeidentity.Open(filepath.Join(root, "supplier"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	supplier, err := remote.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterLocal, _, err := identity.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteProof, err := remote.BeginEnrollmentProof(identityID, afterLocal.HeadHash, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	enroll, sig := signedTestNodeDelegation(t, rootKey, remoteProof, "2", time.Now().UTC())
+	if err := identity.ApplyNodeEvent(enroll, sig); err != nil {
+		t.Fatal(err)
+	}
+
 	now := time.Now().UTC()
 	identityState, err := authority.IdentityStateFromStore(identity, now)
 	if err != nil {
@@ -230,7 +251,7 @@ func TestPeerArchiveHeadUsesCurrentCommittedArchiveCapability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remoteNodeID := "nd_BBBBBBBBBBBBBBBBBBBBBB"
+	remoteNodeID := supplier.NodeID
 	peerManager := &peerArchiveSessionFixture{
 		peerSessionManagerFixture: peerSessionManagerFixture{sessions: []peerapi.SessionInfo{{IdentityID: identityID, NodeID: remoteNodeID}}},
 		snapshot:                  expectedSnapshot,
@@ -427,6 +448,51 @@ func TestPeerArchiveHeadUsesCurrentCommittedArchiveCapability(t *testing.T) {
 		}
 	})
 
+	t.Run("ambiguous supplier identity", func(t *testing.T) {
+		original := peerManager.sessions
+		defer func() { peerManager.sessions = original }()
+		for _, other := range []string{"", "gi_BBBBBBBBBBBBBBBBBBBBBB"} {
+			peerManager.sessions = append([]peerapi.SessionInfo{{NodeID: remoteNodeID, IdentityID: other}}, original...)
+			list := httptest.NewRecorder()
+			handler.ServeHTTP(list, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com/api/peer-archives/capabilities", "", login))
+			var state peerArchiveCapabilitiesResponse
+			if list.Code != 200 || json.Unmarshal(list.Body.Bytes(), &state) != nil || len(state.Capabilities) != 1 || len(state.Capabilities[0].SupplierNodeIDs) != 0 {
+				t.Fatal("ambiguous supplier should be excluded")
+			}
+			denied := httptest.NewRecorder()
+			handler.ServeHTTP(denied, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+path, "", login))
+			if denied.Code != http.StatusConflict {
+				t.Fatal("ambiguous session authorized")
+			}
+		}
+	})
+	t.Run("revoked supplier still connected", func(t *testing.T) {
+		revoke, sig := signedTestNodeRevocation(t, rootKey, identityID, "3", identityState.HeadHash, remoteNodeID, time.Now().UTC())
+		if err := identity.ApplyNodeEvent(revoke, sig); err != nil {
+			t.Fatal(err)
+		}
+		list := httptest.NewRecorder()
+		handler.ServeHTTP(list, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com/api/peer-archives/capabilities", "", login))
+		var state peerArchiveCapabilitiesResponse
+		if list.Code != 200 || json.Unmarshal(list.Body.Bytes(), &state) != nil || len(state.Sessions) != 1 || len(state.Capabilities) != 1 || state.Capabilities[0].GrantHash != grantHash {
+			t.Fatal("expected stale transport session and unchanged receiver view grant")
+		}
+		if len(state.Capabilities[0].SupplierNodeIDs) != 0 || len(state.Capabilities[0].SupplierValidUntil) != 0 {
+			t.Error("revoked node still listed as supplier")
+		}
+		calls := peerManager.called
+		for _, route := range []string{path, manifestPath, epochsPath, envelopePath, objectPath} {
+			denied := httptest.NewRecorder()
+			handler.ServeHTTP(denied, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+route, "", login))
+			if denied.Code != http.StatusConflict {
+				t.Errorf("revoked supplier route status %d", denied.Code)
+			}
+		}
+		if calls != peerManager.called {
+			t.Error("request reached revoked supplier")
+		}
+	})
+
 }
 
 func TestPeerArchiveHeadAllowsForeignOwnerOnlyForMatchingAuthenticatedIdentity(t *testing.T) {
@@ -620,5 +686,58 @@ func TestPeerArchiveHeadAllowsForeignOwnerOnlyForMatchingAuthenticatedIdentity(t
 	handler.ServeHTTP(denied, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+path, "", login))
 	if denied.Code != http.StatusConflict || peerManager.called != 1 {
 		t.Fatalf("foreign OwnerSubject was sent to a peer claiming another identity: status=%d calls=%d body=%s", denied.Code, peerManager.called, denied.Body.String())
+	}
+	peerManager.sessions[0].IdentityID = remoteIdentityID
+	revoke, sig := signedTestNodeRevocation(t, remoteRootKey, remoteIdentityID, "2", remoteState.HeadHash, remoteNodeID, time.Now().UTC())
+	if err := remoteIdentity.ApplyNodeEvent(revoke, sig); err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := remoteIdentity.ExportHistory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, directory := range []*discovery.Directory{remoteDirectoryA, remoteDirectoryB} {
+		if err := directory.PublishIdentityHistory(revoked); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updated := httptest.NewRecorder()
+	handler.ServeHTTP(updated, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com/api/peer-archives/capabilities", "", login))
+	var state peerArchiveCapabilitiesResponse
+	if updated.Code != http.StatusOK || json.Unmarshal(updated.Body.Bytes(), &state) != nil || len(state.Capabilities) != 1 ||
+		len(state.Capabilities[0].SupplierNodeIDs) != 0 || state.Capabilities[0].GrantHash != grantHash {
+		t.Fatal("federated supplier revocation did not preserve the viewer grant while removing the source")
+	}
+	denied = httptest.NewRecorder()
+	handler.ServeHTTP(denied, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+path, "", login))
+	if denied.Code != http.StatusConflict || peerManager.called != 1 {
+		t.Fatalf("revoked foreign node reached peer reader: status=%d calls=%d", denied.Code, peerManager.called)
+	}
+
+}
+
+func TestArchiveControllerPinRejectsHeadChangeDuringTransferSync(t *testing.T) {
+	now := time.Now().UTC()
+	prior := authority.IdentityState{IdentityID: "controller", HeadHash: "old", VerifiedAt: now, FreshUntil: now.Add(time.Minute)}
+	current := prior
+	resolve := pinArchiveController(func(id, head string, at time.Time) (authority.IdentityState, error) {
+		if head == "old" {
+			return prior, nil
+		}
+		return current, nil
+	}, prior)
+	if _, err := resolve("controller", "", now); err != nil {
+		t.Fatal(err)
+	}
+	current.HeadHash = "new"
+	if _, err := resolve("controller", "", now); !errors.Is(err, authority.ErrStaleIdentity) {
+		t.Fatal("accepted changed controller head")
+	}
+	if state, err := resolve("controller", "old", now); err != nil || state.HeadHash != "old" {
+		t.Fatal("historical event verification lost")
+	}
+	current = prior
+	if _, err := resolve("controller", "", prior.FreshUntil); !errors.Is(err, authority.ErrStaleIdentity) {
+		t.Fatal("accepted expired controller")
 	}
 }

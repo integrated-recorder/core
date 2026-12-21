@@ -33,7 +33,7 @@ func AuthorizeSession(localIdentityID, localNodeID, targetIdentityID, targetNode
 		return peerprotocol.ErrCommandDenied
 	}
 	local, err := resolve(localIdentityID, "", now)
-	if err != nil || !IdentityHeadFresh(local, localIdentityID, now) || !peerIdentityHasNode(local, localNodeID) {
+	if err != nil || !DelegatesNode(local, localIdentityID, localNodeID, now) {
 		return peerprotocol.ErrCommandDenied
 	}
 	// Both keys must be delegated simultaneously. Separate lookups could
@@ -45,7 +45,7 @@ func AuthorizeSession(localIdentityID, localNodeID, targetIdentityID, targetNode
 		return nil
 	}
 	target, err := resolve(targetIdentityID, "", now)
-	if err != nil || !IdentityHeadFresh(target, targetIdentityID, now) || !peerIdentityHasNode(target, targetNodeID) {
+	if err != nil || !DelegatesNode(target, targetIdentityID, targetNodeID, now) {
 		return peerprotocol.ErrCommandDenied
 	}
 
@@ -89,6 +89,12 @@ func AuthorizeSession(localIdentityID, localNodeID, targetIdentityID, targetNode
 		}
 	}
 	return peerprotocol.ErrCommandDenied
+}
+
+// DelegatesNode verifies the node key against one current, unfrozen identity
+// projection. A still-connected transport alone does not establish delegation.
+func DelegatesNode(state authority.IdentityState, identityID, nodeID string, now time.Time) bool {
+	return IdentityHeadFresh(state, identityID, now) && peerIdentityHasNode(state, nodeID)
 }
 
 func peerIdentityHasNode(state authority.IdentityState, nodeID string) bool {

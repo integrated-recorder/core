@@ -229,7 +229,7 @@ def bootstrap_and_capture_session(port: int) -> str:
         status = json.loads(response.read())
     if status.get("state") not in ("uninitialized", "setup_in_progress") or status.get("administrator_configured"):
         raise AssertionError("fresh RC12 Docker installation was not in first-owner setup state")
-    body = json.dumps({"login": "rc12-migration-owner", "password": "rc12-migration-password-unique"}).encode()
+    body = json.dumps({"login": "rc12-migration-owner", "password": uuid.uuid4().hex}).encode()
     request = urllib.request.Request(
         origin + "/api/auth/bootstrap", data=body, method="POST",
         headers={"Content-Type": "application/json", "Origin": origin},
@@ -287,7 +287,10 @@ def prepare_installed_accounts(port: int, owner: str) -> tuple[str, dict]:
     if installed_api(port, owner, "/api/setup/complete", "POST", {}).get("state") != "ready":
         raise AssertionError("RC12 installation did not reach ready")
     viewer = {"login": "migration-viewer", "password": uuid.uuid4().hex}
-    installed_api(port, owner, "/api/users", "POST", {**viewer, "roles": ["viewer"]})
+    reader = installed_api(port, owner, "/api/roles", "POST", {
+        "name": "Migration audit reader", "permissions": ["audit.read"],
+    })
+    installed_api(port, owner, "/api/users", "POST", {**viewer, "roles": ["viewer", reader["id"]]})
     origin = f"http://127.0.0.1:{port}"
     request = urllib.request.Request(
         origin + "/api/auth/login", data=json.dumps(viewer).encode(), method="POST",
@@ -307,17 +310,28 @@ def prepare_installed_accounts(port: int, owner: str) -> tuple[str, dict]:
 def installed_accounts(port: int, owner: str, viewer: str) -> dict:
     if installed_api(port, owner, "/api/setup/status").get("state") != "ready":
         raise AssertionError("installed Recorder re-entered setup")
-    accounts = {}
+    custom = [role for role in installed_api(port, owner, "/api/roles")["roles"] if not role["built_in"]]
+    if (len(custom) != 1 or custom[0]["name"] != "Migration audit reader"
+            or custom[0]["permissions"] != ["audit.read"]):
+        raise AssertionError("RC12 custom role was not preserved")
+    accounts = {"custom_role": custom[0]}
     for cookie, role in ((owner, "owner"), (viewer, "viewer")):
         assert_authenticated_session(port, cookie)
         account = installed_api(port, cookie, "/api/user")
-        if not account.get("user_id") or account.get("roles") != [role] or account.get("status") != "active":
+        expected = ["owner"] if role == "owner" else sorted(["viewer", custom[0]["id"]])
+        if not account.get("user_id") or sorted(account["roles"]) != expected or account.get("status") != "active":
             raise AssertionError("invalid migrated account or role")
         preferences = installed_api(port, cookie, "/api/user/preferences")
         # The original RC12 CSRF credential must still authorize this user only.
         if installed_api(port, cookie, "/api/user/preferences", "PUT", preferences) != preferences:
             raise AssertionError("migrated session preferences changed")
-        accounts[role] = (account["user_id"], account["login"], preferences)
+        effective = installed_api(port, cookie, "/api/user/authorization")
+        if effective["user_id"] != account["user_id"] or sorted(effective["roles"]) != expected:
+            raise AssertionError("migrated authorization does not match the session")
+        accounts[role] = (account["user_id"], account["login"], preferences, sorted(effective["permissions"]))
+    if "audit.read" not in accounts["viewer"][3]:
+        raise AssertionError("custom role did not grant audit access")
+    installed_api(port, viewer, "/api/audit?limit=1")
     if len(installed_api(port, owner, "/api/users")["items"]) != 2:
         raise AssertionError("unexpected local account count")
     try:
@@ -337,6 +351,24 @@ def installed_accounts(port: int, owner: str, viewer: str) -> dict:
     else:
         raise AssertionError("CSRF token accepted across independent sessions")
     return accounts
+
+
+def verify_restored_role_revocation(port: int, owner: str, viewer: str, accounts: dict) -> None:
+    """Only edit the restored, isolated copy. Reuse the original RC12 session."""
+    role = accounts["custom_role"]
+    installed_api(port, owner, "/api/roles/" + role["id"], "PUT", {
+        "name": role["name"], "permissions": ["recording.read"],
+    })
+    effective = installed_api(port, viewer, "/api/user/authorization")
+    if sorted(effective["permissions"]) != sorted(set(accounts["viewer"][3]) - {"audit.read"}):
+        raise AssertionError("restored session did not lose exactly the withdrawn permission")
+    try:
+        installed_api(port, viewer, "/api/audit?limit=1")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 403:
+            raise
+    else:
+        raise AssertionError("restored session retained revoked audit access")
 
 
 def build_diagnostic_image() -> tuple[str, str, str]:
@@ -1314,6 +1346,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         'test "$(cat /data/recordings/rc12-v020-archive-marker)" = archive-preserved'])
                 assert_storage_pin(self, container, pins[1])
                 run_upgrade_archive_fixture(self, container, "verify", pins[1])
+                verify_restored_role_revocation(int(restored["port"]), owner, viewer, accounts)
                 check_upgrade_vod(self, int(restored["port"]), viewer)
                 docker(["exec", container, "/opt/integrated-recorder/initial/control-plane", "--check-peer-turn"])
                 print("Offline restore PASS: independent volume, archive bind, provider pins, sessions and relay file")

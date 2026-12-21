@@ -421,3 +421,8 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - 직전 후보 `cd2cd910`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50693098722) 5개 작업 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50693098703) 대상 2개 작업 통과. 이 후보의 브라우저 단절 시험은 응답 대체 방식이었다.
 - 이후 `remote-archive-browser.test.tsx`에서 키를 여는 동안 세션 또는 grant가 사라졌다가 돌아올 때 이전 DEK가 남는 문제와 재인증 전 두 번째 단절에서 잘못된 안내를 재현했다. 첫 비동기 작업 전부터 권한을 추적하고, 브라우저가 관찰한 철회·만료·모호한 신원·단절은 진행 중인 요청도 취소한다. 뒤늦은 키 반환 및 Passkey 옵션, 재인증 전 권한 소실을 포함한 25건 통과. macOS 전체 325건·타입 검사·린트·빌드 통과.
 - `replica-lifecycle.spec.ts`는 원본 프로세스의 인증된 DELETE로 실제 세션을 종료한다. 수신 측에서 단절과 영상 숨김을 관찰하고 새 연결을 명시적으로 요청한다. 양쪽 ICE 경로와 재인증·새 키 봉투·암호문 재요청·재생 위치를 검증한다. 직접 및 loopback TURN 경로를 동일 호스트에서 실행한다. 외부망 NAT 장애·자동 재접속이나 브라우저가 관찰하지 못한 권한 변화에 대한 증거로 사용하지 않는다.
+
+### M9 — 독립 설치 시험과 RC12 사용자 정의 역할
+
+- `e9f3c047`에서 WebKit 설정 시험과 복제 시험을 겹쳐 실행하면 4173의 다른 서버가 health 요청에 응답했다. 파일 상태는 uninitialized, HTTP 상태는 ready로 두 건 실패했다. `eebcb983`의 시험 실행기는 각 Runtime Host의 루프백 포트를 분리하고 재시작 시 유지한다. macOS에서 격리 사본 두 개를 동시에 실행해 Chrome·WebKit 설정 각 2건과 각 실행에 포함된 Chrome 계정 마이그레이션 1건씩 통과했다.
+- `scripts/test_storage_provider_linux_acceptance.py`의 RC12 시험은 Owner 및 Viewer+사용자 정의 역할의 배정·실효 권한·세션을 비교하고, 별도 볼륨에 복원한 뒤 사용자 정의 역할의 감사 권한만 회수해 같은 세션의 403과 VOD 접근을 검증한다. 임시 macOS Runtime Host에서 계정 생성·권한 조회·회수 검증 함수 통과. Linux 이미지 전환·볼륨 복원은 동일 SHA의 Docker 실행 결과를 별도로 확인해야 하며 실제 사용자 NFS 복구 증거가 아니다.

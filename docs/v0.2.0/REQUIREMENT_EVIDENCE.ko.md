@@ -532,3 +532,9 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 - M7 · LOCALLY VERIFIED. `66a73d00`에서 현재 예약보다 길게 갱신할 수 없는 체인을 건너뛰되 양측 권한 검증을 유지한다. `go test -race -count=3 ./cmd/control-plane -run Renewal` 통과.
 - M7 · LOCALLY VERIFIED. `0beeeca7` 이전에는 삭제된 Lease를 다시 열고 대기 중인 갱신을 요청하면 세 경우 모두 명령 서명까지 도달했다. 갱신 성공이나 삭제 취소는 관측되지 않았다. 수정 후 macOS 로컬 소켓에서 `go test -race -count=3 -run TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot ./internal/peerapi` 통과. 서명 전 저장 상태를 검사하고 실제 변경은 계속 BeginRenewal이 검증한다. 동일 프로세스 Pion 시험이다.
 - M9 · [이전 시험](https://github.com/integrated-recorder/core/actions/runs/50755461528)은 RC12 초기 설치에서 실패했다. 해당 태그의 관리 저장소는 role_created를 허용하지 않는다. `510a8c2a`는 RC12에서 지원하는 user_created 이벤트의 Owner와 Viewer ID를 확인하고 이관·재시작·복구 전후 이벤트를 비교한다. 시험용 계정이며 기존 운영 데이터의 복구 증거로 사용하지 않는다.
+
+### M4/M5/M6/M7/M8 — 지정 스냅샷과 복제본의 복구 봉투
+
+- `0b3b0996` · LOCALLY VERIFIED. 한정된 archive.view가 목록에서 누락되던 현상을 재현했다. 서버·peer·웹 테스트에서 정확한 ID의 조회와 재생만 허용하고 head, 다른 ID, 폐기 후 재사용을 거부한다. 전체 이력 확인이 필요한 이전 소유자의 non-head는 제한된 권한으로 탐색하지 않는다. macOS에서 프런트엔드 363건, lint, typecheck, build 및 서버·peerapi·authority의 short race 통과.
+- `e46e779a` · LOCALLY VERIFIED. 수정 전 복제본을 다시 열면 암호문만 남고 Owner 봉투가 없었다. Pion 통합 시험에서 재시작 후 저장된 봉투와 테스트 전용 오프라인 키로 원본 바이트를 복구하고, 교체 Provider로 재배치 및 Tombstone 후 봉투 삭제를 확인했다. 서버 통합 시험은 수신자에게 노드 로컬 DEK가 없음을 검사한다. 잘못된 세대·수신자 및 0644 봉투를 거부한다. `go test -race -count=10 -run TestProviderActivationRequiresDurableRecovery ./internal/lease`로 readback 중 권한 상실, 저장 실패와 재시도를 확인했다.
+- `89058acf` · 같은 호스트 다중 프로세스. `IR_E2E_WEBKIT_RECEIVER=1 npm run test:e2e:replica-lifecycle`에 C의 복제본을 B의 브라우저가 역방향으로 조회하고 키 봉투·암호문을 받아 재생·탐색하는 검사를 포함했다. 동일 시나리오의 macOS 개발 실행은 통과했다. 최종 활성화 순서 변경 이후의 실행은 해당 SHA의 CI로 별도 확인한다. B도 실행 중이므로 원본 서버 전원 차단 시험은 아니다. 복구 키 자체는 서버에 보내지 않는다. 물리 iOS, 독립 WAN, 운영 백업 및 독립 보안 검토는 미검증이다.

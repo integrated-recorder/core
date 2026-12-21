@@ -939,6 +939,13 @@ export function GlobalIdentityPanel() {
     }
   })
 
+  const republishOwnerAuthorityHistory = (item: OwnerAuthoritySubject) => run(async () => {
+    if (item.frozen || !item.head_hash) return
+    await globalIdentityAPI.republishOwnerAuthorityHistory(item.subject.subject_id, item.head_hash)
+    await client.invalidateQueries({ queryKey: qk.ownerAuthoritySubjects })
+    setMessage(t('identity.authorityRepublished', { subject: item.subject.subject_id }))
+  })
+
   const syncOwnerAuthorityHistory = () => run(async () => {
     const subjectID = authoritySyncSubjectID.trim()
     if (!/^os_[A-Za-z0-9_-]{22}$/u.test(subjectID)) throw new Error(t('identity.authoritySubjectIDInvalid'))
@@ -1842,6 +1849,8 @@ export function GlobalIdentityPanel() {
           {ownerAuthority.error && <p role="alert" className="text-sm text-destructive">{errorMessage(ownerAuthority.error)}</p>}
           {ownerAuthority.data?.subjects.map(item => <div key={item.subject.subject_id} className="space-y-2 rounded bg-muted/40 p-2 text-xs">
             <p className="break-all font-mono">{item.subject.subject_id}</p>
+            <p className="break-all font-mono text-muted-foreground">{item.head_hash}</p>
+            <Button type="button" size="sm" variant="outline" disabled={pending || item.frozen || !item.head_hash} onClick={() => void republishOwnerAuthorityHistory(item)}>{t('identity.republishAuthority')}</Button>
             <p>{item.subject.controller.kind}: <span className="break-all font-mono">{item.subject.controller.id}</span> · epoch {item.subject.policy_epoch}</p>
             <p>{t('identity.claimedArchives')}: {item.archive_ids.length ? item.archive_ids.map(id => <span key={id} className="ml-1 break-all font-mono">{id}</span>) : t('identity.noClaimedArchives')}</p>
             {!!item.rekey_required_archives?.length && <p role="alert" className="text-amber-700 dark:text-amber-400">{t('identity.rekeyRequired')} {item.rekey_required_archives.map(id => <span key={id} className="ml-1 break-all font-mono">{id}</span>)}</p>}

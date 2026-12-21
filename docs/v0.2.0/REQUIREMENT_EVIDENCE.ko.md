@@ -19,6 +19,11 @@
 
 ## 실행 증거
 
+- M6 재게시. `TestOwnerAuthorityMutationPublishesHistoryToEveryConfiguredMirror`는 미러 부분 실패, Witness 실패, 저장소 재개방, CSRF·head 불일치 차단, 동일 head 재시도, 감사 및 저장 중 이력 변경을 검사한다. API 분류와 함께 macOS race 3회 통과. 동일 호스트 Chrome 이전 시나리오에서 재게시 후 순번·해시 보존과 소유권 이전을 검증했다. 실제 외부망 장애 재현은 미실시.
+- M7 `2405732f` 수락 없는 삭제 보고의 영속화 차단, 제안 만료 시 예약·삭제 보고 경계 검사. lease·peerapi·control-plane race 통과. 기존 손상 파일을 자동 복구하지 않는다.
+- M8 `f3e29c53` 트랙 전환 중 연결 단절과 명시적 0초 탐색을 구분한다. 프런트엔드 전체 단위시험 345개 통과. 해당 시점의 단절은 모의 플레이어에서 확인했으며 실기기 재현은 미실시.
+- `34bdddd703dc871e8bbb73e7c71840c68556a174` [CI](https://github.com/integrated-recorder/core/actions/runs/50729546974) 5개 및 [Docker](https://github.com/integrated-recorder/core/actions/runs/50729547045) 2개 성공. 이후 변경은 별도 검증한다.
+
 - M6/M7 `8658e7e0` 만료된 Witness 사전 검사 재현 후 `TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI` race 3회, lease/peerapi/replication race, vet/build 통과. 사전 검사와 실제 변경의 최종 검증은 별개다.
 - M6/M8 권한 발급 직전 화면의 이력과 현재 이력이 다르면 서명을 중단한다. 화면 단위시험 포함 339건 통과. 동일 호스트 Chrome 소유권 이전 시험은 변경 중 한 번 409를 반환했으며 세부 원인은 미확정이다. 안전한 오류 코드 진단 추가 후 재실행과 서명 전 검사 추가 후 재실행은 통과했다. HTTP 캐시 우회 추가 후에는 새 SHA의 CI로 확인한다. 조회와 서명 사이 다른 작성자가 갱신하면 여전히 서버의 fork 동결 규칙이 적용된다.
 - `69b5703c67620d0d3f63fc17e8d745b0227f93be` [CI](https://github.com/integrated-recorder/core/actions/runs/50727973500) 5개 성공, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50727973520) RC12 전환 및 direct/relay 성공. 독립 운영망 증거는 아니다.

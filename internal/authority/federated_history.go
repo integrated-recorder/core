@@ -16,14 +16,18 @@ import (
 // validates the local log before encoding it; private keys and recovery
 // material are never part of this representation.
 func (s *Store) ExportFederatedHistory(subjectID string, resolve AuthorityIdentityResolver, now time.Time) (discovery.OwnerAuthorityHistoryBundle, error) {
-	snapshot, err := s.Snapshot(subjectID, resolve, now)
+	_, bundle, err := s.FederatedSnapshot(subjectID, resolve, now)
+	return bundle, err
+}
+
+// FederatedSnapshot obtains the signed history and its exact checkpoint
+// from one locked read. Never hold a storage lock across network calls.
+func (s *Store) FederatedSnapshot(subjectID string, resolve AuthorityIdentityResolver, now time.Time) (AuthoritySnapshot, discovery.OwnerAuthorityHistoryBundle, error) {
+	snapshot, record, err := s.snapshotRecord(subjectID, resolve, now)
 	if err != nil {
-		return discovery.OwnerAuthorityHistoryBundle{}, err
+		return AuthoritySnapshot{}, discovery.OwnerAuthorityHistoryBundle{}, err
 	}
-	events, forks, err := s.ExportEvidence(subjectID)
-	if err != nil {
-		return discovery.OwnerAuthorityHistoryBundle{}, err
-	}
+	events, forks := record.Events, record.Forks
 	bundle := discovery.OwnerAuthorityHistoryBundle{
 		Version: 1, Identity: snapshot.Subject.Controller.ID, Subject: subjectID,
 		Events: make([]json.RawMessage, 0, len(events)), ForkEvents: make([]json.RawMessage, 0, len(forks)),
@@ -31,7 +35,7 @@ func (s *Store) ExportFederatedHistory(subjectID string, resolve AuthorityIdenti
 	for _, event := range events {
 		encoded, marshalErr := json.Marshal(event)
 		if marshalErr != nil {
-			return discovery.OwnerAuthorityHistoryBundle{}, ErrInvalid
+			return AuthoritySnapshot{}, discovery.OwnerAuthorityHistoryBundle{}, ErrInvalid
 		}
 		bundle.Events = append(bundle.Events, encoded)
 	}
@@ -41,11 +45,11 @@ func (s *Store) ExportFederatedHistory(subjectID string, resolve AuthorityIdenti
 		// the fork through Store.Apply without any branch selection.
 		encoded, marshalErr := json.Marshal(fork.Second)
 		if marshalErr != nil {
-			return discovery.OwnerAuthorityHistoryBundle{}, ErrInvalid
+			return AuthoritySnapshot{}, discovery.OwnerAuthorityHistoryBundle{}, ErrInvalid
 		}
 		bundle.ForkEvents = append(bundle.ForkEvents, encoded)
 	}
-	return bundle, nil
+	return snapshot, bundle, nil
 }
 
 // SynchronizeFederatedHistory fetches every configured authority mirror on
@@ -82,15 +86,11 @@ func (s *Store) SynchronizeFederatedHistory(ctx context.Context, subjectID strin
 		}
 		return ErrAuthorityStale
 	}
-	local, err := s.ExportFederatedHistory(subjectID, resolve, now)
+	localSnapshot, local, err := s.FederatedSnapshot(subjectID, resolve, now)
 	if err != nil {
 		return ErrAuthorityStale
 	}
 	if len(local.ForkEvents) > 0 {
-		return ErrAuthorityFork
-	}
-	localSnapshot, err := s.Snapshot(subjectID, resolve, now)
-	if err != nil || localSnapshot.Frozen {
 		return ErrAuthorityFork
 	}
 	for _, raw := range lookup.Histories {

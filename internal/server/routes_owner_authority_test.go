@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -441,7 +442,50 @@ func TestOwnerAuthorityMutationPublishesHistoryToEveryConfiguredMirror(t *testin
 	if witnessPending.Code != http.StatusServiceUnavailable || !strings.Contains(witnessPending.Body.String(), "owner_authority_publication_incomplete") {
 		t.Fatalf("witness quorum failure status=%d body=%s", witnessPending.Code, witnessPending.Body.String())
 	}
+	// Simulate losing the browser and restarting the service. Publication
+	// must be recoverable from the signed local log without a signing key.
+	reopened, err := authority.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler = NewWithOptions(nil, nil, nil, Options{Auth: auth, GlobalIdentity: global, OwnerAuthority: reopened, IdentityFederation: federation, IdentityWitness: witness, Management: products})
+	head, err := authority.AuthorityEventHash(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	republish := func(match string, csrf bool, want int) {
+		t.Helper()
+		req := authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/owner-authority/subjects/"+subject.ID+"/republish", "", session)
+		if match != "" {
+			req.Header.Set("If-Match", match)
+		}
+		if !csrf {
+			req.Header.Del("X-CSRF-Token")
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != want {
+			t.Fatalf("publication recovery: got %d want %d", res.Code, want)
+		}
+		if want == http.StatusOK {
+			var result ownerAuthoritySnapshotView
+			if json.Unmarshal(res.Body.Bytes(), &result) != nil || result.HeadHash != head || result.Sequence != "1" || result.Frozen {
+				t.Fatal("retry changed the signed subject")
+			}
+		}
+	}
+	match := "\"" + head + "\""
+	republish(match, false, http.StatusForbidden)
+	republish("", true, http.StatusPreconditionFailed)
+	republish("*", true, http.StatusPreconditionFailed)
+	republish("\"sha256:"+strings.Repeat("0", 64)+"\"", true, http.StatusPreconditionFailed)
+	republish(match, true, http.StatusServiceUnavailable)
 	witness.fail = false
+	republish(match, true, http.StatusOK)
+	republish(match, true, http.StatusOK)
+	if audit := products.Audit(3); len(audit) != 3 || audit[0].Type != "owner_subject_republish_attempt" || audit[0].ObjectID != subject.ID || audit[2].Type != "owner_subject_republish_attempt" {
+		t.Fatal("both successful and failed publication attempts must be audited")
+	}
 	retry := httptest.NewRecorder()
 	handler.ServeHTTP(retry, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/owner-authority/events", string(body), session))
 	if retry.Code != http.StatusOK {
@@ -457,6 +501,31 @@ func TestOwnerAuthorityMutationPublishesHistoryToEveryConfiguredMirror(t *testin
 			t.Fatalf("%s mirrored bundle=%+v err=%v", label, bundle, err)
 		}
 	}
+
+	// Capture a valid publication, then advance the durable log through a
+	// second store before the witness check. The old body must not be
+	// submitted as evidence for the new head.
+	resolve := resolverForGlobalIdentity(global)
+	original, oldBundle, err := reopened.FederatedSnapshot(subject.ID, resolve, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := authority.NewAuthorityEvent(subject.ID, "2", original.HeadHash, authority.AuthorityClaimArchive,
+		authority.ArchiveClaimPayload{ArchiveID: "arc_" + strings.Repeat("Z", 22)}, identityState, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := authority.SignAuthorityEvent(claim, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownerStore.Apply(next, resolve, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.publishOwnerSnapshot(t.Context(), reopened, resolve, original, oldBundle); !errors.Is(err, authority.ErrAuthorityStale) {
+		t.Fatalf("mixed old publication and new checkpoint: %v", err)
+	}
+	republish(match, true, http.StatusPreconditionFailed)
 
 	// A partial publication configuration must not let a new local authority
 	// event appear successfully published. Exercise the route before local

@@ -162,6 +162,22 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
     const original = sourcePage.getByLabel('24개 복구 단어')
     const incoming = destination.getByLabel('24개 복구 단어')
     const controls = sourcePage.getByRole('group', { name: '아카이브 Capability 발급', exact: true })
+    // Recover publication from the persisted subject after navigation,
+    // before supplying any recovery material or issuing a successor.
+    const savedHead = await sourcePage.request.get(new URL(`/api/owner-authority/subjects/${subjectID}`, sourcePage.url()).href)
+    expect(savedHead.status()).toBe(200)
+    const saved = await savedHead.json() as OwnerAuthoritySubject
+    await expect(original).toHaveValue('')
+    const path = `/api/owner-authority/subjects/${subjectID}/republish`
+    const [retry] = await Promise.all([
+      sourcePage.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === 'POST'),
+      sourcePage.getByRole('button', { name: '저장된 서명 이력 다시 게시', exact: true }).click(),
+    ])
+    expect(retry.request().postData()).toBeNull()
+    expect(retry.request().headers()['if-match']).toBe(`"${saved.head_hash}"`)
+    expect(retry.status()).toBe(200)
+    expect(await retry.json()).toMatchObject({ head_hash: saved.head_hash, sequence: saved.sequence, frozen: false })
+    await expect(sourcePage.getByText(`${subjectID}의 서명 이력을 설정된 대상에 다시 게시했습니다.`)).toBeVisible()
     await original.fill(source.phrase)
     await controls.getByLabel('녹화 ID', { exact: true }).fill(recordingID)
     await controls.getByRole('button', { name: '봉인된 스냅샷 조회' }).click()

@@ -908,6 +908,51 @@ describe('global identity account panel', () => {
     expect(await screen.findByText(`기존 서명 Offer ${offerBodies[0].lease_id}를 재사용했습니다.`)).toBeInTheDocument()
   })
 
+  it.each([
+    [200, '', /설정된 대상에 다시 게시했습니다/],
+    [503, 'owner_authority_publication_incomplete', /미러와 Witness 연결을 확인/],
+    [409, 'owner_authority_stale', /최신 이력을 확인/],
+    [403, 'forbidden', /이 작업을 수행할 권한이 없습니다/],
+  ] as const)('republishes saved history after reload without signing (%s)', async (status, code, message) => {
+    const identityID = `gi_${'G'.repeat(22)}`
+    const subjectID = `os_${'S'.repeat(22)}`
+    const subjectView = {
+      subject: { subject_id: subjectID, subject_type: 'person', controller: { kind: 'identity', id: identityID }, controller_policy: 'global_identity_recovery_root/1', policy_epoch: '1', created_at: new Date().toISOString() },
+      archive_ids: [], rekey_required_archives: [], sequence: '1', head_hash: `sha256:${'a'.repeat(64)}`, frozen: false, fork_count: 0, grants: [],
+    }
+    const requests: RequestInit[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      let payload: unknown = {}
+      if (path === '/api/global-identity/status') payload = { initialized: true, identity: { identity_id: identityID, sequence: '1', head_hash: `sha256:${'b'.repeat(64)}`, created_at: new Date().toISOString(), credential_count: 1, credential_ids: ['credential'], node_ids: [], frozen: false, fork_count: 0 } }
+      else if (path === '/api/global-identity/session') payload = { authenticated: false }
+      else if (path === '/api/global-identity/registry') payload = { identities: [] }
+      else if (path === '/api/node-identity/status') payload = { created: false, node: null }
+      else if (path === '/api/owner-authority/subjects') payload = { subjects: [subjectView] }
+      else if (path === `/api/owner-authority/subjects/${subjectID}/republish`) {
+        requests.push(init ?? {})
+        return Response.json(status === 200 ? subjectView : { error_code: code, error: 'private backend detail' }, { status })
+      }
+      else throw new Error(`unexpected API request: ${init?.method ?? 'GET'} ${path}`)
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    queryClient.setQueryData(['user', 'authorization'], { user_id: 'usr_owner', login: 'local-owner', roles: ['owner'], permissions: ['system.settings.manage'] })
+    render(<QueryClientProvider client={queryClient}><GlobalIdentityPanel /></QueryClientProvider>)
+
+    const button = await screen.findByRole('button', { name: '저장된 서명 이력 다시 게시' })
+    expect(requests).toHaveLength(0)
+    fireEvent.click(button)
+    expect(await screen.findByText(message)).toBeInTheDocument()
+    expect(screen.queryByText(/private backend detail/)).toBeNull()
+    expect(requests).toHaveLength(1)
+    expect(requests[0].method).toBe('POST')
+    expect(requests[0].body).toBeUndefined()
+    expect(new Headers(requests[0].headers).get('If-Match')).toBe(`"${subjectView.head_hash}"`)
+  })
+
   it('syncs an agreed signed OwnerSubject history by ID from every Discovery mirror', async () => {
     const identityID = `gi_${'G'.repeat(22)}`
     const subjectID = `os_${'S'.repeat(22)}`

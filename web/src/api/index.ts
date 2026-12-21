@@ -19,6 +19,9 @@ export const globalIdentityAPI = {
   ownerAuthoritySubjects: () => api<OwnerAuthoritySubjects>('/api/owner-authority/subjects'),
   ownerAuthoritySubject: (subjectId: string) => api<OwnerAuthoritySubject>(`/api/owner-authority/subjects/${encodeURIComponent(subjectId)}`, { cache: 'no-store' }),
   ownerAuthorityHistory: (subjectId: string) => api<OwnerAuthorityHistoryResponse>(`/api/owner-authority/subjects/${encodeURIComponent(subjectId)}/events`),
+  republishOwnerAuthorityHistory: (subjectId: string, headHash: string) => api<OwnerAuthoritySubject>(`/api/owner-authority/subjects/${encodeURIComponent(subjectId)}/republish`, {
+    method: 'POST', headers: { 'If-Match': `"${headHash}"` },
+  }),
   syncOwnerAuthorityHistory: (subjectId: string) => api<OwnerAuthoritySubject>(`/api/owner-authority/subjects/${encodeURIComponent(subjectId)}/sync`, { method: 'POST' }),
   applyOwnerAuthorityEvent: (signedEvent: { event: unknown; signature: string }) => api<OwnerAuthoritySubject>('/api/owner-authority/events', { method: 'POST', body: signedEvent }),
   exportHistory: () => api<GlobalIdentityHistoryBundle>('/api/global-identity/history'),

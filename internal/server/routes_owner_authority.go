@@ -57,6 +57,7 @@ func (s *Server) registerOwnerAuthorityRoutes() {
 	s.mux.HandleFunc("GET /api/owner-authority/subjects/{subjectID}", s.ownerAuthorityGet)
 	s.mux.HandleFunc("GET /api/owner-authority/subjects/{subjectID}/events", s.ownerAuthorityHistory)
 	s.mux.HandleFunc("POST /api/owner-authority/subjects/{subjectID}/sync", s.ownerAuthoritySync)
+	s.mux.HandleFunc("POST /api/owner-authority/subjects/{subjectID}/republish", s.ownerAuthorityRepublish)
 	s.mux.HandleFunc("POST /api/owner-authority/events", s.ownerAuthorityApplyEvent)
 }
 
@@ -168,6 +169,56 @@ func (s *Server) ownerAuthoritySync(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ownerAuthorityView(snapshot))
 }
 
+// ownerAuthorityRepublish retries distribution of one existing signed head.
+// No submitted event, recovery material, or new authority decision is needed.
+func (s *Server) ownerAuthorityRepublish(w http.ResponseWriter, r *http.Request) {
+	if !s.requireGlobalIdentityManagement(w, r, authn.PermissionSystemSettings) {
+		return
+	}
+	store, resolver, ok := s.ownerAuthorityDependencies(w)
+	if !ok {
+		return
+	}
+	if s.identityFederation == nil || s.identityWitness == nil {
+		writeCodedError(w, http.StatusServiceUnavailable, "owner_authority_publication_unavailable", "Configure Discovery and independent witnesses first.")
+		return
+	}
+	id := r.PathValue("subjectID")
+	if !validReplicaOwnerSubjectID(id) || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+		writeCodedError(w, http.StatusBadRequest, "owner_authority_sync_invalid", "Expected a valid OwnerSubject identifier and an empty request.")
+		return
+	}
+	snapshot, bundle, err := store.FederatedSnapshot(id, resolver, time.Now().UTC())
+	if err != nil {
+		writeOwnerAuthorityError(w, err)
+		return
+	}
+	if snapshot.Frozen || snapshot.ForkCount != 0 {
+		writeOwnerAuthorityError(w, authority.ErrAuthorityFork)
+		return
+	}
+	if tags := r.Header.Values("If-Match"); len(tags) != 1 || tags[0] != `"`+snapshot.HeadHash+`"` {
+		writeCodedError(w, http.StatusPreconditionFailed, "owner_authority_stale", "Review the current signed head before retrying.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), ownerAuthorityPublishTimeout)
+	defer cancel()
+	err = s.publishOwnerSnapshot(ctx, store, resolver, snapshot, bundle)
+	if !s.auditMutation(w, r, "owner_subject_republish_attempt", id) {
+		writeCodedError(w, http.StatusServiceUnavailable, "audit_unavailable", "The publication attempt could not be audited.")
+		return
+	}
+	if errors.Is(err, authority.ErrAuthorityStale) || errors.Is(err, identitywitness.ErrConflict) {
+		writeOwnerAuthorityError(w, authority.ErrAuthorityStale)
+		return
+	}
+	if err != nil {
+		writeCodedError(w, http.StatusServiceUnavailable, "owner_authority_publication_incomplete", "The signed history did not reach all mirrors and a witness quorum.")
+		return
+	}
+	writeJSON(w, http.StatusOK, ownerAuthorityView(snapshot))
+}
+
 func authorityEventWire(event authority.SignedAuthorityEvent) authority.AuthorityEventWire {
 	return authority.AuthorityEventWire{Event: event.Event, Signature: base64.RawURLEncoding.EncodeToString(event.Signature)}
 }
@@ -231,7 +282,7 @@ func (s *Server) prepareOwnerAuthorityMutation(r *http.Request, store *authority
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), ownerAuthorityPublishTimeout)
 	defer cancel()
-	bundle, err := store.ExportFederatedHistory(subjectID, resolver, time.Now().UTC())
+	snapshot, bundle, err := store.FederatedSnapshot(subjectID, resolver, time.Now().UTC())
 	if errors.Is(err, authority.ErrAuthorityStore) {
 		// A subject-create event has no prior durable history to synchronize.
 		return nil
@@ -239,10 +290,7 @@ func (s *Server) prepareOwnerAuthorityMutation(r *http.Request, store *authority
 	if err != nil {
 		return err
 	}
-	if _, err := s.identityFederation.PublishOwnerAuthorityHistory(ctx, subjectID, bundle); err != nil {
-		return err
-	}
-	if err := s.publishOwnerHistoryToWitness(ctx, store, resolver, subjectID, bundle); err != nil {
+	if err := s.publishOwnerSnapshot(ctx, store, resolver, snapshot, bundle); err != nil {
 		return err
 	}
 	return store.SynchronizeFederatedHistory(ctx, subjectID, s.identityFederation, s.identityWitness, resolver, time.Now().UTC())
@@ -257,19 +305,22 @@ func (s *Server) publishOwnerAuthorityHistory(r *http.Request, store *authority.
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), ownerAuthorityPublishTimeout)
 	defer cancel()
-	bundle, err := store.ExportFederatedHistory(subjectID, resolver, time.Now().UTC())
+	snapshot, bundle, err := store.FederatedSnapshot(subjectID, resolver, time.Now().UTC())
 	if err != nil {
 		return err
 	}
-	if _, err = s.identityFederation.PublishOwnerAuthorityHistory(ctx, subjectID, bundle); err != nil {
-		return err
-	}
-	return s.publishOwnerHistoryToWitness(ctx, store, resolver, subjectID, bundle)
+	return s.publishOwnerSnapshot(ctx, store, resolver, snapshot, bundle)
 }
 
-func (s *Server) publishOwnerHistoryToWitness(ctx context.Context, store *authority.Store, resolver authority.AuthorityIdentityResolver, subjectID string, bundle discovery.OwnerAuthorityHistoryBundle) error {
+func (s *Server) publishOwnerSnapshot(ctx context.Context, store *authority.Store, resolver authority.AuthorityIdentityResolver, captured authority.AuthoritySnapshot, bundle discovery.OwnerAuthorityHistoryBundle) error {
+	subjectID := captured.Subject.ID
+	if _, err := s.identityFederation.PublishOwnerAuthorityHistory(ctx, subjectID, bundle); err != nil {
+		return err
+	}
+	// Mirrors may block while another writer advances or freezes this
+	// subject. Never ask witnesses to attest a different head from the body.
 	snapshot, err := store.Snapshot(subjectID, resolver, time.Now().UTC())
-	if err != nil || snapshot.Frozen || snapshot.ForkCount != 0 {
+	if err != nil || snapshot.Frozen || snapshot.ForkCount != 0 || captured.HeadHash != snapshot.HeadHash || captured.Sequence != snapshot.Sequence {
 		return authority.ErrAuthorityStale
 	}
 	encoded, err := json.Marshal(bundle)

@@ -41,6 +41,7 @@ var protectedRoutePermissions = []routePermissionRule{
 	{http.MethodGet, "/api/owner-authority/subjects/{subjectID}", authn.PermissionSystemRead},
 	{http.MethodGet, "/api/owner-authority/subjects/{subjectID}/events", authn.PermissionSystemRead},
 	{http.MethodPost, "/api/owner-authority/subjects/{subjectID}/sync", authn.PermissionSystemSettings},
+	{http.MethodPost, "/api/owner-authority/subjects/{subjectID}/republish", authn.PermissionSystemSettings},
 	{http.MethodPost, "/api/owner-authority/events", authn.PermissionSystemSettings},
 	{http.MethodGet, "/api/peer-sessions", authn.PermissionRecordingRead},
 	{http.MethodPost, "/api/peer-sessions", authn.PermissionSystemSettings},

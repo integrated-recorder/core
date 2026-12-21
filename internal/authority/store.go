@@ -452,34 +452,39 @@ func (s *Store) Apply(event SignedAuthorityEvent, resolve AuthorityIdentityResol
 }
 
 func (s *Store) Snapshot(subjectID string, resolve AuthorityIdentityResolver, now time.Time) (AuthoritySnapshot, error) {
+	state, _, err := s.snapshotRecord(subjectID, resolve, now)
+	return state, err
+}
+
+func (s *Store) snapshotRecord(subjectID string, resolve AuthorityIdentityResolver, now time.Time) (AuthoritySnapshot, authoritySubjectDisk, error) {
 	if s == nil || resolve == nil || !subjectIDPattern.MatchString(subjectID) || now.IsZero() {
-		return AuthoritySnapshot{}, ErrInvalid
+		return AuthoritySnapshot{}, authoritySubjectDisk{}, ErrInvalid
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := s.lock()
 	if err != nil {
-		return AuthoritySnapshot{}, err
+		return AuthoritySnapshot{}, authoritySubjectDisk{}, err
 	}
 	defer unlock()
 	stored, err := s.readLocked()
 	if errors.Is(err, os.ErrNotExist) {
-		return AuthoritySnapshot{}, ErrAuthorityStore
+		return AuthoritySnapshot{}, authoritySubjectDisk{}, ErrAuthorityStore
 	}
 	if err != nil {
-		return AuthoritySnapshot{}, err
+		return AuthoritySnapshot{}, authoritySubjectDisk{}, err
 	}
 	index := subjectRecordIndex(stored.Subjects, subjectID)
 	if index < 0 {
-		return AuthoritySnapshot{}, ErrAuthorityStore
+		return AuthoritySnapshot{}, authoritySubjectDisk{}, ErrAuthorityStore
 	}
 	state, err := validateSubjectLog(stored.Subjects[index], resolve, now)
 	if err != nil {
-		return AuthoritySnapshot{}, err
+		return AuthoritySnapshot{}, authoritySubjectDisk{}, err
 	}
 	state.Frozen = len(stored.Subjects[index].Forks) > 0
 	state.ForkCount = len(stored.Subjects[index].Forks)
-	return state, nil
+	return state, stored.Subjects[index], nil
 }
 
 func (s *Store) List(resolve AuthorityIdentityResolver, now time.Time) ([]AuthoritySnapshot, error) {

@@ -143,6 +143,7 @@ var auditTypes = map[string]struct{}{
 	"node_enrollment_challenge_issued": {}, "node_identity_delegated": {}, "node_identity_revoked": {},
 	"node_advertisement_signed": {},
 	"identity_history_imported": {}, "identity_history_fork_detected": {}, "owner_subject_event_applied": {},
+	"owner_subject_republish_attempt":       {},
 	"owner_subject_history_sync":            {},
 	"replica_tombstone_recorded":            {},
 	"replica_import_completed":              {},

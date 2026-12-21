@@ -906,23 +906,25 @@ func (s *Store) beginRenewal(ctx context.Context, request SignedRenewalRequest, 
 	if err != nil {
 		return Lease{}, err
 	}
-	if lease.Status == StatusActive && len(lease.Renewals) > 0 && renewalRequestMatches(request, lease.Renewals[len(lease.Renewals)-1]) {
-		if err := s.authorize(ctx, r.OwnerSubjectID, lease.Offer.Offer.ArchiveID, lease.Offer.Offer.SnapshotID, "archive.replicate", request.Actor, request.GrantChain); err != nil {
+	completed := lease.Status == StatusActive && len(lease.Renewals) > 0 && renewalRequestMatches(request, lease.Renewals[len(lease.Renewals)-1])
+	if !completed {
+		if err := validateRenewalForLease(lease, request, s.now().UTC()); err != nil {
 			return Lease{}, err
 		}
-		return lease, nil
-	}
-	if err := validateRenewalForLease(lease, request, s.now().UTC()); err != nil {
-		return Lease{}, err
 	}
 	return s.mutateAuthorizedLease(ctx, lease.Offer.Offer, request.Actor, request.GrantChain, head, func(current *Lease) error {
+		// Even a no-op can authorize a provider signature. Check the
+		// signed deadline after federation and lock acquisition.
 		if current.Status == StatusRenewing && current.PendingRenewal != nil && reflect.DeepEqual(*current.PendingRenewal, request) {
-			return nil
+			return validateRenewalForLease(*current, request, s.now().UTC())
 		}
 		if current.Status == StatusActive && len(current.Renewals) > 0 && renewalRequestMatches(request, current.Renewals[len(current.Renewals)-1]) {
+			if !leaseCommittedExpiry(*current).After(s.now().UTC()) {
+				return ErrDenied
+			}
 			return nil
 		}
-		if current.Status != StatusActive || current.Revision != lease.Revision {
+		if completed || current.Status != StatusActive || current.Revision != lease.Revision {
 			return ErrConflict
 		}
 		if err := validateRenewalForLease(*current, request, s.now().UTC()); err != nil {
@@ -956,13 +958,18 @@ func (s *Store) CompleteRenewal(ctx context.Context, signed SignedRenewal) (Leas
 		if !leaseCommittedExpiry(lease).After(s.now().UTC()) {
 			return Lease{}, ErrDenied
 		}
-		if err := s.authorize(ctx, r.OwnerSubjectID, lease.Offer.Offer.ArchiveID, lease.Offer.Offer.SnapshotID, "archive.replicate", signed.Actor, signed.GrantChain); err != nil {
-			return Lease{}, err
-		}
 		if err := s.verifyNodeSignature(ctx, lease.Offer.Offer.ProviderNodeID, parseTime(r.IssuedAt), signed.ProviderSignature, renewDomain, canonical); err != nil {
 			return Lease{}, err
 		}
-		return lease, nil
+		return s.mutateAuthorizedLease(ctx, lease.Offer.Offer, signed.Actor, signed.GrantChain, "", func(current *Lease) error {
+			if current.Revision != lease.Revision || current.OfferHash != lease.OfferHash {
+				return ErrConflict
+			}
+			if !leaseCommittedExpiry(*current).After(s.now().UTC()) {
+				return ErrDenied
+			}
+			return nil
+		})
 	}
 	if lease.Status != StatusRenewing || lease.PendingRenewal == nil || lease.Offer.Offer.ProviderNodeID == "" {
 		return Lease{}, ErrTransition
@@ -1026,7 +1033,7 @@ func (s *Store) RenewalForProvider(ctx context.Context, leaseID, providerNodeID 
 		if index < 0 {
 			return false, ErrNotFound
 		}
-		if item.Offer.Offer.ProviderNodeID != providerNodeID {
+		if item.Offer.Offer.ProviderNodeID != providerNodeID || findTombstone(state.Tombstones, item.Offer.Offer.ArchiveID) != nil {
 			return false, ErrDenied
 		}
 		switch item.Status {
@@ -1039,7 +1046,7 @@ func (s *Store) RenewalForProvider(ctx context.Context, leaseID, providerNodeID 
 			}
 			request = *cloneRenewalRequest(item.PendingRenewal)
 		case StatusActive:
-			if len(item.Renewals) == 0 {
+			if len(item.Renewals) == 0 || !leaseCommittedExpiry(item).After(s.now().UTC()) {
 				return false, ErrDenied
 			}
 			latest := item.Renewals[len(item.Renewals)-1]

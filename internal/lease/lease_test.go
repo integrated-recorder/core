@@ -2136,3 +2136,84 @@ func TestRepairEnvelopeFencesPendingTerm(t *testing.T) {
 	}
 	reject(pending)
 }
+
+func TestRenewalReplayCannotCrossDeadlineOrDeletion(t *testing.T) {
+	for _, phase := range []string{"pending request", "committed request", "committed receipt", "provider lookup", "deletion during request", "deletion during receipt"} {
+		t.Run(phase, func(t *testing.T) {
+			f, active := activeOutboundLease(t)
+			ctx := t.Context()
+			deadline := f.now.Add(48 * time.Hour)
+			req, err := SignRenewalRequest(Renewal{
+				Version: ProtocolVersion, LeaseID: f.offer.LeaseID, OfferHash: active.OfferHash,
+				OwnerSubjectID: f.offer.OwnerSubjectID, IssuedAt: f.now.Add(3 * time.Second).Format(time.RFC3339),
+				ExpiresAt: deadline.Format(time.RFC3339),
+			}, f.owner, f.chain, f.ownerPrivate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := f.store.BeginRenewal(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := SignRenewalReceipt(req, f.providerPrivate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if phase != "pending request" {
+				before, err = f.store.CompleteRenewal(ctx, receipt)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if phase == "deletion during request" || phase == "deletion during receipt" {
+				other, err := Open(Options{Root: f.root, Authorizer: allowAuthority{}, Keys: f.store.keys, Now: f.store.now})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tomb, err := SignTombstone(Tombstone{
+					Version: TombstoneVersion, ArchiveID: f.offer.ArchiveID, DeletionEpoch: "1", ReasonCode: "owner_requested",
+					IssuedAt: f.now.Add(4 * time.Second).Format(time.RFC3339), AuthorizedEvidence: f.offer.AuthorizedEvidence,
+				}, f.offer.OwnerSubjectID, f.owner, f.chain, f.ownerPrivate)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.store.authorizer = advanceAfterAuthorization{func() {
+					if _, err := other.AddTombstone(ctx, tomb); err != nil {
+						t.Fatal(err)
+					}
+				}}
+				if phase == "deletion during request" {
+					_, err = f.store.BeginRenewal(ctx, req)
+				} else {
+					_, err = f.store.CompleteRenewal(ctx, receipt)
+				}
+				if !errors.Is(err, ErrDenied) {
+					t.Fatalf("replay after deletion: %v", err)
+				}
+				if _, _, err := other.RenewalForProvider(ctx, f.offer.LeaseID, f.providerID); !errors.Is(err, ErrDenied) {
+					t.Fatalf("provider lookup after deletion: %v", err)
+				}
+				return
+			}
+			now := deadline.Add(-time.Second)
+			f.store.now = func() time.Time { return now }
+			f.store.authorizer = advanceAfterAuthorization{func() { now = deadline }}
+			switch phase {
+			case "provider lookup":
+				now = deadline
+				_, _, err = f.store.RenewalForProvider(ctx, f.offer.LeaseID, f.providerID)
+			case "committed receipt":
+				_, err = f.store.CompleteRenewal(ctx, receipt)
+			default:
+				_, err = f.store.BeginRenewal(ctx, req)
+			}
+			if !errors.Is(err, ErrDenied) || now != deadline {
+				t.Errorf("replay at signed deadline: err=%v atDeadline=%t", err, now == deadline)
+			}
+			got, err := f.store.Get(ctx, f.offer.LeaseID)
+			if err != nil || !reflect.DeepEqual(before, got) {
+				t.Fatalf("replay changed lease: %v", err)
+			}
+		})
+	}
+}

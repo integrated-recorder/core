@@ -349,10 +349,7 @@ def verify_https_cookies(headers, owner):
         raise AssertionError("HTTPS did not preserve the original Owner session and CSRF cookie")
 
 
-def check_pinned_https(container, metadata, owner, certificate):
-    docker(["exec", container, "sh", "-ec",
-            'key=/data/security/https.json; test -f "$key" && test ! -L "$key" && '
-            'test "$(stat -c %u:%g:%a "$key")" = 10001:10001:600'])
+def pinned_status(metadata, owner, certificate, path):
     # Trust only this disposable RC12 installation's original self-signed leaf.
     # Require the same DER before sending cookies, without following redirects.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -362,18 +359,44 @@ def check_pinned_https(container, metadata, owner, certificate):
         conn.connect()
         if conn.sock.getpeercert(binary_form=True) != ssl.PEM_cert_to_DER_cert(certificate):
             raise AssertionError("RC12 HTTPS certificate changed")
-        conn.request("GET", "/api/runtime/https", headers={"Cookie": owner})
+        conn.request("GET", path, headers={"Cookie": owner})
         response = conn.getresponse()
         if response.status != 200:
-            raise AssertionError("RC12 Owner could not read HTTPS status over pinned TLS")
-        verify_https_cookies(response.headers.get_all("Set-Cookie", []), owner)
-        status = json.loads(response.read())
-        if (not all(status.get(k) is True for k in ("configured", "enabled", "listening", "certificate_ready", "self_signed"))
-                or status.get("redirect_http") is not False or status.get("redirect_active") is not False
-                or status.get("port") != int(metadata["https_port"]) or "127.0.0.1" not in status["hosts"]):
-            raise AssertionError("RC12 HTTPS listener settings changed")
+            raise AssertionError(f"RC12 Owner could not read {path} over pinned TLS")
+        if path == "/api/runtime/https":
+            verify_https_cookies(response.headers.get_all("Set-Cookie", []), owner)
+        return json.loads(response.read())
     finally:
         conn.close()
+
+
+def verify_bundled_generation(release, generation_id, system, runtime):
+    rows = runtime.get("active_generations")
+    if not generation_id or not isinstance(rows, list) or len(rows) != 1:
+        raise AssertionError("expected one active generation")
+    for role, build in (("system", system), ("host", runtime.get("host")),
+                        ("application", runtime.get("application")), ("registry", rows[0]),
+                        ("control", runtime.get("active_control")), ("engine", runtime.get("default_engine"))):
+        if (not isinstance(build, dict) or build.get("commit") != release["commit"]
+                or build.get("version") != release["version"]):
+            raise AssertionError(f"unexpected bundled {role} build")
+        if role in ("registry", "control", "engine") and (
+                build.get("id") != generation_id or build.get("state") != "active"):
+            raise AssertionError(f"unexpected bundled {role} generation")
+
+
+def check_pinned_https(container, metadata, owner, certificate, generation_id):
+    docker(["exec", container, "sh", "-ec",
+            'key=/data/security/https.json; test -f "$key" && test ! -L "$key" && '
+            'test "$(stat -c %u:%g:%a "$key")" = 10001:10001:600'])
+    status = pinned_status(metadata, owner, certificate, "/api/runtime/https")
+    if (not all(status.get(k) is True for k in ("configured", "enabled", "listening", "certificate_ready", "self_signed"))
+            or status.get("redirect_http") is not False or status.get("redirect_active") is not False
+            or status.get("port") != int(metadata["https_port"]) or "127.0.0.1" not in status["hosts"]):
+        raise AssertionError("RC12 HTTPS listener settings changed")
+    system = pinned_status(metadata, owner, certificate, "/api/system/info")
+    runtime = pinned_status(metadata, owner, certificate, "/api/runtime/update")
+    verify_bundled_generation(metadata["release"], generation_id, system, runtime)
 
 
 class UpgradeCredentialTests(unittest.TestCase):
@@ -384,9 +407,23 @@ class UpgradeCredentialTests(unittest.TestCase):
             conn = connect.return_value
             conn.sock.getpeercert.return_value = b"replacement"
             with self.assertRaisesRegex(AssertionError, "certificate changed"):
-                check_pinned_https("fixture", {"https_port": 8443}, "owner", "fixture")
+                check_pinned_https("fixture", {"https_port": 8443}, "owner", "fixture", "generation")
             conn.request.assert_not_called()
             conn.close.assert_called_once()
+
+    def test_bundled_generation_requires_live_and_persistent_identity_agreement(self):
+        build = {"version": "0.2.0-dev.test", "commit": "a" * 40}
+        active = dict(build, id="candidate", state="active")
+        runtime = dict(host=build, application=build, active_control=active, default_engine=active,
+                       active_generations=[active])
+        verify_bundled_generation(build, "candidate", build, runtime)
+        for changes in [dict(host=dict(build, commit="b" * 40)), dict(application=None),
+                        dict(active_control=dict(active, state="draining")),
+                        dict(default_engine=dict(active, id="old")), dict(active_generations=[active, active])]:
+            with self.assertRaises(AssertionError):
+                verify_bundled_generation(build, "candidate", build, dict(runtime, **changes))
+        with self.assertRaises(AssertionError):
+            verify_bundled_generation(build, "old", build, runtime)
 
     def test_https_cookie_policy(self):
         original = "ir_session=owner; ir_csrf=nonce"
@@ -1561,7 +1598,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 self.assertEqual(status["registry"]["active_generation_id"], generation_id)
                 self.assertEqual(generation_pins(status["generation"]), pins)
                 self.assertEqual(installed_accounts(int(restored["port"]), owner, viewer), accounts)
-                check_pinned_https(container, restored, owner, certificate)
+                check_pinned_https(container, restored, owner, certificate, generation_id)
                 self.check_node_key(container, restored["port"], owner, node)
                 self.check_provider_quota(restored["port"], owner, "1048576", "1048576")
                 docker(["exec", container, "sh", "-ec",
@@ -1715,7 +1752,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     # Anonymous first contact only on the runner's isolated loopback port.
                     tls_address = ("127.0.0.1", int(baseline_metadata["https_port"]))
                     certificate = ssl.get_server_certificate(tls_address, **({"timeout": 10} if sys.version_info >= (3, 10) else {}))
-                    check_pinned_https(baseline_container, baseline_metadata, owner_cookie, certificate)
+                    check_pinned_https(baseline_container, baseline_metadata, owner_cookie, certificate, baseline_generation_id)
                     run_upgrade_archive_fixture(self, baseline_container, "create", baseline_pins[1])
                     check_upgrade_vod(self, int(baseline_metadata["port"]), viewer_cookie)
                     before_release_dirs = release_directories(baseline_container)
@@ -1863,7 +1900,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     # The Control Plane was started without a Node Key. Create it
                     # through the migrated RC12 session while witnesses are offline.
                     port = int(candidate_metadata["port"])
-                    check_pinned_https(candidate_container, candidate_metadata, owner_cookie, certificate)
+                    check_pinned_https(candidate_container, candidate_metadata, owner_cookie, certificate, active_id)
                     self.assertEqual(installed_api(port, owner_cookie, "/api/node-identity/status"),
                                      {"created": False, "node": None})
                     created = installed_api(port, owner_cookie, "/api/node-identity/create", "POST", {})
@@ -1901,7 +1938,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     check_upgrade_vod(self, int(candidate_metadata["port"]), viewer_cookie)
                     self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
-                    check_pinned_https(restarted, candidate_metadata, owner_cookie, certificate)
+                    check_pinned_https(restarted, candidate_metadata, owner_cookie, certificate, active_id)
                     check_viewer_relogin(port, viewer, viewer_cookie, accounts["viewer"][0])
                     self.check_node_key(restarted, port, owner_cookie, node)
                     self.check_provider_quota(port, owner_cookie, "1048576", "1048576")

@@ -47,14 +47,15 @@ const (
 )
 
 var (
-	ErrInvalid            = errors.New("encrypted snapshot is invalid")
-	ErrUnauthorized       = errors.New("archive replication is not authorized")
-	ErrObjectUnavailable  = errors.New("encrypted replica object is unavailable")
-	ErrSnapshotNotFound   = errors.New("replica snapshot was not found")
-	ErrTransferConflict   = errors.New("ciphertext transfer offset conflicts with durable state")
-	ErrRestoreConflict    = errors.New("restore destination already exists")
-	ErrRestoreTombstoned  = errors.New("restore blocked by archive tombstone")
-	errCipherFileMismatch = errors.New("ciphertext object does not match its digest binding")
+	ErrInvalid                 = errors.New("encrypted snapshot is invalid")
+	ErrUnauthorized            = errors.New("archive replication is not authorized")
+	ErrObjectUnavailable       = errors.New("encrypted replica object is unavailable")
+	ErrRecoveryEnvelopeMissing = fmt.Errorf("missing replica recovery envelope: %w", ErrObjectUnavailable)
+	ErrSnapshotNotFound        = errors.New("replica snapshot was not found")
+	ErrTransferConflict        = errors.New("ciphertext transfer offset conflicts with durable state")
+	ErrRestoreConflict         = errors.New("restore destination already exists")
+	ErrRestoreTombstoned       = errors.New("restore blocked by archive tombstone")
+	errCipherFileMismatch      = errors.New("ciphertext object does not match its digest binding")
 )
 
 // CanonicalSource must return the exact bytes represented by snapshot and
@@ -1488,32 +1489,20 @@ func (s *Store) CheckReplicaAvailability(ctx context.Context, offer lease.Offer,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	snapshot, err := s.LoadSnapshot(offer.ArchiveID, offer.SnapshotID)
+	snapshot, bundle, manifest, epoch, err := s.loadOfferedReplica(offer)
 	if err != nil {
-		return ErrObjectUnavailable
-	}
-	epoch, err := strconv.ParseUint(offer.KeyEpoch, 10, 64)
-	if err != nil {
-		return ErrInvalid
-	}
-	bundle, err := s.LoadBundle(snapshot, epoch)
-	if err != nil {
-		return ErrObjectUnavailable
-	}
-	manifest, err := PublicReplicaManifest(snapshot, bundle)
-	if err != nil {
-		return ErrObjectUnavailable
-	}
-	digest, err := ReplicaManifestHash(snapshot, manifest)
-	if err != nil || !offerMatchesManifest(offer, snapshot, manifest, digest) {
-		return ErrObjectUnavailable
+		return err
 	}
 	// A healthy ciphertext set alone cannot support offline recovery. Check
 	// the local copy, never fetch a replacement during a renewal.
 	if len(keys.Recipient) != 32 || len(keys.Signer) != ed25519.PublicKeySize {
 		return ErrUnauthorized
 	}
-	envelope, err := s.LoadKeyEnvelope(snapshot, epoch, cryptoarchive.RecipientKeyID(keys.Recipient))
+	recipientID := cryptoarchive.RecipientKeyID(keys.Recipient)
+	if _, err := os.Lstat(s.keyEnvelopePath(offer.ArchiveID, recipientID, epoch)); errors.Is(err, os.ErrNotExist) {
+		return ErrRecoveryEnvelopeMissing
+	}
+	envelope, err := s.LoadKeyEnvelope(snapshot, epoch, recipientID)
 	recovery := ReplicaRecovery{ReplicaRecoveryKeys: keys, Envelope: envelope}
 	if err != nil || !recovery.matches(manifest) {
 		return ErrObjectUnavailable
@@ -1528,6 +1517,53 @@ func (s *Store) CheckReplicaAvailability(ctx context.Context, offer lease.Offer,
 		}
 	}
 	return ctx.Err()
+}
+
+func (s *Store) loadOfferedReplica(offer lease.Offer) (archivesnapshot.Snapshot, Bundle, ReplicaManifest, uint64, error) {
+	snapshot, err := s.LoadSnapshot(offer.ArchiveID, offer.SnapshotID)
+	if err != nil {
+		return archivesnapshot.Snapshot{}, Bundle{}, ReplicaManifest{}, 0, ErrObjectUnavailable
+	}
+	epoch, err := strconv.ParseUint(offer.KeyEpoch, 10, 64)
+	if err != nil {
+		return archivesnapshot.Snapshot{}, Bundle{}, ReplicaManifest{}, 0, ErrInvalid
+	}
+	bundle, err := s.LoadBundle(snapshot, epoch)
+	if err != nil {
+		return archivesnapshot.Snapshot{}, Bundle{}, ReplicaManifest{}, 0, ErrObjectUnavailable
+	}
+	manifest, err := PublicReplicaManifest(snapshot, bundle)
+	if err != nil {
+		return archivesnapshot.Snapshot{}, Bundle{}, ReplicaManifest{}, 0, ErrObjectUnavailable
+	}
+	digest, err := ReplicaManifestHash(snapshot, manifest)
+	if err != nil || !offerMatchesManifest(offer, snapshot, manifest, digest) {
+		return archivesnapshot.Snapshot{}, Bundle{}, ReplicaManifest{}, 0, ErrObjectUnavailable
+	}
+	return snapshot, bundle, manifest, epoch, nil
+}
+
+// RepairMissingEnvelope never replaces conflicting evidence or publishes a
+// new bundle. The caller must finish peer reads before taking either lock.
+func (s *Store) RepairMissingEnvelope(ctx context.Context, leases *lease.Store, observed lease.Lease, recovery ReplicaRecovery) error {
+	if s == nil || ctx == nil || leases == nil || len(recovery.Signer) != ed25519.PublicKeySize {
+		return ErrInvalid
+	}
+	unlock, err := s.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	snapshot, _, manifest, _, err := s.loadOfferedReplica(observed.Offer.Offer)
+	if err != nil {
+		return err
+	}
+	if !recovery.matches(manifest) {
+		return ErrUnauthorized
+	}
+	return leases.RepairEnvelope(ctx, observed, func() error {
+		return s.PersistKeyEnvelope(snapshot, recovery.Envelope, recovery.Signer)
+	})
 }
 
 func offerMatchesManifest(offer lease.Offer, snapshot archivesnapshot.Snapshot, manifest ReplicaManifest, manifestHash string) bool {

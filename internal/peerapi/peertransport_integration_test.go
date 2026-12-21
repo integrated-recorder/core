@@ -532,8 +532,38 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 				t.Fatalf("%s with %s envelope changed provider lease: %v", phase, mode, err)
 			}
 		}
-		if err := os.WriteFile(path, original, 0600); err != nil {
+		// A retry must not overwrite conflicting immutable evidence. Once
+		// the damaged file is isolated, recover it via the consented path.
+		resume := func() error {
+			return providerClient.repairMissingEnvelope(ctx, localLeases, providerReplicaStore, before)
+		}
+		if err := resume(); err == nil {
+			t.Fatal("repair replaced an existing invalid envelope")
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, corrupt) {
+			t.Fatalf("damaged envelope modified: %v", err)
+		}
+		if err := os.Remove(path); err != nil {
 			t.Fatal(err)
+		}
+		stale := before
+		stale.Revision = "0"
+		if err := providerClient.repairMissingEnvelope(ctx, localLeases, providerReplicaStore, stale); !errors.Is(err, lease.ErrDenied) {
+			t.Fatalf("%s: stale repair not fenced: %v", phase, err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("stale lease published an envelope")
+		}
+		probe := &renewalSigningProbe{}
+		_, err = providerClient.renewOrRepair(ctx, localLeases, providerReplicaStore, probe, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+		if err != replication.ErrRecoveryEnvelopeMissing || probe.called {
+			t.Fatalf("%s: repair must defer renewal: signed=%t err=%v", phase, probe.called, err)
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+			t.Fatalf("envelope not restored: %v", err)
+		}
+		if after, err := localLeases.Get(ctx, offer.Offer.LeaseID); err != nil || !reflect.DeepEqual(before, after) {
+			t.Fatalf("%s repair changed provider lease: %v", phase, err)
 		}
 	}
 	checkEnvelopeOutage("initial renewal")

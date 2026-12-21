@@ -1921,6 +1921,38 @@ func (c *Client) replicaRecovery(ctx context.Context, snapshot archivesnapshot.S
 	return recovery, nil
 }
 
+// repairMissingEnvelope is a separate, consent-bound recovery operation.
+// It cannot sign a renewal or move a lease back into transfer.
+func (c *Client) repairMissingEnvelope(ctx context.Context, leases *lease.Store, store *replication.Store, observed lease.Lease) error {
+	offer := observed.Offer.Offer
+	if c == nil || c.scope == nil || ctx == nil || store == nil || leases == nil ||
+		c.scope.Action != "archive.replicate" || offer.ArchiveID != c.scope.ArchiveID ||
+		(c.scope.SnapshotID != "" && offer.SnapshotID != c.scope.SnapshotID) ||
+		offer.OwnerSubjectID != c.scope.OwnerSubjectID || offer.ProviderNodeID != c.scope.NodeID ||
+		!c.matchesReplicaSource(observed.Offer, observed.OfferHash) {
+		return ErrInvalidRequest
+	}
+	snapshot, err := store.LoadSnapshot(offer.ArchiveID, offer.SnapshotID)
+	if err != nil {
+		return err
+	}
+	epoch, err := canonicalUint(offer.KeyEpoch)
+	if err != nil || epoch == 0 {
+		return ErrInvalidRequest
+	}
+	recovery, err := c.replicaRecovery(ctx, snapshot, epoch)
+	if err != nil {
+		return err
+	}
+	// Re-resolve after the remote read. The local store checks the signature
+	// and recipient against these keys and fences publication with the lease.
+	recovery.ReplicaRecoveryKeys, err = c.replicaRecoveryKeys()
+	if err != nil {
+		return err
+	}
+	return store.RepairMissingEnvelope(ctx, leases, observed, recovery)
+}
+
 // ImportReplicaFromPeer accepts or resumes a previously offered replica,
 // pulls only the offered encrypted snapshot, finalizes the provider's durable
 // ciphertext binding, then requests source-side readback before returning

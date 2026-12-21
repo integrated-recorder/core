@@ -118,6 +118,24 @@ func (s *Store) PublishReplica(ctx context.Context, observed Lease, publish func
 	if s == nil || ctx == nil || publish == nil || (observed.Status != StatusTransferring && observed.Status != StatusActive) {
 		return ErrInvalid
 	}
+	return s.publishObservedReplica(ctx, observed, publish)
+}
+
+// RepairEnvelope permits only an existing, accepted retention term. A pending
+// receipt may be retried, but cannot extend the repair deadline.
+func (s *Store) RepairEnvelope(ctx context.Context, observed Lease, publish func() error) error {
+	if s == nil || ctx == nil || publish == nil || observed.Acceptance.Signature == "" ||
+		(observed.Status != StatusActive && !(observed.Status == StatusRenewing && observed.PendingRenewal != nil)) {
+		return ErrInvalid
+	}
+	hash, err := OfferHash(observed.Offer.Offer)
+	if err != nil || hash != observed.OfferHash {
+		return ErrDenied
+	}
+	return s.publishObservedReplica(ctx, observed, publish)
+}
+
+func (s *Store) publishObservedReplica(ctx context.Context, observed Lease, publish func() error) error {
 	return s.withLocked(ctx, func(state *snapshot) (bool, error) {
 		current, index := findLease(state.Leases, observed.Offer.Offer.LeaseID)
 		if index < 0 || current.Revision != observed.Revision || current.OfferHash != observed.OfferHash || current.Status != observed.Status ||

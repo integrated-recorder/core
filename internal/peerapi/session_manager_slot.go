@@ -267,7 +267,19 @@ func (s *SessionManagerSlot) RenewReplicaLease(ctx context.Context, nodeID strin
 	if err != nil {
 		return lease.Lease{}, err
 	}
-	return client.RenewReplicaLease(ctx, destination, ciphertexts, signer, archiveID, snapshotID, leaseID)
+	return client.renewOrRepair(ctx, destination, ciphertexts, signer, archiveID, snapshotID, leaseID)
+}
+
+func (client *Client) renewOrRepair(ctx context.Context, destination *lease.Store, ciphertexts *replication.Store, signer ReplicaRenewalSigner, archiveID, snapshotID, leaseID string) (lease.Lease, error) {
+	current, err := client.RenewReplicaLease(ctx, destination, ciphertexts, signer, archiveID, snapshotID, leaseID)
+	if errors.Is(err, replication.ErrRecoveryEnvelopeMissing) {
+		// Keep the failed renewal visible even if repair succeeds. Only a
+		// subsequent pass may recheck availability and sign a receipt.
+		if repairErr := client.repairMissingEnvelope(ctx, destination, ciphertexts, current); repairErr != nil {
+			return current, errors.Join(err, repairErr)
+		}
+	}
+	return current, err
 }
 
 // SubmitTombstone delivers the exact persisted archive deletion decision to

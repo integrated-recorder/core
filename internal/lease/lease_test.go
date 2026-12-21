@@ -2091,3 +2091,48 @@ func TestTombstoneRequiresAuthorityThroughPublication(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairEnvelopeFencesPendingTerm(t *testing.T) {
+	f, active := activeOutboundLease(t)
+	f.store.localProviderNodeID = f.offer.ProviderNodeID
+	ctx := t.Context()
+	req, err := SignRenewalRequest(Renewal{
+		Version: ProtocolVersion, LeaseID: f.offer.LeaseID, OfferHash: active.OfferHash,
+		OwnerSubjectID: f.offer.OwnerSubjectID, IssuedAt: f.now.Add(3 * time.Second).Format(time.RFC3339),
+		ExpiresAt: f.now.Add(48 * time.Hour).Format(time.RFC3339),
+	}, f.owner, f.chain, f.ownerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := f.store.BeginRenewal(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := func(observed Lease) {
+		t.Helper()
+		if err := f.store.RepairEnvelope(ctx, observed, func() error { t.Fatal("unexpected envelope commit"); return nil }); !errors.Is(err, ErrDenied) {
+			t.Fatalf("repair not fenced: %v", err)
+		}
+	}
+	reject(active)
+	changed := pending
+	changed.Offer.Offer.KeyEpoch = "9999"
+	reject(changed)
+	if err := f.store.PublishReplica(ctx, pending, func() error { t.Fatal("general publication opened during renewal"); return nil }); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("general publication not fenced: %v", err)
+	}
+	f.store.now = func() time.Time { return active.CommittedExpiry() }
+	reject(pending)
+	f.store.now = func() time.Time { return f.now }
+	tomb, err := SignTombstone(Tombstone{
+		Version: TombstoneVersion, ArchiveID: f.offer.ArchiveID, DeletionEpoch: "1", ReasonCode: "owner_requested",
+		IssuedAt: f.now.Add(4 * time.Second).Format(time.RFC3339), AuthorizedEvidence: f.offer.AuthorizedEvidence,
+	}, f.offer.OwnerSubjectID, f.owner, f.chain, f.ownerPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.AddTombstone(ctx, tomb); err != nil {
+		t.Fatal(err)
+	}
+	reject(pending)
+}

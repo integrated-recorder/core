@@ -649,13 +649,17 @@ describe('global identity account panel', () => {
       replication_policy: { minimum_replicas: '0', grace_period_seconds: '0', capacity_limit_bytes: '0', relocate_after_grace: false },
       archive_ids: [], rekey_required_archives: [`arc_${'Z'.repeat(22)}`], sequence: '1', head_hash: subjectHead, frozen: false, fork_count: 0, grants: [],
     }
+    let competingHead = true
     const postedEvents: { event: { operation: string; sequence: string; subject_id: string; payload: Record<string, unknown> }; signature: string }[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input)
       let payload: unknown
       if (path === '/api/global-identity/status') payload = { initialized: true, identity }
       else if (path === '/api/global-identity/session') payload = { authenticated: false }
-      else if (path === '/api/owner-authority/subjects') payload = { subjects: [authorityView] }
+      else if (path === `/api/owner-authority/subjects/${subjectID}`) {
+        expect(init?.cache).toBe('no-store')
+        payload = competingHead ? { ...authorityView, head_hash: `sha256:${'f'.repeat(64)}` } : authorityView
+      } else if (path === '/api/owner-authority/subjects') payload = { subjects: [authorityView] }
       else if (path === '/api/recordings/recording-for-capability/archive/snapshot') payload = { recording_id: 'recording-for-capability', archive_id: archiveID, snapshot_id: `snap_${'b'.repeat(64)}`, sequence: 4, object_count: 7, coverage_count: 1 }
       else if (path === '/api/node-identity/status') payload = { created: false, node: null }
       else if (path === '/api/owner-authority/events') {
@@ -704,6 +708,12 @@ describe('global identity account panel', () => {
     fireEvent.click(rotateKeyAction)
     fireEvent.click(screen.getByLabelText('복호화 복원'))
     fireEvent.change(screen.getByLabelText('24개 복구 단어'), { target: { value: recoveryPhrase } })
+    fireEvent.click(panelAction('아카이브 Capability 발급'))
+    await screen.findByText('소유 권한 이력이 변경되었습니다. 최신 상태를 확인하고 다시 시도하세요.')
+    expect(postedEvents).toHaveLength(1)
+    competingHead = false
+    fireEvent.change(screen.getByLabelText('24개 복구 단어'), { target: { value: recoveryPhrase } })
+    await waitFor(() => expect(panelAction('아카이브 Capability 발급')).toBeEnabled())
     fireEvent.click(panelAction('아카이브 Capability 발급'))
     await waitFor(() => expect(postedEvents).toHaveLength(2))
     expect(postedEvents[1].event).toMatchObject({ operation: 'grant_issue', identity_id: identityID, sequence: '3', payload: { chain: [{ grant: { issuer: { kind: 'identity', id: identityID }, audience: { kind: 'node', id: nodeID }, archive_id: archiveID, actions: ['archive.restore', 'archive.view', 'key.rotate'], policy_epoch: '1' } }] } })

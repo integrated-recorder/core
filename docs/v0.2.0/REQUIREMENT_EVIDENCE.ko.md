@@ -19,6 +19,10 @@
 
 ## 실행 증거
 
+- M6/M7 `8658e7e0` 만료된 Witness 사전 검사 재현 후 `TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI` race 3회, lease/peerapi/replication race, vet/build 통과. 사전 검사와 실제 변경의 최종 검증은 별개다.
+- M6/M8 권한 발급 직전 화면의 이력과 현재 이력이 다르면 서명을 중단한다. 화면 단위시험 포함 339건 통과. 동일 호스트 Chrome 소유권 이전 시험은 변경 중 한 번 409를 반환했으며 세부 원인은 미확정이다. 안전한 오류 코드 진단 추가 후 재실행과 서명 전 검사 추가 후 재실행은 통과했다. HTTP 캐시 우회 추가 후에는 새 SHA의 CI로 확인한다. 조회와 서명 사이 다른 작성자가 갱신하면 여전히 서버의 fork 동결 규칙이 적용된다.
+- `69b5703c67620d0d3f63fc17e8d745b0227f93be` [CI](https://github.com/integrated-recorder/core/actions/runs/50727973500) 5개 성공, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50727973520) RC12 전환 및 direct/relay 성공. 독립 운영망 증거는 아니다.
+
 - M3 외부망 관찰 도구 `web/scripts/observe-peer-route.mjs`의 입력·응답·경로·재연결 단위시험 4개 통과. 절차는 PROTOCOL_DISCOVERY_V1 문서 참조. 실제 외부망 시험 미실행.
 - `f9c72d166079dfd96329d0d8fb51966caa8fa99e` [CI](https://github.com/integrated-recorder/core/actions/runs/50726254094) 5개 성공, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50726254083) 개발 브랜치 대상 2개 성공. 이후 변경에는 별도 검증 필요.
 

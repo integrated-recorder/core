@@ -175,7 +175,12 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
       }
       const response = sourcePage.waitForResponse(r => new URL(r.url()).pathname === '/api/owner-authority/events' && r.request().method() === 'POST')
       await controls.getByRole('button', { name: '아카이브 Capability 발급', exact: true }).click()
-      expect((await response).status()).toBe(200)
+      const issued = await response
+      if (issued.status() !== 200) {
+        const code = (await issued.json().catch(() => null))?.error_code
+        const reason = typeof code === 'string' && /^owner_authority_[a-z_]{1,48}$/.test(code) ? code : 'unknown'
+        throw new Error(`Capability issuance (${nodeID === source.nodeID ? 'source' : 'recipient'}) failed: ${issued.status()} ${reason}`)
+      }
       await expect.poll(async () => (await original.inputValue()).length).toBe(0)
     }
     const before = await syncSubject(destination)

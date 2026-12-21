@@ -974,6 +974,16 @@ export function GlobalIdentityPanel() {
     const keys = await readRecoveryKeys(identity.identity_id)
     keysRef.current = keys
     try {
+      // Signing another successor of a cached head can freeze the subject.
+      // Never silently rebase the user's decision onto a different policy.
+      const latest = await globalIdentityAPI.ownerAuthoritySubject(item.subject.subject_id)
+      if (latest.frozen !== false || latest.subject.subject_id !== item.subject.subject_id ||
+          latest.head_hash !== item.head_hash || latest.sequence !== item.sequence) {
+        clearRecovery()
+        setError(t('identity.capabilityHeadChanged'))
+        await client.invalidateQueries({ queryKey: qk.ownerAuthoritySubjects })
+        return
+      }
       const now = new Date()
       const issuedAt = formatAuthorityTimestamp(now)
       const grant: CapabilityGrant = {

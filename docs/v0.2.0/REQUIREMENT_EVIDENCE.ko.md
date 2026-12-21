@@ -19,6 +19,11 @@
 
 ## 실행 증거
 
+- `8d12d873` [CI](https://github.com/integrated-recorder/core/actions/runs/50737545074) 5개 작업 성공. [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50737545106) 격리 직접·릴레이 및 RC12 설치 후 후보 업그레이드 성공, 과거 진단 작업 4개 제외.
+- M2 `f4634cfa` 로컬 HTTPS Witness 3개 중 둘이 기록한 후 한 곳을 이전 상태로 복원했다. 최신 피어 응답 시 충돌, 그 피어가 오프라인이면 자기 표를 제외해 정족수 부족으로 복원 거부. `TestProductionHTTPClientAgainstIndependentWitnessServices` race 3회 성공. 운영자가 복원 노드의 격리를 우회하면 이전 헤드를 기대하는 클라이언트에 전역 최신성을 보장할 수 없다.
+- M5/M8 `7e1cfcea` 복원·원격 HLS 재생 순번 및 불연속, 트랙별 초기화 맵 처리. macOS arm64에서 복원 race 3회, 프런트엔드 348개, 타입·린트·빌드 통과. 기존에 게시된 복원 파일은 다시 쓰지 않는다.
+- M8 `78be2def` 동일 Mac의 Chrome 소스와 Playwright WebKit 2359 수신 노드. `cd web && IR_E2E_BROWSER_CHANNEL=chrome IR_E2E_WEBKIT_RECEIVER=1 npm run test:e2e:replica-lifecycle`로 제품 UI 등록, 승인, 복제, 복호화 재생·탐색, 재접속, 복원, 폐기, 재시작 통과. 중간 빌드 한 번은 연결 해제 직전 Chrome 페이지 종료로 실패했다. 원인 미확정. 로컬 TURN은 `IR_E2E_RELAY_ONLY=1`을 함께 지정한다. iPhone 13 화면 에뮬레이션이며 실제 Safari, 외부 TURN, 별도 물리 노드의 증거는 아니다.
+
 - `b800c933` [CI](https://github.com/integrated-recorder/core/actions/runs/50733677757) 5개 작업 성공, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50733677892) 직접·릴레이 연결 및 RC12 업그레이드 성공. 다음 두 검증은 이후 수정한 코드에서 로컬로 실행했다.
 
 - M7 `2d6431fc` 수락 응답 유실. `TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot`에서 Provider만 두 번째 제안을 수락하고 원본 노드가 tombstone을 발행하면 기존에는 세 시나리오 모두 전달 기록이 거부됐다. 변경 후 같은 신원·교차 신원·갱신 후 손상 사례에서 저장소를 다시 열고 수령 확인을 재처리했다. 로컬 Pion 통합과 잘못된 제안 해시·시각·서명을 거부하는 Lease 시험을 race로 각각 3회 통과했다. 외부망과 물리 삭제는 검증하지 않았다.

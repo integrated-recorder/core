@@ -19,7 +19,7 @@ function persistedInstallation() {
   }
 }
 
-async function requestHostRestart() {
+async function requestHostRestart(baseURL: string | undefined) {
   const requestID = randomUUID()
   writeFileSync(restartFile!, JSON.stringify({ action: 'restart', request_id: requestID }), { mode: 0o600 })
   await expect.poll(async () => {
@@ -32,11 +32,11 @@ async function requestHostRestart() {
   }, { timeout: 90_000, message: 'Runtime Host should restart as a separate product process' }).toBe('ready')
 
   await expect.poll(async () => {
-    try { return (await fetch('http://127.0.0.1:4173/healthz')).ok } catch { return false }
+    try { return (await fetch(`${baseURL}/healthz`)).ok } catch { return false }
   }, { timeout: 30_000 }).toBe(true)
 }
 
-test('setup stepper geometry adapts to locale, color scheme, and viewport', async ({ browser }, testInfo) => {
+test('setup stepper geometry adapts to locale, color scheme, and viewport', async ({ browser, baseURL }, testInfo) => {
   const viewports = [
     { name: 'desktop', width: 1440, height: 900 },
     { name: 'mobile', width: 390, height: 844 },
@@ -45,7 +45,7 @@ test('setup stepper geometry adapts to locale, color scheme, and viewport', asyn
 
   for (const locale of ['en-US', 'ko-KR'] as const) {
     for (const colorScheme of ['light', 'dark'] as const) {
-      const context = await browser.newContext({ baseURL: 'http://127.0.0.1:4173', locale, colorScheme })
+      const context = await browser.newContext({ baseURL, locale, colorScheme })
       const page = await context.newPage()
       await page.goto('/')
       await expect(page).toHaveURL(/\/setup$/)
@@ -110,8 +110,8 @@ test('setup stepper geometry adapts to locale, color scheme, and viewport', asyn
   }
 })
 
-test('fresh installation completes through product APIs and remains ready after Host restart', async ({ browser }) => {
-  const context = await browser.newContext({ baseURL: 'http://127.0.0.1:4173', locale: 'ko-KR' })
+test('fresh installation completes through product APIs and remains ready after Host restart', async ({ browser, baseURL }) => {
+  const context = await browser.newContext({ baseURL, locale: 'ko-KR' })
   const page = await context.newPage()
   let requestURLLeak = false
   let bootstrapLogin = ''
@@ -202,7 +202,7 @@ test('fresh installation completes through product APIs and remains ready after 
   const setupInProgress = persistedInstallation()
   expect(setupInProgress.state).toBe('setup_in_progress')
   expect(setupInProgress.installation_id).toBe(installationID)
-  await requestHostRestart()
+  await requestHostRestart(baseURL)
   await page.reload()
   await expect(page.getByRole('heading', { name: '저장소 확인' })).toBeVisible()
   const resumedStatusResponse = await page.request.get('/api/setup/status')
@@ -235,7 +235,7 @@ test('fresh installation completes through product APIs and remains ready after 
   await page.getByRole('button', { name: '설치 완료' }).click()
   await expect(page.getByRole('heading', { name: 'Integrated Recorder가 준비되었습니다' })).toBeVisible()
   await page.getByRole('button', { name: 'Recorder 열기' }).click()
-  await expect(page).toHaveURL('http://127.0.0.1:4173/')
+  await expect(page).toHaveURL(`${baseURL}/`)
   await expect(page.getByRole('heading', { name: '대시보드' })).toBeVisible()
   const initialOwner = await page.request.get('/api/user').then(response => response.json()) as { user_id: string; login: string; roles: string[] }
   expect(initialOwner.login).toBe(selectedOwnerLogin)
@@ -252,7 +252,7 @@ test('fresh installation completes through product APIs and remains ready after 
   expect(readyOnDisk.state).toBe('ready')
   expect(readyOnDisk.installation_id).toBe(installationID)
 
-  await requestHostRestart()
+  await requestHostRestart(baseURL)
   const afterRestartStatusResponse = await page.request.get('/api/setup/status')
   expect(afterRestartStatusResponse.ok()).toBeTruthy()
   const afterRestartStatus = await afterRestartStatusResponse.json()
@@ -266,7 +266,7 @@ test('fresh installation completes through product APIs and remains ready after 
   expect((await sessionResponse.json()).authenticated).toBe(true)
 
   await page.goto('/setup')
-  await expect(page).toHaveURL('http://127.0.0.1:4173/')
+  await expect(page).toHaveURL(`${baseURL}/`)
   await expect(page.getByRole('heading', { name: '대시보드' })).toBeVisible()
   const postRestartDashboard = await page.request.get('/api/dashboard')
   expect(postRestartDashboard.ok()).toBeTruthy()
@@ -317,7 +317,7 @@ test('fresh installation completes through product APIs and remains ready after 
   })
   expect(ownerCannotDemoteSelf.status()).toBe(409)
 
-  const operatorContext = await browser.newContext({ baseURL: 'http://127.0.0.1:4173', locale: 'ko-KR' })
+  const operatorContext = await browser.newContext({ baseURL, locale: 'ko-KR' })
   const operatorPage = await operatorContext.newPage()
   await operatorPage.goto('/login')
   await operatorPage.getByLabel('계정 이름').fill('rc8-operator-test')
@@ -343,7 +343,7 @@ test('fresh installation completes through product APIs and remains ready after 
   })
   expect(roleAssignResponse.ok()).toBeTruthy()
   await operatorContext.close()
-  const assignedOperatorContext = await browser.newContext({ baseURL: 'http://127.0.0.1:4173', locale: 'ko-KR' })
+  const assignedOperatorContext = await browser.newContext({ baseURL, locale: 'ko-KR' })
   const assignedOperatorPage = await assignedOperatorContext.newPage()
   await assignedOperatorPage.goto('/login')
   await assignedOperatorPage.getByLabel('계정 이름').fill('rc8-operator-test')

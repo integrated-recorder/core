@@ -1,4 +1,5 @@
 /* global AbortSignal, console, fetch */
+import { createServer } from 'node:net'
 import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, renameSync } from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
@@ -20,8 +21,19 @@ const bundledAdapterDir = join(root, 'bundled-adapters')
 const bundledStorageDir = join(root, 'bundled-storage')
 const controlFile = join(root, 'restart-request.json')
 const responseFile = `${controlFile}.response`
-const hostAddress = '127.0.0.1:4173'
-const baseURL = `http://${hostAddress}`
+// Another process fixture may already be healthy on 4173. Select a
+// loopback port after the build and reuse it across Host restarts.
+let hostAddress
+async function selectHostAddress() {
+  const listener = createServer()
+  await new Promise((resolve, reject) => {
+    listener.once('error', reject)
+    listener.listen(0, '127.0.0.1', resolve)
+  })
+  const { port } = listener.address()
+  await new Promise((resolve, reject) => listener.close(error => error ? reject(error) : resolve()))
+  return `127.0.0.1:${port}`
+}
 
 for (const path of [dataDir, binDir, bundleDir, adapterDir, bundledAdapterDir, bundledStorageDir]) mkdirSync(path, { mode: 0o700 })
 
@@ -193,7 +205,7 @@ async function waitForHealth(child, timeoutMs = 45_000) {
     if (restartFailure) throw new Error(restartFailure)
     if (hostExited(child)) throw new Error(`Runtime Host exited before becoming healthy.${hostLogs ? `\n${safeHostLogTail()}` : ''}`)
     try {
-      const response = await fetch(`${baseURL}/healthz`, { signal: AbortSignal.timeout(1_000) })
+      const response = await fetch(`http://${hostAddress}/healthz`, { signal: AbortSignal.timeout(1_000) })
       if (response.ok) return
     } catch { /* startup/restart window */ }
     await delay(100)
@@ -238,6 +250,7 @@ async function processRestartRequests(binary) {
 
 async function main() {
   const hostBinary = build()
+  hostAddress = await selectHostAddress()
   host = startHost(hostBinary)
   await waitForHealth(host)
   await processRestartRequests(hostBinary)
@@ -251,7 +264,7 @@ async function main() {
     env: {
       ...process.env,
       IR_SETUP_E2E_BROWSER: useWebKit ? 'webkit' : 'chromium',
-      IR_SETUP_E2E_DATA_DIR: dataDir,
+      IR_SETUP_E2E_ADDRESS: hostAddress, IR_SETUP_E2E_DATA_DIR: dataDir,
       IR_SETUP_E2E_RESTART_FILE: controlFile,
     },
     stdio: 'inherit',
@@ -285,7 +298,7 @@ async function main() {
     await waitForHealth(host)
     playwright = spawn(process.execPath, [playwrightCLI, 'test', '--config', 'playwright.migration.config.ts'], {
       cwd: webDir,
-      env: { ...process.env, IR_SETUP_E2E_DATA_DIR: dataDir },
+      env: { ...process.env, IR_SETUP_E2E_ADDRESS: hostAddress, IR_SETUP_E2E_DATA_DIR: dataDir },
       stdio: 'inherit',
     })
     const migrationResult = await new Promise((resolveExit, reject) => {

@@ -8,7 +8,7 @@ if (!dataDir) throw new Error('The native auth migration runner did not provide 
 const ownerPassword = 'legacy-owner-password'
 const memberPassword = 'legacy-member-password'
 
-test('Runtime Host startup migrates v1 owner/member identities without changing credentials or privilege', async ({ browser }) => {
+test('Runtime Host startup migrates v1 owner/member identities without changing credentials or privilege', async ({ browser, baseURL }) => {
   const store = JSON.parse(readFileSync(join(dataDir!, 'security', 'users.json'), 'utf8')) as {
     version: number
     users: { user_id: string; login: string; roles: string[]; status: string; password_hash: string }[]
@@ -22,7 +22,7 @@ test('Runtime Host startup migrates v1 owner/member identities without changing 
   const installation = JSON.parse(readFileSync(join(dataDir!, 'runtime', 'installation.json'), 'utf8')) as { state: string }
   expect(installation.state).toBe('ready')
 
-  const ownerContext = await browser.newContext({ baseURL: 'http://127.0.0.1:4173', locale: 'en-US' })
+  const ownerContext = await browser.newContext({ baseURL, locale: 'en-US' })
   const ownerPage = await ownerContext.newPage()
   await ownerPage.goto('/login')
   await ownerPage.getByLabel('Account name').fill('legacy-owner')
@@ -34,7 +34,7 @@ test('Runtime Host startup migrates v1 owner/member identities without changing 
     user_id: 'usr-0123456789abcdef0123456789abcdef', login: 'legacy-owner', roles: ['owner'], status: 'active',
   })
 
-  const memberContext = await browser.newContext({ baseURL: 'http://127.0.0.1:4173', locale: 'en-US' })
+  const memberContext = await browser.newContext({ baseURL, locale: 'en-US' })
   const memberPage = await memberContext.newPage()
   await memberPage.goto('/login')
   await memberPage.getByLabel('Account name').fill('legacy-member')

@@ -18,6 +18,7 @@ import (
 	"github.com/integrated-recorder/core/internal/archivecatalog"
 	"github.com/integrated-recorder/core/internal/archiveindex"
 	"github.com/integrated-recorder/core/internal/archivesnapshot"
+	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
 )
@@ -320,4 +321,60 @@ func newRekeyHistoryFixture(t *testing.T) rekeyHistoryFixture {
 func sourceWithCoordinate(source coordinateMapSource, coordinate archiveindex.Coordinate, payload []byte) coordinateMapSource {
 	source[coordinate] = append([]byte(nil), payload...)
 	return source
+}
+
+func TestTransferredSnapshotMatchesSignedBundleHistory(t *testing.T) {
+	f := newRekeyHistoryFixture(t)
+	ctx := context.Background()
+	result, err := f.store.VerifyRekeyHistory(ctx, f.catalog, f.archiveID, f.previousEpoch, f.newEpoch, f.previousDEK, f.newDEK, f.signerPublic, f.recipientPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := authority.ArchiveRekeyEvidence{
+		ArchiveID:           f.archiveID,
+		HeadSnapshotID:      result.HeadSnapshotID,
+		SnapshotCount:       result.SnapshotCount,
+		PreviousKeyEpoch:    result.PreviousKeyEpoch,
+		NewKeyEpoch:         result.NewKeyEpoch,
+		BundleSetCommitment: result.BundleSetCommitment,
+	}
+	target := f.snapshots[0].SnapshotID
+	load := func(id string) (archivesnapshot.Snapshot, error) { return f.catalog.Snapshot(ctx, f.archiveID, id) }
+	manifest := func(item archivesnapshot.Snapshot, epoch uint64) (ReplicaManifest, error) {
+		bundle, err := f.store.LoadBundle(item, epoch)
+		if err != nil {
+			return ReplicaManifest{}, err
+		}
+		return PublicReplicaManifest(item, bundle)
+	}
+	if !MatchesTransferredSnapshot(ctx, receipt, target, load, manifest) {
+		t.Fatal("verified historical snapshot rejected")
+	}
+	if MatchesTransferredSnapshot(ctx, receipt, "other", load, manifest) {
+		t.Fatal("unrelated snapshot accepted")
+	}
+	missingOld := func(item archivesnapshot.Snapshot, epoch uint64) (ReplicaManifest, error) {
+		if epoch == f.previousEpoch {
+			return ReplicaManifest{}, ErrInvalid
+		}
+		return manifest(item, epoch)
+	}
+	if MatchesTransferredSnapshot(ctx, receipt, target, load, missingOld) {
+		t.Fatal("missing old manifest accepted")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if MatchesTransferredSnapshot(canceled, receipt, result.HeadSnapshotID, load, manifest) {
+		t.Fatal("canceled request accepted")
+	}
+	changed := receipt
+	changed.SnapshotCount = "3"
+	if MatchesTransferredSnapshot(ctx, changed, target, load, manifest) {
+		t.Fatal("inconsistent sequence accepted")
+	}
+	// A different signed set with the same head ID and count must not authorize this history.
+	receipt.BundleSetCommitment = "sha256:" + hex.EncodeToString(make([]byte, 32))
+	if MatchesTransferredSnapshot(ctx, receipt, target, load, manifest) {
+		t.Fatal("wrong bundle set accepted")
+	}
 }

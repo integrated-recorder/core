@@ -88,3 +88,12 @@ func (a FederatedAuthority) AuthorizeAndRun(ctx context.Context, subjectID, arch
 	}
 	return prepared.AuthorizeAndRun(ctx, subjectID, archiveID, snapshotID, action, audience, chain, clock, guard, publish)
 }
+
+// CurrentOwnerSubject reads the local replay projection after command authorization.
+// It does not replace Authorize's federation and witness freshness checks.
+func (a FederatedAuthority) CurrentOwnerSubject(subjectID string, now time.Time) (authority.AuthoritySnapshot, error) {
+	if a.Store == nil || a.Federation == nil || a.Witness == nil || a.Resolve == nil || now.IsZero() {
+		return authority.AuthoritySnapshot{}, ErrDenied
+	}
+	return a.Store.Snapshot(subjectID, a.Resolve, now)
+}

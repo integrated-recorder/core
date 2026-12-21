@@ -12,6 +12,7 @@ import (
 
 	"github.com/integrated-recorder/core/internal/archivecatalog"
 	"github.com/integrated-recorder/core/internal/archivesnapshot"
+	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
 )
@@ -136,17 +137,7 @@ func (s *Store) VerifyRekeyHistory(
 			return ErrRekeyHistoryIncomplete
 		}
 
-		step := sha256.New()
-		_, _ = step.Write([]byte(rekeyHistoryDomain))
-		_, _ = step.Write(commitment[:])
-		_, _ = step.Write([]byte(strconv.FormatUint(snapshot.Sequence, 10)))
-		_, _ = step.Write([]byte{0})
-		_, _ = step.Write([]byte(snapshot.SnapshotID))
-		_, _ = step.Write([]byte{0})
-		_, _ = step.Write([]byte(previousManifestHash))
-		_, _ = step.Write([]byte{0})
-		_, _ = step.Write([]byte(newManifestHash))
-		copy(commitment[:], step.Sum(nil))
+		commitment = advanceRekeyCommitment(commitment, snapshot.Sequence, snapshot.SnapshotID, previousManifestHash, newManifestHash)
 		count++
 		return nil
 	})
@@ -178,4 +169,77 @@ func validRekeyRecipientKey(publicKey []byte) bool {
 	}
 	_, err = probe.ECDH(public)
 	return err == nil
+}
+
+func advanceRekeyCommitment(commitment [32]byte, sequence uint64, snapshotID, previousManifestHash, newManifestHash string) [32]byte {
+	step := sha256.New()
+	_, _ = step.Write([]byte(rekeyHistoryDomain))
+	_, _ = step.Write(commitment[:])
+	_, _ = step.Write([]byte(strconv.FormatUint(sequence, 10)))
+	_, _ = step.Write([]byte{0})
+	_, _ = step.Write([]byte(snapshotID))
+	_, _ = step.Write([]byte{0})
+	_, _ = step.Write([]byte(previousManifestHash))
+	_, _ = step.Write([]byte{0})
+	_, _ = step.Write([]byte(newManifestHash))
+	copy(commitment[:], step.Sum(nil))
+
+	return commitment
+}
+
+// MatchesTransferredSnapshot trusts only a verified rekey receipt. Snapshot IDs
+// bind content, not predecessor links. For a historical request, recompute the
+// signed ordered commitment using public manifests only. Never fetch prior DEKs.
+func MatchesTransferredSnapshot(ctx context.Context, evidence authority.ArchiveRekeyEvidence, target string,
+	load func(string) (archivesnapshot.Snapshot, error),
+	manifest func(archivesnapshot.Snapshot, uint64) (ReplicaManifest, error)) bool {
+	count, err := strconv.ParseUint(evidence.SnapshotCount, 10, 64)
+	if err != nil || count == 0 || target == "" || ctx.Err() != nil {
+		return false
+	}
+	if target == evidence.HeadSnapshotID {
+		return true
+	}
+	if count == 1 || load == nil || manifest == nil {
+		return false
+	}
+	old, err := strconv.ParseUint(evidence.PreviousKeyEpoch, 10, 64)
+	if err != nil || old == 0 {
+		return false
+	}
+	next, err := strconv.ParseUint(evidence.NewKeyEpoch, 10, 64)
+	if err != nil || next <= old {
+		return false
+	}
+	// WalkHistory and browser rekey verification both commit newest first.
+	commitment := sha256.Sum256([]byte(rekeyHistoryDomain + "begin\x00" + evidence.ArchiveID))
+	found := false
+	id := evidence.HeadSnapshotID
+	for sequence := count; sequence > 0; sequence-- {
+		if ctx.Err() != nil {
+			return false
+		}
+		item, err := load(id)
+		if err != nil || item.SnapshotID != id || item.Sequence != sequence || item.Content.ArchiveID != evidence.ArchiveID || archivesnapshot.Verify(item) != nil {
+			return false
+		}
+		found = found || id == target
+		var hashes [2]string
+		for index, epoch := range []uint64{old, next} {
+			m, err := manifest(item, epoch)
+			if err != nil || m.KeyEpoch != strconv.FormatUint(epoch, 10) {
+				return false
+			}
+			hashes[index], err = ReplicaManifestHash(item, m)
+			if err != nil {
+				return false
+			}
+		}
+		commitment = advanceRekeyCommitment(commitment, sequence, id, hashes[0], hashes[1])
+		id = item.PreviousSnapshotID
+	}
+	if !found {
+		return false
+	}
+	return ctx.Err() == nil && "sha256:"+hex.EncodeToString(commitment[:]) == evidence.BundleSetCommitment
 }

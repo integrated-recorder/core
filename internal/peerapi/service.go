@@ -465,7 +465,8 @@ func (s *Service) executeOnSession(ctx context.Context, command peerprotocol.Com
 		if archivesnapshot.Verify(snapshot) != nil || snapshot.Content.ArchiveID != command.ArchiveID || snapshot.SnapshotID != command.SnapshotID {
 			return 0, nil, archivecatalog.ErrInvalid
 		}
-		if _, err := s.currentCapabilityIssuer(command, now); err != nil {
+		boundEpoch, err := s.sessionKeyEpochConstraint(ctx, command, now)
+		if err != nil {
 			return 0, nil, err
 		}
 		epochs, err := store.KeyEpochs(snapshot)
@@ -482,7 +483,7 @@ func (s *Service) executeOnSession(ctx context.Context, command peerprotocol.Com
 				return 0, nil, ErrResponseInvalid
 			}
 			previous = epoch
-			if s.SessionKeys.HasSessionDEK(snapshot, epoch) {
+			if (boundEpoch == "" || boundEpoch == strconv.FormatUint(epoch, 10)) && s.SessionKeys.HasSessionDEK(snapshot, epoch) {
 				response.KeyEpochs = append(response.KeyEpochs, strconv.FormatUint(epoch, 10))
 			}
 		}
@@ -507,8 +508,9 @@ func (s *Service) executeOnSession(ctx context.Context, command peerprotocol.Com
 		if archivesnapshot.Verify(snapshot) != nil || snapshot.Content.ArchiveID != command.ArchiveID || snapshot.SnapshotID != command.SnapshotID {
 			return 0, nil, archivecatalog.ErrInvalid
 		}
-		if _, err := s.currentCapabilityIssuer(command, now); err != nil {
-			return 0, nil, err
+		boundEpoch, err := s.sessionKeyEpochConstraint(ctx, command, now)
+		if err != nil || (boundEpoch != "" && boundEpoch != request.KeyEpoch) {
+			return 0, nil, peerprotocol.ErrCommandDenied
 		}
 		grantHash, err := authority.GrantHash(command.GrantChain[len(command.GrantChain)-1].Grant)
 		if err != nil {
@@ -943,22 +945,6 @@ func renewalMayBeCompleted(status lease.Status) bool {
 	return status == lease.StatusRenewing || status == lease.StatusActive
 }
 
-func (s *Service) currentCapabilityIssuer(command peerprotocol.Command, now time.Time) (authority.IdentityState, error) {
-	if s == nil || s.Resolve == nil || len(command.GrantChain) == 0 || now.IsZero() {
-		return authority.IdentityState{}, peerprotocol.ErrCommandDenied
-	}
-	issuer := command.GrantChain[0].Grant.Issuer
-	if issuer.Kind != authority.PrincipalIdentity || issuer.ID == "" {
-		return authority.IdentityState{}, peerprotocol.ErrCommandDenied
-	}
-	state, err := s.Resolve(issuer.ID, "", now)
-	if err != nil || state.IdentityID != issuer.ID || state.Frozen || state.VerifiedAt.IsZero() ||
-		state.FreshUntil.IsZero() || now.Before(state.VerifiedAt) || now.After(state.FreshUntil) {
-		return authority.IdentityState{}, peerprotocol.ErrCommandDenied
-	}
-	return state, nil
-}
-
 func operationAllowed(operation string, command peerprotocol.Command) bool {
 	switch operation {
 	case "snapshot.head":
@@ -1176,6 +1162,9 @@ type PeerCommandSigner interface {
 // client bound to one authenticated peer session. Individual range requests
 // may select only an object and byte range inside this fixed scope.
 type RequestScope struct {
+	// Local read constraints from the current controller's verified handoff.
+	// Never sent as authority on the wire.
+	TransferredArchive *authority.ArchiveRekeyEvidence
 	// Local only. An inbox selection must survive paging and receipt retries.
 	ExpectedOffer    *lease.PendingOffer
 	ConsentGuard     authority.PublicationGuard

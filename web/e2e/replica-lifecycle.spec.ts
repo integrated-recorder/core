@@ -260,6 +260,74 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
     expect(former.head_hash).toBe(verified.head_hash)
     expect(former.subject.controller.id).toBe(next.identityID)
     expect(former.grants).toEqual([])
+
+    // Transfer alone never confers a session. The new owner explicitly
+    // authorizes the supplier for replication and its own Node for viewing.
+    const issuance = destination.getByRole('group', { name: '아카이브 Capability 발급', exact: true })
+    for (const [target, action] of [[source.nodeID, '복제'], [next.nodeID, '보기']] as const) {
+      await incoming.fill(next.phrase)
+      await issuance.getByLabel('Archive ID', { exact: true }).fill(archiveID)
+      await issuance.getByLabel('대상 Identity 또는 Node ID').fill(target)
+      for (const name of ['보기', '복제', '삭제 승인', '복호화 복원', '아카이브 키 회전']) {
+        await issuance.getByRole('checkbox', { name, exact: true }).setChecked(name === action)
+      }
+      const [issued] = await Promise.all([
+        destination.waitForResponse(r => new URL(r.url()).pathname === '/api/owner-authority/events' && r.request().method() === 'POST'),
+        issuance.getByRole('button', { name: '아카이브 Capability 발급', exact: true }).click(),
+      ])
+      expect(issued.status()).toBe(200)
+      await expect.poll(async () => (await incoming.inputValue()).length).toBe(0)
+    }
+    const updated = await syncSubject(sourcePage)
+    expect(updated.grants).toHaveLength(2)
+    if (!await connected(destination, source)) {
+      await destination.getByLabel('상대 Global Identity ID').fill(source.identityID)
+      await destination.getByLabel('상대 Node ID').fill(source.nodeID)
+      await destination.getByRole('button', { name: '다른 신원에 연결' }).click()
+    }
+    await expect.poll(() => Promise.all([connected(destination, source), connected(sourcePage, next)])).toEqual([true, true])
+    const { verification } = JSON.parse(prepared.buffer.toString('utf8')) as {
+      verification: { new_key_epoch: string; head_snapshot_id: string }
+    }
+    expect(BigInt(verification.new_key_epoch)).toBeGreaterThan(BigInt(previousEpoch))
+    await destination.goto(`${url}/recordings`)
+    const [head] = await Promise.all([
+      destination.waitForResponse(r => new URL(r.url()).pathname.endsWith(`/peer-archives/${source.nodeID}/head`), { timeout: 20_000 }),
+      destination.getByRole('button', { name: '스냅샷 목록 불러오기' }).click({ timeout: 15_000 }),
+    ])
+    expect(head.status()).toBe(200)
+    await expect(destination.getByText(verification.head_snapshot_id, { exact: true }).first()).toBeVisible()
+    const [key, mediaManifest] = await Promise.all([
+      destination.waitForResponse(r => new URL(r.url()).pathname.endsWith('/session-key-envelope'), { timeout: 30_000 }),
+      destination.waitForResponse(r => new URL(r.url()).pathname.endsWith('/manifest')),
+      destination.getByRole('button', { name: 'Passkey로 재생 키 받기' }).click(),
+    ])
+    expect(key.status()).toBe(200)
+    await expect(destination.getByText(`확인된 키 Epoch: ${verification.new_key_epoch}`)).toBeVisible()
+    const playback = destination.locator('video')
+    await playback.evaluate(element => {
+      const media = element as HTMLVideoElement
+      media.muted = true
+      void media.play().catch(() => undefined)
+    })
+    await verifyPlaybackAndSeek(playback)
+    expect(mediaManifest.status()).toBe(200)
+    const stale = new URL(mediaManifest.url())
+    expect(stale.searchParams.get('key_epoch')).toBe(verification.new_key_epoch)
+    stale.searchParams.set('key_epoch', previousEpoch)
+    expect((await destination.request.get(stale.href)).status()).toBe(403)
+
+    const supplier = updated.grants.find(g => g.audience.id === source.nodeID && g.actions.includes('archive.replicate'))
+    if (!supplier) throw new Error('missing post-transfer supplier grant')
+    await destination.goto(`${url}/account/security`)
+    await incoming.fill(next.phrase)
+    const row = destination.locator('div').filter({
+      has: destination.locator(':scope > span').filter({ hasText: supplier.grant_hash }),
+    })
+    destination.once('dialog', dialog => dialog.accept())
+    await row.getByRole('button', { name: '권한 폐기', exact: true }).click()
+    await expect(destination.getByText('Capability를 폐기했습니다.', { exact: true })).toBeVisible()
+    expect((await destination.request.get(head.url())).status()).toBe(409)
   } finally {
     await recipient.context.close()
   }

@@ -426,3 +426,10 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 
 - `e9f3c047`에서 WebKit 설정 시험과 복제 시험을 겹쳐 실행하면 4173의 다른 서버가 health 요청에 응답했다. 파일 상태는 uninitialized, HTTP 상태는 ready로 두 건 실패했다. `eebcb983`의 시험 실행기는 각 Runtime Host의 루프백 포트를 분리하고 재시작 시 유지한다. macOS에서 격리 사본 두 개를 동시에 실행해 Chrome·WebKit 설정 각 2건과 각 실행에 포함된 Chrome 계정 마이그레이션 1건씩 통과했다.
 - `scripts/test_storage_provider_linux_acceptance.py`의 RC12 시험은 Owner 및 Viewer+사용자 정의 역할의 배정·실효 권한·세션을 비교하고, 별도 볼륨에 복원한 뒤 사용자 정의 역할의 감사 권한만 회수해 같은 세션의 403과 VOD 접근을 검증한다. 임시 macOS Runtime Host에서 계정 생성·권한 조회·회수 검증 함수 통과. Linux 이미지 전환·볼륨 복원은 동일 SHA의 Docker 실행 결과를 별도로 확인해야 하며 실제 사용자 NFS 복구 증거가 아니다.
+
+### M5·M6·M8 — 소유권 이전 후 재생과 공급 권한 폐기
+
+- 선행 커밋 `873b6ba49c7b863675f9d773c32c07aaf9b7bfd2`의 [CI](https://github.com/integrated-recorder/core/actions/runs/50709650180)와 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50709649942)는 성공했다. 아래 변경은 이 결과에 포함되지 않는다.
+- macOS 같은 호스트의 세 프로세스와 Chrome에서 `cd web && IR_E2E_BROWSER_CHANNEL=chrome IR_E2E_REKEY_TRANSFER=1 npm run test:e2e:replica-lifecycle`을 실행했다. 이전 직후 새 소유자가 공급·열람 권한을 명시적으로 발급해도 기존 공급 노드의 head 요청이 409로 거부되던 현상을 재현했다. 변경 후 실제 녹화부터 암호화 복제·복원·재키잉·소유권 이전을 거쳐 새 소유자의 가상 Passkey로 세션 키를 받고 재생·탐색했다. 이전 키 세대의 매니페스트는 403, 공급 권한 폐기 후 head는 409로 차단됐다.
+- `TestTransferSessionKeyRequiresConcurrentSupplierAndViewGrants`는 브라우저 없이 세션 키 세대 목록과 봉투 요청을 직접 검사한다. `TestTransferredSnapshotMatchesSignedBundleHistory`는 두 Snapshot을 가진 격리 카탈로그에서 공개 매니페스트로 계산한 이력과 원본 검증 결과의 일치, 이전 매니페스트 누락·순서 오류·다른 이력 거부를 검사한다. 두 테스트와 이전·세션 키 회귀 테스트를 race 모드로 10회 실행했다.
+- **LOCALLY VERIFIED**. 독립 운영 노드, WAN, 실제 보안키 및 iPhone은 이 시험에 포함되지 않는다. 과거 Snapshot 요청은 양쪽 세대의 공개 매니페스트가 필요하며 긴 이력의 WAN 지연은 미검증이다. 권한 폐기로 이미 받은 평문을 회수할 수 없다.

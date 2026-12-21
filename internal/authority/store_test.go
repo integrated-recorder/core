@@ -987,6 +987,9 @@ func TestNewControllerMustAcknowledgeCompleteRekeyForEveryTransferredArchive(t *
 		t.Fatalf("pending rekey transfer hash=%q want=%q err=%v", snapshot.RekeyRequiredSinceHash, transferHash, err)
 	}
 
+	if snapshot.PreviousController != f.subject.Controller || len(snapshot.CompletedRekeys) != 0 {
+		t.Fatal("pending transfer must not publish completed archive bindings")
+	}
 	recipientKeyID := cryptoarchive.RecipientKeyID(recipientState.RecoveryEncryptionPublicKey)
 	evidence := func(archiveID string) ArchiveRekeyEvidence {
 		return ArchiveRekeyEvidence{
@@ -1063,6 +1066,14 @@ func TestNewControllerMustAcknowledgeCompleteRekeyForEveryTransferredArchive(t *
 	}
 	if err != nil || len(completed.RekeyRequiredArchives) != 0 || completed.RekeyRequiredSinceHash != "" {
 		t.Fatalf("rekey acknowledgement did not survive replay: pending=%v transferHash=%q err=%v", completed.RekeyRequiredArchives, completed.RekeyRequiredSinceHash, err)
+	}
+	if completed.PreviousController != f.subject.Controller || len(completed.CompletedRekeys) != len(archiveIDs) {
+		t.Fatal("verified transfer context missing after reopen")
+	}
+	for _, id := range archiveIDs {
+		if completed.CompletedRekeys[id] != evidence(id) {
+			t.Fatal("replayed completion lost signed snapshot or epoch binding")
+		}
 	}
 	for _, fault := range []string{"expired during replay", "frozen live head", "historical witness unavailable"} {
 		t.Run(fault, func(t *testing.T) {

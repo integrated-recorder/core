@@ -23,6 +23,15 @@
 - 인증된 Control Plane HTTP route는 검증된 snapshot, 공개 replica manifest, 로컬 신원의 recovery public key로 제한된 envelope 및 크기가 제한된 ciphertext range를 제공한다. 브라우저는 커밋된 grant chain을 대체하거나 peer protocol 한도보다 큰 chunk를 요청할 수 없다.
 - `ciphertext.range`는 exact snapshot, bundle, object, key epoch 및 범위가 일치하고 요청 action이 승인된 경우 암호문 바이트만 반환한다. 평문 콘텐츠 및 복호화 키를 peer에 제공하지 않는다. 수신자는 별도 durable replication lease와 object digest 검증을 적용해야 한다.
 
+## 소유권 이전 후 기존 공급 노드에서 재생
+
+새 controller의 위임된 노드는 이전 controller의 인증된 노드에서 재키잉한 영상을 읽을 수 있다. 이 경로에서 수신자는 현재 controller여야 한다. 이전 공급 노드는 원본 보유자로서 이미 재키잉에 사용한 키를 보관하는 경우에 한해 세션용 봉투를 발급한다. 일반 암호문 복제 노드에 DEK를 배포하지 않는다.
+
+- 서명 이력을 재생해 직전 controller 및 해당 Archive의 재키잉 완료 증거를 얻는다. 새 이전이 시작되면 앞선 완료 증거를 폐기한다. 이전 완료 자체는 권한을 부여하지 않는다.
+- 수신 노드에 대한 `archive.view`와 공급 노드에 대한 `archive.replicate`가 모두 유효해야 한다. 공급자는 각 키 요청에서 기존 명령 인가와 Witness 검사를 거치고, 동일한 OwnerSubject 이력에서 두 권한을 다시 검증한다. 공급 권한만으로 재생 키를 받을 수 없다.
+- `replica.session-key-epochs`와 `replica.session-key-envelope`는 완료 증거의 새 키 세대만 허용한다. 최신 Snapshot ID는 서명한 값과 일치해야 한다. 이전 Snapshot ID의 소속은 연결선만으로 증명되지 않는다. 양측이 최신순으로 각 Snapshot의 순서, ID, 이전·신규 공개 매니페스트 해시를 반영한 `bundle_set_commitment`를 재계산한다. 자료가 누락되거나 요청 시간이 초과되면 해당 이력 접근을 거부한다.
+- 폐기는 후속 접근에 적용된다. 수신자가 이미 확보한 키나 평문을 원격에서 지우는 기능은 제공하지 않는다.
+
 ## 크기 및 프레임
 
 - API payload의 숫자는 JSON number 대신 canonical decimal string을 사용한다. offset은 0 이상, length는 1 이상이며 최대 ciphertext chunk는 replication profile 제한을 따른다.

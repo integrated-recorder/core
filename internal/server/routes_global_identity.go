@@ -934,7 +934,10 @@ func (s *Server) globalIdentitySessionKeyEpochs(w http.ResponseWriter, r *http.R
 			writeCodedError(w, http.StatusBadGateway, "peer_archive_key_epochs_invalid", "The remote archive key metadata is invalid.")
 			return
 		}
-		values = append(values, strconv.FormatUint(epoch, 10))
+		value := strconv.FormatUint(epoch, 10)
+		if scope.TransferredArchive == nil || value == scope.TransferredArchive.NewKeyEpoch {
+			values = append(values, value)
+		}
 	}
 	writePeerArchiveJSON(w, map[string]any{"node_id": nodeID, "archive_id": scope.ArchiveID, "snapshot_id": snapshotID, "key_epochs": values})
 }

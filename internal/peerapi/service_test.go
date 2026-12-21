@@ -1276,6 +1276,12 @@ func TestSessionDEKEnvelopeRequiresArchiveViewAndBindsCurrentGrant(t *testing.T)
 		},
 		Now: func() time.Time { return now },
 	}
+	// An unrelated supplier cannot issue session keys without a verified handoff,
+	// even if the command authorizer accepts the view grant.
+	if _, _, err := service.execute(context.Background(), command, authority.Principal{Kind: authority.PrincipalNode, ID: command.SourceNodeID}); !errors.Is(err, peerprotocol.ErrCommandDenied) {
+		t.Fatalf("unverified supplier: %v", err)
+	}
+	service.IdentityID, command.TargetIdentityID = ownerID, ownerID
 	kind, body, err := service.execute(context.Background(), command, authority.Principal{Kind: authority.PrincipalNode, ID: command.SourceNodeID})
 	if err != nil || kind != responseKindSessionDEK {
 		t.Fatalf("session DEK response kind=%d err=%v", kind, err)
@@ -1661,4 +1667,159 @@ func (s *memorySession) ReceiveAuthorizedCommand(ctx context.Context, _ peerprot
 		return peerprotocol.Command{}, err
 	}
 	return s.command, nil
+}
+
+type transferProjection struct {
+	*peerAPIAuthProbe
+	state authority.AuthoritySnapshot
+}
+
+func (p *transferProjection) CurrentOwnerSubject(string, time.Time) (authority.AuthoritySnapshot, error) {
+	return p.state, nil
+}
+
+func TestTransferSessionKeyRequiresConcurrentSupplierAndViewGrants(t *testing.T) {
+	snapshot := peerAPITestSnapshot(t)
+	archive := snapshot.Content.ArchiveID
+	now := time.Now().UTC().Truncate(time.Second)
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := identityprotocol.IdentityID(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyID, err := identityprotocol.KeyID(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject, err := authority.NewPersonOwnerSubject(id, "2", now, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const supplier = "nd_dddddddddddddddddddddd"
+	const viewer = "nd_cccccccccccccccccccccc"
+	const former = "gi_bbbbbbbbbbbbbbbbbbbbbb"
+	grants := map[string][]authority.SignedGrant{}
+	issue := func(node, action string) string {
+		nonce := sha256.Sum256([]byte(node))
+		grant := authority.Grant{
+			Version:   authority.ProfileVersion,
+			SubjectID: subject.ID,
+			Issuer:    subject.Controller,
+			Audience: authority.Principal{Kind: authority.PrincipalNode,
+				ID: node},
+			ArchiveID:       archive,
+			Actions:         []string{action},
+			NotBefore:       now.Add(-time.Minute).Format(time.RFC3339),
+			ExpiresAt:       now.Add(time.Hour).Format(time.RFC3339),
+			DelegationDepth: "0",
+			Nonce:           base64.RawURLEncoding.EncodeToString(nonce[:]),
+			PolicyEpoch:     subject.PolicyEpoch,
+			IssuerKeyID:     keyID,
+		}
+		signed, err := authority.SignGrant(grant, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := authority.GrantHash(grant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grants[hash] = []authority.SignedGrant{signed}
+		return hash
+	}
+	view := issue(viewer, "archive.view")
+	replicate := issue(supplier, "archive.replicate")
+	receipt := authority.ArchiveRekeyEvidence{
+		ArchiveID:      archive,
+		SnapshotCount:  "1",
+		HeadSnapshotID: snapshot.SnapshotID,
+		NewKeyEpoch:    "8",
+	}
+	projection := &transferProjection{
+		peerAPIAuthProbe: &peerAPIAuthProbe{}, state: authority.AuthoritySnapshot{Subject: subject,
+			Grants: grants,
+			PreviousController: authority.Principal{Kind: authority.PrincipalIdentity,
+				ID: former},
+			CompletedRekeys: map[string]authority.ArchiveRekeyEvidence{archive: receipt}},
+	}
+	state := authority.IdentityState{
+		IdentityID:  id,
+		HeadHash:    "sha256:" + strings.Repeat("a", 64),
+		VerifiedAt:  now,
+		FreshUntil:  now.Add(time.Minute),
+		CurrentKeys: map[string]ed25519.PublicKey{authority.PrincipalIdentity + ":" + id: pub},
+	}
+	s := Service{
+		Authorizer: projection,
+		IdentityID: former,
+		NodeID:     supplier,
+		Resolve:    func(string, string, time.Time) (authority.IdentityState, error) { return state, nil },
+	}
+	c := peerprotocol.Command{
+		SourceIdentityID: id,
+		SourceNodeID:     viewer,
+		OwnerSubjectID:   subject.ID,
+		ArchiveID:        archive,
+		SnapshotID:       snapshot.SnapshotID,
+		GrantChain:       grants[view],
+	}
+	check := func(label string, want bool) {
+		t.Helper()
+		epoch, err := s.sessionKeyEpochConstraint(context.Background(), c, now)
+		if want && (err != nil || epoch != "8") || !want && (!errors.Is(err, peerprotocol.ErrCommandDenied) || epoch != "") {
+			t.Fatalf("%s: epoch=%q err=%v", label, epoch, err)
+		}
+	}
+	check("matching receipt", true)
+	// Exercise peer operations directly, without any browser filtering.
+	s.Now = func() time.Time { return now }
+	s.Catalog = snapshotCatalog{snapshot: snapshot}
+	s.SessionKeys = testSessionDEKProvider{dataKey: bytes.Repeat([]byte{42}, 32)}
+	s.Ciphertexts = &peerAPICiphertexts{epochs: []uint64{9, 8, 7}}
+	c.SessionID, c.Action, c.TargetIdentityID, c.TargetNodeID = "session", "archive.view", former, supplier
+	actor := authority.Principal{Kind: authority.PrincipalNode, ID: viewer}
+	c.Payload = json.RawMessage(`{"operation":"replica.session-key-epochs"}`)
+	kind, body, err := s.execute(context.Background(), c, actor)
+	var epochs sessionKeyEpochsPayload
+	if err != nil || kind != responseKindKeyEpochs || json.Unmarshal(body, &epochs) != nil || len(epochs.KeyEpochs) != 1 || epochs.KeyEpochs[0] != "8" {
+		t.Fatalf("epoch disclosure: %v %v", epochs.KeyEpochs, err)
+	}
+	recipient, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, epoch := range []string{"7", "9", "8"} {
+		c.Payload = json.RawMessage(fmt.Sprintf(`{"operation":"replica.session-key-envelope","key_epoch":"%s","recipient_public_key":"%s"}`, epoch, base64.RawURLEncoding.EncodeToString(recipient.PublicKey().Bytes())))
+		kind, body, err := s.execute(context.Background(), c, actor)
+		if epoch == "8" {
+			if err != nil || kind != responseKindSessionDEK || len(body) == 0 {
+				t.Fatalf("current key unavailable: %v", err)
+			}
+		} else if !errors.Is(err, peerprotocol.ErrCommandDenied) || len(body) != 0 {
+			t.Fatalf("unexpected envelope for %s: %v", epoch, err)
+		}
+	}
+
+	for _, revoked := range []string{view, replicate} {
+		projection.state.RevokedHashes = map[string]struct{}{revoked: {}}
+		check("revoked "+revoked, false)
+	}
+	projection.state.RevokedHashes = nil
+	projection.state.Frozen = true
+	check("frozen subject", false)
+	projection.state.Frozen = false
+	projection.state.RekeyRequiredArchives = map[string]struct{}{archive: {}}
+	check("incomplete transfer", false)
+	projection.state.RekeyRequiredArchives = nil
+	c.SnapshotID = "other"
+	check("unrelated snapshot", false)
+	c.SnapshotID = snapshot.SnapshotID
+	c.SourceIdentityID = former
+	check("other recipient", false)
+	c.SourceIdentityID = id
+	state.FreshUntil = now
+	check("expired identity", false)
 }

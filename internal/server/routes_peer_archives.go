@@ -216,7 +216,8 @@ func (s *Server) peerArchiveHead(w http.ResponseWriter, r *http.Request) {
 		writePeerArchiveReadError(w, err, "The remote archive snapshot could not be retrieved or verified.")
 		return
 	}
-	if archivesnapshot.Verify(snapshot) != nil || snapshot.Content.ArchiveID != scope.ArchiveID {
+	if archivesnapshot.Verify(snapshot) != nil || snapshot.Content.ArchiveID != scope.ArchiveID ||
+		(scope.TransferredArchive != nil && snapshot.SnapshotID != scope.TransferredArchive.HeadSnapshotID) {
 		writeCodedError(w, http.StatusBadGateway, "peer_archive_snapshot_invalid", "The remote archive snapshot failed integrity validation.")
 		return
 	}
@@ -498,7 +499,22 @@ func (s *Server) peerArchiveRequestScope(w http.ResponseWriter, r *http.Request)
 		return "", peerapi.RequestScope{}, false
 	}
 	connectedIdentity, connected := connectedPeerIdentityForNode(s.peerSessions.List(), nodeID)
-	if !connected || connectedIdentity != controllerID {
+	var binding *authority.ArchiveRekeyEvidence
+	if connected && connectedIdentity != controllerID && localIdentity.IdentityID == controllerID {
+		// A former owner can still hold the rekeyed ciphertext. Transport
+		// authentication and the old owner's rights are insufficient.
+		ctx, cancel := context.WithTimeout(r.Context(), peerArchiveRequestTimeout)
+		defer cancel()
+		if s.federatedIdentityResolver != nil && s.ownerAuthority.SynchronizeFederatedHistory(ctx, subjectID, s.identityFederation, s.identityWitness, resolve, now) == nil {
+			now = time.Now().UTC()
+			current, readErr := s.ownerAuthority.Snapshot(subjectID, resolve, now)
+			if readErr == nil && current.HeadHash == ownerState.HeadHash &&
+				peerapi.AuthorizeSession(controllerID, node.NodeID, connectedIdentity, nodeID, resolve, s.ownerAuthority, now) == nil {
+				binding = peerapi.TransferredArchiveBinding(current, controller, connectedIdentity, nodeID, archiveID, now)
+			}
+		}
+	}
+	if !connected || (connectedIdentity != controllerID && binding == nil) {
 		writeCodedError(w, http.StatusConflict, "peer_session_not_connected", "The requested Recorder Node has no active authenticated session for this OwnerSubject controller.")
 		return "", peerapi.RequestScope{}, false
 	}
@@ -517,12 +533,40 @@ func (s *Server) peerArchiveRequestScope(w http.ResponseWriter, r *http.Request)
 		writeCodedError(w, http.StatusForbidden, "peer_archive_authority_denied", "The current capability is expired, revoked, stale, or otherwise unauthorized.")
 		return "", peerapi.RequestScope{}, false
 	}
-	return nodeID, peerapi.RequestScope{
-		IdentityID: localIdentity.IdentityID, IdentityHead: identityState.HeadHash, NodeID: node.NodeID,
-		TargetIdentityID: controllerID, TargetNodeID: nodeID,
+	scope := peerapi.RequestScope{
+		TransferredArchive: binding,
+		IdentityID:         localIdentity.IdentityID, IdentityHead: identityState.HeadHash, NodeID: node.NodeID,
+		TargetIdentityID: connectedIdentity, TargetNodeID: nodeID,
 		OwnerSubjectID: subjectID, ArchiveID: archiveID, Action: "archive.view",
 		GrantChain: chain, Resolve: peerprotocol.IdentityResolver(resolve), Signer: s.nodeIdentity,
-	}, true
+	}
+	if binding != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), peerArchiveRequestTimeout)
+		defer cancel()
+		reader, _ := s.peerSessions.(peerArchiveDataReader)
+		if epoch := query.Get("key_epoch"); (epoch != "" && epoch != binding.NewKeyEpoch) ||
+			!matchesTransferredSnapshot(ctx, reader, scope, r.PathValue("snapshotID")) {
+			writeCodedError(w, http.StatusForbidden, "peer_archive_authority_denied", "The request does not match the verified transfer.")
+			return "", peerapi.RequestScope{}, false
+		}
+	}
+	return nodeID, scope, true
+}
+
+func matchesTransferredSnapshot(ctx context.Context, reader peerArchiveDataReader, scope peerapi.RequestScope, target string) bool {
+	if target == "" {
+		return true
+	} // The head response is checked before publication.
+	if reader == nil || !validSnapshotID(target) {
+		return false
+	}
+	return replication.MatchesTransferredSnapshot(ctx, *scope.TransferredArchive, target, func(id string) (archivesnapshot.Snapshot, error) {
+		scope.SnapshotID = id
+		return reader.Snapshot(ctx, scope.TargetNodeID, scope, id)
+	}, func(item archivesnapshot.Snapshot, epoch uint64) (replication.ReplicaManifest, error) {
+		scope.SnapshotID = item.SnapshotID
+		return reader.ReplicaManifest(ctx, scope.TargetNodeID, scope, item, epoch)
+	})
 }
 
 func exactPeerArchiveQuery(query map[string][]string, names ...string) bool {

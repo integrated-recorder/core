@@ -157,7 +157,11 @@ type AuthoritySnapshot struct {
 	// RekeyRequiredSinceHash binds the pending set to the accepted transfer
 	// event that invalidated the prior controller's policy epoch.
 	RekeyRequiredSinceHash string `json:"-"`
-	usedNonces             map[string]struct{}
+	// Rebuilt from the last verified transfer and its matching signed
+	// completion. Neither is an independent grant or a mutable disk field.
+	PreviousController Principal                       `json:"-"`
+	CompletedRekeys    map[string]ArchiveRekeyEvidence `json:"-"`
+	usedNonces         map[string]struct{}
 }
 
 type AuthorityForkEvidence struct {
@@ -896,6 +900,8 @@ func applyNextEvent(state *AuthoritySnapshot, event SignedAuthorityEvent, resolv
 		if err != nil {
 			return err
 		}
+		state.PreviousController = state.Subject.Controller
+		state.CompletedRekeys = nil
 		state.Subject = result.Subject
 		state.Grants = map[string][]SignedGrant{}
 		state.RevokedHashes = map[string]struct{}{}
@@ -939,6 +945,10 @@ func applyNextEvent(state *AuthoritySnapshot, event SignedAuthorityEvent, resolv
 			if evidence.ArchiveID != pending[index] || evidence.RecipientKeyID != expectedRecipientKeyID {
 				return ErrInvalid
 			}
+		}
+		state.CompletedRekeys = make(map[string]ArchiveRekeyEvidence, len(payload.Archives))
+		for _, evidence := range payload.Archives {
+			state.CompletedRekeys[evidence.ArchiveID] = evidence
 		}
 		state.RekeyRequiredArchives = map[string]struct{}{}
 		state.RekeyRequiredSinceHash = ""

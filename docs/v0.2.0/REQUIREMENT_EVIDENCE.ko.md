@@ -19,6 +19,11 @@
 
 ## 실행 증거
 
+- `b800c933` [CI](https://github.com/integrated-recorder/core/actions/runs/50733677757) 5개 작업 성공, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50733677892) 직접·릴레이 연결 및 RC12 업그레이드 성공. 다음 두 검증은 이후 수정한 코드에서 로컬로 실행했다.
+
+- M7 `2d6431fc` 수락 응답 유실. `TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot`에서 Provider만 두 번째 제안을 수락하고 원본 노드가 tombstone을 발행하면 기존에는 세 시나리오 모두 전달 기록이 거부됐다. 변경 후 같은 신원·교차 신원·갱신 후 손상 사례에서 저장소를 다시 열고 수령 확인을 재처리했다. 로컬 Pion 통합과 잘못된 제안 해시·시각·서명을 거부하는 Lease 시험을 race로 각각 3회 통과했다. 외부망과 물리 삭제는 검증하지 않았다.
+- M6 `57d85942` 재게시. `TestOwnerAuthorityMutationPublishesHistoryToEveryConfiguredMirror`에 설정 권한 없는 세션과 일부 미러 실패를 추가했다. 두 경우 모두 Witness 게시가 발생하지 않았다. 로컬 race 3회 통과.
+
 - `30567327` [CI](https://github.com/integrated-recorder/core/actions/runs/50731811079) 프런트엔드·프로세스·브라우저 성공, Fast Go 일반·race 실패. [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50731811024) RC12 전환과 direct/relay 통과. M7의 HTTP fixture에서 리비전과 초기 progress를 생략해 새 수락 경계에서 pending이 유지되는 현상을 로컬 재현했다. `145cac21`에서 불명확한 경우와 완전한 이력 양쪽을 검사하고 일반·race 3회 통과.
 - M3 같은 실행의 하위 프로세스 종료 실패는 이전 구현의 자연 반복 80회로 재현되지 않았다. 실제 Pion SCTP를 먼저 중지한 회귀시험에서 닫힌 스트림에 reset을 보내는 오류를 확인했다. 단순 종료 순서 변경은 반복 시험에 실패했다. PeerConnection 소유 채널의 중복 종료를 제거한 뒤 별도 프로세스 TURN 및 조기 SCTP 종료를 함께 race 10회 통과했다. 원격 실패의 최초 내부 오류는 기록되지 않아 동일 원인인지는 미확정이다.
 

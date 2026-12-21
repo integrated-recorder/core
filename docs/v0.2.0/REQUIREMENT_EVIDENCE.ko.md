@@ -564,3 +564,9 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 - 9404d369 — 같은 프로세스의 Pion 시험에서 키 교체 이후 최초 readback 활성화와 갱신 영수증 확정이 각각 성공하던 현상을 재현했다. 수정 후 `TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot/rotate_` 세 경우가 race 모드 3회 통과했다. 이미 확정된 영수증은 상태 변경 없이 재응답한다. macOS에서 peerapi, replication, lease, storageprocess, cmd/control-plane 일반·race 시험과 전체 vet 및 build 통과.
 - 728aaf06 — Web UI의 복구 문구·파일을 사용 시작, 권한 변경, 만료, 연결 해제 때 비우는 회귀시험 포함 390개 통과. typecheck, lint, build 통과. React 상태와 입력란을 비우며 브라우저 메모리의 물리 소거는 보장하지 않는다.
 - 같은 호스트에서 `IR_E2E_RELAY_ONLY=1 IR_E2E_WEBKIT_RECEIVER=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 1건 통과. 실제 프로세스 간 복제, 재생, 복원, 폐기, tombstone, 재시작 범위다. 독립 WAN·물리 iPhone·운영 이전은 미검증이다.
+
+### M2·M3 — 연결 확정과 권한 재검사 (5acd00affbebac280ab99f4a688bd6f1d990c5eb)
+
+- 선행 a1ff99fb의 [CI](https://github.com/integrated-recorder/core/actions/runs/50772407584)와 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50772407598)는 통과했다. 아래 전송 계층 변경 전 결과다.
+- macOS의 로컬 Discovery·TURN 시험에서 양쪽 각각 마지막 signaling 검사 이후 권한을 철회해도 세션이 반환되는 상황을 재현했다. 명령 인가 우회가 입증된 것은 아니다. 수정 후 `go test -race -count=6 -run ^TestSignalingRevocationDuringHandshake ./internal/peertransport` 통과. 다른 신원 경로의 Hello 거부, 정상 경로의 재전송 거부, 제어 채널 종료 직후 대기 종료도 검사했다. peertransport, peerprotocol, peerapi, cmd/control-plane 일반·race 시험과 전체 vet 및 build 통과.
+- 동일 소스에서 `npm run test:e2e:replica-lifecycle` Chrome의 IR_E2E_REKEY_TRANSFER=1 및 로컬 TURN의 IR_E2E_RELAY_ONLY=1 IR_E2E_WEBKIT_RECEIVER=1 각각 통과. 전자는 녹화부터 키 교체·이전까지, 후자는 복제·재생·복원·폐기·재시작을 검사한다. 서로 다른 시나리오이며 독립 장비·실제 NAT 및 물리 Safari 증거는 아니다.

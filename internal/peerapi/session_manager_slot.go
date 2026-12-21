@@ -255,7 +255,7 @@ func (s *SessionManagerSlot) ImportReplicaFromPeer(
 
 // RenewReplicaLease processes a pending or response-retryable owner renewal
 // over the authenticated peer session and both nodes' durable lease Stores.
-func (s *SessionManagerSlot) RenewReplicaLease(ctx context.Context, nodeID string, scope RequestScope, destination *lease.Store, signer ReplicaRenewalSigner, archiveID, snapshotID, leaseID string) (lease.Lease, error) {
+func (s *SessionManagerSlot) RenewReplicaLease(ctx context.Context, nodeID string, scope RequestScope, destination *lease.Store, ciphertexts *replication.Store, signer ReplicaRenewalSigner, archiveID, snapshotID, leaseID string) (lease.Lease, error) {
 	manager, err := s.ensure()
 	if err != nil {
 		return lease.Lease{}, err
@@ -267,7 +267,7 @@ func (s *SessionManagerSlot) RenewReplicaLease(ctx context.Context, nodeID strin
 	if err != nil {
 		return lease.Lease{}, err
 	}
-	return client.RenewReplicaLease(ctx, destination, signer, archiveID, snapshotID, leaseID)
+	return client.RenewReplicaLease(ctx, destination, ciphertexts, signer, archiveID, snapshotID, leaseID)
 }
 
 // SubmitTombstone delivers the exact persisted archive deletion decision to

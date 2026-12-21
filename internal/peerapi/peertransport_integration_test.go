@@ -476,6 +476,38 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if _, err := sourceLeases.BeginRenewal(ctx, renewalRequest); err != nil {
 		t.Fatalf("persist owner renewal at source: %v", err)
 	}
+	// A provider that can no longer serve an object must not extend its
+	// retention commitment. A local outage is not proof of remote damage.
+	pathBeforeRenewal := filepath.Join(providerReplicaRoot, "objects", object.ObjectID+".irac")
+	if err := os.Rename(pathBeforeRenewal, pathBeforeRenewal+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"missing", "truncated", "unsafe permissions"} {
+		switch mode {
+		case "truncated":
+			if err := os.WriteFile(pathBeforeRenewal, []byte{0}, 0600); err != nil {
+				t.Fatal(err)
+			}
+		case "unsafe permissions":
+			if err := os.Rename(pathBeforeRenewal+".offline", pathBeforeRenewal); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(pathBeforeRenewal, 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		signer := &renewalSigningProbe{}
+		_, renewErr := providerClient.RenewReplicaLease(ctx, localLeases, providerReplicaStore, signer, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+		if signer.called || !errors.Is(renewErr, replication.ErrObjectUnavailable) {
+			t.Fatalf("%s provider reached signer=%v err=%v", mode, signer.called, renewErr)
+		}
+		if current, err := localLeases.Get(ctx, offer.Offer.LeaseID); err != nil || current.Status != lease.StatusActive || current.PendingRenewal != nil || len(current.Renewals) != 0 {
+			t.Fatalf("unavailable provider reserved another term: %s err=%v", current.Status, err)
+		}
+	}
+	if err := os.Chmod(pathBeforeRenewal, 0600); err != nil {
+		t.Fatal(err)
+	}
 	// Model a provider process stopping after the source durably accepted the
 	// provider-signed receipt, but before the provider commits its own lease.
 	// The provider must remain in StatusRenewing and resume by replaying the
@@ -513,10 +545,25 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		t.Fatal(err)
 	}
 	probe := &renewalSigningProbe{}
-	if _, err := misrouted.RenewReplicaLease(ctx, localLeases, probe, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID); !errors.Is(err, ErrInvalidRequest) || probe.called {
+	if _, err := misrouted.RenewReplicaLease(ctx, localLeases, providerReplicaStore, probe, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID); !errors.Is(err, ErrInvalidRequest) || probe.called {
 		t.Fatalf("wrong source replay reached signer=%t error=%v", probe.called, err)
 	}
-	renewedProvider, err := providerClient.RenewReplicaLease(ctx, localLeases, targetNode, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+	// The source may have persisted the receipt before the provider
+	// restarted. Do not sign again while offline or discard the durable outbox.
+	if err := os.Rename(pathBeforeRenewal, pathBeforeRenewal+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := providerClient.RenewReplicaLease(ctx, localLeases, providerReplicaStore, probe, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID); !errors.Is(err, replication.ErrObjectUnavailable) || probe.called {
+		t.Fatalf("unavailable renewal replay reached signer=%v err=%v", probe.called, err)
+	}
+	stillPending, err := localLeases.Get(ctx, offer.Offer.LeaseID)
+	if err != nil || stillPending.Status != lease.StatusRenewing || stillPending.Revision != providerPending.Revision || stillPending.PendingRenewal == nil || stillPending.PendingRenewal.OwnerSignature != providerPending.PendingRenewal.OwnerSignature {
+		t.Fatalf("interrupted replay changed pending renewal: %v", err)
+	}
+	if err := os.Rename(pathBeforeRenewal+".offline", pathBeforeRenewal); err != nil {
+		t.Fatal(err)
+	}
+	renewedProvider, err := providerClient.RenewReplicaLease(ctx, localLeases, providerReplicaStore, targetNode, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
 	if err != nil || renewedProvider.Status != lease.StatusActive || len(renewedProvider.Renewals) != 1 {
 		t.Fatalf("peer renewal transport at provider: status=%q renewals=%d err=%v", renewedProvider.Status, len(renewedProvider.Renewals), err)
 	}
@@ -527,7 +574,7 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	}
 	// Replaying the completed exchange models a lost final response. It must
 	// return the same lease revision instead of creating another renewal.
-	renewalRetry, err := providerClient.RenewReplicaLease(ctx, localLeases, targetNode, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+	renewalRetry, err := providerClient.RenewReplicaLease(ctx, localLeases, providerReplicaStore, targetNode, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
 	if err != nil || renewalRetry.Revision != renewedProvider.Revision || len(renewalRetry.Renewals) != 1 {
 		t.Fatalf("completed peer renewal retry changed durable state: revision=%s renewals=%d err=%v", renewalRetry.Revision, len(renewalRetry.Renewals), err)
 	}
@@ -567,7 +614,7 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		t.Fatal(err)
 	}
 	for n := 2; n <= 3; n++ {
-		got, err := providerClient.RenewReplicaLease(ctx, localLeases, targetNode, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+		got, err := providerClient.RenewReplicaLease(ctx, localLeases, providerReplicaStore, targetNode, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
 		if err != nil || len(got.Renewals) != n || got.Status != lease.StatusActive {
 			t.Fatalf("replay term %d: %v status=%s count=%d", n, err, got.Status, len(got.Renewals))
 		}

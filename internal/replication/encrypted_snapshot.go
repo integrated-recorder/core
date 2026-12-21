@@ -1435,8 +1435,7 @@ func (r leaseCiphertextReader) OpenCiphertext(ctx context.Context, providerNodeI
 
 func leaseMatchesReplica(current lease.Lease, authorization LeaseImportAuthorizer, snapshot archivesnapshot.Snapshot, manifest ReplicaManifest, manifestHash string) bool {
 	offer := current.Offer.Offer
-	if offer.ProviderNodeID != authorization.ProviderNodeID || offer.KeyEpoch != manifest.KeyEpoch || offer.ArchiveID != manifest.ArchiveID || offer.SnapshotID != manifest.SnapshotID ||
-		offer.PlaintextManifestHash != snapshot.ContentHash || offer.ReplicaManifestHash != manifestHash || len(offer.EncryptedObjectSet) != len(manifest.Objects) {
+	if offer.ProviderNodeID != authorization.ProviderNodeID {
 		return false
 	}
 	expiresAt := offer.ExpiresAt
@@ -1445,6 +1444,57 @@ func leaseMatchesReplica(current lease.Lease, authorization LeaseImportAuthorize
 	}
 	expires, err := time.Parse(time.RFC3339, expiresAt)
 	if err != nil || !expires.After(time.Now().UTC()) {
+		return false
+	}
+	return offerMatchesManifest(offer, snapshot, manifest, manifestHash)
+}
+
+// CheckReplicaAvailability is a local provider preflight, not a proof of
+// retention. Check the signed object's exact binding and ability to open every
+// range without hashing a large archive under the renewal RPC timeout.
+// Independent full readback still detects same-size content corruption.
+func (s *Store) CheckReplicaAvailability(ctx context.Context, offer lease.Offer) error {
+	if s == nil || ctx == nil {
+		return ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	snapshot, err := s.LoadSnapshot(offer.ArchiveID, offer.SnapshotID)
+	if err != nil {
+		return ErrObjectUnavailable
+	}
+	epoch, err := strconv.ParseUint(offer.KeyEpoch, 10, 64)
+	if err != nil {
+		return ErrInvalid
+	}
+	bundle, err := s.LoadBundle(snapshot, epoch)
+	if err != nil {
+		return ErrObjectUnavailable
+	}
+	manifest, err := PublicReplicaManifest(snapshot, bundle)
+	if err != nil {
+		return ErrObjectUnavailable
+	}
+	digest, err := ReplicaManifestHash(snapshot, manifest)
+	if err != nil || !offerMatchesManifest(offer, snapshot, manifest, digest) {
+		return ErrObjectUnavailable
+	}
+	for _, object := range bundle.Objects {
+		file, err := s.openCiphertextForRange(ctx, object.ObjectID, object.CiphertextSize)
+		if err != nil {
+			return ErrObjectUnavailable
+		}
+		if err := file.Close(); err != nil {
+			return ErrObjectUnavailable
+		}
+	}
+	return ctx.Err()
+}
+
+func offerMatchesManifest(offer lease.Offer, snapshot archivesnapshot.Snapshot, manifest ReplicaManifest, manifestHash string) bool {
+	if offer.KeyEpoch != manifest.KeyEpoch || offer.ArchiveID != manifest.ArchiveID || offer.SnapshotID != manifest.SnapshotID ||
+		offer.PlaintextManifestHash != snapshot.ContentHash || offer.ReplicaManifestHash != manifestHash || len(offer.EncryptedObjectSet) != len(manifest.Objects) {
 		return false
 	}
 	leasedObjects := make(map[string]lease.EncryptedObject, len(offer.EncryptedObjectSet))

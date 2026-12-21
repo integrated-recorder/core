@@ -863,7 +863,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 				return replicaCiphertexts.LatestBundleEpoch(snapshot)
 			},
 			leases: replicaLeaseStore, identity: globalIdentityStore, resolve: identityResolver,
-			owners: ownerAuthorityStore, node: nodeIdentityStore, peers: peerSessions, store: replicaLeaseStore,
+			owners: ownerAuthorityStore, node: nodeIdentityStore, peers: peerSessions, store: replicaLeaseStore, ciphertexts: replicaCiphertexts,
 		}
 		replicaRenewalPass = renewalReconciler.Reconcile
 	}

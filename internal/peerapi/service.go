@@ -1954,7 +1954,7 @@ func (c *Client) ImportReplicaFromPeer(
 // provider, obtains the provider's durable Node-Key receipt, and submits that
 // exact receipt back to the source. Both stores remain resumable if transport
 // fails after either local durable transition.
-func (c *Client) RenewReplicaLease(ctx context.Context, destination *lease.Store, signer ReplicaRenewalSigner, archiveID, snapshotID, leaseID string) (lease.Lease, error) {
+func (c *Client) RenewReplicaLease(ctx context.Context, destination *lease.Store, ciphertexts *replication.Store, signer ReplicaRenewalSigner, archiveID, snapshotID, leaseID string) (lease.Lease, error) {
 	if c == nil || c.scope == nil || ctx == nil || c.scope.Action != "archive.replicate" ||
 		archiveID == "" || archiveID != c.scope.ArchiveID || snapshotID == "" ||
 		(c.scope.SnapshotID != "" && c.scope.SnapshotID != snapshotID) || !validPeerLeaseID(leaseID) || signer == nil || destination == nil {
@@ -1984,6 +1984,11 @@ func (c *Client) RenewReplicaLease(ctx context.Context, destination *lease.Store
 	if offerHash != current.OfferHash || request.Renewal.LeaseID != leaseID || request.Renewal.OfferHash != current.OfferHash ||
 		request.Renewal.OwnerSubjectID != offer.OwnerSubjectID {
 		return current, ErrResponseInvalid
+	}
+	// An unavailable provider cannot attest to a new term. Leave a pending
+	// receipt intact for retry after recovery, without declaring data damaged.
+	if err := ciphertexts.CheckReplicaAvailability(ctx, offer); err != nil {
+		return current, err
 	}
 	if _, err := destination.BeginRenewal(ctx, request); err != nil {
 		return current, err

@@ -16,6 +16,7 @@ import (
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
 	"github.com/integrated-recorder/core/internal/peerprotocol"
+	"github.com/integrated-recorder/core/internal/replication"
 )
 
 type renewalTestLeaseStore struct {
@@ -60,7 +61,7 @@ func (p renewalTestPeers) List() []peerapi.SessionInfo {
 func (renewalTestPeers) Connect(context.Context, string, string) error {
 	return errors.New("unexpected peer connect")
 }
-func (renewalTestPeers) RenewReplicaLease(context.Context, string, peerapi.RequestScope, *lease.Store, peerapi.ReplicaRenewalSigner, string, string, string) (lease.Lease, error) {
+func (renewalTestPeers) RenewReplicaLease(context.Context, string, peerapi.RequestScope, *lease.Store, *replication.Store, peerapi.ReplicaRenewalSigner, string, string, string) (lease.Lease, error) {
 	return lease.Lease{}, errors.New("unexpected provider renewal")
 }
 

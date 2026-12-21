@@ -465,3 +465,8 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 - `65adf077` 기반 변경. 기존에는 전송과 전체 읽기 검사가 끝나야 다음 갱신을 실행할 수 있었다. 만료 처리는 계속되지만 갱신 시도가 밀렸다. 이제 갱신과 나머지 작업은 각각 하나씩만 실행하며 Control 전환 시 둘 다 취소하고 종료를 기다린다.
 - `TestMaintenanceRenewalsContinueDuringReadbackAndJoinOnHandoff`는 읽기 작업을 막은 상태에서 갱신 오류, 다음 tick 재시도, 만료 처리, 중복 실행 방지와 종료 대기를 확인한다. `TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals`는 모의 시계로 두 번째 요청의 시각, 만료 경계, 시계 역행, 최신성 상실을 확인한다. 수정 전 네 사례에서 이전 시각을 재사용했고 수정 후 통과했다. 실제 서명 요청 생성까지의 시험이며 기존 저장소가 만료된 요청을 승인했다는 의미는 아니다.
 - macOS arm64에서 `go test -race -count=50 -run 'TestMaintenance|TestExpiryLoop|TestReplicaRenewal' ./internal/lease ./cmd/control-plane` 통과. 독립 노드의 지연과 부하에서 갱신 기한 준수는 별도 검증 대상이다.
+
+### M7 — Provider의 로컬 보관본 가용성과 갱신
+
+- `c40d2732`에 갱신 전 파일 제거 회귀시험만 적용했을 때 `TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot`의 세 경로에서 모두 서명 호출에 도달했다. 수정 후 누락, 잘림, 0644 파일에서 서명과 새 pending 기록이 모두 차단됐다. 재시작한 Provider에서 파일 누락 시 기존 pending 서명과 revision이 유지되고 복구 후 원본의 ACK를 다시 받아 3회 갱신이 수렴했다.
+- macOS arm64, 같은 프로세스의 실제 Pion 세션과 임시 영속 저장소. `go test -short -count=1 ./internal/lease ./internal/replication ./internal/peerapi ./cmd/control-plane` 및 동일 범위 race, vet, `go build ./...` 통과. 실운영 NFS 지연이나 원격 Provider의 물리 보존을 증명하지 않는다.

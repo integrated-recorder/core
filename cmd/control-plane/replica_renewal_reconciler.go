@@ -16,6 +16,7 @@ import (
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
 	"github.com/integrated-recorder/core/internal/peerprotocol"
+	"github.com/integrated-recorder/core/internal/replication"
 )
 
 const (
@@ -39,7 +40,7 @@ type replicaRenewalNode interface {
 type replicaRenewalPeers interface {
 	List() []peerapi.SessionInfo
 	Connect(context.Context, string, string) error
-	RenewReplicaLease(context.Context, string, peerapi.RequestScope, *lease.Store, peerapi.ReplicaRenewalSigner, string, string, string) (lease.Lease, error)
+	RenewReplicaLease(context.Context, string, peerapi.RequestScope, *lease.Store, *replication.Store, peerapi.ReplicaRenewalSigner, string, string, string) (lease.Lease, error)
 }
 
 type replicaRenewalReconciler struct {
@@ -55,6 +56,7 @@ type replicaRenewalReconciler struct {
 	node        replicaRenewalNode
 	peers       replicaRenewalPeers
 	store       *lease.Store
+	ciphertexts *replication.Store
 	maxPerPass  int
 	clock       func() time.Time
 	sourceEpoch func(context.Context, string, string) (uint64, error)
@@ -340,7 +342,7 @@ func (r *replicaRenewalReconciler) completeProviderRenewal(ctx context.Context, 
 	}
 	callCtx, cancel := context.WithTimeout(ctx, replicaRenewalTimeout)
 	defer cancel()
-	_, err = r.peers.RenewReplicaLease(callCtx, sourceNodeID, scope, r.store, r.node, offer.ArchiveID, offer.SnapshotID, offer.LeaseID)
+	_, err = r.peers.RenewReplicaLease(callCtx, sourceNodeID, scope, r.store, r.ciphertexts, r.node, offer.ArchiveID, offer.SnapshotID, offer.LeaseID)
 	if err != nil {
 		var remote peerapi.RemoteError
 		if errors.As(err, &remote) && remote.Code == "not_found" {

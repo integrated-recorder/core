@@ -87,6 +87,15 @@ func (s *Store) EraseTombstonedArchive(ctx context.Context, archiveID, tombstone
 		}
 	}
 
+	// Open validated the layout at startup. Recheck before traversing any
+	// archive children: Lstat on a child alone follows a redirected parent.
+	for _, name := range []string{"", keyEnvelopeDir, archiveKeyDir, snapshotDir, stageDir, bundleDir} {
+		info, err := os.Lstat(filepath.Join(s.root, name))
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+			return ReplicaErasure{}, ErrInvalid
+		}
+	}
+
 	// Parse every bundle before deleting anything. A malformed or unsafe
 	// reference index must fail closed because it could hide a shared object.
 	retainedRefs, targetRefs, bundleFiles, err := s.replicaBundleReferences(archiveID)
@@ -204,23 +213,14 @@ func (s *Store) EraseTombstonedArchive(ctx context.Context, archiveID, tombstone
 		return ReplicaErasure{}, ErrObjectUnavailable
 	}
 
-	// Remove key material first. If interrupted, the encrypted bytes remain
-	// inaccessible and a repeated tombstone can finish metadata/object cleanup.
-	for _, dir := range []string{keyEnvelopeDir, archiveKeyDir} {
+	// Keep every bundle as a retry index until the object removals are
+	// durable. Older key epochs may have no corresponding lease at all.
+	for _, dir := range []string{keyEnvelopeDir, archiveKeyDir, snapshotDir} {
 		removed, err := erasePrivateTree(filepath.Join(s.root, dir, archiveID))
 		if err != nil {
 			return ReplicaErasure{}, err
 		}
 		result.PrivateFilesRemoved += removed
-	}
-	for _, dir := range []string{bundleDir, snapshotDir} {
-		removed, err := erasePrivateTree(filepath.Join(s.root, dir, archiveID))
-		if err != nil {
-			return ReplicaErasure{}, err
-		}
-		if dir == snapshotDir {
-			result.PrivateFilesRemoved += removed
-		}
 	}
 
 	// Transfer chunks are lease scoped. They are safe to discard only for this
@@ -258,10 +258,15 @@ func (s *Store) EraseTombstonedArchive(ctx context.Context, archiveID, tombstone
 		if err := os.Remove(path); err != nil {
 			return ReplicaErasure{}, ErrObjectUnavailable
 		}
-		if err := syncDirectory(filepath.Join(s.root, objectDir)); err != nil {
-			return ReplicaErasure{}, ErrObjectUnavailable
-		}
 		result.CiphertextRemoved++
+	}
+	// Also flush a prior unlink that was interrupted before directory sync.
+	// A failed sync must leave the bundle available for another attempt.
+	if err := syncDirectory(objectRoot); err != nil {
+		return ReplicaErasure{}, ErrObjectUnavailable
+	}
+	if _, err := erasePrivateTree(filepath.Join(s.root, bundleDir, archiveID)); err != nil {
+		return ReplicaErasure{}, err
 	}
 	return result, nil
 }
@@ -380,7 +385,7 @@ func (s *Store) eraseLeasePartials(leaseIDs map[string]struct{}) (int, error) {
 		}
 		removed++
 	}
-	if removed > 0 {
+	if len(leaseIDs) > 0 {
 		if err := syncDirectory(filepath.Join(s.root, stageDir)); err != nil {
 			return removed, ErrObjectUnavailable
 		}
@@ -391,6 +396,10 @@ func (s *Store) eraseLeasePartials(leaseIDs map[string]struct{}) (int, error) {
 func erasePrivateTree(path string) (int, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
+		// A retry may observe a removal whose parent sync failed.
+		if err := syncDirectory(filepath.Dir(path)); err != nil {
+			return 0, ErrObjectUnavailable
+		}
 		return 0, nil
 	}
 	if err != nil || info.Mode()&os.ModeSymlink != 0 {

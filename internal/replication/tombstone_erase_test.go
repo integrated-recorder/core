@@ -386,3 +386,83 @@ func bytesOf(value byte, count int) []byte {
 	}
 	return result
 }
+
+func TestTombstoneRetryKeepsBundleIndex(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "replica"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := "arc_" + base64.RawURLEncoding.EncodeToString(bytesOf(0, 16))
+	snapshot := "snap_" + string(repeatByte('a', 64))
+	old := objectIDForDigest("sha256:" + hex.EncodeToString(bytesOf(2, 32)))
+	current := objectIDForDigest("sha256:" + hex.EncodeToString(bytesOf(3, 32)))
+	writeBundleFixture(t, s.root, archive, snapshot, "1", old)
+	writeBundleFixture(t, s.root, archive, snapshot, "2", current)
+	for _, id := range []string{old, current} {
+		writePrivateFixture(t, filepath.Join(s.root, objectDir, id+".irac"), []byte("ciphertext"))
+	}
+	// Only the newer epoch was offered. The older bundle is its objects'
+	// sole recovery index if cleanup fails before unlinking the ciphertext.
+	id := "rl_" + string(repeatByte('c', 22))
+	hash := "sha256:" + hex.EncodeToString(bytesOf(9, 32))
+	item := lease.Lease{Offer: lease.SignedOffer{Offer: lease.Offer{ArchiveID: archive, LeaseID: id}}, Status: lease.StatusTerminating}
+	item.Offer.Offer.KeyEpoch = "2"
+	item.Offer.Offer.EncryptedObjectSet = []lease.EncryptedObject{{ObjectID: current}}
+	item.Progress = []lease.Progress{{ObjectID: current}}
+	state := tombstoneLeaseFixture{leases: []lease.Lease{item}, tombstones: []lease.TombstoneRecord{{Hash: hash, Signed: lease.SignedTombstone{Tombstone: lease.Tombstone{ArchiveID: archive}}}}}
+	partial := s.transferPartialPath(id, current)
+	if err := os.Symlink(filepath.Join(s.root, objectDir, old+".irac"), partial); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EraseTombstonedArchive(ctx, archive, hash, state); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unsafe staging entry: %v", err)
+	}
+	if _, err := os.Lstat(s.bundlePath(archive, snapshot, 1)); err != nil {
+		t.Fatal("lost the only index for the earlier epoch")
+	}
+	if err := os.Remove(partial); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EraseTombstonedArchive(ctx, archive, hash, state); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{old, current} {
+		if _, err := os.Lstat(filepath.Join(s.root, objectDir, id+".irac")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("tombstone retry reported success with residual ciphertext %s", id)
+		}
+	}
+}
+
+func TestTombstoneRejectsReplacedPrivateDirectories(t *testing.T) {
+	for _, name := range []string{stageDir, keyEnvelopeDir, archiveKeyDir, snapshotDir} {
+		t.Run(name, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "replica"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			archive := "arc_" + base64.RawURLEncoding.EncodeToString(bytesOf(0, 16))
+			hash := "sha256:" + hex.EncodeToString(bytesOf(9, 32))
+			state := tombstoneLeaseFixture{tombstones: []lease.TombstoneRecord{{Hash: hash, Signed: lease.SignedTombstone{Tombstone: lease.Tombstone{ArchiveID: archive}}}}}
+			key := s.archiveDEKPath(archive, 1)
+			writePrivateFixture(t, key, []byte("wrapped"))
+			dir := filepath.Join(s.root, name)
+			if err := os.Rename(dir, dir+".original"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(dir+".original", dir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.EraseTombstonedArchive(context.Background(), archive, hash, state); err == nil {
+				t.Error("accepted replaced storage directory")
+			}
+			if b, err := os.ReadFile(key); err != nil || string(b) != "wrapped" {
+				t.Fatal("key material changed before storage validation")
+			}
+		})
+	}
+}

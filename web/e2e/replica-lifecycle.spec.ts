@@ -2,7 +2,7 @@ import { devices, expect, test as base, webkit, type Locator, type Browser, type
 import { createHash } from 'node:crypto'
 import { open, readFile, readdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import type { OwnerAuthoritySubject } from '../src/types/api'
+import type { OwnerAuthoritySubject, PeerArchiveCapabilities } from '../src/types/api'
 
 // Chrome owns the virtual WebAuthn authenticator. The receiving Recorder
 // needs no CDP hooks and can exercise the full product UI in mobile WebKit.
@@ -345,6 +345,8 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
       verification: { new_key_epoch: string; head_snapshot_id: string }
     }
     expect(BigInt(verification.new_key_epoch)).toBeGreaterThan(BigInt(previousEpoch))
+    const management = await recipient.context.newPage()
+    await destination.bringToFront()
     await destination.goto(`${url}/recordings`)
     const [head] = await Promise.all([
       destination.waitForResponse(r => new URL(r.url()).pathname.endsWith(`/peer-archives/${source.nodeID}/head`), { timeout: 20_000 }),
@@ -378,14 +380,32 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
 
     const supplier = updated.grants.find(g => g.audience.id === source.nodeID && g.actions.includes('archive.replicate'))
     if (!supplier) throw new Error('missing post-transfer supplier grant')
-    await destination.goto(`${url}/account/security`)
-    await incoming.fill(next.phrase)
-    const row = destination.locator('div').filter({
-      has: destination.locator(':scope > span').filter({ hasText: supplier.grant_hash }),
+    // Keep the recipient player mounted. Navigation in that tab would
+    // dispose its keys independently of the supplier revocation.
+    await management.goto(`${url}/account/security`)
+    await management.getByLabel('24개 복구 단어').fill(next.phrase)
+    const row = management.locator('div').filter({
+      has: management.locator(':scope > span').filter({ hasText: supplier.grant_hash }),
     })
-    destination.once('dialog', dialog => dialog.accept())
+    await expect(playback).toBeVisible()
+    expect(await destination.evaluate(() => document.visibilityState)).toBe('visible')
+    const currentView = async () => {
+      const response = await destination.request.get(new URL('/api/peer-archives/capabilities', url).href)
+      expect(response.status()).toBe(200)
+      const state = await response.json() as PeerArchiveCapabilities
+      const view = state.capabilities.find(item => item.archive_id === archiveID && item.owner_subject_id === subjectID)
+      if (!view) throw new Error('Recipient view grant unexpectedly absent')
+      return view.supplier_node_ids ?? []
+    }
+    expect(await currentView()).toContain(source.nodeID)
+    management.once('dialog', dialog => dialog.accept())
     await row.getByRole('button', { name: '권한 폐기', exact: true }).click()
-    await expect(destination.getByText('Capability를 폐기했습니다.', { exact: true })).toBeVisible()
+    await expect(management.getByText('Capability를 폐기했습니다.', { exact: true })).toBeVisible()
+    expect(await currentView()).not.toContain(source.nodeID)
+    await expect(playback).toBeHidden({ timeout: 15_000 })
+    await expect(destination.getByText(`확인된 키 Epoch: ${verification.new_key_epoch}`)).toHaveCount(0)
+    expect(await playback.evaluate(video => video.hasAttribute('src'))).toBe(false)
+    expect(await destination.evaluate(() => document.visibilityState)).toBe('visible')
     // Replay the successful reads verbatim, including the exact ciphertext range.
     for (const readURL of [head.url(), mediaManifest.url(), ciphertextURL]) {
       const denied = await destination.request.get(readURL, { maxRedirects: 0 }).catch(() => {

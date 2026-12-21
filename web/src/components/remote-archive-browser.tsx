@@ -42,7 +42,7 @@ function permitsPlayback(data: PeerArchiveCapabilities | undefined, scope: Playb
     item.grant_hash === hash && (item.snapshot_id === undefined || item.snapshot_id === scope.snapshotID) &&
     Date.parse(item.expires_at) > now
   return peers.length > 0 && peers.every(peer => peer.identity_id === scope.identityID) &&
-    data.capabilities.some(item => matches(item, scope.grantHash)) &&
+    data.capabilities.some(item => matches(item, scope.grantHash) && permitsSupplier(item, scope.nodeID)) &&
     (restoreHash === undefined || data.restore_capabilities?.some(item => matches(item, restoreHash)) === true)
 }
 
@@ -64,6 +64,10 @@ type ResolvedArchiveHead = PeerArchiveHead & {
 function isSafeRestoredPlaylistURL(copy: RestoredArchiveCopy) {
   return /^rec_[A-Za-z0-9_-]{21}[AQgw]$/u.test(copy.recording_id) &&
     copy.playlist_url === `/api/restored-archives/${copy.recording_id}/play/index.m3u8`
+}
+
+function permitsSupplier(grant: ArchiveGrant, node: string) {
+  return Array.isArray(grant.supplier_node_ids) && grant.supplier_node_ids.includes(node)
 }
 
 function uniquePeerSessions(sessions: PeerArchiveCapabilities['sessions']) {
@@ -222,9 +226,9 @@ export function RemoteArchiveBrowser() {
         : resolvePeerArchiveSnapshot(input.sessions, input.grant, input.grant.snapshot_id),
   })
   const destination = capabilities.data?.local_node_id
-  const sessions = capabilities.data?.sessions ?? []
   const grants = capabilities.data?.capabilities ?? []
   const selectedGrant = grants.find(item => item.grant_hash === grantHash) ?? grants[0]
+  const sessions = (capabilities.data?.sessions ?? []).filter(peer => selectedGrant && permitsSupplier(selectedGrant, peer.node_id))
   // A refreshed grant list can change the default while a head request is in flight.
   const scoped = selectedGrant?.snapshot_id !== undefined
   const selectedSnapshot = selectedGrant?.grant_hash === grantHash &&
@@ -403,9 +407,10 @@ export function RemoteArchiveBrowser() {
 
     // A bookmark must pass the same checks as a playing session, including
     // after a peer returns but before the user has reauthorized playback.
+    const connected = capabilities.data?.sessions.some(peer => peer.node_id === scope.nodeID)
     const grantStillActive = (capabilities.data?.capabilities ?? []).some(grant =>
       grant.owner_subject_id === scope.ownerSubjectID && grant.archive_id === scope.archiveID &&
-      grant.grant_hash === scope.grantHash && (grant.snapshot_id === undefined || grant.snapshot_id === scope.snapshotID) && Date.parse(grant.expires_at) > Date.now())
+      (!connected || permitsSupplier(grant, scope.nodeID)) && grant.grant_hash === scope.grantHash && (grant.snapshot_id === undefined || grant.snapshot_id === scope.snapshotID) && Date.parse(grant.expires_at) > Date.now())
     const identities = new Set((capabilities.data?.sessions ?? [])
       .filter(session => session.node_id === scope.nodeID).map(session => session.identity_id))
     const ambiguous = identities.size > 1 || (identities.size === 1 && !identities.has(scope.identityID))

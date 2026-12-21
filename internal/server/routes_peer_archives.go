@@ -73,11 +73,12 @@ type peerArchiveCapabilitiesResponse struct {
 }
 
 type peerArchiveCapabilityView struct {
-	OwnerSubjectID string `json:"owner_subject_id"`
-	ArchiveID      string `json:"archive_id"`
-	SnapshotID     string `json:"snapshot_id,omitempty"`
-	GrantHash      string `json:"grant_hash"`
-	ExpiresAt      string `json:"expires_at"`
+	SupplierNodeIDs []string `json:"supplier_node_ids,omitempty"`
+	OwnerSubjectID  string   `json:"owner_subject_id"`
+	ArchiveID       string   `json:"archive_id"`
+	SnapshotID      string   `json:"snapshot_id,omitempty"`
+	GrantHash       string   `json:"grant_hash"`
+	ExpiresAt       string   `json:"expires_at"`
 }
 
 // peerArchiveCapabilities returns current archive-wide and snapshot-scoped capabilities
@@ -143,6 +144,10 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, r *http.Request)
 			Subject: subject.Subject, SubjectPolicyEpoch: subject.Subject.PolicyEpoch,
 			RevokedGrantHashes: subject.RevokedHashes, Identity: controller, Now: now,
 		}
+		// A session may remain connected for other archives after a supplier
+		// grant is revoked. Project the local binding per archive for polling.
+		// Actual reads still synchronize and authorize independently.
+		suppliers := make(map[string][]string)
 		for hash, chain := range subject.Grants {
 			if len(chain) == 0 {
 				continue
@@ -159,8 +164,21 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, r *http.Request)
 				authority.VerifyGrantChain(verification, chain, audience, grant.ArchiveID, grant.SnapshotID, "archive.view") != nil {
 				continue
 			}
+			if _, known := suppliers[grant.ArchiveID]; !known {
+				var ids []string
+				for _, peer := range response.Sessions {
+					if peer.IdentityID == controller.IdentityID ||
+						(localIdentity.IdentityID == controller.IdentityID && s.federatedIdentityResolver != nil &&
+							peerapi.TransferredArchiveBinding(subject, controller, peer.IdentityID, peer.NodeID, grant.ArchiveID, now) != nil) {
+						ids = append(ids, peer.NodeID)
+					}
+				}
+				sort.Strings(ids)
+				suppliers[grant.ArchiveID] = ids
+			}
 			response.Capabilities = append(response.Capabilities, peerArchiveCapabilityView{
-				OwnerSubjectID: subject.Subject.ID, ArchiveID: grant.ArchiveID, SnapshotID: grant.SnapshotID, GrantHash: hash, ExpiresAt: grant.ExpiresAt,
+				SupplierNodeIDs: suppliers[grant.ArchiveID],
+				OwnerSubjectID:  subject.Subject.ID, ArchiveID: grant.ArchiveID, SnapshotID: grant.SnapshotID, GrantHash: hash, ExpiresAt: grant.ExpiresAt,
 			})
 		}
 	}

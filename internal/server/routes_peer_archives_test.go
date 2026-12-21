@@ -244,6 +244,11 @@ func TestPeerArchiveHeadUsesCurrentCommittedArchiveCapability(t *testing.T) {
 	if capabilityList.Code != http.StatusOK || !strings.Contains(capabilityList.Body.String(), grantHash) || !strings.Contains(capabilityList.Body.String(), archiveID) || !strings.Contains(capabilityList.Body.String(), localNode.NodeID) || !strings.Contains(capabilityList.Body.String(), `"restore_capabilities":[]`) {
 		t.Fatalf("recording reader capability list status=%d body=%s", capabilityList.Code, capabilityList.Body.String())
 	}
+	var projection peerArchiveCapabilitiesResponse
+	if err := json.Unmarshal(capabilityList.Body.Bytes(), &projection); err != nil || len(projection.Capabilities) != 1 ||
+		len(projection.Capabilities[0].SupplierNodeIDs) != 1 || projection.Capabilities[0].SupplierNodeIDs[0] != remoteNodeID {
+		t.Fatal("controller session missing from archive supplier projection")
+	}
 	path := "/api/peer-archives/" + remoteNodeID + "/head?owner_subject_id=" + subject.ID + "&archive_id=" + archiveID + "&grant_hash=" + grantHash
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+path, "", login))

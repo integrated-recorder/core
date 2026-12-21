@@ -73,7 +73,7 @@ function capabilities() {
       { identity_id: `gi_${'I'.repeat(22)}`, node_id: nodeB, connected_at: new Date().toISOString() },
       { identity_id: `gi_${'I'.repeat(22)}`, node_id: nodeA, connected_at: new Date().toISOString() },
     ],
-    capabilities: [{ owner_subject_id: ownerSubjectID, archive_id: archiveID, grant_hash: grantHash, expires_at: new Date(Date.now() + 60_000).toISOString() }],
+    capabilities: [{ supplier_node_ids: [nodeA, nodeB], owner_subject_id: ownerSubjectID, archive_id: archiveID, grant_hash: grantHash, expires_at: new Date(Date.now() + 60_000).toISOString() }],
   }
 }
 
@@ -1139,7 +1139,7 @@ describe('remote archive browser', () => {
     expect(requests.some(item => item.path === '/api/replica-restores')).toBe(false)
   })
 
-  it.each(['denied', 'mismatched', 'revoked while waiting', 'replaced before click', 'revoke', 'view loss', 'receiver change', 'peer loss'])('binds consent to the exact keyless preflight: %s', async change => {
+  it.each(['denied', 'mismatched', 'revoked while waiting', 'replaced before click', 'revoke', 'view loss', 'receiver change', 'peer loss', 'supplier revoked'])('binds consent to the exact keyless preflight: %s', async change => {
     const dek = new Uint8Array(32).fill(9)
     const requests = prepareRestoreBrowser(dek)
     const client = renderBrowser()
@@ -1168,13 +1168,14 @@ describe('remote archive browser', () => {
     if (change === 'revoked while waiting') check.mockReturnValue(new Promise(resolve => { finish = resolve }))
     // React Query has already observed a newer denial, but React has not
     // committed the render that aborts the pending preflight yet.
-    if (['revoke', 'view loss', 'receiver change', 'peer loss'].includes(change)) {
+    if (['revoke', 'view loss', 'receiver change', 'peer loss', 'supplier revoked'].includes(change)) {
       check.mockImplementationOnce(async () => {
         const next = capabilitiesWithRestore()
         if (change === 'revoke') next.restore_capabilities = []
         if (change === 'view loss') next.capabilities = []
         if (change === 'receiver change') next.local_node_id = nodeB
         if (change === 'peer loss') next.sessions = []
+        if (change === 'supplier revoked') next.capabilities = next.capabilities.map(item => ({ ...item, supplier_node_ids: [] }))
         client.setQueryData(key, next)
         return result
       })

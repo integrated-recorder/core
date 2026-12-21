@@ -65,21 +65,14 @@ func (s *Server) registerPeerArchiveRoutes() {
 	s.mux.HandleFunc("GET /api/peer-archives/{nodeID}/snapshots/{snapshotID}/objects/{objectID}", s.peerArchiveCiphertextRange)
 }
 
-type peerArchiveCapabilityView struct {
-	OwnerSubjectID string `json:"owner_subject_id"`
-	ArchiveID      string `json:"archive_id"`
-	GrantHash      string `json:"grant_hash"`
-	ExpiresAt      string `json:"expires_at"`
-}
-
 type peerArchiveCapabilitiesResponse struct {
-	LocalNodeID         string                             `json:"local_node_id"`
-	Sessions            []peerapi.SessionInfo              `json:"sessions"`
-	Capabilities        []peerArchiveCapabilityView        `json:"capabilities"`
-	RestoreCapabilities []peerArchiveRestoreCapabilityView `json:"restore_capabilities"`
+	LocalNodeID         string                      `json:"local_node_id"`
+	Sessions            []peerapi.SessionInfo       `json:"sessions"`
+	Capabilities        []peerArchiveCapabilityView `json:"capabilities"`
+	RestoreCapabilities []peerArchiveCapabilityView `json:"restore_capabilities"`
 }
 
-type peerArchiveRestoreCapabilityView struct {
+type peerArchiveCapabilityView struct {
 	OwnerSubjectID string `json:"owner_subject_id"`
 	ArchiveID      string `json:"archive_id"`
 	SnapshotID     string `json:"snapshot_id,omitempty"`
@@ -87,7 +80,7 @@ type peerArchiveRestoreCapabilityView struct {
 	ExpiresAt      string `json:"expires_at"`
 }
 
-// peerArchiveCapabilities returns only current archive-wide read capabilities
+// peerArchiveCapabilities returns current archive-wide and snapshot-scoped capabilities
 // addressed to this installation's delegated Node Key. It contains no signed
 // chains or signing material; every actual snapshot request rechecks the
 // durable chain independently in peerArchiveHead.
@@ -96,7 +89,7 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, r *http.Request)
 	canRestore := authenticated && authn.HasPermission(principal, authn.PermissionRecordingExport) &&
 		secureBrowserRequest(r) && s.restoreCopies != nil && s.replicaCiphertexts != nil && s.replicaLeases != nil &&
 		s.identityFederation != nil && s.identityWitness != nil && s.federatedIdentityResolver != nil
-	response := peerArchiveCapabilitiesResponse{Sessions: []peerapi.SessionInfo{}, Capabilities: []peerArchiveCapabilityView{}, RestoreCapabilities: []peerArchiveRestoreCapabilityView{}}
+	response := peerArchiveCapabilitiesResponse{Sessions: []peerapi.SessionInfo{}, Capabilities: []peerArchiveCapabilityView{}, RestoreCapabilities: []peerArchiveCapabilityView{}}
 	if s.globalIdentity == nil || s.nodeIdentity == nil || s.ownerAuthority == nil {
 		writeJSON(w, http.StatusOK, response)
 		return
@@ -157,36 +150,36 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, r *http.Request)
 			grant := chain[len(chain)-1].Grant
 			if _, pending := subject.RekeyRequiredArchives[grant.ArchiveID]; canRestore && !pending && grant.Audience == audience && containsPeerAction(grant.Actions, "archive.restore") &&
 				authority.VerifyGrantChain(verification, chain, audience, grant.ArchiveID, grant.SnapshotID, "archive.restore") == nil {
-				response.RestoreCapabilities = append(response.RestoreCapabilities, peerArchiveRestoreCapabilityView{
+				response.RestoreCapabilities = append(response.RestoreCapabilities, peerArchiveCapabilityView{
 					OwnerSubjectID: subject.Subject.ID, ArchiveID: grant.ArchiveID, SnapshotID: grant.SnapshotID,
 					GrantHash: hash, ExpiresAt: grant.ExpiresAt,
 				})
 			}
-			if grant.Audience != audience || grant.SnapshotID != "" || !containsPeerAction(grant.Actions, "archive.view") ||
-				authority.VerifyGrantChain(verification, chain, audience, grant.ArchiveID, "", "archive.view") != nil {
+			if grant.Audience != audience || !containsPeerAction(grant.Actions, "archive.view") ||
+				authority.VerifyGrantChain(verification, chain, audience, grant.ArchiveID, grant.SnapshotID, "archive.view") != nil {
 				continue
 			}
 			response.Capabilities = append(response.Capabilities, peerArchiveCapabilityView{
-				OwnerSubjectID: subject.Subject.ID, ArchiveID: grant.ArchiveID, GrantHash: hash, ExpiresAt: grant.ExpiresAt,
+				OwnerSubjectID: subject.Subject.ID, ArchiveID: grant.ArchiveID, SnapshotID: grant.SnapshotID, GrantHash: hash, ExpiresAt: grant.ExpiresAt,
 			})
 		}
 	}
 	sort.Slice(response.Sessions, func(i, j int) bool { return response.Sessions[i].NodeID < response.Sessions[j].NodeID })
-	sort.Slice(response.Capabilities, func(i, j int) bool {
-		if response.Capabilities[i].ArchiveID != response.Capabilities[j].ArchiveID {
-			return response.Capabilities[i].ArchiveID < response.Capabilities[j].ArchiveID
-		}
-		return response.Capabilities[i].OwnerSubjectID < response.Capabilities[j].OwnerSubjectID
-	})
-	sort.Slice(response.RestoreCapabilities, func(i, j int) bool {
-		if response.RestoreCapabilities[i].ArchiveID != response.RestoreCapabilities[j].ArchiveID {
-			return response.RestoreCapabilities[i].ArchiveID < response.RestoreCapabilities[j].ArchiveID
-		}
-		if response.RestoreCapabilities[i].SnapshotID != response.RestoreCapabilities[j].SnapshotID {
-			return response.RestoreCapabilities[i].SnapshotID < response.RestoreCapabilities[j].SnapshotID
-		}
-		return response.RestoreCapabilities[i].OwnerSubjectID < response.RestoreCapabilities[j].OwnerSubjectID
-	})
+	for _, grants := range [][]peerArchiveCapabilityView{response.Capabilities, response.RestoreCapabilities} {
+		sort.Slice(grants, func(i, j int) bool {
+			a, b := grants[i], grants[j]
+			if a.ArchiveID != b.ArchiveID {
+				return a.ArchiveID < b.ArchiveID
+			}
+			if a.SnapshotID != b.SnapshotID {
+				return a.SnapshotID < b.SnapshotID
+			}
+			if a.OwnerSubjectID != b.OwnerSubjectID {
+				return a.OwnerSubjectID < b.OwnerSubjectID
+			}
+			return a.GrantHash < b.GrantHash
+		})
+	}
 	writeJSON(w, http.StatusOK, response)
 }
 
@@ -225,7 +218,7 @@ func (s *Server) peerArchiveHead(w http.ResponseWriter, r *http.Request) {
 }
 
 // peerArchiveSnapshot retrieves one exact immutable descriptor in the archive
-// snapshot chain. The archive-wide capability is revalidated by
+// snapshot chain. The view capability is revalidated by
 // peerArchiveRequestScope on every request; selecting an old snapshot never
 // reuses authorization from the head request.
 func (s *Server) peerArchiveSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -524,12 +517,15 @@ func (s *Server) peerArchiveRequestScope(w http.ResponseWriter, r *http.Request)
 		return "", peerapi.RequestScope{}, false
 	}
 	leaf := chain[len(chain)-1].Grant
+	// Head has no snapshot path parameter. Never infer that a pinned
+	// viewer may discover the latest snapshot or traverse its history.
+	target := r.PathValue("snapshotID")
 	if leaf.SubjectID != subjectID || leaf.Audience != (authority.Principal{Kind: authority.PrincipalNode, ID: node.NodeID}) ||
-		leaf.ArchiveID != archiveID || leaf.SnapshotID != "" || !containsPeerAction(leaf.Actions, "archive.view") {
-		writeCodedError(w, http.StatusForbidden, "peer_archive_authority_denied", "The current capability does not authorize archive-wide viewing by this Node.")
+		leaf.ArchiveID != archiveID || (leaf.SnapshotID != "" && leaf.SnapshotID != target) || !containsPeerAction(leaf.Actions, "archive.view") {
+		writeCodedError(w, http.StatusForbidden, "peer_archive_authority_denied", "The current capability does not authorize this view by this Node.")
 		return "", peerapi.RequestScope{}, false
 	}
-	if err := s.ownerAuthority.AuthorizeChain(subjectID, chain, resolve, now, authority.Principal{Kind: authority.PrincipalNode, ID: node.NodeID}, archiveID, "", "archive.view"); err != nil {
+	if err := s.ownerAuthority.AuthorizeChain(subjectID, chain, resolve, now, authority.Principal{Kind: authority.PrincipalNode, ID: node.NodeID}, archiveID, target, "archive.view"); err != nil {
 		writeCodedError(w, http.StatusForbidden, "peer_archive_authority_denied", "The current capability is expired, revoked, stale, or otherwise unauthorized.")
 		return "", peerapi.RequestScope{}, false
 	}
@@ -537,14 +533,17 @@ func (s *Server) peerArchiveRequestScope(w http.ResponseWriter, r *http.Request)
 		TransferredArchive: binding,
 		IdentityID:         localIdentity.IdentityID, IdentityHead: identityState.HeadHash, NodeID: node.NodeID,
 		TargetIdentityID: connectedIdentity, TargetNodeID: nodeID,
-		OwnerSubjectID: subjectID, ArchiveID: archiveID, Action: "archive.view",
+		OwnerSubjectID: subjectID, ArchiveID: archiveID, SnapshotID: target, Action: "archive.view",
 		GrantChain: chain, Resolve: peerprotocol.IdentityResolver(resolve), Signer: s.nodeIdentity,
 	}
 	if binding != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), peerArchiveRequestTimeout)
 		defer cancel()
 		reader, _ := s.peerSessions.(peerArchiveDataReader)
+		// Proving a transferred non-head snapshot requires reading the
+		// whole chain. A single-snapshot grant cannot authorize that walk.
 		if epoch := query.Get("key_epoch"); (epoch != "" && epoch != binding.NewKeyEpoch) ||
+			(leaf.SnapshotID != "" && target != binding.HeadSnapshotID) ||
 			!matchesTransferredSnapshot(ctx, reader, scope, r.PathValue("snapshotID")) {
 			writeCodedError(w, http.StatusForbidden, "peer_archive_authority_denied", "The request does not match the verified transfer.")
 			return "", peerapi.RequestScope{}, false

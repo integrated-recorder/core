@@ -633,10 +633,33 @@ func TestScopedClientFetchesSnapshotHeadAndExactSnapshot(t *testing.T) {
 	if err != nil || got.SnapshotID != snapshot.SnapshotID || session.sentCommand.SnapshotID != snapshot.SnapshotID {
 		t.Fatalf("snapshot=%+v command snapshot=%q err=%v", got, session.sentCommand.SnapshotID, err)
 	}
+	now := time.Now().UTC().Truncate(time.Second)
+	ownerKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x58}, ed25519.SeedSize))
+	pub := ownerKey.Public().(ed25519.PublicKey)
+	id, err := identityprotocol.IdentityID(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyID, err := identityprotocol.KeyID(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject, err := authority.NewPersonOwnerSubject(id, "1", now, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := grantChain[0].Grant
+	grant.SubjectID, grant.Issuer, grant.IssuerKeyID = subject.ID, subject.Controller, keyID
+	grant.PolicyEpoch, grant.Audience.ID = subject.PolicyEpoch, sourceNodeID
+	grant.ArchiveID, grant.SnapshotID = snapshot.Content.ArchiveID, snapshot.SnapshotID
+	signed, err := authority.SignGrant(grant, ownerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pinned, err := NewScopedClient(session, MaxPeerResponseBytes, RequestScope{
 		IdentityID: "gi_aaaaaaaaaaaaaaaaaaaaaa", IdentityHead: "sha256:" + strings.Repeat("a", 64), NodeID: sourceNodeID,
-		TargetIdentityID: "gi_aaaaaaaaaaaaaaaaaaaaaa", TargetNodeID: remoteNodeID, OwnerSubjectID: "os_dddddddddddddddddddddd",
-		ArchiveID: snapshot.Content.ArchiveID, SnapshotID: snapshot.SnapshotID, Action: "archive.view", GrantChain: grantChain,
+		TargetIdentityID: "gi_aaaaaaaaaaaaaaaaaaaaaa", TargetNodeID: remoteNodeID, OwnerSubjectID: subject.ID,
+		ArchiveID: snapshot.Content.ArchiveID, SnapshotID: snapshot.SnapshotID, Action: "archive.view", GrantChain: []authority.SignedGrant{signed},
 		Resolve: func(string, string, time.Time) (authority.IdentityState, error) {
 			return authority.IdentityState{}, nil
 		},
@@ -645,8 +668,38 @@ func TestScopedClientFetchesSnapshotHeadAndExactSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create snapshot-pinned client: %v", err)
 	}
+	session.sentCommand = peerprotocol.Command{}
+	got, err = pinned.GetSnapshot(context.Background(), snapshot.SnapshotID)
+	cmd := session.sentCommand
+	if err != nil || got.SnapshotID != snapshot.SnapshotID || cmd.SnapshotID != snapshot.SnapshotID {
+		t.Fatalf("pinned snapshot=%q command snapshot=%q err=%v", got.SnapshotID, cmd.SnapshotID, err)
+	}
+	verify := func(snapshotID string) error {
+		return authority.VerifyGrantChain(authority.VerificationContext{
+			Subject: subject, SubjectPolicyEpoch: subject.PolicyEpoch, Now: now,
+			Identity: authority.IdentityState{
+				IdentityID: id, HeadHash: "sha256:" + strings.Repeat("a", 64), VerifiedAt: now, FreshUntil: now.Add(time.Minute),
+				CurrentKeys: map[string]ed25519.PublicKey{authority.PrincipalIdentity + ":" + id: pub},
+			},
+		}, cmd.GrantChain, authority.Principal{Kind: authority.PrincipalNode, ID: cmd.SourceNodeID}, cmd.ArchiveID, snapshotID, cmd.Action)
+	}
+	if err := verify(cmd.SnapshotID); err != nil {
+		t.Fatalf("exact grant: %v", err)
+	}
+	for _, other := range []string{"", "snap_" + strings.Repeat("b", 64)} {
+		if err := verify(other); !errors.Is(err, authority.ErrDenied) {
+			t.Fatalf("grant for %q: %v", other, err)
+		}
+	}
+	session.sentCommand = peerprotocol.Command{}
+	if _, err := pinned.HeadSnapshot(context.Background()); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("snapshot-pinned client requested head: %v", err)
+	}
 	if _, err := pinned.GetSnapshot(context.Background(), "snap_"+strings.Repeat("b", 64)); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("snapshot-pinned client widened scope: %v", err)
+	}
+	if session.sentCommand.RequestID != "" {
+		t.Fatal("out-of-scope request sent")
 	}
 }
 

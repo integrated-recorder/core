@@ -46,7 +46,7 @@ async function verifyPlaybackAndSeek(video: Locator) {
   })).toBe(true)
 }
 
-async function grantReplicaAccess(page: Page, phrase: string, source: string, provider: string, archiveID: string) {
+async function grantReplicaAccess(page: Page, phrase: string, source: string, provider: string, archiveID: string, viewSnapshot?: string) {
   const recovery = page.getByLabel('24개 복구 단어')
   const controls = page.getByRole('group', { name: '아카이브 Capability 발급', exact: true })
   async function submit(label: string): Promise<OwnerAuthoritySubject> {
@@ -71,8 +71,9 @@ async function grantReplicaAccess(page: Page, phrase: string, source: string, pr
   async function grant(node: string, actions: string[]) {
     await recovery.fill(phrase)
     await controls.getByLabel('대상 Identity 또는 Node ID').fill(node)
-    // Explicit archive scope, including the tombstone command.
-    await controls.getByLabel('선택적 Snapshot ID').clear()
+    // Exercise a least-privilege viewer without narrowing the independent
+    // replication, restore or archive-wide tombstone grants.
+    await controls.getByLabel('선택적 Snapshot ID').fill(actions.includes('보기') ? viewSnapshot ?? '' : '')
     for (const name of ['보기', '복제', '삭제 승인', '복호화 복원']) {
       await controls.getByRole('checkbox', { name, exact: true }).setChecked(actions.includes(name))
     }
@@ -434,7 +435,8 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     await c.page.getByRole('button', { name: '위임된 신원에 연결' }).click()
     await expect(c.page.getByText('서명과 Node 위임을 검증한 신원 이력을 가져왔습니다.', { exact: true })).toBeVisible()
 
-    const authority = await grantReplicaAccess(b.page, source.phrase, source.nodeID, cNode.node.node_id, archiveID)
+    const viewSnapshot = receiver.browserType().name() === 'webkit' ? snapshot.snapshot_id : undefined
+    const authority = await grantReplicaAccess(b.page, source.phrase, source.nodeID, cNode.node.node_id, archiveID, viewSnapshot)
 
     await c.page.goto(`${nodeCURL}/account/security`)
     await c.page.getByLabel('동기화할 OwnerSubject ID').fill(authority.ownerSubjectID)
@@ -610,15 +612,22 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     const capabilityResponse = await c.page.request.get(new URL('/api/peer-archives/capabilities', nodeCURL).href)
     expect(capabilityResponse.ok()).toBe(true)
     const capabilityState = await capabilityResponse.json() as {
-      capabilities: Array<{ archive_id: string; grant_hash: string }>
+      capabilities: Array<{ archive_id: string; grant_hash: string; snapshot_id?: string }>
       restore_capabilities: Array<{ archive_id: string; grant_hash: string }>
     }
-    expect(capabilityState.capabilities.some(item => item.archive_id === archiveID)).toBe(true)
+    expect(capabilityState.capabilities.some(item => item.archive_id === archiveID && item.snapshot_id === viewSnapshot)).toBe(true)
     expect(capabilityState.restore_capabilities.some(item => item.archive_id === archiveID && item.grant_hash === authority.restoreGrantHash)).toBe(true)
 
     await c.page.goto(`${nodeCURL}/recordings`)
-    await c.page.getByRole('button', { name: '스냅샷 목록 불러오기' }).click()
+    const loads: string[] = []
+    c.page.on('request', request => {
+      const path = new URL(request.url()).pathname
+      if (/^\/api\/peer-archives\/[^/]+\/(head|snapshots\/[^/]+)$/u.test(path)) loads.push(path)
+    })
+    await c.page.getByRole('button', { name: viewSnapshot ? '허용된 스냅샷 불러오기' : '스냅샷 목록 불러오기' }).click()
     await expect(c.page.getByText(offer.lease.snapshot_id, { exact: true }).first()).toBeVisible()
+    expect(loads.length).toBeGreaterThan(0)
+    expect(loads.every(path => path.endsWith(viewSnapshot ? `/snapshots/${viewSnapshot}` : '/head'))).toBe(true)
     await c.page.getByLabel('Global Identity 복구 문구').fill(source.phrase)
     const encryptedObjects: Array<{ url: string; status: number }> = []
     c.page.on('response', response => {

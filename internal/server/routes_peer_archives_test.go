@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -349,6 +350,77 @@ func TestPeerArchiveHeadUsesCurrentCommittedArchiveCapability(t *testing.T) {
 	if invalidEnvelope.Code != http.StatusBadRequest || peerManager.called != callsBeforeInvalidRange {
 		t.Fatalf("client-selected envelope recipient accepted: status=%d calls=%d body=%s", invalidEnvelope.Code, peerManager.called, invalidEnvelope.Body.String())
 	}
+	t.Run("snapshot_only", func(t *testing.T) {
+		apply := func(seq, action string, payload any) {
+			t.Helper()
+			current, err := ownerStore.Snapshot(subject.ID, resolve, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			event, err := authority.NewAuthorityEvent(subject.ID, seq, current.HeadHash, action, payload, identityState, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signed, err := authority.SignAuthorityEvent(event, rootKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ownerStore.Apply(signed, resolve, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pin := grant
+		pin.SnapshotID = expectedSnapshot.SnapshotID
+		pin.Actions = []string{"archive.view"}
+		nonce := sha256.Sum256([]byte("snapshot-only viewer"))
+		pin.Nonce = base64.RawURLEncoding.EncodeToString(nonce[:])
+		signed, err := authority.SignGrant(pin, rootKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := authority.GrantHash(pin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		apply("3", authority.AuthorityIssueGrant, authority.GrantIssuePayload{Chain: []authority.SignedGrant{signed}})
+		get := func(route string, want int) *httptest.ResponseRecorder {
+			t.Helper()
+			before := peerManager.called
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+strings.Replace(route, grantHash, hash, 1), "", login))
+			if response.Code != want || (want == http.StatusForbidden && before != peerManager.called) {
+				t.Fatalf("scoped request %s: status=%d want=%d peer calls=%d", strings.Split(route, "?")[0], response.Code, want, peerManager.called-before)
+			}
+			return response
+		}
+		list := get("/api/peer-archives/capabilities", http.StatusOK)
+		var result struct {
+			Capabilities []struct {
+				Hash string `json:"grant_hash"`
+				Pin  string `json:"snapshot_id"`
+			} `json:"capabilities"`
+		}
+		if json.Unmarshal(list.Body.Bytes(), &result) != nil || len(result.Capabilities) != 2 ||
+			result.Capabilities[0].Hash != grantHash || result.Capabilities[0].Pin != "" ||
+			result.Capabilities[1].Hash != hash || result.Capabilities[1].Pin != pin.SnapshotID {
+			t.Fatal("missing or widened snapshot capability")
+		}
+		get(path, http.StatusForbidden)
+		for _, route := range []string{previousPath, manifestPath, epochsPath, envelopePath, objectPath} {
+			get(route, http.StatusOK)
+			if peerManager.scope.SnapshotID != pin.SnapshotID || peerManager.scope.GrantChain[0].Grant.SnapshotID != pin.SnapshotID {
+				t.Fatal("lost snapshot binding")
+			}
+			get(strings.Replace(route, pin.SnapshotID, "snap_"+strings.Repeat("0", 64), 1), http.StatusForbidden)
+		}
+		apply("4", authority.AuthorityRevokeGrant, authority.GrantRevokePayload{GrantHash: hash})
+		get(previousPath, http.StatusForbidden)
+		get(envelopePath, http.StatusForbidden)
+		if strings.Contains(get("/api/peer-archives/capabilities", http.StatusOK).Body.String(), hash) {
+			t.Fatal("revoked snapshot remained visible")
+		}
+	})
+
 }
 
 func TestPeerArchiveHeadAllowsForeignOwnerOnlyForMatchingAuthenticatedIdentity(t *testing.T) {

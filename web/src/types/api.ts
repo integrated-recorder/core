@@ -374,7 +374,7 @@ export type PeerReplicaManifest = ReplicaManifest
 export type PeerArchiveCapabilities = {
   local_node_id: string
   sessions: PeerSessionInfo[]
-  capabilities: { owner_subject_id: string; archive_id: string; grant_hash: string; expires_at: string }[]
+  capabilities: { owner_subject_id: string; archive_id: string; snapshot_id?: string; grant_hash: string; expires_at: string }[]
   restore_capabilities?: { owner_subject_id: string; archive_id: string; snapshot_id?: string; grant_hash: string; expires_at: string }[]
 }
 export type RestoredArchiveCopy = {

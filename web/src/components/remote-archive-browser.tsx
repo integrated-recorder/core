@@ -91,12 +91,27 @@ async function resolvePeerArchiveHead(
   }
 }
 
+const snapshotIDPattern = /^snap_[0-9a-f]{64}$/u
+
+function validScopedSnapshot(snapshot: PeerArchiveHead['snapshot'], id: string) {
+  return (snapshot.schema_version === 1 || snapshot.schema_version === 2) &&
+    snapshot.content_hash === `sha256:${id.slice(5)}` &&
+    Number.isSafeInteger(snapshot.sequence) && snapshot.sequence > 0 &&
+    (snapshot.sequence === 1 ? snapshot.previous_snapshot_id === undefined :
+      typeof snapshot.previous_snapshot_id === 'string' && snapshotIDPattern.test(snapshot.previous_snapshot_id) && snapshot.previous_snapshot_id !== id) &&
+    Array.isArray(snapshot.content.objects) && snapshot.content.objects.every(object =>
+      typeof object?.coordinate?.track_id === 'string' && Number.isFinite(object.duration))
+}
+
 async function resolvePeerArchiveSnapshot(
   sessions: PeerArchiveCapabilities['sessions'],
   grant: ArchiveGrant,
   snapshotID: string,
-  expectedSequence: number,
+  expectedSequence?: number,
 ): Promise<ResolvedArchiveHead> {
+  if (grant.snapshot_id !== undefined && (snapshotID !== grant.snapshot_id || !snapshotIDPattern.test(snapshotID))) {
+    throw new Error('Invalid snapshot scope.')
+  }
   const peers = uniquePeerSessions(sessions)
   if (peers.length === 0 || peers.length > maxPeerArchiveHeadFanout) throw new Error('No connected archive replica is available.')
 
@@ -113,7 +128,8 @@ async function resolvePeerArchiveSnapshot(
     item.response.snapshot.snapshot_id !== snapshotID ||
     item.response.snapshot.content.archive_id !== grant.archive_id ||
     item.response.snapshot.content_hash !== first.response.snapshot.content_hash ||
-    item.response.snapshot.sequence !== expectedSequence ||
+    item.response.snapshot.sequence !== (expectedSequence ?? first.response.snapshot.sequence) ||
+    (grant.snapshot_id !== undefined && !validScopedSnapshot(item.response.snapshot, snapshotID)) ||
     item.response.snapshot.previous_snapshot_id !== first.response.snapshot.previous_snapshot_id)) {
     throw new Error('Connected archive replicas disagree about the immutable snapshot history.')
   }
@@ -173,13 +189,17 @@ export function RemoteArchiveBrowser() {
   const refetchCapabilities = capabilities.refetch
   const head = useMutation({
     mutationFn: (input: { sessions: PeerArchiveCapabilities['sessions']; grant: ArchiveGrant }) =>
-      resolvePeerArchiveHead(input.sessions, input.grant),
+      input.grant.snapshot_id === undefined
+        ? resolvePeerArchiveHead(input.sessions, input.grant)
+        : resolvePeerArchiveSnapshot(input.sessions, input.grant, input.grant.snapshot_id),
   })
   const sessions = capabilities.data?.sessions ?? []
   const grants = capabilities.data?.capabilities ?? []
   const selectedGrant = grants.find(item => item.grant_hash === grantHash) ?? grants[0]
   // A refreshed grant list can change the default while a head request is in flight.
-  const selectedSnapshot = selectedGrant?.grant_hash === grantHash ? loadedSnapshot : null
+  const scoped = selectedGrant?.snapshot_id !== undefined
+  const selectedSnapshot = selectedGrant?.grant_hash === grantHash &&
+    (!scoped || selectedGrant.snapshot_id === loadedSnapshot?.snapshot.snapshot_id) ? loadedSnapshot : null
   const selectedNodeSessions = sessions.filter(session => session.node_id === nodeID)
   const selectedPeerConnected = Boolean(selectedSnapshot && selectedNodeSessions.length > 0 &&
     new Set(selectedNodeSessions.map(session => session.identity_id)).size === 1 &&
@@ -285,7 +305,8 @@ export function RemoteArchiveBrowser() {
       const allowed = current.local_node_id === destination && peers.length > 0 &&
         peers.every(peer => peer.identity_id === scope.identityID) &&
         current.capabilities.some(item => item.owner_subject_id === scope.ownerSubjectID &&
-          item.archive_id === scope.archiveID && item.grant_hash === scope.grantHash && Date.parse(item.expires_at) > now) &&
+          item.archive_id === scope.archiveID && item.grant_hash === scope.grantHash &&
+          (item.snapshot_id === undefined || item.snapshot_id === scope.snapshotID) && Date.parse(item.expires_at) > now) &&
         current.restore_capabilities?.some(item => item.owner_subject_id === scope.ownerSubjectID &&
           item.archive_id === scope.archiveID && item.grant_hash === grant.grant_hash &&
           (!item.snapshot_id || item.snapshot_id === scope.snapshotID) && Date.parse(item.expires_at) > now)
@@ -356,7 +377,7 @@ export function RemoteArchiveBrowser() {
     // after a peer returns but before the user has reauthorized playback.
     const grantStillActive = (capabilities.data?.capabilities ?? []).some(grant =>
       grant.owner_subject_id === scope.ownerSubjectID && grant.archive_id === scope.archiveID &&
-      grant.grant_hash === scope.grantHash && Date.parse(grant.expires_at) > Date.now())
+      grant.grant_hash === scope.grantHash && (grant.snapshot_id === undefined || grant.snapshot_id === scope.snapshotID) && Date.parse(grant.expires_at) > Date.now())
     const identities = new Set((capabilities.data?.sessions ?? [])
       .filter(session => session.node_id === scope.nodeID).map(session => session.identity_id))
     const ambiguous = identities.size > 1 || (identities.size === 1 && !identities.has(scope.identityID))
@@ -447,7 +468,7 @@ export function RemoteArchiveBrowser() {
   const loadPreviousSnapshot = () => {
     const previousID = selectedSnapshot?.snapshot.previous_snapshot_id
     const expectedSequence = selectedSnapshot ? selectedSnapshot.snapshot.sequence - 1 : 0
-    if (!previousID || expectedSequence < 1 || !selectedGrant || sessions.length === 0 || snapshotLoading) return
+    if (scoped || !previousID || expectedSequence < 1 || !selectedGrant || sessions.length === 0 || snapshotLoading) return
     clearPlayback()
     setPlaybackError('')
     setPlaybackMessage('')
@@ -796,22 +817,22 @@ export function RemoteArchiveBrowser() {
     <CardContent className="space-y-3">
       <div className="grid gap-3">
         <label className="block space-y-1.5 text-sm">{t('identity.remoteArchiveCapability')}<select className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm" value={selectedGrant?.grant_hash ?? ''} onChange={event => { headRequestRef.current++; clearPlayback(); setSnapshotLoading(false); setSelectedSnapshot(null); setNodeID(''); setPlaybackError(''); setGrantHash(event.target.value); head.reset() }}>
-          {grants.map(item => <option key={item.grant_hash} value={item.grant_hash}>{item.archive_id} · {item.owner_subject_id}</option>)}
+          {grants.map(item => <option key={item.grant_hash} value={item.grant_hash}>{item.archive_id} · {item.owner_subject_id}{item.snapshot_id !== undefined && ` · ${t('identity.remoteArchiveScope', { id: item.snapshot_id })}`}</option>)}
         </select></label>
       </div>
       {sessions.length === 0 && <p className="text-xs text-muted-foreground">{t('identity.remoteArchiveNoConnectedReplicas')}</p>}
       <Button type="button" variant="outline" size="sm" disabled={sessions.length === 0 || !selectedGrant || head.isPending} onClick={loadSnapshot}>
-        {head.isPending ? t('common.loading') : t('identity.remoteArchiveLoad')}
+        {head.isPending ? t('common.loading') : t(scoped ? 'identity.remoteArchiveLoadExact' : 'identity.remoteArchiveLoad')}
       </Button>
       {playbackError && !selectedSnapshot && <p role="alert" className="text-sm text-destructive">{playbackError}</p>}
       {selectedSnapshot && <>
         {selectedSnapshot.unavailableReplicaCount ? <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{t('identity.remoteArchivePartialReplicas', { checked: selectedSnapshot.checkedReplicaCount, total: selectedSnapshot.checkedReplicaCount + selectedSnapshot.unavailableReplicaCount })}</p> : null}
         <div className="max-h-80 space-y-2 overflow-y-auto rounded-md border border-border bg-muted/30 p-3 text-xs">
-          <p>{t('identity.remoteArchiveSequence', { sequence: selectedSnapshot.snapshot.sequence, count: selectedSnapshot.snapshot.content.objects.length })}</p>
+          <p>{t(scoped ? 'identity.remoteArchiveExactSequence' : 'identity.remoteArchiveSequence', { sequence: selectedSnapshot.snapshot.sequence, count: selectedSnapshot.snapshot.content.objects.length })}</p>
           <p className="break-all font-mono">{selectedSnapshot.snapshot.snapshot_id}</p>
           <div className="flex flex-wrap gap-2">
-            {selectedSnapshot.snapshot.previous_snapshot_id && <Button type="button" variant="outline" size="sm" disabled={snapshotLoading || head.isPending} onClick={loadPreviousSnapshot}>{snapshotLoading ? t('common.loading') : t('identity.remoteArchivePrevious')}</Button>}
-            {head.data && selectedSnapshot.snapshot.snapshot_id !== head.data.snapshot.snapshot_id && <Button type="button" variant="outline" size="sm" disabled={snapshotLoading || head.isPending} onClick={loadSnapshot}>{t('identity.remoteArchiveLatest')}</Button>}
+            {!scoped && selectedSnapshot.snapshot.previous_snapshot_id && <Button type="button" variant="outline" size="sm" disabled={snapshotLoading || head.isPending} onClick={loadPreviousSnapshot}>{snapshotLoading ? t('common.loading') : t('identity.remoteArchivePrevious')}</Button>}
+            {!scoped && head.data && selectedSnapshot.snapshot.snapshot_id !== head.data.snapshot.snapshot_id && <Button type="button" variant="outline" size="sm" disabled={snapshotLoading || head.isPending} onClick={loadSnapshot}>{t('identity.remoteArchiveLatest')}</Button>}
           </div>
           <ol aria-label={t('identity.remoteArchiveObjects')} className="space-y-1">
             {selectedSnapshot.snapshot.content.objects.slice(-24).map((object, index) => <li key={`${object.coordinate.session_id}-${object.coordinate.track_id}-${object.coordinate.source_epoch}-${object.coordinate.discontinuity_sequence}-${object.coordinate.sequence}-${index}`} className="rounded border border-border/60 px-2 py-1">

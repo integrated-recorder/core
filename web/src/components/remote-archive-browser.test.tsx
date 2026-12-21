@@ -280,6 +280,66 @@ describe('remote archive browser', () => {
     expect(screen.getByRole('button', { name: '스냅샷 목록 불러오기' })).toBeEnabled()
   })
 
+  const scopedID = `snap_${'c'.repeat(64)}`
+  function prepareScopedBrowser(change?: (response: ReturnType<typeof head>) => void, changeBoth = false) {
+    const calls: string[] = []
+    const grants = capabilities()
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input)
+      calls.push(path)
+      if (path === '/api/peer-archives/capabilities') return Response.json({
+        ...grants, capabilities: grants.capabilities.map(item => ({ ...item, snapshot_id: scopedID })),
+      })
+      const requestedNode = path.split('/')[3] ?? ''
+      if (path.includes(`/snapshots/${scopedID}?`)) {
+        const response = head(requestedNode, scopedID, 3, `snap_${'b'.repeat(64)}`, `sha256:${'c'.repeat(64)}`)
+        if (changeBoth || requestedNode === nodeB) change?.(response)
+        return Response.json(response)
+      }
+      if (path.includes('/key-epochs?')) return Response.json({ node_id: requestedNode, archive_id: archiveID, snapshot_id: scopedID, key_epochs: [] })
+      return Response.json({}, { status: 404 })
+    }))
+    renderBrowser()
+    return calls
+  }
+
+  it('loads only the granted snapshot and requests its key epochs without browsing history', async () => {
+    vi.stubGlobal('crypto', { subtle: {} })
+    Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true })
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+    const calls = prepareScopedBrowser()
+    expect(await screen.findByRole('option')).toHaveTextContent(`스냅샷 ${scopedID}만 허용`)
+    fireEvent.click(screen.getByRole('button', { name: '허용된 스냅샷 불러오기' }))
+    expect(await screen.findByText('허용된 스냅샷 3 · 객체 1개')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '이전 스냅샷' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '최신 스냅샷' })).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    await waitFor(() => expect(calls.some(path => path.includes(`/${nodeA}/snapshots/${scopedID}/key-epochs?`))).toBe(true))
+    expect(calls.filter(path => path.includes(`/snapshots/${scopedID}?`))).toHaveLength(2)
+    for (const path of calls.filter(path => path !== '/api/peer-archives/capabilities')) {
+      expect(path).toContain(`/snapshots/${scopedID}`)
+      expect(path).toContain(`grant_hash=${encodeURIComponent(grantHash)}`)
+    }
+  })
+
+  it.each(['sequence', 'invalid sequence', 'id', 'archive', 'node', 'predecessor', 'hash'])('rejects a conflicting scoped snapshot %s', async mismatch => {
+    const calls = prepareScopedBrowser(response => {
+      if (mismatch === 'sequence') response.snapshot.sequence = 4
+      if (mismatch === 'invalid sequence') response.snapshot.sequence = 0
+      if (mismatch === 'id') response.snapshot.snapshot_id = `snap_${'a'.repeat(64)}`
+      if (mismatch === 'archive') response.snapshot.content.archive_id = `arc_${'Z'.repeat(22)}`
+      if (mismatch === 'node') response.node_id = nodeA
+      if (mismatch === 'predecessor') response.snapshot.previous_snapshot_id = `snap_${'a'.repeat(64)}`
+      if (mismatch === 'hash') response.snapshot.content_hash = `sha256:${'a'.repeat(64)}`
+    }, mismatch === 'invalid sequence' || mismatch === 'hash')
+    fireEvent.click(await screen.findByRole('button', { name: '허용된 스냅샷 불러오기' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('연결된 복제본의 불변 스냅샷이 서로 다릅니다')
+    expect(screen.queryByRole('button', { name: '복호화 재생' })).not.toBeInTheDocument()
+    expect(calls.some(path => path.includes('/head?'))).toBe(false)
+  })
+
   it.each([false, true])('walks the predecessor chain under the same capability (one peer unavailable: %s)', async unavailable => {
     const previousID = `snap_${'b'.repeat(64)}`
     vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})

@@ -204,6 +204,40 @@ func (o SignalingOptions) validate() error {
 	return nil
 }
 
+// The Node principal returned by the transcript verifier does not carry the
+// identity under which the Node was delegated. Bind each verified hello to
+// the signed signaling route before consuming its replay entry.
+type routeReplay struct {
+	peerprotocol.ReplayConsumer
+	localIdentity, localNode, remoteIdentity, remoteNode string
+}
+
+func (r routeReplay) Consume(h peerprotocol.Hello, resolve peerprotocol.IdentityResolver, now time.Time) error {
+	if !(h.NodeID == r.remoteNode && h.IdentityID == r.remoteIdentity) &&
+		!(h.NodeID == r.localNode && h.IdentityID == r.localIdentity) {
+		return ErrMessageRejected
+	}
+	return r.ReplayConsumer.Consume(h, resolve, now)
+}
+
+// ICE, transcript verification and channel readiness can outlive a grant.
+// Recheck after all three, immediately before handing off either endpoint.
+func (o SignalingOptions) admit(ctx context.Context, p *EstablishedPeer, remoteNode string) (*EstablishedPeer, error) {
+	if p.Data.Remote().Kind != authority.PrincipalNode || p.Data.Remote().ID != remoteNode {
+		_ = p.Close()
+		return nil, ErrMessageRejected
+	}
+	if err := o.AuthorizePeer(p.RemoteIdentityID, remoteNode, time.Now().UTC()); err != nil {
+		_ = p.Close()
+		return nil, fmt.Errorf("authorizing established peer: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = p.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
 // EstablishOutgoing performs a complete signed and encrypted signaling
 // exchange, gathers ICE candidates, establishes Pion channels and mutually
 // authenticates both Node Keys before returning application data access.
@@ -315,15 +349,12 @@ func EstablishOutgoing(ctx context.Context, options SignalingOptions, targetIden
 	if err := WaitConnection(ctx, peer); err != nil {
 		return nil, err
 	}
-	session, err := AuthenticateDataChannel(ctx, RoleInitiator, control, data, options.HelloSigner, options.IdentityID, options.IdentityHead, options.PeerIdentityResolver, options.PeerReplay)
+	session, err := AuthenticateDataChannel(ctx, RoleInitiator, control, data, options.HelloSigner, options.IdentityID, options.IdentityHead, options.PeerIdentityResolver, routeReplay{options.PeerReplay, options.IdentityID, options.NodeID, targetIdentityID, targetNodeID})
 	if err != nil {
 		return nil, err
 	}
-	if session.Remote().Kind != authority.PrincipalNode || session.Remote().ID != targetNodeID {
-		return nil, ErrMessageRejected
-	}
 	closePeer = false
-	return &EstablishedPeer{PeerConnection: peer, Data: session, RemoteIdentityID: targetIdentityID, InitiatorNodeID: options.NodeID}, nil
+	return options.admit(ctx, &EstablishedPeer{PeerConnection: peer, Data: session, RemoteIdentityID: targetIdentityID, InitiatorNodeID: options.NodeID}, targetNodeID)
 }
 
 // AcceptIncoming waits for a valid init addressed to this Node, authorizes its
@@ -463,15 +494,12 @@ func AcceptIncoming(ctx context.Context, options SignalingOptions) (*Established
 	if err != nil {
 		return nil, fmt.Errorf("receiving negotiated data channels: %w", err)
 	}
-	authResult, err := AuthenticateDataChannelWithInbox(ctx, RoleResponder, control, data, controlInbox, options.HelloSigner, options.IdentityID, options.IdentityHead, options.PeerIdentityResolver, options.PeerReplay)
+	authResult, err := AuthenticateDataChannelWithInbox(ctx, RoleResponder, control, data, controlInbox, options.HelloSigner, options.IdentityID, options.IdentityHead, options.PeerIdentityResolver, routeReplay{options.PeerReplay, options.IdentityID, options.NodeID, init.SourceIdentityID, init.SourceNodeID})
 	if err != nil {
 		return nil, fmt.Errorf("authenticating responder data channel: %w", err)
 	}
-	if authResult.Remote().Kind != authority.PrincipalNode || authResult.Remote().ID != init.SourceNodeID {
-		return nil, ErrMessageRejected
-	}
 	closePeer = false
-	return &EstablishedPeer{PeerConnection: peer, Data: authResult, RemoteIdentityID: init.SourceIdentityID, InitiatorNodeID: init.SourceNodeID}, nil
+	return options.admit(ctx, &EstablishedPeer{PeerConnection: peer, Data: authResult, RemoteIdentityID: init.SourceIdentityID, InitiatorNodeID: init.SourceNodeID}, init.SourceNodeID)
 }
 
 func waitForSignal(ctx context.Context, options SignalingOptions, match func(signalingprotocol.Message) bool) (signalingprotocol.Message, error) {

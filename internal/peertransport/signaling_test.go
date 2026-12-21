@@ -31,7 +31,31 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
+type replayThenRevoke struct {
+	peerprotocol.ReplayConsumer
+	revoked bool
+}
+
+func (r *replayThenRevoke) Consume(hello peerprotocol.Hello, resolve peerprotocol.IdentityResolver, now time.Time) error {
+	if err := r.ReplayConsumer.Consume(hello, resolve, now); err != nil {
+		return err
+	}
+	r.revoked = true
+	return nil
+}
+
 func TestEncryptedSignalingEstablishesMutuallyAuthenticatedPeer(t *testing.T) {
+	runSignalingHandshake(t, "")
+}
+
+func TestSignalingRevocationDuringHandshake(t *testing.T) {
+	for _, side := range []string{"outgoing", "incoming"} {
+		t.Run(side, func(t *testing.T) { runSignalingHandshake(t, side) })
+	}
+}
+
+func runSignalingHandshake(t *testing.T, revoke string) {
+	t.Helper()
 	rootPublic, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +97,34 @@ func TestEncryptedSignalingEstablishesMutuallyAuthenticatedPeer(t *testing.T) {
 			return authority.IdentityState{}, peerprotocol.ErrStale
 		}
 		return authority.IdentityState{IdentityID: identityID, HeadHash: head, VerifiedAt: verifiedAt, FreshUntil: verifiedAt.Add(10 * time.Minute), CurrentKeys: publicKeys}, nil
+	}
+	if revoke == "" {
+		// A valid hello under another route must not consume the node's
+		// durable replay entry. The matching route accepts it exactly once.
+		now := time.Now().UTC()
+		hello, err := responderStore.SignPeerHello(identityID, head, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherRoot, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other, err := identityprotocol.IdentityID(otherRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope := routeReplay{nodeidentity.PeerReplayConsumer{NodeStore: initiatorStore}, identityID, initiatorNode.NodeID, other, responderNode.NodeID}
+		if err := scope.Consume(hello, resolvePeer, now); !errors.Is(err, ErrMessageRejected) {
+			t.Fatalf("unbound identity accepted: %v", err)
+		}
+		scope.remoteIdentity = identityID
+		if err := scope.Consume(hello, resolvePeer, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := scope.Consume(hello, resolvePeer, now); err == nil {
+			t.Fatal("replay accepted")
+		}
 	}
 	firstDirectory, err := discovery.OpenDirectory(filepath.Join(t.TempDir(), "first-discovery"))
 	if err != nil {
@@ -157,6 +209,20 @@ func TestEncryptedSignalingEstablishesMutuallyAuthenticatedPeer(t *testing.T) {
 		IdentityID: identityID, IdentityHead: head, NodeID: responderNode.NodeID,
 		PollInterval: 10 * time.Millisecond, AuthorizePeer: authorize, ICE: responderICE,
 	}
+	if revoke != "" {
+		side := &initiator
+		if revoke == "incoming" {
+			side = &responder
+		}
+		replay := &replayThenRevoke{ReplayConsumer: side.PeerReplay}
+		side.PeerReplay = replay
+		side.AuthorizePeer = func(id, node string, now time.Time) error {
+			if replay.revoked {
+				return authority.ErrDenied
+			}
+			return authorize(id, node, now)
+		}
+	}
 	// The accept loop may have captured options before an identity-history
 	// update. AcceptIncoming must refresh the local head after receiving init,
 	// rather than signing with this stale snapshot.
@@ -173,6 +239,27 @@ func TestEncryptedSignalingEstablishesMutuallyAuthenticatedPeer(t *testing.T) {
 		responderResult <- peerResult{peer: peer, err: err}
 	}()
 	initiatorPeer, err := EstablishOutgoing(ctx, initiator, identityID, responderNode.NodeID)
+	if revoke != "" {
+		if initiatorPeer != nil {
+			defer initiatorPeer.Close()
+		}
+		select {
+		case result := <-responderResult:
+			if result.peer != nil {
+				defer result.peer.Close()
+			}
+			if revoke == "outgoing" {
+				if initiatorPeer != nil || !errors.Is(err, authority.ErrDenied) {
+					t.Fatalf("outgoing session after revocation: connected=%v err=%v", initiatorPeer != nil, err)
+				}
+			} else if result.peer != nil || !errors.Is(result.err, authority.ErrDenied) {
+				t.Fatalf("incoming session after revocation: connected=%v err=%v", result.peer != nil, result.err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return
+	}
 	if err != nil {
 		var responderErr error
 		select {

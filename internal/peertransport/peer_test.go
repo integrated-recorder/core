@@ -739,3 +739,13 @@ func TestRemoteDescriptionSizeIsBounded(t *testing.T) {
 		t.Fatalf("oversized remote SDP error=%v", err)
 	}
 }
+
+func TestHandshakeStopsWaitingWhenControlChannelCloses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	closed := make(chan struct{})
+	close(closed)
+	if _, err := receiveHandshakeFrame(ctx, make(chan []byte), closed); !errors.Is(err, ErrChannelClosed) {
+		t.Fatalf("peer closed before ready: %v", err)
+	}
+}

@@ -48,6 +48,8 @@ go run ./cmd/discovery-directory
 
 자동 통합 시험은 서로 다른 두 loopback HTTPS hostname과 두 격리 directory를 사용하고, coturn REST HMAC credential을 검증하는 로컬 UDP TURN 서버의 relay-only candidate 연결을 검사한다. credential derivation, private-file validation, production child-environment projection 및 Compose secret mount persistence에도 단위 회귀시험이 있다. 이 개발 브랜치의 코드는 설치기/Runtime Host/Control Plane 연결을 포함하지만 현재 공개 RC12 바이너리에는 해당 변경이 아직 없으며, Docker daemon이 없어 실제 installer image 검증도 수행하지 않았다. 이 검증은 독립 운영자, Docker 네트워크 분리, 외부 NAT, 운영 TURN 발급·quota, 장기 세션의 credential refresh/ICE restart 또는 partition 회복을 입증하지 않는다. 따라서 M3 진행 상태이며 수용 완료가 아니다.
 
+양쪽은 서명된 Hello의 (Identity ID, Node ID)가 해당 signaling 경로의 양 끝점에 속하는지 확인한 뒤 재전송 방지 기록을 소비한다. ICE 협상과 상호 Node 인증 및 채널 준비가 끝난 직후, 세션을 호출자에게 반환하기 전에 현재 연결 권한을 다시 확인한다. 이 시점에 거부되면 연결을 닫고, 제어 채널 종료를 관찰한 상대는 다음 인증 프레임을 기다리지 않는다. 이 검사는 각 노드가 확인한 최신 이력 범위에서만 유효하며, 각 명령에는 별도 인가가 필요하다.
+
 ## 서명 신원 이력 mirror와 freshness 한계
 
 `PUT /v1/identity-histories/{identityID}`와 `GET /v1/identity-histories/{identityID}`는 공개 서명 이력만 bounded body로 교환한다. provider는 전체 서명 체인과 fork evidence를 검증하고 anti-rollback/fork-freeze 규칙으로 영속화하지만 신원 이벤트에 서명하거나 branch를 선택하지 않는다. 응답은 `no-store`이고 CORS 및 forwarded-address 신뢰를 사용하지 않는다. WebAuthn credential, user handle, private/recovery key, session 자료는 이 wire format에 없다.

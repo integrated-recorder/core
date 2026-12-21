@@ -397,7 +397,7 @@ func completeApplicationReadiness(ctx context.Context, control *webrtc.DataChann
 	if err := sender.Send(ctx, ready); err != nil {
 		return err
 	}
-	frame, err := receiveHandshakeFrame(ctx, inbox)
+	frame, err := receiveHandshakeFrame(ctx, inbox, sender.closed)
 	if err != nil {
 		return err
 	}
@@ -640,6 +640,15 @@ func authenticateWithInbox(ctx context.Context, role HandshakeRole, control *web
 	if err := WaitOpen(ctx, control); err != nil {
 		return authority.Principal{}, "", err
 	}
+	// WaitOpen no longer owns the close callback. NewSender takes it over
+	// after authentication. A peer rejecting this handshake can close without
+	// sending another frame; do not wait for the signaling deadline.
+	closed := make(chan struct{})
+	var once sync.Once
+	control.OnClose(func() { once.Do(func() { close(closed) }) })
+	if control.ReadyState() != webrtc.DataChannelStateOpen {
+		return authority.Principal{}, "", ErrChannelClosed
+	}
 	inbound := preparedInbox
 	if inbound == nil {
 		inbound = make(chan []byte, 4)
@@ -667,7 +676,7 @@ func authenticateWithInbox(ctx context.Context, role HandshakeRole, control *web
 		if err := sendHandshakeFrame(control, handshakeFrame{Type: "hello", Hello: &local}); err != nil {
 			return authority.Principal{}, "", err
 		}
-		frame, err := receiveHandshakeFrame(ctx, inbound)
+		frame, err := receiveHandshakeFrame(ctx, inbound, closed)
 		if err != nil {
 			return authority.Principal{}, "", err
 		}
@@ -687,7 +696,7 @@ func authenticateWithInbox(ctx context.Context, role HandshakeRole, control *web
 		if err := sendHandshakeFrame(control, handshakeFrame{Type: "proof", Proof: proof}); err != nil {
 			return authority.Principal{}, "", err
 		}
-		frame, err = receiveHandshakeFrame(ctx, inbound)
+		frame, err = receiveHandshakeFrame(ctx, inbound, closed)
 		if err != nil {
 			return authority.Principal{}, "", err
 		}
@@ -696,7 +705,7 @@ func authenticateWithInbox(ctx context.Context, role HandshakeRole, control *web
 		}
 		transcript.ResponderProof = frame.Proof
 	} else {
-		frame, err := receiveHandshakeFrame(ctx, inbound)
+		frame, err := receiveHandshakeFrame(ctx, inbound, closed)
 		if err != nil {
 			return authority.Principal{}, "", err
 		}
@@ -714,7 +723,7 @@ func authenticateWithInbox(ctx context.Context, role HandshakeRole, control *web
 		if err := sendHandshakeFrame(control, handshakeFrame{Type: "hello", Hello: &local}); err != nil {
 			return authority.Principal{}, "", err
 		}
-		frame, err = receiveHandshakeFrame(ctx, inbound)
+		frame, err = receiveHandshakeFrame(ctx, inbound, closed)
 		if err != nil {
 			return authority.Principal{}, "", err
 		}
@@ -761,8 +770,10 @@ func sendHandshakeFrame(control *webrtc.DataChannel, frame handshakeFrame) error
 	return nil
 }
 
-func receiveHandshakeFrame(ctx context.Context, inbound <-chan []byte) (handshakeFrame, error) {
+func receiveHandshakeFrame(ctx context.Context, inbound <-chan []byte, closed <-chan struct{}) (handshakeFrame, error) {
 	select {
+	case <-closed:
+		return handshakeFrame{}, ErrChannelClosed
 	case <-ctx.Done():
 		return handshakeFrame{}, ctx.Err()
 	case encoded := <-inbound:

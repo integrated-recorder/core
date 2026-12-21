@@ -557,3 +557,10 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 - M7 · LOCALLY VERIFIED. 만료 순간 미확정 요청·확정 요청·확정 영수증 재전송과 제공자 조회가 성공하던 4개 실패를 재현했다. `ea0c2aca`에서 검증 후 기한·영속 상태를 확인한다. 별도 Store가 권한 검사 중 Tombstone을 기록하는 2개 사례를 포함해 `go test -race -count=20 -run TestRenewalReplayCannotCrossDeadlineOrDeletion ./internal/lease` 통과. 관련 5개 패키지 일반·race 및 전체 vet/build 통과.
 - M6/M8 · LOCALLY VERIFIED. macOS 동일 호스트의 `IR_E2E_REKEY_TRANSFER=1` Chrome 다중 프로세스 시나리오에서 수신자의 새 Epoch 재생·탐색 후 공급자 권한을 폐기했다. 성공했던 head·manifest·암호문 범위 URL 재요청은 모두 409 peer_session_not_connected로 거부됐다. 이미 받은 데이터의 회수를 의미하지 않는다. 별도로 WebKit 수신기와 로컬 TURN 경로 통과.
 - M9 · `539c0bc7`에서 Linux tmpfs 쓰기 불가 원인 구분과 초기화 전 복원 권한 대조를 추가했다. macOS에서 설치기 56건 통과, Docker 1건 제외, Linux amd64 시험 바이너리 교차 빌드 성공. 실제 NFS는 별도 게이트다.
+
+### M5·M7·M8 — 복제 확정 시점과 복구 자격 증명 (728aaf0621786329408e38ff0cd92c4db32bd9f6)
+
+- 이전 후보 c8bc487c의 [CI](https://github.com/integrated-recorder/core/actions/runs/50768382868)와 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50768382787)는 그 SHA에만 해당한다.
+- 9404d369 — 같은 프로세스의 Pion 시험에서 키 교체 이후 최초 readback 활성화와 갱신 영수증 확정이 각각 성공하던 현상을 재현했다. 수정 후 `TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot/rotate_` 세 경우가 race 모드 3회 통과했다. 이미 확정된 영수증은 상태 변경 없이 재응답한다. macOS에서 peerapi, replication, lease, storageprocess, cmd/control-plane 일반·race 시험과 전체 vet 및 build 통과.
+- 728aaf06 — Web UI의 복구 문구·파일을 사용 시작, 권한 변경, 만료, 연결 해제 때 비우는 회귀시험 포함 390개 통과. typecheck, lint, build 통과. React 상태와 입력란을 비우며 브라우저 메모리의 물리 소거는 보장하지 않는다.
+- 같은 호스트에서 `IR_E2E_RELAY_ONLY=1 IR_E2E_WEBKIT_RECEIVER=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 1건 통과. 실제 프로세스 간 복제, 재생, 복원, 폐기, tombstone, 재시작 범위다. 독립 WAN·물리 iPhone·운영 이전은 미검증이다.

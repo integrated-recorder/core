@@ -150,6 +150,11 @@ export function RemoteArchiveBrowser() {
   const [playbackKeyEpoch, setPlaybackKeyEpoch] = useState('')
   const [recoveryPhrase, setRecoveryPhrase] = useState('')
   const [recoveryFile, setRecoveryFile] = useState<File | null>(null)
+  const recoveryInput = useRef<HTMLInputElement | null>(null)
+  const bindRecoveryInput = useCallback((input: HTMLInputElement | null) => {
+    if (recoveryInput.current) recoveryInput.current.value = ''
+    recoveryInput.current = input
+  }, [])
   const [trackID, setTrackID] = useState('')
   const [playbackPlan, setPlaybackPlan] = useState<PeerPlaybackPlan | null>(null)
   const [playbackError, setPlaybackError] = useState('')
@@ -217,7 +222,28 @@ export function RemoteArchiveBrowser() {
     (!item.snapshot_id || item.snapshot_id === selectedSnapshot?.snapshot.snapshot_id) && Date.parse(item.expires_at) > Date.now())
   const canStartPlayback = !snapshotLoading && !capabilities.error && selectedPeerConnected && selectedGrantActive && Boolean(selectedSnapshot && nodeID)
 
+  const clearRecoveryFile = useCallback(() => {
+    if (recoveryInput.current) recoveryInput.current.value = ''
+    setRecoveryFile(null)
+  }, [])
+  const clearRecoveryInputs = useCallback(() => {
+    setRecoveryPhrase('')
+    clearRecoveryFile()
+  }, [clearRecoveryFile])
+
+  // Credentials may be entered before an authorization attempt exists.
+  const hasRecoveryInput = Boolean(recoveryPhrase || recoveryFile)
+  useEffect(() => {
+    if (!hasRecoveryInput) return
+    if (!selectedGrant || !selectedPeerConnected || capabilities.error) {
+      clearRecoveryInputs()
+      return
+    }
+    return scheduleGrantExpiry(Date.parse(selectedGrant.expires_at), clearRecoveryInputs)
+  }, [hasRecoveryInput, selectedGrant, selectedPeerConnected, capabilities.error, clearRecoveryInputs])
+
   const clearPlayback = useCallback(() => {
+    clearRecoveryInputs()
     // Abort is best effort. Publication may already have committed on the
     // server. Never let an old request update a later playback session.
     restoreRequest.current?.abort()
@@ -250,7 +276,7 @@ export function RemoteArchiveBrowser() {
     setTrackID('')
     setPlaybackKeyEpoch('')
     setRestoreConsent('')
-  }, [])
+  }, [clearRecoveryInputs])
 
   // Localhost can expose WebCrypto over HTTP. Sending a DEK requires TLS.
   const restoreHTTPS = window.isSecureContext && window.location.protocol === 'https:'
@@ -342,19 +368,15 @@ export function RemoteArchiveBrowser() {
       restoreRequest.current = null
       setRestoreError(errorMessage(cause))
       clearPlayback()
-      setRecoveryPhrase('')
-      setRecoveryFile(null)
     }
   }
 
   useEffect(() => {
     const clearSensitivePlayback = () => {
       const hasPlaybackState = Boolean(authorizing || peerRecoveryScopeRef.current || playbackScopeRef.current || dekRef.current || recoveryKeysRef.current || sessionKeyPairRef.current)
-      if (hasPlaybackState || recoveryPhrase.length > 0 || recoveryFile !== null) {
+      if (hasPlaybackState || hasRecoveryInput) {
         clearPlayback()
         setPlaybackMessage('')
-        setRecoveryPhrase('')
-        setRecoveryFile(null)
         setPlaybackError(t('identity.remotePlaybackPageHidden'))
       }
     }
@@ -372,7 +394,7 @@ export function RemoteArchiveBrowser() {
       document.removeEventListener('visibilitychange', handleVisibility)
       window.removeEventListener('pagehide', handlePageHide)
     }
-  }, [authorizing, refetchCapabilities, clearPlayback, recoveryFile, recoveryPhrase, t])
+  }, [authorizing, refetchCapabilities, clearPlayback, hasRecoveryInput, t])
 
   useEffect(() => {
     const active = playbackScopeRef.current
@@ -419,8 +441,6 @@ export function RemoteArchiveBrowser() {
     return scheduleGrantExpiry(Date.parse(grant.expires_at), () => {
       if (playbackAttemptRef.current !== attempt) return
       clearPlayback()
-      setRecoveryPhrase('')
-      setRecoveryFile(null)
       setPlaybackMessage('')
       setPlaybackError(t('identity.remotePlaybackGrantEnded'))
     })
@@ -498,6 +518,7 @@ export function RemoteArchiveBrowser() {
   // grant must retire the attempt even if it returns before unwrap finishes.
   const beginPlayback = (scope: Omit<PlaybackScope, 'keyEpoch'>) => {
     const bookmark = peerRecoveryScopeRef.current
+    // The initiating handler retains its current render's inputs while the form is cleared.
     clearPlayback()
     setAuthorizing(scope)
     setPlaybackError('')
@@ -648,6 +669,7 @@ export function RemoteArchiveBrowser() {
       entropy = recoveryFile
         ? await decodeRecoveryFileBlob(recoveryFile)
         : recoveryEntropyFromMnemonic(recoveryPhrase)
+      if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
       keys = await deriveRecoveryKeys(entropy)
       if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) {
         keys.destroy()
@@ -676,8 +698,6 @@ export function RemoteArchiveBrowser() {
       dekRef.current = dek
       await installPlayback(scope, dek, attemptID, bookmark, manifest)
       dek = null
-      setRecoveryPhrase('')
-      setRecoveryFile(null)
     } catch (cause) {
       if (attemptID === playbackAttemptRef.current) {
         clearPlayback()
@@ -850,8 +870,8 @@ export function RemoteArchiveBrowser() {
           <p className="text-xs text-muted-foreground">{t('identity.remotePlaybackHelp')}</p>
           <p className="text-xs text-muted-foreground">{t('identity.remotePlaybackPasskeyHelp')}</p>
           {playbackKeyEpoch && <p role="status" className="text-xs text-muted-foreground">{t('identity.remotePlaybackSelectedEpoch', { epoch: playbackKeyEpoch })}</p>}
-          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryPhrase')}<textarea className="min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" value={recoveryPhrase} onChange={event => { setRecoveryPhrase(event.target.value); setRecoveryFile(null) }} autoComplete="off" spellCheck={false} /></label>
-          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryFile')}<Input type="file" accept=".irrc,application/octet-stream" onChange={event => { setRecoveryFile(event.target.files?.[0] ?? null); if (event.target.files?.[0]) setRecoveryPhrase('') }} /></label>
+          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryPhrase')}<textarea className="min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" value={recoveryPhrase} onChange={event => { setRecoveryPhrase(event.target.value); clearRecoveryFile() }} autoComplete="off" spellCheck={false} /></label>
+          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryFile')}<Input ref={bindRecoveryInput} type="file" accept=".irrc,application/octet-stream" onChange={event => { setRecoveryFile(event.target.files?.[0] ?? null); if (event.target.files?.[0]) setRecoveryPhrase('') }} /></label>
           <div className="flex flex-wrap gap-2">
             <Button type="button" size="sm" disabled={Boolean(playbackPlan) || !canStartPlayback || head.isPending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void startPlayback()}>{t('identity.remotePlaybackStart')}</Button>
             <Button type="button" size="sm" variant="outline" disabled={Boolean(playbackPlan) || !canStartPlayback || head.isPending} onClick={() => void startPlaybackWithPasskey()}>{t('identity.remotePlaybackPasskey')}</Button>

@@ -1,5 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { decodeRecoveryFileBlob } from '@/identity/recovery'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { globalIdentityAPI, peerArchivesAPI, replicaRestoresAPI } from '@/api'
 import { APIError } from '@/api/client'
@@ -8,7 +10,7 @@ import { createSessionDEKKeyPair, openArchiveDEK, openSessionDEKEnvelope } from 
 import { RemoteArchiveBrowser } from './remote-archive-browser'
 
 vi.mock('@/identity/recovery', () => ({
-  decodeRecoveryFile: vi.fn(),
+  decodeRecoveryFileBlob: vi.fn(),
   deriveRecoveryKeys: vi.fn(async () => ({
     identityId: `gi_${'I'.repeat(22)}`,
     signerKeyId: `ik_${'K'.repeat(43)}`,
@@ -664,6 +666,78 @@ describe('remote archive browser', () => {
     expect(players[1]?.startPosition).toBe(0)
   })
 
+  it.each(['lost peer', 'revoked', 'expiry', 'pagehide', 'reload', 'phrase'])('clears an unsubmitted recovery file from the DOM and state on %s', async reason => {
+    prepareRestoreBrowser(new Uint8Array(32))
+    const client = renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    const input = screen.getByLabelText<HTMLInputElement>('복구 파일')
+    await userEvent.upload(input, new File(['fixture'], 'test.irrc'))
+    expect(input.files).toHaveLength(1)
+    expect(screen.getByRole('button', { name: '복호화 재생' })).toBeEnabled()
+    const key = ['peerArchives', 'capabilities']
+    if (reason === 'pagehide') fireEvent(window, new Event('pagehide'))
+    if (reason === 'reload') fireEvent.click(screen.getByRole('button', { name: '스냅샷 목록 불러오기' }))
+    if (reason === 'phrase') fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'phrase' } })
+    if (reason === 'lost peer') client.setQueryData(key, { ...capabilities(), sessions: [] })
+    if (reason === 'revoked') client.setQueryData(key, { ...capabilities(), capabilities: [] })
+    if (reason === 'expiry') {
+      const next = capabilities()
+      next.capabilities[0]!.expires_at = new Date(Date.now() + 100).toISOString()
+      client.setQueryData(key, next)
+    }
+    await waitFor(() => expect(input.files).toHaveLength(0))
+    if (reason === 'phrase') fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: '' } })
+    client.setQueryData(key, capabilities())
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Passkey로 재생 키 받기' })).toBeEnabled())
+    expect(screen.getByRole('button', { name: '복호화 재생' })).toBeDisabled()
+  })
+
+  it.each(['phrase', 'file'])('forgets the recovery %s after switching grants and returning', async source => {
+    prepareRestoreBrowser(new Uint8Array(32))
+    const next = capabilities()
+    next.capabilities.push({ ...next.capabilities[0]!, grant_hash: restoreGrantHash })
+    vi.spyOn(peerArchivesAPI, 'capabilities').mockResolvedValue(next)
+    renderBrowser()
+    const load = async () => {
+      fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+      await screen.findByText('스냅샷 5 · 객체 1개')
+    }
+    await load()
+    const input = screen.getByLabelText<HTMLInputElement>('복구 파일')
+    if (source === 'file') await userEvent.upload(input, new File(['fixture'], 'test.irrc'))
+    else fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'phrase' } })
+    expect(screen.getByRole('button', { name: '복호화 재생' })).toBeEnabled()
+    for (const value of [restoreGrantHash, grantHash]) {
+      fireEvent.change(screen.getByRole('combobox'), { target: { value } })
+      expect(input.files).toHaveLength(0)
+      await load()
+      expect(screen.getByLabelText('Global Identity 복구 문구')).toHaveValue('')
+      expect(screen.getByRole('button', { name: '복호화 재생' })).toBeDisabled()
+    }
+  })
+
+  it('uses the selected file once and clears the file picker before authorization completes', async () => {
+    prepareRestoreBrowser(new Uint8Array(32))
+    const client = renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    const input = screen.getByLabelText<HTMLInputElement>('복구 파일')
+    const file = new File(['fixture'], 'test.irrc')
+    const entropy = new Uint8Array(32).fill(7)
+    let release!: () => void
+    vi.mocked(decodeRecoveryFileBlob).mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(entropy) }))
+    await userEvent.upload(input, file)
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    expect(decodeRecoveryFileBlob).toHaveBeenCalledWith(file)
+    expect(input.files).toHaveLength(0)
+    client.setQueryData(['peerArchives', 'capabilities'], { ...capabilities(), sessions: [] })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Recorder 연결이 끊겨')
+    await act(async () => { release() })
+    expect(entropy.every(byte => byte === 0)).toBe(true)
+    expect(players).toHaveLength(0)
+  })
+
   it.each(['disconnected', 'revoked'])('retires a late DEK when authorization is %s during unwrap', async reason => {
     const dek = new Uint8Array(32).fill(9)
     prepareRestoreBrowser(dek)
@@ -688,6 +762,9 @@ describe('remote archive browser', () => {
     await act(async () => { release() })
     await waitFor(() => expect(dek.every(byte => byte === 0)).toBe(true))
     expect(players).toHaveLength(0)
+    // Restoring the capability list must not restore the interrupted attempt's secret.
+    expect(screen.getByLabelText('Global Identity 복구 문구')).toHaveValue('')
+    expect(screen.getByRole('button', { name: '복호화 재생' })).toBeDisabled()
   })
 
   it('destroys the ephemeral key and ignores late Passkey options after revocation', async () => {

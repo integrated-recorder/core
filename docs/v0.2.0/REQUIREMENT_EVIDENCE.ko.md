@@ -19,6 +19,8 @@
 
 ## 실행 증거
 
+- M7/M8 `427b1244` [CI](https://github.com/integrated-recorder/core/actions/runs/50743876622)에서 RC12 일반·race 및 Chrome 제품 경로 통과. 별도 Linux WebKit 작업은 복제 제안 조회 응답을 받지 못했다. `66bba7b8`에서 HTTPS 수신에만 불필요한 Credential Management API 의존성을 제거했다. 신원 위임, 대상 권한, 명시적 동의, Passkey 등록·로그인 조건은 유지한다. 해당 API가 없는 경우와 안전하지 않은 컨텍스트를 포함한 프런트엔드 350개 시험 및 Mac WebKit 직접·로컬 TURN 통과. Mac 엔진은 이 API를 제공하므로 API 부재는 단위시험에서 별도로 재현했다.
+
 - `b7707a2f` [CI](https://github.com/integrated-recorder/core/actions/runs/50741806703)에서 RC12 원본 첫 시퀀스 10을 0으로 표시한 회귀가 발견됐다. `284bc90f`에서 타임라인 정렬과 첫 원본 시퀀스를 분리했다. 기존 RC12 암호화·복원 시험을 수정하지 않고 일반 및 race 각각 3회 통과했다. Mac WebKit 직접·로컬 TURN 각각 통과. 별도로 Linux WebKit 수신 시험이 제한 시간에 도달해 작업을 분리하고 대기 단계별 진단을 추가했다.
 
 - `8d12d873` [CI](https://github.com/integrated-recorder/core/actions/runs/50737545074) 5개 작업 성공. [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50737545106) 격리 직접·릴레이 및 RC12 설치 후 후보 업그레이드 성공, 과거 진단 작업 4개 제외.

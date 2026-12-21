@@ -3,6 +3,7 @@ package storageprocess
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -50,8 +51,11 @@ func TestStorageLocalSeparateArchiveRestart(t *testing.T) {
 		}
 	}
 	archive, err := os.MkdirTemp(parent, "ir-archive-")
-	if os.IsPermission(err) {
-		t.Fatal("archive root denies test directory creation")
+	if errors.Is(err, syscall.EROFS) {
+		t.Fatal("archive root is read-only (EROFS)")
+	}
+	if errors.Is(err, syscall.EACCES) {
+		t.Fatal("archive root denies test directory creation (EACCES)")
 	}
 	if err != nil {
 		t.Fatal(err)

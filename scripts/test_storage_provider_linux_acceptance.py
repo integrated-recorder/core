@@ -515,10 +515,15 @@ class ArchiveMountAcceptance(unittest.TestCase):
             negative = docker(base + tmpfs + ["-e", "IR_ARCHIVE_MOUNT_TEST=nfs"] + command, check=False)
             self.assertNotEqual(negative.returncode, 0)
             self.assertIn("archive mount filesystem does not match", negative.stdout)
-            restricted = ["--tmpfs", "/archive:rw,nosuid,nodev,noexec,size=1m,mode=0555"]
-            denied = docker(base + restricted + ["-e", "IR_ARCHIVE_MOUNT_TEST=tmpfs"] + command, check=False)
-            self.assertNotEqual(denied.returncode, 0)
-            self.assertIn("archive root denies test directory creation", denied.stdout)
+            for access, mode, expected in (
+                ("rw", "0555", "archive root denies test directory creation (EACCES)"),
+                ("ro", "1777", "archive root is read-only (EROFS)"),
+            ):
+                with self.subTest(access=access, mode=mode):
+                    restricted = ["--tmpfs", f"/archive:{access},nosuid,nodev,noexec,size=1m,mode={mode}"]
+                    denied = docker(base + restricted + ["-e", "IR_ARCHIVE_MOUNT_TEST=tmpfs"] + command, check=False)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertIn(expected, denied.stdout)
             mount = tmpfs if requested is None else ["--mount", f"type=bind,src={requested},dst=/archive"]
             mode = "tmpfs" if requested is None else "nfs"
             result = docker(base + mount + ["-e", f"IR_ARCHIVE_MOUNT_TEST={mode}"] + command)
@@ -1422,7 +1427,25 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 "tar -C /state -cf - . | tar -C /restored -xpf -; "
                 "tar -C /media-src -cf - . | tar -C /media-dst -xpf -; "
                 "cat /relay-src >/relay-dst; chown 10001:10001 /relay-dst; chmod 400 /relay-dst; "
-                "cmp /relay-src /relay-dst",
+                "cmp /relay-src /relay-dst; "
+                # Check extraction before startup can recreate or chmod anything.
+                # The host recording root may already have an installer-approved mode.
+                """
+                attrs() { stat -c '%u:%g:%a' "$1"; }
+                test "$(attrs /media-src)" = "$(attrs /media-dst)"
+                test "$(attrs /state)" = "$(attrs /restored)"
+                cipher=/restored/replication/ciphertext
+                copies=/media-dst/.ir-restored-copies
+                for dir in "$cipher" "$cipher/key-envelopes" "$copies" "$copies/copies"; do
+                    test -d "$dir" && test ! -L "$dir" || exit 1
+                    test "$(attrs "$dir")" = 10001:10001:700
+                done
+                for file in /restored/security/node-key-v1.json "$cipher"/key-envelopes/*/*/1.json; do
+                    test -f "$file" && test ! -L "$file" || exit 1
+                    test "$(attrs "$file")" = 10001:10001:600
+                done
+                test "$(attrs /relay-dst)" = 10001:10001:400
+                """,
             ])
             with mock.patch.object(install, "COMPOSE_PROJECT", project), mock.patch.object(install, "STATE_VOLUME", volume):
                 install.write_compose(compose, restored)

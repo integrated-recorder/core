@@ -1,8 +1,22 @@
-import { expect, test, type Locator, type Browser, type BrowserContext, type Page } from '@playwright/test'
+import { devices, expect, test as base, webkit, type Locator, type Browser, type BrowserContext, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { open, readFile, readdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import type { OwnerAuthoritySubject } from '../src/types/api'
+
+// Chrome owns the virtual WebAuthn authenticator. The receiving Recorder
+// needs no CDP hooks and can exercise the full product UI in mobile WebKit.
+const test = base.extend<{ receiver: Browser }>({
+  receiver: async ({ browser }, provide) => {
+    if (process.env.IR_E2E_WEBKIT_RECEIVER !== '1') return provide(browser)
+    const mobile = await webkit.launch({ channel: 'webkit' })
+    try {
+      await provide(mobile)
+    } finally {
+      await mobile.close()
+    }
+  },
+})
 
 const recordingID = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
 const password = 'browser-e2e-strong-password'
@@ -116,7 +130,10 @@ async function connectSameIdentityPeer(page: Page, identityID: string, nodeID: s
 }
 
 async function nodePage(browser: Browser, url: string): Promise<{ context: BrowserContext; page: Page }> {
-  const context = await browser.newContext({ locale: 'ko-KR', ignoreHTTPSErrors: true })
+  const context = await browser.newContext({
+    ...(browser.browserType().name() === 'webkit' ? devices['iPhone 13'] : {}),
+    locale: 'ko-KR', ignoreHTTPSErrors: true,
+  })
   const page = await context.newPage()
   await signIn(page, `${url}/login`)
   return { context, page }
@@ -354,7 +371,7 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
   }
 }
 
-test(transferScenario ? 'real capture → replication → encrypted playback → local restore → rekey → recipient verification → transfer' : 'same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone → node restart', async ({ browser, request }) => {
+test(transferScenario ? 'real capture → replication → encrypted playback → local restore → rekey → recipient verification → transfer' : 'same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone → node restart', async ({ browser, receiver, request }) => {
   test.setTimeout(transferScenario ? 360_000 : 240_000)
   const dataDir = process.env.IR_E2E_DATA_DIR
   if (!dataDir) throw new Error('isolated E2E data directory is missing')
@@ -367,7 +384,7 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
   expect(cPID).not.toBe(bPID)
 
   const b = await nodePage(browser, nodeBURL)
-  const c = await nodePage(browser, nodeCURL)
+  const c = await nodePage(receiver, nodeCURL)
   try {
     const source = await createIdentity(b.page, b.context, nodeBURL)
     const captured = await b.page.request.get(new URL(`/api/recordings/${recordingID}/archive/snapshot`, nodeBURL).href)
@@ -844,7 +861,7 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     expect(nextPID).toBeGreaterThan(0)
     expect(nextPID).not.toBe(cPID)
     const nextURL = (await readFile(resolve(dataDir, 'e2e-node-c-https-url'), 'utf8')).trim()
-    const reopened = await nodePage(browser, nextURL)
+    const reopened = await nodePage(receiver, nextURL)
     try {
       const get = (path: string) => reopened.page.request.get(new URL(path, nextURL).href)
       const identity = await get('/api/global-identity/status')

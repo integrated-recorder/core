@@ -352,9 +352,17 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
     ])
     expect(head.status()).toBe(200)
     await expect(destination.getByText(verification.head_snapshot_id, { exact: true }).first()).toBeVisible()
+    const snapshotPath = `/api/peer-archives/${source.nodeID}/snapshots/${verification.head_snapshot_id}`
+    let ciphertextURL = ''
+    destination.on('response', response => {
+      if (ciphertextURL || response.status() !== 200 || response.request().method() !== 'GET') return
+      const read = new URL(response.url())
+      if (read.origin === new URL(url).origin && read.pathname.startsWith(`${snapshotPath}/objects/`) &&
+          read.searchParams.get('key_epoch') === verification.new_key_epoch) ciphertextURL = read.href
+    })
     const [key, mediaManifest] = await Promise.all([
       destination.waitForResponse(r => new URL(r.url()).pathname.endsWith('/session-key-envelope'), { timeout: 30_000 }),
-      destination.waitForResponse(r => new URL(r.url()).pathname.endsWith('/manifest')),
+      destination.waitForResponse(r => new URL(r.url()).pathname === `${snapshotPath}/manifest`),
       destination.getByRole('button', { name: 'Passkey로 재생 키 받기' }).click(),
     ])
     expect(key.status()).toBe(200)
@@ -362,6 +370,7 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
     const playback = destination.locator('video')
     await verifyPlaybackAndSeek(playback)
     expect(mediaManifest.status()).toBe(200)
+    expect(Boolean(ciphertextURL)).toBe(true)
     const stale = new URL(mediaManifest.url())
     expect(stale.searchParams.get('key_epoch')).toBe(verification.new_key_epoch)
     stale.searchParams.set('key_epoch', previousEpoch)
@@ -377,7 +386,15 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
     destination.once('dialog', dialog => dialog.accept())
     await row.getByRole('button', { name: '권한 폐기', exact: true }).click()
     await expect(destination.getByText('Capability를 폐기했습니다.', { exact: true })).toBeVisible()
-    expect((await destination.request.get(head.url())).status()).toBe(409)
+    // Replay the successful reads verbatim, including the exact ciphertext range.
+    for (const readURL of [head.url(), mediaManifest.url(), ciphertextURL]) {
+      const denied = await destination.request.get(readURL, { maxRedirects: 0 }).catch(() => {
+        throw new Error('Post-revocation archive read failed before receiving an HTTP response')
+      })
+      expect(denied.status()).toBe(409)
+      const body: unknown = await denied.json().catch(() => null)
+      expect(Boolean(body && typeof body === 'object' && 'error_code' in body && body.error_code === 'peer_session_not_connected')).toBe(true)
+    }
   } finally {
     await recipient.context.close()
   }

@@ -475,3 +475,28 @@ func testContext(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 	return ctx
 }
+
+func TestHTTPSRedirectIPv6Authority(t *testing.T) {
+	for _, tc := range []struct {
+		port      int
+		authority string
+	}{{443, "[::1]"}, {18443, "[::1]:18443"}} {
+		m, err := Open(t.TempDir(), "127.0.0.1:0", tc.port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close(testContext(t))
+		handler := m.WrapHTTP(http.NotFoundHandler())
+		if err = m.SetHandler(handler); err != nil {
+			t.Fatal(err)
+		}
+		if err = m.EnableSelfSigned([]string{"::1"}, true); err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://[::1]:18080/api/setup/status", nil))
+		if got := rr.Header().Get("Location"); rr.Code != http.StatusTemporaryRedirect || got != "https://"+tc.authority+"/api/setup/status" {
+			t.Fatalf("IPv6 redirect status=%d location=%q", rr.Code, got)
+		}
+	}
+}

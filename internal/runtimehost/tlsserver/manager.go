@@ -569,11 +569,10 @@ func (m *Manager) WrapHTTP(next http.Handler) http.Handler {
 			if !found && len(hosts) > 0 {
 				host = hosts[0]
 			}
-			if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-				host = "[" + host + "]"
-			}
 			if port != 443 {
 				host = net.JoinHostPort(host, fmt.Sprint(port))
+			} else if strings.Contains(host, ":") {
+				host = "[" + host + "]"
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusTemporaryRedirect)

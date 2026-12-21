@@ -19,6 +19,9 @@
 
 ## 실행 증거
 
+- M3/M9 `164bf81c` 경로 관찰 도구의 `--bundled` 검사. macOS arm64 `cd web && node --test scripts/observe-peer-route.test.mjs` 5건 및 ESLint 통과. 세대 전환, 버전·역할 불일치, 중복 활성 세대 거부는 합성 응답으로 확인했다. 실제 외부망 관측은 남아 있다. `e717d049`의 Docker 검사는 원래 RC12 인증서를 각 연결에서 대조한 뒤 관리 API와 영속 세대 ID를 비교한다. 로컬 Python UpgradeSettingsTests, UpgradeCredentialTests, DiagnosticStartupClassificationTests 6건 통과.
+- `5cf0e30e` [CI](https://github.com/integrated-recorder/core/actions/runs/50793121879) 6/6, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50793122016) 2/2 통과. 공급 기한 검사 포함, 위 세대 교차 검증 추가 이전이다.
+
 - M5/M6/M8 `8dc155a1` macOS arm64. 공급 기한 누락·만료 직후 복원 POST 시도와 대체 공급자 기한 종료 후 DEK 잔류를 재현했다(수정 전 Vitest 3건 실패). 수정 후 전체 Vitest 405/405, 타입 검사·린트·빌드, `go test -race -count=2 -run 'TestTransferSessionKeyRequiresConcurrentSupplierAndViewGrants|PeerArchive' ./internal/peerapi ./internal/server`, Chrome `IR_E2E_REKEY_TRANSFER=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 통과. 공급 기한 경계는 단위 시험, 정상 소유권 이전 및 공급 폐기는 동일 호스트 다중 프로세스 시험이다. 브라우저의 타이머 지연과 미관측 원격 변경에 대해 즉각적인 회수를 보장하지 않는다.
 - `ee460520` [CI](https://github.com/integrated-recorder/core/actions/runs/50790416925) 6/6 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50790416602) 2/2 통과. 공급자 폐기 반영 후 기한 검사 추가 이전 기준이다.
 

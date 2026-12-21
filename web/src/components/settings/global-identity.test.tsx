@@ -4,7 +4,7 @@ import { webcrypto } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GlobalIdentityPanel } from './global-identity'
 import { deriveRecoveryKeys, recoveryMnemonic, signIdentityGenesis } from '@/identity/recovery'
-import { capabilityGrantHash } from '@/identity/authority'
+import { capabilityGrantHash, signRekeyReceipt, rekeyEvidenceFormat } from '@/identity/authority'
 import { recipientKeyId } from '@/identity/cryptoarchive'
 
 const enrollmentQRMocks = vi.hoisted(() => ({ decodeFromVideoDevice: vi.fn() }))
@@ -937,7 +937,7 @@ describe('global identity account panel', () => {
     expect((await screen.findAllByText(subjectID)).length).toBeGreaterThan(0)
   })
 
-  it('signs rekey completion from the exact recipient evidence files after refreshing identity state', async () => {
+  it.each(['valid', 'unsigned', 'edited'])('checks recipient rekey evidence before completion (%s)', async scenario => {
     vi.stubGlobal('crypto', webcrypto as unknown as Crypto)
     const browserWindow = window
     Object.defineProperty(browserWindow, 'isSecureContext', { configurable: true, value: true })
@@ -1019,13 +1019,21 @@ describe('global identity account panel', () => {
         envelope_sha256: `sha256:${'c'.repeat(64)}`, recipient_key_id: recipientID,
       },
     }
-    const file = new File([JSON.stringify(evidence)], 'verified-rekey-evidence.json', { type: 'application/json' })
+    const signer = await deriveRecoveryKeys(entropy.slice())
+    const receipt = scenario === 'unsigned' ? evidence : signRekeyReceipt({ ...evidence, format: rekeyEvidenceFormat }, signer)
+    signer.destroy()
+    if (scenario === 'edited') receipt.evidence.snapshot_count = '3'
+    const file = new File([JSON.stringify(receipt)], 'verified-rekey-evidence.json', { type: 'application/json' })
     fireEvent.change(screen.getByLabelText('검증된 Archive evidence JSON 파일들'), { target: { files: [file] } })
     const complete = screen.getByRole('button', { name: '모든 pending Archive 완료 서명' })
     expect(complete).toBeEnabled()
     fireEvent.click(complete)
 
-    await waitFor(() => expect(verifiedRecipientReads).toBe(1))
+    if (scenario !== 'valid') {
+      expect(await screen.findByText(/수신자 서명을 확인할 수 없습니다/u)).toBeInTheDocument()
+      expect(completionRequest).toBeUndefined()
+      return
+    }
     await waitFor(() => expect(completionRequest).toBeDefined())
     expect(verifiedRecipientReads).toBe(1)
     expect(completionRequest!.event).toMatchObject({

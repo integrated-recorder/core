@@ -9,6 +9,7 @@ import {
   formatAuthorityTimestamp,
   signCapabilityGrant,
   signArchiveRekeyCompleteEvent,
+  rekeyEvidenceFormat, signRekeyReceipt, validRekeyReceipt,
   signOwnerAuthorityEvent,
   verifyAcceptedOwnerSubjectTransfer,
   validOwnerSubjectReplicationPolicy,
@@ -137,6 +138,19 @@ describe('recipient OwnerSubject rekey completion signing', () => {
       envelope_sha256: `sha256:${'f'.repeat(64)}`, recipient_key_id: recipientKeyId(keys.encryptionPublicKey),
     }
     try {
+      const receipt = signRekeyReceipt({
+        format: rekeyEvidenceFormat, archive_id: archiveID, evidence,
+        source_identity_id: `gi_${'B'.repeat(22)}`, recipient_identity_id: identity.identity_id,
+        owner_subject_id: subject.subject.subject_id,
+      }, keys)
+      expect(validRekeyReceipt(receipt, identity)).toBe(true)
+      for (const changed of [
+        { ...receipt, source_identity_id: identity.identity_id },
+        { ...receipt, owner_subject_id: `os_${'A'.repeat(22)}` },
+        { ...receipt, evidence: { ...evidence, new_key_epoch: '9' } },
+        { ...receipt, recipient_signature: 'x'.repeat(86) },
+      ]) expect(validRekeyReceipt(changed, identity)).toBe(false)
+      expect(validRekeyReceipt(receipt, { ...identity, identity_id: receipt.source_identity_id })).toBe(false)
       const signed = await signArchiveRekeyCompleteEvent({ identity, subject, signer: keys, evidence: [evidence], now })
       expect(signed.event.operation).toBe('archive_rekey_complete')
       expect(signed.event.payload).toEqual({ transfer_event_hash: subject.rekey_required_since_event_hash, archives: [evidence] })

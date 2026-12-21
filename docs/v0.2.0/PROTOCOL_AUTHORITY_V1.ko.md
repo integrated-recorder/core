@@ -75,3 +75,9 @@ Authority projection은 현재 검증된 Global Identity genesis에 서명된 X2
 `internal/authority.Store`는 `security/owner-authority-v1.json`에 권한 이력을 0600 원자 교체 방식으로 저장하고, sequence/hash 연결을 재시작 때 재검증한다. 서로 다른 유효 successor는 fork 증거와 함께 동결하며, 잘못된 서명은 fork로 취급하지 않는다. 첫 subject 생성의 정확한 재시도는 idempotent하고 동시 경쟁 생성도 동결한다. Authority event는 해당 identity head에서 활성 상태인 root 또는 delegated Node key로 서명할 수 있지만, subject 생성·이전·archive claim은 controller root만 수행하고 grant 발급은 chain의 leaf issuer, grant 폐기는 controller 또는 해당 grant의 issuer만 수행한다. 동일 저장소 내 Archive claim은 파일 잠금 안에서 중복을 막고, claim된 scope는 다른 OwnerSubject가 이미 수락했거나 유효 fork 증거에 나타나면 거부한다. 자식 grant 제출은 이미 저장된 동일 parent prefix를 재사용할 수 있고, 새 grant는 history 전체에서 이미 사용된 nonce를 재사용할 수 없다. `/api/owner-authority/*`는 로컬 사용자 RBAC와 CSRF 검사를 통과해야 하며, 공개 응답에는 개인키나 로컬 인증 비밀이 포함되지 않는다. UI는 browser-held recovery key로 서명한 OwnerSubject 생성·Archive claim 및 Capability 발급·폐기를 지원한다. sealed archive의 Archive/Snapshot ID는 녹화 ID로 읽기 전용 조회할 수 있지만, 이 API는 snapshot 본문·digest·경로를 반환하지 않는다.
 
 원격 신선도는 지정한 독립 Witness의 nonce 기반 quorum과 Discovery 이력 대조에 의존한다. 이 결과는 전역 최신성이나 Byzantine 합의를 보장하지 않는다. 독립 운영 노드에서 소유권 이전 후 새 권한 부여, 과거 권한 폐기와 fork 동결, 실제 네트워크 분할·복원, 독립 보안 검토는 별도의 필수 검증이다. 자세한 증거 범위는 [검증표](REQUIREMENT_EVIDENCE.ko.md)를 따른다.
+
+### 수신자 브라우저에서 검증한 재키잉 증거 보존
+
+소유권 이전 전에 수신 브라우저가 새 키로 전체 이력을 검증한 뒤 다운로드하는 파일은 `ir.owner-subject-rekey-evidence/2`이다. 수신자는 `recipient_signature`를 제외한 파일 전체(형식, OwnerSubject, 출발·수신 신원, Archive, 검증 결과)의 canonical identity JSON에 도메인 `IR/owner-subject-rekey-evidence/v2/sign\0`을 앞에 붙여 오프라인 신원 서명키로 서명한다. 완료 화면은 현재 수신 신원의 공개 키로 이 서명을 검증한 후에만 완료 이벤트에 서명한다. 파일 서명과 개인키는 서버로 전송하지 않는다. 기존 authority event 형식에는 변경이 없다.
+
+개발 중 생성한 무서명 v1 파일은 변조 여부를 검증할 수 없어 완료 화면에서 거부한다. 이전을 진행하기 전에 새 수신 UI로 다시 검증하고 서명된 파일을 보관한다. 이미 이전한 뒤 유효한 파일이 없다면 잠금을 유지한다. 이 파일은 이전 전에 만들어지므로 이후 transfer event에 대한 동의나 실제 복호화의 제3자 증명이 아니다. 완료 이벤트가 별도로 현재 transfer 해시 및 대기 Archive 전체를 묶는다.

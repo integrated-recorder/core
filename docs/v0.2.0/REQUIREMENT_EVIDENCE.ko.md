@@ -19,6 +19,10 @@
 
 ## 실행 증거
 
+- M6 재키잉 파일. 수신 브라우저가 전체 이력 검증 직후 별도 도메인으로 증거를 서명하고 완료 전 파일 변조를 검사한다. `global-identity.test.tsx`의 정상·무서명·변조 및 `authority.test.ts`의 범위 변경 시험 포함 프런트엔드 336건, typecheck/lint/build 통과. 개발용 무서명 v1 파일 호환 제한은 `PROTOCOL_AUTHORITY_V1.ko.md` 참조. 악의적인 수신자의 실제 복호화를 증명하지 않는다.
+- M7/M9. `86f49b48`·`200c399f`에서 범위 읽기 중 만료·위임 및 연결 후 삭제 결정 변경을 확인한다. Control Plane short 일반·race 및 vet 통과. `e422dc32`에서 RC12 무결성 검사 동시성 설정과 재시작 필요 상태를 Docker 전환 하네스에 추가했다. 로컬 Python 2건 통과, Docker 5건 제외.
+- `98530e9c` [CI](https://github.com/integrated-recorder/core/actions/runs/50724781757) 5개 성공, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50724781905) 대상 2개 성공·과거 시나리오 4개 제외. 이후 변경에는 승계하지 않는다.
+
 - M7 자동 복제 재개 (조정기 단위). `TestReplicaTransferRechecksAfterConnection`은 연결 중 권한·계약·Tombstone 변경, 조회 중 만료 및 취소 등 12개 조건에서 import 호출을 차단한다. `TestReplicaTransferReconcilerRotatesBoundedRetriesAndRequiresCurrentCapability`는 앞선 전송 지연으로 만료된 다음 작업을 건너뛴다. `go test -race -count=50 ./cmd/control-plane -run TestReplicaTransfer` 통과. 실제 WAN 지연이나 하위 저장소의 최종 게시를 검증하는 시험은 아니다.
 
 - M6/M7 삭제 결정 영속화 (로컬). `TestReplicaTombstoneRouteRejectsRevocationDuringSignatureCheck`에서 서명 확인 중 두 번째 권한 저장소 핸들이 폐기 이벤트를 기록한다. `7cc0ff43`에서는 HTTP 200·결정 1건·전달 1건, 수정 후 403·0건·0건. `TestTombstoneRequiresAuthorityThroughPublication`은 생성/수신 양쪽의 권한 폐기와 Witness 준비 거부를 주입한다. 두 테스트 `go test -race -count=3` 통과. 로컬 권한 잠금과 관측한 체크포인트 범위에 한정하며, 미수신 원격 폐기나 물리 삭제를 입증하지 않는다.

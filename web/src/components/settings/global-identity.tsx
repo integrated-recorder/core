@@ -11,9 +11,9 @@ import { base64UrlBytes, webAuthnChallenge, webAuthnCreationOptions, webAuthnReq
 import type { GlobalIdentityForkChoice, GlobalIdentityHistoryBundle, NodeEnrollmentProof, OwnerAuthoritySubject, OwnerSubjectReplicationPolicy, ReplicaInboxOffer, ReplicaLeaseSummary } from '@/types/api'
 import type { OwnerAuthorityHistoryEventWire } from '@/api'
 import { errorMessage } from '@/lib/errors'
-import { acceptOwnerSubjectTransferOffer, createCapabilityNonce, createSignedOwnerSubjectTransferOffer, formatAuthorityTimestamp, signArchiveRekeyCompleteEvent, signCapabilityGrant, signOwnerAuthorityEvent, validOwnerSubjectReplicationPolicy, verifyAcceptedOwnerSubjectTransfer, type AcceptedOwnerSubjectTransfer, type CapabilityGrant, type SignedOwnerSubjectTransferOffer } from '@/identity/authority'
+import { rekeyEvidenceFormat, signRekeyReceipt, validRekeyReceipt, type RekeyEvidenceFile, acceptOwnerSubjectTransferOffer, createCapabilityNonce, createSignedOwnerSubjectTransferOffer, formatAuthorityTimestamp, signArchiveRekeyCompleteEvent, signCapabilityGrant, signOwnerAuthorityEvent, validOwnerSubjectReplicationPolicy, verifyAcceptedOwnerSubjectTransfer, type AcceptedOwnerSubjectTransfer, type CapabilityGrant, type SignedOwnerSubjectTransferOffer } from '@/identity/authority'
 import { wrapArchiveDEK, type KeyEnvelope } from '@/identity/cryptoarchive'
-import { verifyRecipientRekeyHistory, type RecipientRekeyEvidence, type RekeyHistoryVerification } from '@/identity/rekey-verification'
+import { verifyRecipientRekeyHistory, type RekeyHistoryVerification } from '@/identity/rekey-verification'
 import { matchesReplicaRetryScope, replicaRepairEpochs, resumableReplicaRetryIntents, storedKeyReplicaRetryRequest, type ReplicaRetryIntent } from '@/identity/replica-retry'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -160,7 +160,6 @@ function renderSignedBranch(branch: SignedForkBranch, label: string, t: (key: Tr
 const MAX_NODE_ENROLLMENT_PROOF_BYTES = 16 * 1024
 const MAX_REKEY_TRANSFER_FILE_BYTES = 128 * 1024
 const rekeyPreparationFormat = 'ir.owner-subject-rekey-preparation/1'
-const rekeyEvidenceFormat = 'ir.owner-subject-rekey-evidence/1'
 type RekeyPreparationFile = {
   format: typeof rekeyPreparationFormat
   owner_subject_id: string
@@ -175,15 +174,6 @@ type RekeyPreparationFile = {
   verification: RekeyHistoryVerification
   key_envelope: KeyEnvelope
 }
-type RekeyEvidenceFile = {
-  format: typeof rekeyEvidenceFormat
-  owner_subject_id: string
-  source_identity_id: string
-  recipient_identity_id: string
-  archive_id: string
-  evidence: RecipientRekeyEvidence
-}
-
 function parseJsonObjectFile(file: File): Promise<Record<string, unknown>> {
   if (file.size <= 0 || file.size > MAX_REKEY_TRANSFER_FILE_BYTES) throw new TypeError('owner transfer evidence file exceeds its size limit')
   return readFileText(file).then(text => {
@@ -215,7 +205,7 @@ async function parseRekeyPreparationFile(file: File): Promise<RekeyPreparationFi
 
 async function parseRekeyEvidenceFile(file: File): Promise<RekeyEvidenceFile> {
   const record = await parseJsonObjectFile(file)
-  if (!hasExactFields(record, ['format', 'owner_subject_id', 'source_identity_id', 'recipient_identity_id', 'archive_id', 'evidence']) ||
+  if (!hasExactFields(record, ['format', 'owner_subject_id', 'source_identity_id', 'recipient_identity_id', 'archive_id', 'evidence', 'recipient_signature']) ||
       record.format !== rekeyEvidenceFormat || !record.evidence || typeof record.evidence !== 'object' || Array.isArray(record.evidence)) {
     throw new TypeError('verified owner transfer evidence file is invalid')
   }
@@ -709,14 +699,14 @@ export function GlobalIdentityPanel() {
           snapshotID, keyEpoch, objectID, offset, length, signal,
         ),
       })
-      downloadJSON('integrated-recorder-owner-subject-rekey-evidence.json', {
+      downloadJSON('integrated-recorder-owner-subject-rekey-evidence.json', signRekeyReceipt({
         format: rekeyEvidenceFormat,
         owner_subject_id: preparation.owner_subject_id,
         source_identity_id: preparation.source_identity_id,
         recipient_identity_id: current.identity_id,
         archive_id: preparation.archive_id,
         evidence,
-      } satisfies RekeyEvidenceFile)
+      }, keys))
       setMessage(t('identity.rekeyEvidenceVerified'))
     } finally {
       keys.destroy()
@@ -729,7 +719,8 @@ export function GlobalIdentityPanel() {
     if (!current || current.frozen || subject.frozen || !rekeyEvidenceFiles.length || !isSecurePasskeyContext()) throw new Error(t('identity.rekeyCompleteUnavailable'))
     const files = rekeyEvidenceFiles
     if (files.length > 4096 || files.reduce((sum, file) => sum + file.size, 0) > 8 * 1024 * 1024) throw new Error(t('identity.rekeyFilesTooLarge'))
-    const parsed = await Promise.all(files.map(parseRekeyEvidenceFile))
+    const parsed = await Promise.all(files.map(parseRekeyEvidenceFile)).catch(() => null)
+    if (!parsed) return setError(t('identity.rekeyReceiptInvalid'))
     const evidence = parsed.map(file => {
       if (file.owner_subject_id !== subject.subject.subject_id || file.recipient_identity_id !== current.identity_id ||
           file.archive_id !== file.evidence.archive_id) throw new Error(t('identity.rekeyFileDoesNotMatch'))
@@ -738,6 +729,7 @@ export function GlobalIdentityPanel() {
     if (new Set(evidence.map(item => item.archive_id)).size !== evidence.length) throw new Error(t('identity.rekeyFilesDuplicate'))
     const identity = await globalIdentityAPI.verifiedRecipient(current.identity_id)
     if (identity.head_hash !== current.head_hash) throw new Error(t('identity.transferIdentityStale'))
+    if (!parsed.every(file => validRekeyReceipt(file, identity))) return setError(t('identity.rekeyReceiptInvalid'))
     const keys = await readRecoveryKeys(current.identity_id)
     keysRef.current = keys
     try {

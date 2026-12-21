@@ -166,6 +166,40 @@ function transferBytes(domain: Uint8Array, value: unknown): Uint8Array {
   return concat(domain, new TextEncoder().encode(canonicalIdentityJSON(value)))
 }
 
+// Offline handoff between verification and completion. This authenticates
+// the recipient's file, not the behaviour of a potentially dishonest signer.
+const RECEIPT_DOMAIN = new TextEncoder().encode('IR/owner-subject-rekey-evidence/v2/sign\0')
+export const rekeyEvidenceFormat = 'ir.owner-subject-rekey-evidence/2'
+type RekeyReceipt = {
+  format: typeof rekeyEvidenceFormat
+  owner_subject_id: string
+  source_identity_id: string
+  recipient_identity_id: string
+  archive_id: string
+  evidence: RecipientRekeyEvidence
+}
+export type RekeyEvidenceFile = RekeyReceipt & { recipient_signature: string }
+
+export function signRekeyReceipt(receipt: RekeyReceipt, keys: RecoveryKeyMaterial): RekeyEvidenceFile {
+  if (receipt.format !== rekeyEvidenceFormat || receipt.recipient_identity_id !== keys.identityId ||
+      receipt.archive_id !== receipt.evidence.archive_id || receipt.evidence.recipient_key_id !== recipientKeyId(keys.encryptionPublicKey)) {
+    throw new TypeError('rekey receipt scope mismatch')
+  }
+  return { ...receipt, recipient_signature: base64url(signRecoveryMessage(transferBytes(RECEIPT_DOMAIN, receipt), keys.signingSeed)) }
+}
+
+export function validRekeyReceipt(file: RekeyEvidenceFile, identity: VerifiedTransferIdentity): boolean {
+  const { recipient_signature, ...receipt } = file
+  if (identity.frozen || receipt.recipient_identity_id !== identity.identity_id || receipt.format !== rekeyEvidenceFormat ||
+      typeof recipient_signature !== 'string' || recipient_signature.length !== 86) return false
+  try {
+    return ed25519.verify(decodeBase64url(recipient_signature, 64), transferBytes(RECEIPT_DOMAIN, receipt),
+      decodeBase64url(identity.identity_signing_public_key, 32), { zip215: false })
+  } catch {
+    return false
+  }
+}
+
 export async function createSignedOwnerSubjectTransferOffer(input: {
   subjectID: string
   fromIdentity: VerifiedTransferIdentity

@@ -51,6 +51,7 @@ var protectedRoutePermissions = []routePermissionRule{
 	{http.MethodPost, "/api/replica-imports", authn.PermissionRecordingExport},
 	{http.MethodGet, "/api/peer-archives/capabilities", authn.PermissionRecordingRead},
 	{http.MethodPost, "/api/replica-restores", authn.PermissionRecordingExport},
+	{http.MethodPost, "/api/replica-restores/preflight", authn.PermissionRecordingExport},
 	{http.MethodGet, "/api/restored-archives", authn.PermissionRecordingRead},
 	{http.MethodGet, "/api/restored-archives/{recordingID}/play/index.m3u8", authn.PermissionRecordingRead},
 	{http.MethodGet, "/api/restored-archives/{recordingID}/play/playlists/{playlistID}", authn.PermissionRecordingRead},

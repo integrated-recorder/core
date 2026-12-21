@@ -63,9 +63,13 @@ async function postArchiveKey<T>(path: string, body: unknown, signal?: AbortSign
   return api<T>(path, { method: 'POST', body, mode: 'same-origin', redirect: 'error', signal })
 }
 
+type RestoreScope = { owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; key_epoch: string; confirm_plaintext_restore: true }
+
 export const replicaRestoresAPI = {
+  preflight: (body: RestoreScope, signal: AbortSignal) =>
+    postArchiveKey<{ local_node_id: string; snapshot_id: string; key_epoch: string }>('/api/replica-restores/preflight', body, signal),
   list: (after = '') => api<import('@/types/api').RestoredArchiveCopies>('/api/restored-archives' + (after ? '?after=' + encodeURIComponent(after) : '')),
-  restore: (body: { owner_subject_id: string; grant_hash: string; archive_id: string; snapshot_id: string; key_epoch: string; data_key: string; confirm_plaintext_restore: true }, signal?: AbortSignal) =>
+  restore: (body: RestoreScope & { data_key: string }, signal?: AbortSignal) =>
     postArchiveKey<import('@/types/api').RestoredArchiveCopy>('/api/replica-restores', body, signal),
 }
 export const replicaLeasesAPI = {
@@ -76,7 +80,7 @@ export const replicaTombstonesAPI = {
     api<ReplicaTombstoneResult>('/api/replica-tombstones', { method: 'POST', body }),
 }
 export const peerArchivesAPI = {
-  capabilities: () => api<PeerArchiveCapabilities>('/api/peer-archives/capabilities'),
+  capabilities: () => api<PeerArchiveCapabilities>('/api/peer-archives/capabilities', { cache: 'no-store', mode: 'same-origin', redirect: 'error' }),
   head: (nodeID: string, ownerSubjectID: string, archiveID: string, grantHash: string) => api<PeerArchiveHead>(`/api/peer-archives/${encodeURIComponent(nodeID)}/head${queryString({ owner_subject_id: ownerSubjectID, archive_id: archiveID, grant_hash: grantHash })}`),
   snapshot: (nodeID: string, ownerSubjectID: string, archiveID: string, grantHash: string, snapshotID: string) =>
     api<PeerArchiveHead>(`/api/peer-archives/${encodeURIComponent(nodeID)}/snapshots/${encodeURIComponent(snapshotID)}${queryString({ owner_subject_id: ownerSubjectID, archive_id: archiveID, grant_hash: grantHash })}`),

@@ -308,7 +308,30 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	if capabilities.Code != http.StatusOK || json.Unmarshal(capabilities.Body.Bytes(), &available) != nil || len(available.RestoreCapabilities) != 1 || available.RestoreCapabilities[0].GrantHash != grantHash {
 		t.Fatalf("restore capability was not advertised with full trust configuration: %d", capabilities.Code)
 	}
+	checkBody, err := json.Marshal(map[string]any{
+		"owner_subject_id": ownerSubject.ID, "grant_hash": grantHash, "archive_id": archiveID,
+		"snapshot_id": snapshot.SnapshotID, "key_epoch": "1", "confirm_plaintext_restore": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preflight := func(payload []byte, want int) {
+		t.Helper()
+		reply := httptest.NewRecorder()
+		handler.ServeHTTP(reply, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores/preflight", string(payload), login))
+		if reply.Code != want || reply.Header().Get("Cache-Control") != "private, no-store" || strings.Contains(reply.Body.String(), base64.RawURLEncoding.EncodeToString(dataKey)) {
+			t.Fatalf("preflight status=%d want=%d or unsafe response", reply.Code, want)
+		}
+		if want == http.StatusOK {
+			var got map[string]string
+			if json.Unmarshal(reply.Body.Bytes(), &got) != nil || len(got) != 3 || got["local_node_id"] != available.LocalNodeID || got["snapshot_id"] != snapshot.SnapshotID || got["key_epoch"] != "1" {
+				t.Fatal("incorrect preflight scope")
+			}
+		}
+	}
+	preflight(body, http.StatusBadRequest)
 	handler.replicaLeases = leases
+	preflight(checkBody, http.StatusConflict)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "replica_restore_tombstoned") {
@@ -322,6 +345,7 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	handler.identityWitness = struct {
 		identitywitness.FreshnessVerifier
 	}{handler.identityWitness}
+	preflight(checkBody, http.StatusForbidden)
 	// A freshness-only verifier cannot supply the validity bound needed
 	// across the publication locks, even if it reports a fresh history.
 	response = httptest.NewRecorder()
@@ -570,6 +594,10 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 		t.Fatalf("post-staging role change: removed=%t status=%d entries=%d err=%v", permissionRemoved, response.Code, len(entries), listErr)
 	}
 	handler.identityWitness = &restorePublicationWitness{copiesDir: witness.copiesDir, onStaged: func() error { return nil }}
+	preflight(checkBody, http.StatusOK)
+	if copies, err := restoreCopies.List(context.Background()); err != nil || len(copies) != 0 {
+		t.Fatal("preflight must not publish a copy")
+	}
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
 	if response.Code != http.StatusOK {

@@ -44,3 +44,9 @@
 ## 미완료 항목
 
 실제 로컬 Pion DataChannel에서 상호 Node-Key 인증 후 snapshot, 공개 replica manifest, recipient-bound key envelope, scope-bound ciphertext range 요청/응답과 Node Store durable replay를 확인한다. 테스트는 source Node가 저장한 signed offer를 bounded page로 provider에 전달하고, provider가 이를 `IssueOffer`/`Accept`한 다음 Node-Key 서명 acceptance를 source에 전달하며, checkpoint, durable lease 상태 전이, production importer, ciphertext readback/재개방 및 envelope를 연 recovery key로 원본 bytes 복원까지 연결한다. production `peerapi.Service`, `peerapi.Client`, `lease.Store`, `replication.Store`, `nodeidentity.Store`를 사용하지만 catalog와 authority verifier는 fixture이며 두 노드는 같은 프로세스 안의 임시 저장소다. Control Plane HTTP data routes와 Web UI가 원격 object의 브라우저 복호화·HLS/MSE playback 경로로 연결됐다. 별도 회귀시험은 playlist/init-map 구성, range 분할, 암호화 객체 무결성 검증 및 loader 요청 교체 경합을 확인한다. 자동 bounded offer coordinator는 제품 maintenance path에 연결되어 있으며 Owner replication policy와 Provider의 명시적 consent 경계를 유지한다. 다만 offer creation에서 실제 remote inbox UI acceptance까지의 end-to-end 시나리오, 독립 노드의 실제 identity-history 최신성, iPhone Safari의 실제 seek/재생, 외부 네트워크 acceptance는 남아 있다.
+
+### 평문 복원 전 브라우저 확인
+
+브라우저는 현재 선택한 로컬 Node, 원격 Node와 신원, 조회 및 복원 grant, Archive, Snapshot, 키 세대에만 사용자의 평문 저장 동의를 적용한다. 동의한 뒤 목록을 새로 조회하고 HTTPS `POST /api/replica-restores/preflight`로 `owner_subject_id`, `grant_hash`, `archive_id`, `snapshot_id`, `key_epoch`, `confirm_plaintext_restore: true`를 전송한다. 이 요청에 `data_key`는 허용하지 않는다. 세션·CSRF·`recording.export`와 현재 위임, Witness, `archive.restore`, Tombstone, 로컬 Snapshot 및 Bundle 메타데이터를 검사하고 `local_node_id`, `snapshot_id`, `key_epoch`만 반환한다. 사전 확인은 객체 전체의 가용성이나 이후 권한 유지를 보장하지 않는다.
+
+브라우저는 응답과 현재 재생 범위가 일치해야 DEK를 직렬화한다. 확인 결과는 권한 토큰으로 사용할 수 없다. 기존 클라이언트의 실제 복원 POST는 그대로 검증하며, 서버는 평문 원자적 게시 시점에 권한을 재검증한다. 사전 확인과 전송 사이의 폐기 경쟁 자체를 없애거나 이미 보낸 키를 회수하는 기능은 없다.

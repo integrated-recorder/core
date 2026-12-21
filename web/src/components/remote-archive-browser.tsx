@@ -132,7 +132,7 @@ export function RemoteArchiveBrowser() {
   const [playbackMessage, setPlaybackMessage] = useState('')
   const [authorizing, setAuthorizing] = useState<Omit<PlaybackScope, 'keyEpoch'> | null>(null)
   const [peerRecoveryPending, setPeerRecoveryPending] = useState(false)
-  const [restoreConfirmed, setRestoreConfirmed] = useState(false)
+  const [restoreConsent, setRestoreConsent] = useState('')
   const restoreRequest = useRef<AbortController | null>(null)
   const [restorePending, setRestorePending] = useState(false)
   const [restoreError, setRestoreError] = useState('')
@@ -216,32 +216,83 @@ export function RemoteArchiveBrowser() {
     setPlaybackPlan(null)
     setTrackID('')
     setPlaybackKeyEpoch('')
-    setRestoreConfirmed(false)
+    setRestoreConsent('')
   }, [])
 
   // Localhost can expose WebCrypto over HTTP. Sending a DEK requires TLS.
   const restoreHTTPS = window.isSecureContext && window.location.protocol === 'https:'
+  const destination = capabilities.data?.local_node_id
+  const restoreScope = canStartPlayback && playbackPlan && selectedRestoreGrant && destination && playbackKeyEpoch
+    ? JSON.stringify([destination, nodeID, selectedSnapshot?.peerIdentityID, selectedGrant?.grant_hash,
+      selectedRestoreGrant.owner_subject_id, selectedRestoreGrant.archive_id, selectedRestoreGrant.grant_hash,
+      selectedSnapshot?.snapshot.snapshot_id, playbackKeyEpoch])
+    : ''
+  const restoreConfirmed = Boolean(restoreScope && restoreConsent === restoreScope)
+
+  useEffect(() => {
+    if (!restoreConsent) return
+    const invalidate = () => {
+      setRestoreConsent('')
+      if (restoreRequest.current) {
+        clearPlayback()
+        setPlaybackMessage('')
+        setPlaybackError(t('identity.remotePlaybackAuthorizationUnavailable'))
+      }
+    }
+    if (!restoreConfirmed || !selectedRestoreGrant) {
+      invalidate()
+      return
+    }
+    return scheduleGrantExpiry(Date.parse(selectedRestoreGrant.expires_at), invalidate)
+  }, [clearPlayback, restoreConfirmed, restoreConsent, selectedRestoreGrant, t])
+
   const restoreSelectedSnapshot = async () => {
     const snapshot = selectedSnapshot?.snapshot
     const dek = dekRef.current
     const grant = selectedRestoreGrant
     if (!snapshot || !dek || !grant || !playbackKeyEpoch || !restoreHTTPS || !restoreConfirmed || restoreRequest.current) return
-    if (grant.snapshot_id && grant.snapshot_id !== snapshot.snapshot_id) return
+    const scope = playbackScopeRef.current
+    if (!scope || scope.snapshotID !== snapshot.snapshot_id || scope.keyEpoch !== playbackKeyEpoch ||
+      scope.ownerSubjectID !== grant.owner_subject_id || scope.archiveID !== grant.archive_id ||
+      scope.grantHash !== selectedGrant?.grant_hash || scope.nodeID !== nodeID ||
+      scope.identityID !== selectedSnapshot?.peerIdentityID || isDocumentHidden()) return
+    const stillCurrent = () => !isDocumentHidden() && playbackScopeRef.current === scope && dekRef.current === dek &&
+      Date.parse(grant.expires_at) > Date.now() && Date.parse(selectedGrant.expires_at) > Date.now()
+    const deny = () => {
+      clearPlayback()
+      setPlaybackMessage('')
+      setPlaybackError(t('identity.remotePlaybackAuthorizationUnavailable'))
+    }
     const request = new AbortController()
     restoreRequest.current = request
     setRestorePending(true)
     setRestoreError('')
     setRestoredCopy(null)
     try {
-      const result = await replicaRestoresAPI.restore({
-        owner_subject_id: grant.owner_subject_id,
-        grant_hash: grant.grant_hash,
-        archive_id: snapshot.content.archive_id,
-        snapshot_id: snapshot.snapshot_id,
-        key_epoch: playbackKeyEpoch,
-        data_key: base64UrlBytes(dek),
-        confirm_plaintext_restore: true,
-      }, request.signal)
+      // The periodic list is for browsing. Refresh before serializing the
+      // DEK, even if the list still advertises the confirmed grant.
+      const current = await peerArchivesAPI.capabilities()
+      if (restoreRequest.current !== request) return
+      const now = Date.now()
+      const peers = current.sessions.filter(peer => peer.node_id === scope.nodeID)
+      const allowed = current.local_node_id === destination && peers.length > 0 &&
+        peers.every(peer => peer.identity_id === scope.identityID) &&
+        current.capabilities.some(item => item.owner_subject_id === scope.ownerSubjectID &&
+          item.archive_id === scope.archiveID && item.grant_hash === scope.grantHash && Date.parse(item.expires_at) > now) &&
+        current.restore_capabilities?.some(item => item.owner_subject_id === scope.ownerSubjectID &&
+          item.archive_id === scope.archiveID && item.grant_hash === grant.grant_hash &&
+          (!item.snapshot_id || item.snapshot_id === scope.snapshotID) && Date.parse(item.expires_at) > now)
+      if (!allowed || !stillCurrent()) return deny()
+      const intent = {
+        owner_subject_id: grant.owner_subject_id, grant_hash: grant.grant_hash,
+        archive_id: scope.archiveID, snapshot_id: scope.snapshotID,
+        key_epoch: scope.keyEpoch, confirm_plaintext_restore: true,
+      } as const
+      const checked = await replicaRestoresAPI.preflight(intent, request.signal)
+      if (restoreRequest.current !== request) return
+      if (!stillCurrent() || checked.local_node_id !== destination || checked.snapshot_id !== scope.snapshotID ||
+        checked.key_epoch !== scope.keyEpoch) return deny()
+      const result = await replicaRestoresAPI.restore({ ...intent, data_key: base64UrlBytes(dek) }, request.signal)
       if (restoreRequest.current !== request) return
       if (result.archive_id !== snapshot.content.archive_id || result.snapshot_id !== snapshot.snapshot_id || result.read_only !== true ||
         !result.recording_id || (result.playlist_url !== undefined && !isSafeRestoredPlaylistURL(result))) {
@@ -778,7 +829,7 @@ export function RemoteArchiveBrowser() {
             <p className="text-sm font-medium">{t('identity.remoteArchiveRestoreTitle')}</p>
             <p className="text-xs text-muted-foreground">{t('identity.remoteArchiveRestoreHelp')}</p>
             <label className="flex items-start gap-2 text-xs">
-              <input type="checkbox" className="mt-0.5" checked={restoreConfirmed} onChange={event => setRestoreConfirmed(event.target.checked)} />
+              <input type="checkbox" className="mt-0.5" checked={restoreConfirmed} disabled={restorePending || !restoreScope} onChange={event => setRestoreConsent(event.target.checked ? restoreScope : '')} />
               <span>{t('identity.remoteArchiveRestoreConfirm')}</span>
             </label>
             <Button type="button" size="sm" variant="outline" disabled={!restoreConfirmed || restorePending || !restoreHTTPS} onClick={() => void restoreSelectedSnapshot()}>

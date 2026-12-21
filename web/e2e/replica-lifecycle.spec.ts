@@ -627,10 +627,15 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     }
 
     await c.page.getByRole('checkbox', { name: '이 장치에 평문 복사본을 저장하는 것을 확인합니다.' }).check()
+    const checkPromise = c.page.waitForResponse(response => response.url().endsWith('/api/replica-restores/preflight') && response.request().method() === 'POST')
     const restoreResponsePromise = c.page.waitForResponse(response =>
       response.url().endsWith('/api/replica-restores') && response.request().method() === 'POST',
     )
     await c.page.getByRole('button', { name: '읽기 전용 복사본 복원' }).click()
+    const check = await checkPromise
+    expect(check.status()).toBe(200)
+    expect(Object.keys(check.request().postDataJSON()).sort()).toEqual(['archive_id', 'confirm_plaintext_restore', 'grant_hash', 'key_epoch', 'owner_subject_id', 'snapshot_id'])
+    expect(await check.json()).toMatchObject({ local_node_id: cNode.node.node_id, snapshot_id: offer.lease.snapshot_id, key_epoch: offer.lease.key_epoch })
     const restoreResponse = await restoreResponsePromise
     expect(restoreResponse.url()).toMatch(/^https:\/\//u)
     expect(restoreResponse.status(), `restore API status: ${restoreResponse.status()}`).toBe(200)

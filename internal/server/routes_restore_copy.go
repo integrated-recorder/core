@@ -51,6 +51,7 @@ type restoredCopyView struct {
 
 func (s *Server) registerRestoreCopyRoutes() {
 	s.mux.HandleFunc("POST /api/replica-restores", s.replicaRestore)
+	s.mux.HandleFunc("POST /api/replica-restores/preflight", func(w http.ResponseWriter, r *http.Request) { s.handleReplicaRestore(w, r, true) })
 	s.mux.HandleFunc("GET /api/restored-archives", s.restoredCopiesList)
 	s.mux.HandleFunc("GET /api/restored-archives/{recordingID}/play/index.m3u8", s.restoredCopyMasterPlaylist)
 	s.mux.HandleFunc("GET /api/restored-archives/{recordingID}/play/playlists/{playlistID}", s.restoredCopyTrackPlaylist)
@@ -61,6 +62,11 @@ func (s *Server) registerRestoreCopyRoutes() {
 // is accepted only over HTTPS, used once against ciphertext already held by
 // this Node, and never returned, persisted, or included in audit data.
 func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
+	s.handleReplicaRestore(w, r, false)
+}
+
+func (s *Server) handleReplicaRestore(w http.ResponseWriter, r *http.Request, preflight bool) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	principal, authenticated := authn.PrincipalFromContext(r.Context())
 	if !authenticated || s.auth == nil {
 		writeCodedError(w, http.StatusUnauthorized, "authentication_required", "Authentication required.")
@@ -75,12 +81,12 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request replicaRestoreRequest
-	decodeErr := decodeRestoreRequest(http.MaxBytesReader(w, r.Body, 8<<10), &request)
+	decodeErr := decodeRestoreRequest(http.MaxBytesReader(w, r.Body, 8<<10), &request, preflight)
 	defer clear(request.DataKey)
 	if decodeErr != nil ||
 		request.OwnerSubjectID == "" || !validReplicaGrantHash(request.GrantHash) ||
 		!replicaArchiveIDPattern.MatchString(request.ArchiveID) || !replicaSnapshotIDPattern.MatchString(request.SnapshotID) ||
-		!positiveRestoreEpoch(request.KeyEpoch) || !request.ConfirmPlaintextRestore || len(request.DataKey) == 0 {
+		!positiveRestoreEpoch(request.KeyEpoch) || !request.ConfirmPlaintextRestore || (!preflight && len(request.DataKey) == 0) {
 		writeCodedError(w, http.StatusBadRequest, "replica_restore_invalid", "A current restore capability, exact snapshot and key epoch, and explicit plaintext confirmation are required.")
 		return
 	}
@@ -101,22 +107,24 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 		writeCodedError(w, http.StatusConflict, "replica_restore_tombstoned", "This archive has a durable deletion decision and cannot be restored from the replica.")
 		return
 	}
-	rawKey, err := decodeRestoreDataKey(request.DataKey)
-	clear(request.DataKey)
-	request.DataKey = nil
-	if err != nil {
+	var dek *cryptoarchive.DEK
+	if !preflight {
+		rawKey, err := decodeRestoreDataKey(request.DataKey)
+		clear(request.DataKey)
+		request.DataKey = nil
+		if err != nil {
+			clear(rawKey)
+			writeCodedError(w, http.StatusBadRequest, "replica_restore_invalid", "The one-time archive key is invalid.")
+			return
+		}
+		dek, err = cryptoarchive.DEKFromBytes(rawKey)
 		clear(rawKey)
-		writeCodedError(w, http.StatusBadRequest, "replica_restore_invalid", "The one-time archive key is invalid.")
-		return
+		if err != nil {
+			writeCodedError(w, http.StatusBadRequest, "replica_restore_invalid", "The one-time archive key is invalid.")
+			return
+		}
+		defer dek.Destroy()
 	}
-	dek, err := cryptoarchive.DEKFromBytes(rawKey)
-	clear(rawKey)
-	if err != nil {
-		writeCodedError(w, http.StatusBadRequest, "replica_restore_invalid", "The one-time archive key is invalid.")
-		return
-	}
-	defer dek.Destroy()
-
 	epoch, err := strconv.ParseUint(request.KeyEpoch, 10, 64)
 	if err != nil || epoch == 0 {
 		writeCodedError(w, http.StatusBadRequest, "replica_restore_invalid", "The snapshot key epoch is invalid.")
@@ -128,35 +136,46 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bundle, err := s.replicaCiphertexts.LoadBundle(snapshot, epoch)
-	if err != nil {
+	if err != nil || bundle.KeyEpoch != request.KeyEpoch {
 		writeCodedError(w, http.StatusConflict, "replica_restore_ciphertext_unavailable", "The verified encrypted objects for this snapshot are not available on this Node.")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 	defer cancel()
+	authorizePublication := func(ctx context.Context, publish func() error) error {
+		// Decryption may outlast the initial witness observation. Refresh
+		// before taking any publication locks, including for a foreign owner.
+		target, err := refreshTarget()
+		if err != nil {
+			return replication.ErrUnauthorized
+		}
+		guard := func(check func() error) error {
+			// Tombstone -> OwnerSubject -> local identity -> local session.
+			return s.globalIdentity.WithDelegatedNode(target.IdentityID, target.HeadHash, actor.ID, func() error {
+				return s.auth.WithSessionPermission(authn.SessionToken(r), principal.UserID, authn.PermissionRecordingExport, func() error {
+					now := time.Now().UTC()
+					if now.Before(target.VerifiedAt) || !now.Before(target.FreshUntil) || ctx.Err() != nil {
+						return replication.ErrUnauthorized
+					}
+					return check()
+				})
+			})
+		}
+		return replicaRestorePublisher(s.replicaLeases, request.ArchiveID, request.OwnerSubjectID, request.SnapshotID, actor, chain, verifier, guard)(ctx, publish)
+	}
+	// No authorization token is issued. The key-bearing POST repeats all
+	// checks and revalidates the live authority again at atomic publication.
+	if preflight {
+		if err := authorizePublication(ctx, func() error { return nil }); err != nil {
+			writeCodedError(w, http.StatusForbidden, "replica_restore_denied", "Current restore authority could not be confirmed.")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"local_node_id": actor.ID, "snapshot_id": snapshot.SnapshotID, "key_epoch": bundle.KeyEpoch})
+		return
+	}
 	copy, err := s.restoreCopies.Restore(ctx, s.replicaCiphertexts, snapshot, bundle, dek, replication.Authorization{
 		SubjectID: request.OwnerSubjectID, Actor: actor, Chain: chain, Verifier: verifier,
-		PublishIfAllowed: func(ctx context.Context, publish func() error) error {
-			// Decryption may outlast the initial witness observation. Refresh
-			// before taking any publication locks, including for a foreign owner.
-			target, err := refreshTarget()
-			if err != nil {
-				return replication.ErrUnauthorized
-			}
-			guard := func(check func() error) error {
-				// Tombstone -> OwnerSubject -> local identity -> local session.
-				return s.globalIdentity.WithDelegatedNode(target.IdentityID, target.HeadHash, actor.ID, func() error {
-					return s.auth.WithSessionPermission(authn.SessionToken(r), principal.UserID, authn.PermissionRecordingExport, func() error {
-						now := time.Now().UTC()
-						if now.Before(target.VerifiedAt) || !now.Before(target.FreshUntil) || ctx.Err() != nil {
-							return replication.ErrUnauthorized
-						}
-						return check()
-					})
-				})
-			}
-			return replicaRestorePublisher(s.replicaLeases, request.ArchiveID, request.OwnerSubjectID, request.SnapshotID, actor, chain, verifier, guard)(ctx, publish)
-		},
+		PublishIfAllowed: authorizePublication,
 	})
 	if err != nil {
 		switch {
@@ -194,7 +213,7 @@ func (s *Server) replicaRestore(w http.ResponseWriter, r *http.Request) {
 // Require each field exactly once. A struct decode alone accepts case aliases
 // and lets a later value silently replace the user's plaintext confirmation.
 // The caller clears DataKey even when a subsequent field is rejected.
-func decodeRestoreRequest(body io.Reader, request *replicaRestoreRequest) error {
+func decodeRestoreRequest(body io.Reader, request *replicaRestoreRequest, preflight bool) error {
 	invalid := errors.New("invalid restore request")
 	fields := map[string]any{
 		"owner_subject_id":          &request.OwnerSubjectID,
@@ -204,6 +223,9 @@ func decodeRestoreRequest(body io.Reader, request *replicaRestoreRequest) error 
 		"key_epoch":                 &request.KeyEpoch,
 		"data_key":                  &request.DataKey,
 		"confirm_plaintext_restore": &request.ConfirmPlaintextRestore,
+	}
+	if preflight {
+		delete(fields, "data_key")
 	}
 	decoder := json.NewDecoder(body)
 	if start, err := decoder.Token(); err != nil || start != json.Delim('{') {

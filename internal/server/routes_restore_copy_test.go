@@ -25,6 +25,7 @@ func TestRestoreCopyRoutesAreClassifiedAndUnknownActionsFailClosed(t *testing.T)
 		want         authn.Permission
 	}{
 		{http.MethodPost, "/api/replica-restores", authn.PermissionRecordingExport},
+		{http.MethodPost, "/api/replica-restores/preflight", authn.PermissionRecordingExport},
 		{http.MethodGet, "/api/restored-archives", authn.PermissionRecordingRead},
 		{http.MethodGet, "/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/play/index.m3u8", authn.PermissionRecordingRead},
 		{http.MethodGet, "/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/play/playlists/track-001.m3u8", authn.PermissionRecordingRead},

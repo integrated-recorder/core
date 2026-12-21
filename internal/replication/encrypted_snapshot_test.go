@@ -1435,6 +1435,11 @@ func checkCiphertextResume(t *testing.T, dir string, pressure func(*Store) func(
 }
 
 func TestCiphertextTransferIntegratesNodeKeyAndDurableLeaseStore(t *testing.T) {
+	t.Run("lost intermediate acknowledgement", func(t *testing.T) { checkCheckpointRetry(t, false) })
+	t.Run("lost intermediate and final acknowledgements", func(t *testing.T) { checkCheckpointRetry(t, true) })
+}
+
+func checkCheckpointRetry(t *testing.T, loseFinal bool) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	snapshot, coordinate, payload := snapshotFixture(t)
@@ -1641,6 +1646,25 @@ func TestCiphertextTransferIntegratesNodeKeyAndDurableLeaseStore(t *testing.T) {
 	}
 	remoteRanges := &ciphertextRangeMap{objectID: object.ObjectID, data: ciphertext}
 	recovery := replicaRecoveryFixture(t, snapshot, dek, 3, ownerPrivate)
+	minimumForwards := 2
+	if loseFinal {
+		minimumForwards = 1 // Only the replay of the final checkpoint reaches the source.
+		// The last checkpoint is durable even if the acknowledgement is lost.
+		forward := receiveAuthorization.ForwardCheckpoint
+		receiveAuthorization.ForwardCheckpoint = func(ctx context.Context, receipt lease.SignedCheckpoint) error {
+			if receipt.Checkpoint.CommittedOffset == strconv.Itoa(len(ciphertext)) {
+				return forwardErr
+			}
+			return forward(ctx, receipt)
+		}
+		if _, err := receiver.ImportReplicaFromPeer(ctx, receiveAuthorization, snapshot, manifest, recovery, remoteRanges, provider); !errors.Is(err, forwardErr) {
+			t.Fatalf("expected lost final acknowledgement: %v", err)
+		}
+		receiveAuthorization.ForwardCheckpoint = forward
+		if _, err := os.Lstat(receiver.transferPartialPath(leaseID, object.ObjectID)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("completed transfer retained staging link after lost acknowledgement")
+		}
+	}
 	importedBundle, err := receiver.ImportReplicaFromPeer(ctx, receiveAuthorization, snapshot, manifest, recovery, remoteRanges, provider)
 	if err != nil || len(importedBundle.Objects) != len(manifest.Objects) {
 		t.Fatalf("resumed peer replica import bundle=%+v err=%v", importedBundle, err)
@@ -1648,7 +1672,7 @@ func TestCiphertextTransferIntegratesNodeKeyAndDurableLeaseStore(t *testing.T) {
 	if len(remoteRanges.requests) != 1 || remoteRanges.requests[0] != [2]int64{int64(split), int64(len(ciphertext) - split)} {
 		t.Fatalf("peer range requests=%v; resume should request only the uncommitted tail", remoteRanges.requests)
 	}
-	if len(forwarded) < 2 || forwarded[len(forwarded)-1].Checkpoint.CommittedOffset != strconv.Itoa(len(ciphertext)) {
+	if len(forwarded) < minimumForwards || forwarded[len(forwarded)-1].Checkpoint.CommittedOffset != strconv.Itoa(len(ciphertext)) {
 		t.Fatalf("durable checkpoints were not forwarded and replayed after retry: %+v", forwarded)
 	}
 	completedRetry, err := receiver.ImportReplicaFromPeer(ctx, receiveAuthorization, snapshot, manifest, recovery, remoteRanges, provider)

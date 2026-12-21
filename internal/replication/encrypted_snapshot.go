@@ -891,9 +891,6 @@ func (s *Store) ImportCiphertextChunk(ctx context.Context, authorization LeaseIm
 		if _, err := writer.Checkpoint(ctx, checkpoint); err != nil {
 			return lease.SignedCheckpoint{}, err
 		}
-		if err := authorization.forwardCheckpoint(ctx, checkpoint); err != nil {
-			return checkpoint, err
-		}
 		partialPath := s.transferPartialPath(authorization.LeaseID, object.ObjectID)
 		if err := os.Remove(partialPath); err == nil {
 			if err := syncDirectory(filepath.Dir(partialPath)); err != nil {
@@ -901,6 +898,9 @@ func (s *Store) ImportCiphertextChunk(ctx context.Context, authorization LeaseIm
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return lease.SignedCheckpoint{}, ErrObjectUnavailable
+		}
+		if err := authorization.forwardCheckpoint(ctx, checkpoint); err != nil {
+			return checkpoint, err
 		}
 		return checkpoint, nil
 	} else if errors.Is(inspectErr, errCipherFileMismatch) {
@@ -995,9 +995,6 @@ func (s *Store) ImportCiphertextChunk(ctx context.Context, authorization LeaseIm
 	if _, err := writer.Checkpoint(ctx, checkpoint); err != nil {
 		return lease.SignedCheckpoint{}, err
 	}
-	if err := authorization.forwardCheckpoint(ctx, checkpoint); err != nil {
-		return checkpoint, err
-	}
 	if endOffset == size {
 		if err := os.Remove(partialPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return lease.SignedCheckpoint{}, ErrObjectUnavailable
@@ -1005,6 +1002,9 @@ func (s *Store) ImportCiphertextChunk(ctx context.Context, authorization LeaseIm
 		if err := syncDirectory(filepath.Dir(partialPath)); err != nil {
 			return lease.SignedCheckpoint{}, ErrObjectUnavailable
 		}
+	}
+	if err := authorization.forwardCheckpoint(ctx, checkpoint); err != nil {
+		return checkpoint, err
 	}
 	return checkpoint, nil
 }

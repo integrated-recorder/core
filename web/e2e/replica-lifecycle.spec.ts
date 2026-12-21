@@ -81,6 +81,7 @@ async function grantReplicaAccess(page: Page, phrase: string, source: string, pr
     expect(updated.subject.subject_id).toBe(created.subject.subject_id)
     return updated
   }
+  if (viewSnapshot) await grant(source, ['보기'])
   await grant(provider, ['보기'])
   await grant(source, ['복제', '삭제 승인'])
   await grant(provider, ['복제'])
@@ -605,6 +606,29 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
       for (const item of await matches.all()) await expect(item).toBeVisible()
     }
     await expect(leasePanel).toContainText(offer.lease.lease_id)
+
+    if (viewSnapshot) {
+      // Reverse the read direction. C has no canonical recording. B must
+      // retrieve the exact descriptor, signed envelope and ciphertext from
+      // C's imported replica, even though B also has its own local original.
+      const remote = `/api/peer-archives/${cNode.node.node_id}/snapshots/${viewSnapshot}`
+      await b.page.goto(`${nodeBURL}/recordings`)
+      const [descriptor] = await Promise.all([
+        b.page.waitForResponse(r => new URL(r.url()).pathname === remote),
+        b.page.getByRole('button', { name: '허용된 스냅샷 불러오기' }).click(),
+      ])
+      expect(descriptor.status()).toBe(200)
+      await b.page.getByLabel('Global Identity 복구 문구').fill(source.phrase)
+      const [key, media] = await Promise.all([
+        b.page.waitForResponse(r => new URL(r.url()).pathname === remote + '/key-envelope'),
+        b.page.waitForResponse(r => new URL(r.url()).pathname.startsWith(remote + '/objects/')),
+        b.page.getByRole('button', { name: '복호화 재생' }).click(),
+      ])
+      expect(key.status()).toBe(200)
+      expect(media.status()).toBe(200)
+      await verifyPlaybackAndSeek(b.page.locator('video'))
+      await b.page.goto(`${nodeBURL}/account/security`)
+    }
 
     // Exercise the actual recipient product UI. The archive.view grant above
     // authorizes encrypted playback; the separately signed archive.restore

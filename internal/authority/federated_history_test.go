@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/integrated-recorder/core/internal/discovery"
@@ -41,6 +42,23 @@ func TestSynchronizeFederatedAuthorityImportsCurrentHistoryAndFailsOnStaleMirror
 	if snapshot, err := target.Snapshot(f.subject.ID, resolve, now); err != nil || snapshot.Sequence != "1" {
 		t.Fatalf("target initial snapshot=%+v err=%v", snapshot, err)
 	}
+	// History import can wait for identity verification before requesting
+	// an OwnerSubject checkpoint. That time counts against its validity.
+	synctest.Test(t, func(t *testing.T) {
+		delayed := false
+		slow := func(id, head string, at time.Time) (IdentityState, error) {
+			if !delayed {
+				time.Sleep(time.Second)
+				delayed = true
+			}
+			return resolve(id, head, at)
+		}
+		witness := &boundedAuthorityWitness{expires: now.Add(time.Second)}
+		err := target.SynchronizeFederatedHistory(t.Context(), f.subject.ID, federation, witness, slow, now)
+		if !delayed || !witness.called || !errors.Is(err, ErrAuthorityStale) {
+			t.Fatalf("expired OwnerSubject checkpoint after replay delay: delayed=%v called=%v err=%v", delayed, witness.called, err)
+		}
+	})
 	claim := signedAuthorityEvent(t, f, f.subject.ID, "2", mustHead(t, source, f.subject.ID, resolve, now), AuthorityClaimArchive, ArchiveClaimPayload{ArchiveID: f.archiveID}, now.Add(time.Minute))
 	if err := source.Apply(claim, resolve, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
@@ -65,6 +83,19 @@ func TestSynchronizeFederatedAuthorityImportsCurrentHistoryAndFailsOnStaleMirror
 	if snapshot, err := target.Snapshot(f.subject.ID, resolve, now.Add(time.Minute)); err != nil || snapshot.Sequence != "2" || !containsArchiveID(snapshot.ArchiveIDs, f.archiveID) {
 		t.Fatalf("target updated snapshot=%+v err=%v", snapshot, err)
 	}
+}
+
+type boundedAuthorityWitness struct {
+	expires time.Time
+	called  bool
+}
+
+func (w *boundedAuthorityWitness) VerifyFreshness(_ context.Context, _ identitywitness.SubjectKind, _, _, _ string, now time.Time) error {
+	w.called = true
+	if !now.Before(w.expires) {
+		return identitywitness.ErrExpired
+	}
+	return nil
 }
 
 type allowAuthorityWitness struct{}

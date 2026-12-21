@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -219,3 +220,84 @@ func (transport *authorityDirectoryTransport) RoundTrip(request *http.Request) (
 
 var _ = json.Marshal
 var _ = strings.TrimSpace
+
+// Witness clocks can lag the Recorder. These receipts are correctly signed
+// for a new nonce but expire on the Recorder while it waits for Discovery.
+func TestFederatedResolverChargesDiscoveryTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().UTC()
+		bundle := authorityFederatedHistoryFixture(t, 0x53, 0x64, now)
+		first, second := newAuthorityHistoryDirectory(t, bundle), newAuthorityHistoryDirectory(t, bundle)
+		fed := newAuthorityFederation(t, first, second, nil)
+		lookup, err := fed.LookupIdentityHistory(t.Context(), bundle.IdentityID, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mirror := discovery.HTTPHandler(first)
+		transport := &authorityDirectoryTransport{handlers: map[string]http.Handler{
+			"one.example": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(time.Second)
+				mirror.ServeHTTP(w, r)
+			}),
+			"two.example": discovery.HTTPHandler(second),
+		}}
+		slow, err := discovery.NewFederationClient([]string{"https://one.example", "https://two.example"}, &http.Client{Transport: transport})
+		if err != nil {
+			t.Fatal(err)
+		}
+		expires := now.Add(time.Second)
+		var keys []identitywitness.WitnessKey
+		var endpoints []identitywitness.Endpoint
+		for _, host := range []string{"a.example", "b.example"} {
+			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := identitywitness.KeyID(pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys = append(keys, identitywitness.WitnessKey{ID: id, PublicKey: pub})
+			endpoints = append(endpoints, identitywitness.Endpoint{URL: "https://" + host, WitnessID: id})
+			transport.handlers[host] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				receipt, err := identitywitness.SignReceipt(identitywitness.Checkpoint{
+					Protocol: identitywitness.ProtocolVersion, SubjectKind: identitywitness.GlobalIdentity, SubjectID: bundle.IdentityID,
+					Sequence: lookup.Summary.Sequence, HeadHash: lookup.Summary.HeadHash,
+					Nonce: r.URL.Query().Get("nonce"), WitnessID: id,
+					IssuedAt: now.Format(time.RFC3339), ExpiresAt: expires.Format(time.RFC3339),
+				}, priv)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(receipt); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		trust, err := identitywitness.NewTrustSet(keys, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := identitywitness.NewClient(trust, endpoints, &http.Client{Transport: transport})
+		if err != nil {
+			t.Fatal(err)
+		}
+		registry, err := globalidentity.OpenHistoryRegistry(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewFederatedIdentityResolver(registry, fed, client).Resolve(bundle.IdentityID, "", now); err != nil {
+			t.Fatalf("live quorum: %v", err)
+		}
+		if _, err := NewFederatedIdentityResolver(registry, slow, client).Resolve(bundle.IdentityID, "", now); !errors.Is(err, ErrStaleIdentity) {
+			t.Fatalf("expired quorum allowed after %v: %v", time.Since(now), err)
+		}
+		// The same mirrors and trust set must still accept a fresh response.
+		expires = time.Now().UTC().Add(2 * time.Second)
+		got, err := NewFederatedIdentityResolver(registry, slow, client).Resolve(bundle.IdentityID, "", time.Now().UTC())
+		if err != nil || !got.FreshUntil.Equal(expires) {
+			t.Fatalf("fresh quorum after delay: until=%v err=%v", got.FreshUntil, err)
+		}
+	})
+}

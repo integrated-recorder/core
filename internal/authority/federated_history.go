@@ -61,6 +61,7 @@ func (s *Store) SynchronizeFederatedHistory(ctx context.Context, subjectID strin
 	if s == nil || ctx == nil || federation == nil || witness == nil || resolve == nil || now.IsZero() {
 		return ErrAuthorityStale
 	}
+	started := time.Now()
 	lookup, lookupErr := federation.LookupOwnerAuthorityHistories(ctx, subjectID)
 	var applyErr error
 	forkFound := false
@@ -101,7 +102,7 @@ func (s *Store) SynchronizeFederatedHistory(ctx context.Context, subjectID strin
 			continue
 		}
 		if sameSignedEventSequence(local.Events, candidate.Events) {
-			if err := witness.VerifyFreshness(ctx, identitywitness.OwnerSubject, subjectID, localSnapshot.Sequence, localSnapshot.HeadHash, now); err != nil {
+			if err := witness.VerifyFreshness(ctx, identitywitness.OwnerSubject, subjectID, localSnapshot.Sequence, localSnapshot.HeadHash, now.Add(time.Since(started))); err != nil || ctx.Err() != nil {
 				return ErrAuthorityStale
 			}
 			return nil

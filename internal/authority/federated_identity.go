@@ -31,11 +31,11 @@ func NewFederatedIdentityResolver(registry *globalidentity.HistoryRegistry, fede
 // mismatch. Provider agreement is operational freshness evidence only and
 // assumes the configured operators are not all colluding to replay stale data.
 func (r *FederatedIdentityResolver) Refresh(ctx context.Context, identityID string, now time.Time) error {
-	_, _, err := r.refreshHead(ctx, identityID, now)
+	_, _, err := r.refreshHead(ctx, identityID, now, time.Now())
 	return err
 }
 
-func (r *FederatedIdentityResolver) refreshHead(ctx context.Context, identityID string, now time.Time) (string, time.Time, error) {
+func (r *FederatedIdentityResolver) refreshHead(ctx context.Context, identityID string, now, started time.Time) (string, time.Time, error) {
 	if r == nil || r.registry == nil || r.federation == nil || r.witness == nil || ctx == nil || identityID == "" || now.IsZero() {
 		return "", time.Time{}, ErrStaleIdentity
 	}
@@ -64,16 +64,16 @@ func (r *FederatedIdentityResolver) refreshHead(ctx context.Context, identityID 
 	if projection.HeadHash != lookup.Summary.HeadHash {
 		return "", time.Time{}, ErrStaleIdentity
 	}
-	until, err := r.witnessDeadline(ctx, identityID, lookup.Summary.Sequence, lookup.Summary.HeadHash, now)
+	until, err := r.witnessDeadline(ctx, identityID, lookup.Summary.Sequence, lookup.Summary.HeadHash, now, started)
 	return projection.HeadHash, until, err
 }
 
 func (r *FederatedIdentityResolver) VerifyLocalHead(ctx context.Context, identityID, sequence, headHash string, now time.Time) error {
-	_, err := r.witnessDeadline(ctx, identityID, sequence, headHash, now)
+	_, err := r.witnessDeadline(ctx, identityID, sequence, headHash, now, time.Now())
 	return err
 }
 
-func (r *FederatedIdentityResolver) witnessDeadline(ctx context.Context, identityID, sequence, headHash string, now time.Time) (time.Time, error) {
+func (r *FederatedIdentityResolver) witnessDeadline(ctx context.Context, identityID, sequence, headHash string, now, started time.Time) (time.Time, error) {
 	if r == nil || ctx == nil || identityID == "" || now.IsZero() {
 		return time.Time{}, ErrStaleIdentity
 	}
@@ -81,12 +81,15 @@ func (r *FederatedIdentityResolver) witnessDeadline(ctx context.Context, identit
 	if !ok {
 		return time.Time{}, ErrStaleIdentity
 	}
-	cp, _, err := client.Lookup(ctx, identitywitness.GlobalIdentity, identityID, sequence, headHash, now)
+	// Discovery and history replay run before the nonce challenge. Charge
+	// their elapsed time without changing the caller's clock domain or
+	// extending the original local freshness cap.
+	cp, _, err := client.Lookup(ctx, identitywitness.GlobalIdentity, identityID, sequence, headHash, now.Add(time.Since(started)))
 	if err != nil || cp.SubjectKind != identitywitness.GlobalIdentity || cp.SubjectID != identityID || cp.Sequence != sequence || cp.HeadHash != headHash {
 		return time.Time{}, ErrStaleIdentity
 	}
 	until, err := time.Parse(time.RFC3339, cp.ExpiresAt)
-	if err != nil || !until.After(now) {
+	if err != nil || ctx.Err() != nil || !until.After(now.Add(time.Since(started))) {
 		return time.Time{}, ErrStaleIdentity
 	}
 	if limit := now.Add(maxIdentityFreshness); until.After(limit) {
@@ -100,12 +103,16 @@ func (r *FederatedIdentityResolver) witnessDeadline(ctx context.Context, identit
 // successful lookup is not a lease and cannot mask a newly published revoke,
 // fork, or provider outage. Local recording remains independent of this path.
 func (r *FederatedIdentityResolver) Resolve(identityID, headHash string, now time.Time) (IdentityState, error) {
+	return r.resolve(identityID, headHash, now, time.Now())
+}
+
+func (r *FederatedIdentityResolver) resolve(identityID, headHash string, now, started time.Time) (IdentityState, error) {
 	if r == nil || r.registry == nil || r.federation == nil || identityID == "" || now.IsZero() {
 		return IdentityState{}, ErrStaleIdentity
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), identityFederationRefreshTimeout)
 	defer cancel()
-	observedHead, until, err := r.refreshHead(ctx, identityID, now)
+	observedHead, until, err := r.refreshHead(ctx, identityID, now, started)
 	if err != nil {
 		return IdentityState{}, err
 	}
@@ -134,12 +141,16 @@ func (r *FederatedIdentityResolver) Resolve(identityID, headHash string, now tim
 	if err != nil {
 		return IdentityState{}, err
 	}
+	if ctx.Err() != nil || !now.Add(time.Since(started)).Before(until) {
+		return IdentityState{}, ErrStaleIdentity
+	}
 	state.FreshUntil = until
 	return state, nil
 }
 
 func IdentityStateResolverFromFederated(local *globalidentity.Store, remote *FederatedIdentityResolver) AuthorityIdentityResolver {
 	return func(identityID, headHash string, now time.Time) (IdentityState, error) {
+		started := time.Now()
 		if local != nil {
 			snapshot, initialized, err := local.Snapshot()
 			if err != nil {
@@ -162,7 +173,7 @@ func IdentityStateResolverFromFederated(local *globalidentity.Store, remote *Fed
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), identityFederationRefreshTimeout)
 				defer cancel()
-				until, err := remote.witnessDeadline(ctx, identityID, snapshot.Sequence, snapshot.HeadHash, now)
+				until, err := remote.witnessDeadline(ctx, identityID, snapshot.Sequence, snapshot.HeadHash, now, started)
 				if err != nil {
 					return IdentityState{}, err
 				}
@@ -172,11 +183,14 @@ func IdentityStateResolverFromFederated(local *globalidentity.Store, remote *Fed
 				if err != nil || !present || latest.Frozen || latest.IdentityID != identityID || latest.HeadHash != snapshot.HeadHash || (headHash == "" && state.HeadHash != snapshot.HeadHash) {
 					return IdentityState{}, ErrStaleIdentity
 				}
+				if ctx.Err() != nil || !now.Add(time.Since(started)).Before(until) {
+					return IdentityState{}, ErrStaleIdentity
+				}
 				state.VerifiedAt = now.UTC()
 				state.FreshUntil = until
 				return state, nil
 			}
 		}
-		return remote.Resolve(identityID, headHash, now)
+		return remote.resolve(identityID, headHash, now, started)
 	}
 }

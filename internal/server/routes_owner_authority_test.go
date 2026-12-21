@@ -25,10 +25,12 @@ import (
 
 type toggleServerWitnessPublisher struct {
 	allowServerIdentityWitness
-	fail bool
+	fail  bool
+	calls int
 }
 
 func (w *toggleServerWitnessPublisher) PublishHistory(ctx context.Context, kind identitywitness.SubjectKind, subjectID, sequence, headHash string, body []byte, now time.Time) ([]identitywitness.Status, error) {
+	w.calls++
 	if w.fail {
 		return []identitywitness.Status{{Code: "quorum_unavailable"}}, identitywitness.ErrQuorum
 	}
@@ -475,15 +477,40 @@ func TestOwnerAuthorityMutationPublishesHistoryToEveryConfiguredMirror(t *testin
 		}
 	}
 	match := "\"" + head + "\""
+	viewer, err := auth.CreateUser("authority-republish-viewer", "authority-republish-viewer-password", authn.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewerSession, err := auth.LoginAs(viewer.Login, "authority-republish-viewer-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied := httptest.NewRecorder()
+	req := authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/owner-authority/subjects/"+subject.ID+"/republish", "", viewerSession)
+	req.Header.Set("If-Match", match)
+	before := witness.calls
+	handler.ServeHTTP(denied, req)
+	if denied.Code != http.StatusForbidden || witness.calls != before {
+		t.Fatalf("member republish status=%d witness calls=%d", denied.Code, witness.calls-before)
+	}
 	republish(match, false, http.StatusForbidden)
 	republish("", true, http.StatusPreconditionFailed)
 	republish("*", true, http.StatusPreconditionFailed)
 	republish("\"sha256:"+strings.Repeat("0", 64)+"\"", true, http.StatusPreconditionFailed)
+	transport.failures["two.example"] = true
 	republish(match, true, http.StatusServiceUnavailable)
+	if witness.calls != before {
+		t.Fatal("rejected or partially mirrored republication reached witnesses")
+	}
+	transport.failures["two.example"] = false
+	republish(match, true, http.StatusServiceUnavailable)
+	if witness.calls != before+1 {
+		t.Fatal("fully mirrored republication did not attempt witness publication exactly once")
+	}
 	witness.fail = false
 	republish(match, true, http.StatusOK)
 	republish(match, true, http.StatusOK)
-	if audit := products.Audit(3); len(audit) != 3 || audit[0].Type != "owner_subject_republish_attempt" || audit[0].ObjectID != subject.ID || audit[2].Type != "owner_subject_republish_attempt" {
+	if audit := products.Audit(4); len(audit) != 4 || audit[0].Type != "owner_subject_republish_attempt" || audit[0].ObjectID != subject.ID || audit[3].Type != "owner_subject_republish_attempt" {
 		t.Fatal("both successful and failed publication attempts must be audited")
 	}
 	retry := httptest.NewRecorder()

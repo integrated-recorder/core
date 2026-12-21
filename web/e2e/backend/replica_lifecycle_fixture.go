@@ -105,28 +105,43 @@ segment02.m4s
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
-	for {
-		record, err := manager.Get(e2eReplicaRecordingID)
-		if err != nil {
-			return nil, empty, err
-		}
-		if record.State == domain.StateCompleted {
-			break
-		}
-		if record.State != domain.StateRecording {
-			return nil, empty, fmt.Errorf("unexpected capture state %s", record.State)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, empty, ctx.Err()
-		case <-ticker.C:
-		}
-	}
-	if err := manager.SealArchiveContext(ctx, e2eReplicaRecordingID); err != nil {
+	if err := waitForReplicaSeal(ctx, manager, ticker.C); err != nil {
 		return nil, empty, err
 	}
 	snapshot, err := manager.PersistArchiveSnapshot(ctx, catalog, e2eReplicaRecordingID)
 	return manager, snapshot, err
+}
+
+type replicaCapture interface {
+	Get(string) (*domain.Recording, error)
+	SealArchiveContext(context.Context, string) error
+}
+
+func waitForReplicaSeal(ctx context.Context, manager replicaCapture, ticks <-chan time.Time) error {
+	for {
+		record, err := manager.Get(e2eReplicaRecordingID)
+		if err != nil {
+			return err
+		}
+		switch record.State {
+		case domain.StateCompleted:
+			// ENDLIST publishes completed before runWorker clears cancel
+			// and run closes done. Only the seal gate confirms quiescence.
+			// This fixture has one capture and no handover or other writer.
+			err = manager.SealArchiveContext(ctx, e2eReplicaRecordingID)
+			if err != acquire.ErrLifecycleConflict {
+				return err
+			}
+		case domain.StateRecording:
+		default:
+			return fmt.Errorf("unexpected capture state %s", record.State)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticks:
+		}
+	}
 }
 
 // Run the production IPC handler inside the source peer process. The browser

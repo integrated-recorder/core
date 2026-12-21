@@ -278,6 +278,27 @@ def installed_api(port: int, cookie: str, path: str, method="GET", payload=None)
         return json.loads(response.read())
 
 
+def check_integrity_setting(state: dict, *, pending: bool) -> None:
+    if state["settings"]["integrity"]["concurrency"] != 3:
+        raise AssertionError("RC12 integrity concurrency was not preserved")
+    if ("integrity.concurrency" in state["restart_required"]) != pending:
+        raise AssertionError("unexpected integrity concurrency restart status")
+
+
+class UpgradeSettingsTests(unittest.TestCase):
+    def test_integrity_setting_across_restart(self):
+        state = {"settings": {"integrity": {"concurrency": 3}},
+                 "restart_required": ["integrity.concurrency"]}
+        check_integrity_setting(state, pending=True)
+        with self.assertRaisesRegex(AssertionError, "restart status"):
+            check_integrity_setting(state, pending=False)
+        state["restart_required"] = ["replication.provider_capacity_bytes"]
+        check_integrity_setting(state, pending=False)
+        state["settings"]["integrity"]["concurrency"] = 2
+        with self.assertRaisesRegex(AssertionError, "not preserved"):
+            check_integrity_setting(state, pending=False)
+
+
 def prepare_installed_accounts(port: int, owner: str) -> tuple[str, dict]:
     """Exercise completed setup and independent local RBAC on the published baseline."""
     installed_api(port, owner, "/api/setup/begin", "POST", {})
@@ -304,6 +325,9 @@ def prepare_installed_accounts(port: int, owner: str) -> tuple[str, dict]:
     ):
         if installed_api(port, cookie, "/api/user/preferences", "PUT", preferences) != preferences:
             raise AssertionError("RC12 user preferences were not persisted")
+    # RC12 defaults to two workers. The first candidate boot must apply three.
+    installed_api(port, owner, "/api/settings", "PUT", {"integrity": {"concurrency": 3}})
+    check_integrity_setting(installed_api(port, owner, "/api/settings"), pending=True)
     return viewer_cookie, installed_accounts(port, owner, viewer_cookie)
 
 
@@ -1306,6 +1330,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
 
     def check_provider_quota(self, port, owner, saved, effective):
         state = installed_api(int(port), owner, "/api/settings")
+        check_integrity_setting(state, pending=False)
         self.assertEqual(state["settings"]["replication"]["provider_capacity_bytes"], saved)
         self.assertEqual(state["effective_replication"]["provider_capacity_bytes"], effective)
         self.assertEqual(state["max_provider_capacity_bytes"], str(1 << 50))
@@ -1608,6 +1633,9 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     activated_id = activated["registry"]["active_generation_id"]
                     self.assertNotEqual(activated_id, baseline_generation_id)
                     self.assertEqual(installed_accounts(int(baseline_metadata["port"]), owner_cookie, viewer_cookie), accounts)
+                    check_integrity_setting(
+                        installed_api(int(baseline_metadata["port"]), owner_cookie, "/api/settings"), pending=False,
+                    )
                     run_upgrade_archive_fixture(self, pending_container, "verify", baseline_pins[1])
                     check_upgrade_vod(self, int(baseline_metadata["port"]), viewer_cookie)
 

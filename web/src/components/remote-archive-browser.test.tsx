@@ -5,7 +5,7 @@ import { decodeRecoveryFileBlob } from '@/identity/recovery'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { globalIdentityAPI, peerArchivesAPI, replicaRestoresAPI } from '@/api'
 import { APIError } from '@/api/client'
-import { createPeerPlaybackPlan } from '@/identity/peer-playback'
+import { createPeerArchiveFragmentLoader, createPeerPlaybackPlan, decryptPeerPlaybackObject } from '@/identity/peer-playback'
 import { createSessionDEKKeyPair, openArchiveDEK, openSessionDEKEnvelope } from '@/identity/cryptoarchive'
 import { RemoteArchiveBrowser } from './remote-archive-browser'
 
@@ -666,7 +666,7 @@ describe('remote archive browser', () => {
     expect(players[1]?.startPosition).toBe(0)
   })
 
-  it.each(['lost peer', 'revoked', 'expiry', 'pagehide', 'reload', 'phrase'])('clears an unsubmitted recovery file from the DOM and state on %s', async reason => {
+  it.each(['lost peer', 'revoked', 'expiry', 'pagehide', 'reload', 'phrase', 'changed receiver'])('clears an unsubmitted recovery file from the DOM and state on %s', async reason => {
     prepareRestoreBrowser(new Uint8Array(32))
     const client = renderBrowser()
     fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
@@ -679,6 +679,7 @@ describe('remote archive browser', () => {
     if (reason === 'pagehide') fireEvent(window, new Event('pagehide'))
     if (reason === 'reload') fireEvent.click(screen.getByRole('button', { name: '스냅샷 목록 불러오기' }))
     if (reason === 'phrase') fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'phrase' } })
+    if (reason === 'changed receiver') client.setQueryData(key, { ...capabilities(), local_node_id: nodeB })
     if (reason === 'lost peer') client.setQueryData(key, { ...capabilities(), sessions: [] })
     if (reason === 'revoked') client.setQueryData(key, { ...capabilities(), capabilities: [] })
     if (reason === 'expiry') {
@@ -738,6 +739,48 @@ describe('remote archive browser', () => {
     expect(players).toHaveLength(0)
   })
 
+  it('rejects late plaintext and further range reads before React renders a revoked grant', async () => {
+    const dek = new Uint8Array(32).fill(9)
+    prepareRestoreBrowser(dek)
+    const objects = new Map()
+    objects.set('test', { objectID: 'test' })
+    vi.mocked(createPeerPlaybackPlan).mockReturnValueOnce({ tracks: ['main'], objects, playlist: () => '#EXTM3U' })
+    const client = renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    await screen.findByText('확인된 키 Epoch: 7')
+    const load = vi.mocked(createPeerArchiveFragmentLoader).mock.lastCall![0]
+    const range = vi.spyOn(peerArchivesAPI, 'ciphertextRange')
+    const plaintext = new Uint8Array(8).fill(7)
+    vi.mocked(decryptPeerPlaybackObject).mockImplementationOnce(async () => {
+      client.setQueryData(['peerArchives', 'capabilities'], { ...capabilities(), capabilities: [] })
+      return plaintext
+    })
+    const signal = new AbortController().signal
+    await expect(load('test', signal)).rejects.toThrow()
+    expect(plaintext.every(byte => byte === 0)).toBe(true)
+    const read = vi.mocked(decryptPeerPlaybackObject).mock.lastCall![2]
+    expect(() => read('test', 0, 8, signal)).toThrow()
+    expect(range).not.toHaveBeenCalled()
+    await waitFor(() => expect(dek.every(byte => byte === 0)).toBe(true))
+  })
+
+  it('retires the playing key when the receiving node changes even if peer and grants appear unchanged', async () => {
+    const dek = new Uint8Array(32).fill(9)
+    prepareRestoreBrowser(dek)
+    const client = renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    await screen.findByText('확인된 키 Epoch: 7')
+    client.setQueryData(['peerArchives', 'capabilities'], { ...capabilitiesWithRestore(), local_node_id: nodeB })
+    await waitFor(() => expect(dek.every(byte => byte === 0)).toBe(true))
+    expect(screen.queryByText('확인된 키 Epoch: 7')).toBeNull()
+  })
+
   it.each(['disconnected', 'revoked'])('retires a late DEK when authorization is %s during unwrap', async reason => {
     const dek = new Uint8Array(32).fill(9)
     prepareRestoreBrowser(dek)
@@ -765,6 +808,30 @@ describe('remote archive browser', () => {
     // Restoring the capability list must not restore the interrupted attempt's secret.
     expect(screen.getByLabelText('Global Identity 복구 문구')).toHaveValue('')
     expect(screen.getByRole('button', { name: '복호화 재생' })).toBeDisabled()
+  })
+
+  it.each(['options', 'assertion'])('checks receiver identity before using late Passkey %s', async stage => {
+    prepareRestoreBrowser(new Uint8Array(32))
+    const client = renderBrowser()
+    const replaceReceiver = () => client.setQueryData(['peerArchives', 'capabilities'], { ...capabilities(), local_node_id: nodeB })
+    const prompt = vi.fn(async () => {
+      if (stage === 'assertion') replaceReceiver()
+      return {}
+    })
+    vi.stubGlobal('navigator', { credentials: { get: prompt } })
+    const pair = createSessionDEKKeyPair()
+    vi.mocked(createSessionDEKKeyPair).mockReturnValueOnce(pair)
+    const finish = vi.spyOn(globalIdentityAPI, 'loginFinish')
+    vi.spyOn(globalIdentityAPI, 'loginOptions').mockImplementationOnce(async () => {
+      if (stage === 'options') replaceReceiver()
+      return { publicKey: { challenge: 'AQID' } }
+    })
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.click(screen.getByRole('button', { name: 'Passkey로 재생 키 받기' }))
+    await waitFor(() => expect(pair.destroy).toHaveBeenCalledOnce())
+    expect(prompt).toHaveBeenCalledTimes(stage === 'options' ? 0 : 1)
+    expect(finish).not.toHaveBeenCalled()
   })
 
   it('destroys the ephemeral key and ignores late Passkey options after revocation', async () => {
@@ -1072,7 +1139,7 @@ describe('remote archive browser', () => {
     expect(requests.some(item => item.path === '/api/replica-restores')).toBe(false)
   })
 
-  it.each(['denied', 'mismatched', 'revoked while waiting', 'replaced before click'])('binds consent to the exact keyless preflight: %s', async change => {
+  it.each(['denied', 'mismatched', 'revoked while waiting', 'replaced before click', 'revoke', 'view loss', 'receiver change', 'peer loss'])('binds consent to the exact keyless preflight: %s', async change => {
     const dek = new Uint8Array(32).fill(9)
     const requests = prepareRestoreBrowser(dek)
     const client = renderBrowser()
@@ -1099,6 +1166,19 @@ describe('remote archive browser', () => {
     if (change === 'denied') check.mockRejectedValue(new Error('authority unavailable'))
     if (change === 'mismatched') check.mockResolvedValue({ ...result, key_epoch: '8' })
     if (change === 'revoked while waiting') check.mockReturnValue(new Promise(resolve => { finish = resolve }))
+    // React Query has already observed a newer denial, but React has not
+    // committed the render that aborts the pending preflight yet.
+    if (['revoke', 'view loss', 'receiver change', 'peer loss'].includes(change)) {
+      check.mockImplementationOnce(async () => {
+        const next = capabilitiesWithRestore()
+        if (change === 'revoke') next.restore_capabilities = []
+        if (change === 'view loss') next.capabilities = []
+        if (change === 'receiver change') next.local_node_id = nodeB
+        if (change === 'peer loss') next.sessions = []
+        client.setQueryData(key, next)
+        return result
+      })
+    }
     fireEvent.click(button)
     await waitFor(() => expect(check).toHaveBeenCalledTimes(1))
     if (change === 'revoked while waiting') {
@@ -1110,12 +1190,12 @@ describe('remote archive browser', () => {
     expect(requests.some(item => item.path === '/api/replica-restores')).toBe(false)
   })
 
-  it.each(['pagehide', 'unmount'])('abandons the restore request on %s and ignores a late successful response', async event => {
+  it.each(['pagehide', 'unmount', 'disconnect'])('abandons the restore request on %s and ignores a late successful response', async event => {
     const dek = new Uint8Array(32).fill(0x7b)
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
     const requests = prepareRestoreBrowser(dek, 200, true, 'https:', gate)
-    renderBrowser()
+    const client = renderBrowser()
     fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
     await screen.findByText('스냅샷 5 · 객체 1개')
     fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
@@ -1126,11 +1206,26 @@ describe('remote archive browser', () => {
     await waitFor(() => expect(requests.some(item => item.path === '/api/replica-restores')).toBe(true))
     const request = requests.find(item => item.path === '/api/replica-restores')
     if (event === 'unmount') cleanup()
-    else fireEvent(window, new Event('pagehide'))
+    else if (event === 'disconnect') {
+      document.querySelector('video')!.currentTime = 1.5
+      client.setQueryData(['peerArchives', 'capabilities'], { ...capabilitiesWithRestore(), sessions: [] })
+      await waitFor(() => expect(request?.init?.signal?.aborted).toBe(true))
+    } else fireEvent(window, new Event('pagehide'))
     await act(async () => { release(); await gate })
     expect(dek.every(byte => byte === 0)).toBe(true)
     expect(screen.queryAllByText('불변 읽기 전용 복사본을 복원했습니다.')).toHaveLength(0)
     expect(request?.init?.signal?.aborted).toBe(true)
+    if (event === 'disconnect') {
+      client.setQueryData(['peerArchives', 'capabilities'], capabilitiesWithRestore())
+      expect(await screen.findByRole('status')).toHaveTextContent('Recorder 연결이 복구됐습니다.')
+      vi.mocked(openArchiveDEK).mockResolvedValueOnce(new Uint8Array(32).fill(8))
+      fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+      fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+      await screen.findByText('확인된 키 Epoch: 7')
+      expect(players.at(-1)?.startPosition).toBe(1.5)
+      expect(screen.getByLabelText('이 장치에 평문 복사본을 저장하는 것을 확인합니다.')).not.toBeChecked()
+      expect(requests.filter(item => item.path === '/api/replica-restores')).toHaveLength(1)
+    }
   })
 
   it('clears the transient key and reports a safe error when restore fails', async () => {

@@ -22,6 +22,7 @@ function isDocumentHidden() {
 }
 
 type PlaybackScope = {
+  localNodeID: string
   identityID: string
   nodeID: string
   ownerSubjectID: string
@@ -30,6 +31,21 @@ type PlaybackScope = {
   snapshotID: string
   keyEpoch: string
 }
+type PlaybackAuthorization = Omit<PlaybackScope, 'keyEpoch'>
+
+function permitsPlayback(data: PeerArchiveCapabilities | undefined, scope: PlaybackAuthorization, restoreHash?: string) {
+  if (!data || !scope.localNodeID || data.local_node_id !== scope.localNodeID) return false
+  const peers = data.sessions.filter(peer => peer.node_id === scope.nodeID)
+  const now = Date.now()
+  const matches = (item: ArchiveGrant, hash: string) =>
+    item.owner_subject_id === scope.ownerSubjectID && item.archive_id === scope.archiveID &&
+    item.grant_hash === hash && (item.snapshot_id === undefined || item.snapshot_id === scope.snapshotID) &&
+    Date.parse(item.expires_at) > now
+  return peers.length > 0 && peers.every(peer => peer.identity_id === scope.identityID) &&
+    data.capabilities.some(item => matches(item, scope.grantHash)) &&
+    (restoreHash === undefined || data.restore_capabilities?.some(item => matches(item, restoreHash)) === true)
+}
+
 type PlaybackBookmark = PlaybackScope & { track: string; position: number }
 
 function playbackPosition(video: HTMLVideoElement | null, startPosition: number) {
@@ -148,6 +164,7 @@ export function RemoteArchiveBrowser() {
   const [snapshotLoading, setSnapshotLoading] = useState(false)
   const [grantHash, setGrantHash] = useState('')
   const [playbackKeyEpoch, setPlaybackKeyEpoch] = useState('')
+  const [inputReceiver, setInputReceiver] = useState<string>()
   const [recoveryPhrase, setRecoveryPhrase] = useState('')
   const [recoveryFile, setRecoveryFile] = useState<File | null>(null)
   const recoveryInput = useRef<HTMLInputElement | null>(null)
@@ -159,7 +176,7 @@ export function RemoteArchiveBrowser() {
   const [playbackPlan, setPlaybackPlan] = useState<PeerPlaybackPlan | null>(null)
   const [playbackError, setPlaybackError] = useState('')
   const [playbackMessage, setPlaybackMessage] = useState('')
-  const [authorizing, setAuthorizing] = useState<Omit<PlaybackScope, 'keyEpoch'> | null>(null)
+  const [authorizing, setAuthorizing] = useState<PlaybackAuthorization | null>(null)
   const [peerRecoveryPending, setPeerRecoveryPending] = useState(false)
   const [restoreConsent, setRestoreConsent] = useState('')
   const restoreRequest = useRef<AbortController | null>(null)
@@ -204,6 +221,7 @@ export function RemoteArchiveBrowser() {
         ? resolvePeerArchiveHead(input.sessions, input.grant)
         : resolvePeerArchiveSnapshot(input.sessions, input.grant, input.grant.snapshot_id),
   })
+  const destination = capabilities.data?.local_node_id
   const sessions = capabilities.data?.sessions ?? []
   const grants = capabilities.data?.capabilities ?? []
   const selectedGrant = grants.find(item => item.grant_hash === grantHash) ?? grants[0]
@@ -223,13 +241,14 @@ export function RemoteArchiveBrowser() {
   // Another attempt would discard a pending reconnect's bookmark and accept
   // credentials that the current playback session will never consume.
   const playbackBusy = Boolean(authorizing || playbackPlan)
-  const canStartPlayback = !snapshotLoading && !capabilities.error && selectedPeerConnected && selectedGrantActive && Boolean(selectedSnapshot && nodeID)
+  const canStartPlayback = !snapshotLoading && !capabilities.error && selectedPeerConnected && selectedGrantActive && Boolean(selectedSnapshot && nodeID && destination)
 
   const clearRecoveryFile = useCallback(() => {
     if (recoveryInput.current) recoveryInput.current.value = ''
     setRecoveryFile(null)
   }, [])
   const clearRecoveryInputs = useCallback(() => {
+    setInputReceiver(undefined)
     setRecoveryPhrase('')
     clearRecoveryFile()
   }, [clearRecoveryFile])
@@ -238,12 +257,12 @@ export function RemoteArchiveBrowser() {
   const hasRecoveryInput = Boolean(recoveryPhrase || recoveryFile)
   useEffect(() => {
     if (!hasRecoveryInput) return
-    if (!selectedGrant || !selectedPeerConnected || capabilities.error) {
+    if (!destination || inputReceiver !== destination || !selectedGrant || !selectedPeerConnected || capabilities.error) {
       clearRecoveryInputs()
       return
     }
     return scheduleGrantExpiry(Date.parse(selectedGrant.expires_at), clearRecoveryInputs)
-  }, [hasRecoveryInput, selectedGrant, selectedPeerConnected, capabilities.error, clearRecoveryInputs])
+  }, [hasRecoveryInput, inputReceiver, destination, selectedGrant, selectedPeerConnected, capabilities.error, clearRecoveryInputs])
 
   const clearPlayback = useCallback(() => {
     clearRecoveryInputs()
@@ -283,7 +302,6 @@ export function RemoteArchiveBrowser() {
 
   // Localhost can expose WebCrypto over HTTP. Sending a DEK requires TLS.
   const restoreHTTPS = window.isSecureContext && window.location.protocol === 'https:'
-  const destination = capabilities.data?.local_node_id
   const restoreScope = canStartPlayback && playbackPlan && selectedRestoreGrant && destination && playbackKeyEpoch
     ? JSON.stringify([destination, nodeID, selectedSnapshot?.peerIdentityID, selectedGrant?.grant_hash,
       selectedRestoreGrant.owner_subject_id, selectedRestoreGrant.archive_id, selectedRestoreGrant.grant_hash,
@@ -291,35 +309,24 @@ export function RemoteArchiveBrowser() {
     : ''
   const restoreConfirmed = Boolean(restoreScope && restoreConsent === restoreScope)
 
-  useEffect(() => {
-    if (!restoreConsent) return
-    const invalidate = () => {
-      setRestoreConsent('')
-      if (restoreRequest.current) {
-        clearPlayback()
-        setPlaybackMessage('')
-        setPlaybackError(t('identity.remotePlaybackAuthorizationUnavailable'))
-      }
-    }
-    if (!restoreConfirmed || !selectedRestoreGrant) {
-      invalidate()
-      return
-    }
-    return scheduleGrantExpiry(Date.parse(selectedRestoreGrant.expires_at), invalidate)
-  }, [clearPlayback, restoreConfirmed, restoreConsent, selectedRestoreGrant, t])
-
   const restoreSelectedSnapshot = async () => {
     const snapshot = selectedSnapshot?.snapshot
     const dek = dekRef.current
     const grant = selectedRestoreGrant
-    if (!snapshot || !dek || !grant || !playbackKeyEpoch || !restoreHTTPS || !restoreConfirmed || restoreRequest.current) return
+    if (!snapshot || !dek || !grant?.grant_hash || !playbackKeyEpoch || !restoreHTTPS || !restoreConfirmed || restoreRequest.current) return
     const scope = playbackScopeRef.current
-    if (!scope || scope.snapshotID !== snapshot.snapshot_id || scope.keyEpoch !== playbackKeyEpoch ||
+    if (!scope || scope.localNodeID !== destination || scope.snapshotID !== snapshot.snapshot_id || scope.keyEpoch !== playbackKeyEpoch ||
       scope.ownerSubjectID !== grant.owner_subject_id || scope.archiveID !== grant.archive_id ||
       scope.grantHash !== selectedGrant?.grant_hash || scope.nodeID !== nodeID ||
       scope.identityID !== selectedSnapshot?.peerIdentityID || isDocumentHidden()) return
-    const stillCurrent = () => !isDocumentHidden() && playbackScopeRef.current === scope && dekRef.current === dek &&
-      Date.parse(grant.expires_at) > Date.now() && Date.parse(selectedGrant.expires_at) > Date.now()
+    // Query state changes synchronously; the effect that aborts the request
+    // may still be waiting for React to render when preflight resolves.
+    const stillCurrent = () => {
+      const latest = queryClient.getQueryState<PeerArchiveCapabilities>(['peerArchives', 'capabilities'])
+      return !isDocumentHidden() && playbackScopeRef.current === scope && dekRef.current === dek &&
+        Date.parse(grant.expires_at) > Date.now() && Date.parse(selectedGrant.expires_at) > Date.now() &&
+        !latest?.error && permitsPlayback(latest?.data, scope, grant.grant_hash)
+    }
     const deny = () => {
       clearPlayback()
       setPlaybackMessage('')
@@ -335,17 +342,7 @@ export function RemoteArchiveBrowser() {
       // DEK, even if the list still advertises the confirmed grant.
       const current = await peerArchivesAPI.capabilities()
       if (restoreRequest.current !== request) return
-      const now = Date.now()
-      const peers = current.sessions.filter(peer => peer.node_id === scope.nodeID)
-      const allowed = current.local_node_id === destination && peers.length > 0 &&
-        peers.every(peer => peer.identity_id === scope.identityID) &&
-        current.capabilities.some(item => item.owner_subject_id === scope.ownerSubjectID &&
-          item.archive_id === scope.archiveID && item.grant_hash === scope.grantHash &&
-          (item.snapshot_id === undefined || item.snapshot_id === scope.snapshotID) && Date.parse(item.expires_at) > now) &&
-        current.restore_capabilities?.some(item => item.owner_subject_id === scope.ownerSubjectID &&
-          item.archive_id === scope.archiveID && item.grant_hash === grant.grant_hash &&
-          (!item.snapshot_id || item.snapshot_id === scope.snapshotID) && Date.parse(item.expires_at) > now)
-      if (!allowed || !stillCurrent()) return deny()
+      if (!permitsPlayback(current, scope, grant.grant_hash) || !stillCurrent()) return deny()
       const intent = {
         owner_subject_id: grant.owner_subject_id, grant_hash: grant.grant_hash,
         archive_id: scope.archiveID, snapshot_id: scope.snapshotID,
@@ -412,10 +409,11 @@ export function RemoteArchiveBrowser() {
     const identities = new Set((capabilities.data?.sessions ?? [])
       .filter(session => session.node_id === scope.nodeID).map(session => session.identity_id))
     const ambiguous = identities.size > 1 || (identities.size === 1 && !identities.has(scope.identityID))
-    if (capabilities.error || !grantStillActive || ambiguous) {
+    const receiverChanged = capabilities.data?.local_node_id !== scope.localNodeID
+    if (capabilities.error || receiverChanged || !grantStillActive || ambiguous) {
       clearPlayback()
       setPlaybackMessage('')
-      setPlaybackError(capabilities.error ? t('identity.remotePlaybackAuthorizationUnavailable')
+      setPlaybackError(capabilities.error || receiverChanged ? t('identity.remotePlaybackAuthorizationUnavailable')
         : !grantStillActive ? t('identity.remotePlaybackGrantEnded') : t('identity.remotePlaybackPeerAmbiguous'))
     } else if (identities.size === 0) {
       if (authorizing && !active) clearPlayback()
@@ -433,6 +431,25 @@ export function RemoteArchiveBrowser() {
       setPlaybackMessage(t('identity.remotePlaybackPeerReconnected'))
     }
   }, [authorizing, capabilities.data, capabilities.dataUpdatedAt, capabilities.error, clearPlayback, peerRecoveryPending, playbackPlan, t, trackID])
+
+  // Handle a peer disconnect first, so clearing an interrupted restore
+  // preserves just the playback bookmark, never restore consent or the key.
+  useEffect(() => {
+    if (!restoreConsent) return
+    const invalidate = () => {
+      setRestoreConsent('')
+      if (restoreRequest.current) {
+        clearPlayback()
+        setPlaybackMessage('')
+        setPlaybackError(t('identity.remotePlaybackAuthorizationUnavailable'))
+      }
+    }
+    if (!restoreConfirmed || !selectedRestoreGrant) {
+      invalidate()
+      return
+    }
+    return scheduleGrantExpiry(Date.parse(selectedRestoreGrant.expires_at), invalidate)
+  }, [clearPlayback, restoreConfirmed, restoreConsent, selectedRestoreGrant, t])
 
   useEffect(() => {
     const scope = playbackScopeRef.current ?? authorizing
@@ -519,24 +536,20 @@ export function RemoteArchiveBrowser() {
 
   // Bind authorization before the first await. A lost session or revoked
   // grant must retire the attempt even if it returns before unwrap finishes.
-  const beginPlayback = (scope: Omit<PlaybackScope, 'keyEpoch'>) => {
+  const beginPlayback = (scope: PlaybackAuthorization) => {
     const bookmark = peerRecoveryScopeRef.current
     // The initiating handler retains its current render's inputs while the form is cleared.
     clearPlayback()
     setAuthorizing(scope)
     setPlaybackError('')
     setPlaybackMessage('')
-    return { bookmark, attemptID: playbackAttemptRef.current }
+    return { bookmark, attemptID: playbackAttemptRef.current, initial: scope }
   }
 
-  const assertProvider = (scope: Omit<PlaybackScope, 'keyEpoch'>, attemptID: number) => {
+  const assertProvider = (scope: PlaybackAuthorization, attemptID: number) => {
     const current = queryClient.getQueryState<PeerArchiveCapabilities>(['peerArchives', 'capabilities'])
-    const peers = current?.data?.sessions.filter(peer => peer.node_id === scope.nodeID)
     if (attemptID !== playbackAttemptRef.current || isDocumentHidden() || current?.error ||
-      !peers?.length || peers.some(peer => peer.identity_id !== scope.identityID) ||
-      !current?.data?.capabilities.some(grant => grant.grant_hash === scope.grantHash &&
-        grant.owner_subject_id === scope.ownerSubjectID && grant.archive_id === scope.archiveID &&
-        (grant.snapshot_id === undefined || grant.snapshot_id === scope.snapshotID) && Date.parse(grant.expires_at) > Date.now())) {
+      !permitsPlayback(current?.data, scope)) {
       throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
     }
   }
@@ -547,9 +560,9 @@ export function RemoteArchiveBrowser() {
     lookup: typeof peerArchivesAPI.keyEpochs, bookmark: PlaybackBookmark | null, recoveryIdentity?: string): Promise<PlaybackScope> => {
     const snapshotID = source.snapshot.snapshot_id
     // Reauthorizing a bookmark must never silently start a different playback session.
-    if (bookmark && (bookmark.ownerSubjectID !== grant.owner_subject_id || bookmark.archiveID !== grant.archive_id ||
+    if (!destination || (bookmark && (bookmark.localNodeID !== destination || bookmark.ownerSubjectID !== grant.owner_subject_id || bookmark.archiveID !== grant.archive_id ||
       bookmark.grantHash !== grant.grant_hash || bookmark.snapshotID !== snapshotID ||
-      bookmark.nodeID !== source.node_id || bookmark.identityID !== source.peerIdentityID)) {
+      bookmark.nodeID !== source.node_id || bookmark.identityID !== source.peerIdentityID))) {
       throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
     }
     const providers = source.providers.filter(peer =>
@@ -558,7 +571,7 @@ export function RemoteArchiveBrowser() {
     if (!providers.length) throw new Error(t('identity.remotePlaybackWrongRecovery'))
     for (const peer of providers) {
       const scope = {
-        identityID: peer.identity_id, nodeID: peer.node_id, ownerSubjectID: grant.owner_subject_id,
+        localNodeID: destination, identityID: peer.identity_id, nodeID: peer.node_id, ownerSubjectID: grant.owner_subject_id,
         archiveID: grant.archive_id, grantHash: grant.grant_hash, snapshotID,
       }
       assertProvider(scope, attemptID)
@@ -608,17 +621,26 @@ export function RemoteArchiveBrowser() {
     const HlsModule = (await import('hls.js')).default
     assertCurrentAttempt()
     if (!HlsModule.isSupported()) throw new Error(t('identity.remotePlaybackMSEUnsupported'))
-    const loadObject = (objectID: string, signal: AbortSignal) => {
+    const loadObject = async (objectID: string, signal: AbortSignal) => {
+      assertCurrentAttempt()
       const object = plan.objects.get(objectID)
       if (!object) throw new TypeError('remote archive object is not in the verified manifest')
-      return decryptPeerPlaybackObject(object, dek, (requestedID, offset, length, abortSignal) => {
+      const plaintext = await decryptPeerPlaybackObject(object, dek, (requestedID, offset, length, abortSignal) => {
+        assertCurrentAttempt()
         if (requestedID !== objectID) throw new TypeError('remote archive object reference changed')
         return peerArchivesAPI.ciphertextRange(scope.nodeID, scope.ownerSubjectID, scope.archiveID, scope.grantHash, scope.snapshotID, scope.keyEpoch, objectID, offset, length, abortSignal)
       }, signal)
+      try {
+        assertCurrentAttempt()
+        return plaintext
+      } catch (error) {
+        plaintext.fill(0)
+        throw error
+      }
     }
     // Only retain a position across disconnects. Never retain the old DEK
     // or reuse a bookmark for a different provider, grant, snapshot or epoch.
-    const resume = bookmark && bookmark.nodeID === scope.nodeID && bookmark.identityID === scope.identityID &&
+    const resume = bookmark && bookmark.localNodeID === scope.localNodeID && bookmark.nodeID === scope.nodeID && bookmark.identityID === scope.identityID &&
       bookmark.ownerSubjectID === scope.ownerSubjectID && bookmark.archiveID === scope.archiveID &&
       bookmark.grantHash === scope.grantHash && bookmark.snapshotID === scope.snapshotID &&
       bookmark.keyEpoch === scope.keyEpoch && plan.tracks.includes(bookmark.track) ? bookmark : null
@@ -658,9 +680,9 @@ export function RemoteArchiveBrowser() {
   }
 
   const startPlayback = async () => {
-    if (playbackBusy || !canStartPlayback || !nodeID || !selectedGrant || !selectedSnapshot) return
-    const { bookmark, attemptID } = beginPlayback({
-      identityID: selectedSnapshot.peerIdentityID, nodeID, ownerSubjectID: selectedGrant.owner_subject_id,
+    if (playbackBusy || !canStartPlayback || !destination || !nodeID || !selectedGrant || !selectedSnapshot) return
+    const { bookmark, attemptID, initial } = beginPlayback({
+      localNodeID: destination, identityID: selectedSnapshot.peerIdentityID, nodeID, ownerSubjectID: selectedGrant.owner_subject_id,
       archiveID: selectedGrant.archive_id, grantHash: selectedGrant.grant_hash, snapshotID: selectedSnapshot.snapshot.snapshot_id,
     })
     let entropy: Uint8Array | null = null
@@ -668,11 +690,12 @@ export function RemoteArchiveBrowser() {
     let dek: Uint8Array | null = null
     try {
       if (!window.isSecureContext || !globalThis.crypto?.subtle) throw new Error(t('identity.remotePlaybackNeedsHTTPS'))
-      if (!recoveryFile && !recoveryPhrase.trim()) throw new Error(t('identity.remotePlaybackRecoveryRequired'))
+      assertProvider(initial, attemptID)
+      if (inputReceiver !== destination || (!recoveryFile && !recoveryPhrase.trim())) throw new Error(t('identity.remotePlaybackRecoveryRequired'))
       entropy = recoveryFile
         ? await decodeRecoveryFileBlob(recoveryFile)
         : recoveryEntropyFromMnemonic(recoveryPhrase)
-      if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
+      assertProvider(initial, attemptID)
       keys = await deriveRecoveryKeys(entropy)
       if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) {
         keys.destroy()
@@ -720,26 +743,27 @@ export function RemoteArchiveBrowser() {
   }
 
   const startPlaybackWithPasskey = async () => {
-    if (playbackBusy || !canStartPlayback || !nodeID || !selectedGrant || !selectedSnapshot) return
-    const { bookmark, attemptID } = beginPlayback({
-      identityID: selectedSnapshot.peerIdentityID, nodeID, ownerSubjectID: selectedGrant.owner_subject_id,
+    if (playbackBusy || !canStartPlayback || !destination || !nodeID || !selectedGrant || !selectedSnapshot) return
+    const { bookmark, attemptID, initial } = beginPlayback({
+      localNodeID: destination, identityID: selectedSnapshot.peerIdentityID, nodeID, ownerSubjectID: selectedGrant.owner_subject_id,
       archiveID: selectedGrant.archive_id, grantHash: selectedGrant.grant_hash, snapshotID: selectedSnapshot.snapshot.snapshot_id,
     })
     let dek: Uint8Array | null = null
     let keyPair: ReturnType<typeof createSessionDEKKeyPair> | null = null
     try {
       if (!window.isSecureContext || !globalThis.crypto?.subtle) throw new Error(t('identity.remotePlaybackNeedsHTTPS'))
+      assertProvider(initial, attemptID)
       const activeKeyPair = createSessionDEKKeyPair()
       keyPair = activeKeyPair
       sessionKeyPairRef.current = activeKeyPair
       const options = await globalIdentityAPI.loginOptions(base64UrlBytes(activeKeyPair.publicKey))
-      if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
+      assertProvider(initial, attemptID)
       const credential = await navigator.credentials.get({ publicKey: webAuthnRequestOptions(options) })
-      if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
+      assertProvider(initial, attemptID)
       await globalIdentityAPI.loginFinish(serializeAssertionCredential(credential))
-      if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
+      assertProvider(initial, attemptID)
       const passkeySession = await globalIdentityAPI.session()
-      if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
+      assertProvider(initial, attemptID)
       if (!passkeySession.authenticated || !passkeySession.identity_id || !passkeySession.global_csrf_token || !passkeySession.playback_key_bound) {
         throw new Error(t('identity.remotePlaybackPasskeyUnavailable'))
       }
@@ -873,8 +897,8 @@ export function RemoteArchiveBrowser() {
           <p className="text-xs text-muted-foreground">{t('identity.remotePlaybackHelp')}</p>
           <p className="text-xs text-muted-foreground">{t('identity.remotePlaybackPasskeyHelp')}</p>
           {playbackKeyEpoch && <p role="status" className="text-xs text-muted-foreground">{t('identity.remotePlaybackSelectedEpoch', { epoch: playbackKeyEpoch })}</p>}
-          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryPhrase')}<textarea disabled={playbackBusy} className="min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" value={recoveryPhrase} onChange={event => { setRecoveryPhrase(event.target.value); clearRecoveryFile() }} autoComplete="off" spellCheck={false} /></label>
-          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryFile')}<Input ref={bindRecoveryInput} disabled={playbackBusy} type="file" accept=".irrc,application/octet-stream" onChange={event => { setRecoveryFile(event.target.files?.[0] ?? null); if (event.target.files?.[0]) setRecoveryPhrase('') }} /></label>
+          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryPhrase')}<textarea disabled={playbackBusy} className="min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" value={recoveryPhrase} onChange={event => { setInputReceiver(destination); setRecoveryPhrase(event.target.value); clearRecoveryFile() }} autoComplete="off" spellCheck={false} /></label>
+          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryFile')}<Input ref={bindRecoveryInput} disabled={playbackBusy} type="file" accept=".irrc,application/octet-stream" onChange={event => { setInputReceiver(destination); setRecoveryFile(event.target.files?.[0] ?? null); if (event.target.files?.[0]) setRecoveryPhrase('') }} /></label>
           <div className="flex flex-wrap gap-2">
             <Button type="button" size="sm" disabled={playbackBusy || !canStartPlayback || head.isPending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void startPlayback()}>{t('identity.remotePlaybackStart')}</Button>
             <Button type="button" size="sm" variant="outline" disabled={playbackBusy || !canStartPlayback || head.isPending} onClick={() => void startPlaybackWithPasskey()}>{t('identity.remotePlaybackPasskey')}</Button>

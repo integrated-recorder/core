@@ -50,6 +50,9 @@ jobs:
       - name: Cross-language recovery key vector
         working-directory: web
         run: node --test scripts/recovery-vector.test.mjs
+      - name: Peer route observer validation
+        working-directory: web
+        run: node --test scripts/observe-peer-route.test.mjs
       - name: Build
         working-directory: web
         run: npm run build

@@ -19,6 +19,9 @@
 
 ## 실행 증거
 
+- M3 외부망 관찰 도구 `web/scripts/observe-peer-route.mjs`의 입력·응답·경로·재연결 단위시험 4개 통과. 절차는 PROTOCOL_DISCOVERY_V1 문서 참조. 실제 외부망 시험 미실행.
+- `f9c72d166079dfd96329d0d8fb51966caa8fa99e` [CI](https://github.com/integrated-recorder/core/actions/runs/50726254094) 5개 성공, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50726254083) 개발 브랜치 대상 2개 성공. 이후 변경에는 별도 검증 필요.
+
 - M2/M6/M7 Witness 정족수. 수정 전 Go와 installer 모두 독립된 2/4 두 집합을 허용했다. `TestQuorumsMustIntersect`는 4~16개 키에서 비과반을 거부하고 과반을 수락한다. `internal/witnessservice/http_integration_test.go`는 소수만 수락한 후속 이력과 오프라인 상황을 구별한다. 로컬 Witness 3개 패키지 race 통과, 설치기 56개 통과·Docker 1개 제외. 운영자 독립성, 과거 상태 복원이나 이중 서명에 대한 합의 보장은 없다.
 
 - M2 `a42714e6`의 `TestPublicationRetryRequiresFreshQuorumAfterPartialAcceptance`는 각기 다른 Witness의 단독 응답이 클라이언트 재생성 후 합산되지 않으며 새 quorum과 서명된 조회가 필요함을 확인한다. 메모리 Witness fixture이며 실제 Witness 디스크 롤백 검증은 아니다.

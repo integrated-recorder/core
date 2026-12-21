@@ -81,3 +81,16 @@ Public deployment 전에는 identity별 publish 권한, hint 열거 위험 처�
 ### 공유 주소에서의 조회 한도
 
 Discovery 인스턴스별로 같은 원격 IP의 Identity 및 OwnerSubject 공개 이력 조회는 분당 합계 1,200회, 이력 응답 본문 합계 64 MiB로 제한한다. 두 엔드포인트는 같은 예산을 사용한다. 서명 이력 게시·광고·신호 교환 등 일반 요청에는 별도 분당 120회 한도가 적용된다. 429는 권한 또는 최신성 증거가 될 수 없다.
+
+### 두 Recorder의 실제 ICE 경로 관찰
+
+서로 다른 시험망에 배포한 동일 커밋의 Recorder 두 대에서 시계를 동기화하고 신뢰된 HTTPS와 별도 QA 계정을 준비한다. 운영 계정·데이터를 사용하지 않는다. 로컬 검증 장비의 `web`에서 `npm ci`와 `npx playwright install chromium` 후 다음 명령에 실제 40자리 커밋과 두 HTTPS origin을 넣는다. 경로나 자격 증명은 넣지 않는다.
+
+```sh
+node scripts/observe-peer-route.mjs "$SHA" direct "$ORIGIN_A" "$ORIGIN_B"
+node scripts/observe-peer-route.mjs "$SHA" relay "$ORIGIN_A" "$ORIGIN_B"
+```
+
+매번 열린 두 격리 브라우저에서 주소를 확인하고 시스템 조회와 설정 권한이 있는 계정으로 로그인한다. 제품 UI에서 두 노드를 연결한 뒤 터미널에 READY를 입력한다. 릴레이 시험 전에는 별도 시험망에서 직접 경로를 차단하고 외부 TURN을 거쳐 재연결한다. 강제 릴레이 시험과 실제 직접 연결 실패 후 대체 경로 시험을 구분한다.
+
+도구는 5초 간격으로 3회 두 노드의 빌드 커밋, 신원·위임 목록, 상대 세션 및 ICE 경로를 대조한다. 성공 시 시각·커밋·경로·표본 수만 출력한다. 단일 호스트에서도 이 검사는 통과할 수 있다. 물리 장비 분리, NAT 구성, TURN 실제 중계량, Witness 최신성, 재생 성공은 별도 증거가 필요하다.

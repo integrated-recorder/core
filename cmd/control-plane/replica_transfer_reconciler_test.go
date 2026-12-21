@@ -41,7 +41,7 @@ func TestReplicaTransferReconcilerResumesOnlyExplicitlyAcceptedLiveLeases(t *tes
 	identityState, localInfo, sourceID := replicaTransferIdentityFixture(t, identityID, now)
 	chain := []authority.SignedGrant{{Grant: authority.Grant{
 		SubjectID: ownerID, Audience: authority.Principal{Kind: authority.PrincipalNode, ID: localInfo.NodeID},
-		ArchiveID: archiveID, SnapshotID: snapshotID, Actions: []string{"archive.replicate"},
+		ArchiveID: archiveID, SnapshotID: snapshotID, Actions: []string{"archive.replicate"}, ExpiresAt: now.Add(2 * time.Hour).Format(time.RFC3339),
 	}}}
 
 	items := []lease.Lease{
@@ -60,6 +60,7 @@ func TestReplicaTransferReconcilerResumesOnlyExplicitlyAcceptedLiveLeases(t *tes
 	gate.MarkSourceVerified(items[4].Offer.Offer.LeaseID, items[4].OfferHash)
 	var imported []string
 	reconciler := &replicaTransferReconciler{
+		clock:    func() time.Time { return now },
 		leases:   replicaTransferLeaseFixture{items: items, tombstones: []lease.TombstoneRecord{tombstone}},
 		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID}, found: true},
 		resolve: func(candidateIdentityID, _ string, _ time.Time) (authority.IdentityState, error) {
@@ -127,7 +128,31 @@ func TestReplicaTransferReconcilerResumesOnlyExplicitlyAcceptedLiveLeases(t *tes
 	}
 }
 
+type transferConnectHook struct {
+	*fakePeerConnectionManager
+	connected func()
+}
+
+func (p transferConnectHook) Connect(ctx context.Context, identity, node string) error {
+	if err := p.fakePeerConnectionManager.Connect(ctx, identity, node); err != nil {
+		return err
+	}
+	p.connected()
+	return nil
+}
+
 func TestReplicaTransferReconcilerResumesCrossIdentityLeaseUnderOwnerController(t *testing.T) {
+
+	exerciseTransferConnect(t, "")
+}
+
+func TestReplicaTransferRechecksAfterConnection(t *testing.T) {
+	for _, change := range []string{"expired", "clock rollback", "local revoked", "resolve error", "grant revoked", "tombstone", "lease replaced", "rekey", "grant deadline", "identity deadline", "lease deadline", "canceled"} {
+		t.Run(change, func(t *testing.T) { exerciseTransferConnect(t, change) })
+	}
+}
+
+func exerciseTransferConnect(t *testing.T, change string) {
 	providerIdentityID := "gi_provideridentity000000"
 	sourceIdentityID := "gi_sourceidentity00000000"
 	ownerID := "os_crossidentity00000000"
@@ -140,11 +165,12 @@ func TestReplicaTransferReconcilerResumesCrossIdentityLeaseUnderOwnerController(
 	item := replicaTransferLeaseFixtureItem("rl_"+strings.Repeat("x", 22), lease.StatusAccepted, providerInfo.NodeID, sourceNodeID, ownerID, archiveID, snapshotID, now.Add(time.Hour))
 	chain := []authority.SignedGrant{{Grant: authority.Grant{
 		SubjectID: ownerID, Audience: authority.Principal{Kind: authority.PrincipalNode, ID: providerInfo.NodeID},
-		ArchiveID: archiveID, SnapshotID: snapshotID, Actions: []string{"archive.replicate"},
+		ArchiveID: archiveID, SnapshotID: snapshotID, Actions: []string{"archive.replicate"}, ExpiresAt: now.Add(2 * time.Hour).Format(time.RFC3339),
 	}}}
 	peers := &fakePeerConnectionManager{sessions: []peerapi.SessionInfo{{IdentityID: sourceIdentityID, NodeID: sourceNodeID}}, connectErr: map[string]error{}}
 	var imported bool
 	reconciler := &replicaTransferReconciler{
+		clock:    func() time.Time { return now },
 		leases:   replicaTransferLeaseFixture{items: []lease.Lease{item}},
 		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: providerIdentityID}, found: true},
 		resolve: func(identityID, _ string, _ time.Time) (authority.IdentityState, error) {
@@ -183,6 +209,73 @@ func TestReplicaTransferReconcilerResumesCrossIdentityLeaseUnderOwnerController(
 			return item, nil
 		},
 	}
+	if change != "" {
+		peers.sessions = nil
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		connected := false
+		at := now
+		reconciler.clock = func() time.Time { return at }
+		reconciler.peers = transferConnectHook{peers, func() {
+			connected = true
+			switch change {
+			case "grant deadline", "identity deadline", "lease deadline":
+				if change == "grant deadline" {
+					chain[0].Grant.ExpiresAt = now.Add(time.Second).Format(time.RFC3339)
+				}
+				if change == "identity deadline" {
+					sourceState.FreshUntil = now.Add(time.Second)
+				}
+				reconciler.authorize = func(string, []authority.SignedGrant, time.Time, authority.Principal, string, string, string) error {
+					at = now.Add(time.Second)
+					if change == "lease deadline" {
+						at = now.Add(time.Hour)
+					}
+					return nil
+				}
+			case "canceled":
+				reconciler.authorize = func(string, []authority.SignedGrant, time.Time, authority.Principal, string, string, string) error {
+					cancel()
+					return nil
+				}
+			case "expired":
+				at = now.Add(time.Hour)
+			case "clock rollback":
+				at = now.Add(-time.Second)
+			case "local revoked":
+				delete(providerState.CurrentKeys, authority.PrincipalNode+":"+providerInfo.NodeID)
+			case "resolve error":
+				old := reconciler.resolve
+				reconciler.resolve = func(id, head string, at time.Time) (authority.IdentityState, error) {
+					if id == sourceIdentityID {
+						return sourceState, errors.New("stale resolver result")
+					}
+					return old(id, head, at)
+				}
+			case "grant revoked":
+				reconciler.authorize = func(string, []authority.SignedGrant, time.Time, authority.Principal, string, string, string) error {
+					return authority.ErrDenied
+				}
+			case "tombstone":
+				reconciler.leases = replicaTransferLeaseFixture{items: []lease.Lease{item}, tombstones: []lease.TombstoneRecord{{Signed: lease.SignedTombstone{Tombstone: lease.Tombstone{ArchiveID: archiveID}}}}}
+			case "lease replaced":
+				replacement := item
+				replacement.Revision = "2"
+				reconciler.leases = replicaTransferLeaseFixture{items: []lease.Lease{replacement}}
+			case "rekey":
+				old := reconciler.ownerSnapshot
+				reconciler.ownerSnapshot = func(id string, at time.Time) (authority.AuthoritySnapshot, error) {
+					owner, err := old(id, at)
+					owner.RekeyRequiredArchives = map[string]struct{}{archiveID: {}}
+					return owner, err
+				}
+			}
+		}}
+		if err := reconciler.Reconcile(ctx, now); err == nil || !connected || imported {
+			t.Fatalf("connected=%v imported=%v err=%v", connected, imported, err)
+		}
+		return
+	}
 	if err := reconciler.Reconcile(context.Background(), now); err != nil {
 		t.Fatalf("cross-identity accepted lease did not resume: %v", err)
 	}
@@ -204,10 +297,11 @@ func TestReplicaTransferReconcilerRetriesActiveLeaseSourceVerificationAfterResta
 	peers := &fakePeerConnectionManager{sessions: []peerapi.SessionInfo{{IdentityID: identityID, NodeID: sourceID}}, connectErr: map[string]error{}}
 	chain := []authority.SignedGrant{{Grant: authority.Grant{
 		SubjectID: ownerID, Audience: authority.Principal{Kind: authority.PrincipalNode, ID: localInfo.NodeID},
-		ArchiveID: archiveID, SnapshotID: snapshotID, Actions: []string{"archive.replicate"},
+		ArchiveID: archiveID, SnapshotID: snapshotID, Actions: []string{"archive.replicate"}, ExpiresAt: now.Add(2 * time.Hour).Format(time.RFC3339),
 	}}}
 	build := func(gate *replication.ImportGate, importer func(context.Context, string, peerapi.RequestScope, string, string, string) (lease.Lease, error)) *replicaTransferReconciler {
 		return &replicaTransferReconciler{
+			clock:  func() time.Time { return now },
 			leases: store, identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID}, found: true},
 			resolve: func(string, string, time.Time) (authority.IdentityState, error) { return identityState, nil },
 			ownerSnapshot: func(subjectID string, _ time.Time) (authority.AuthoritySnapshot, error) {
@@ -264,7 +358,7 @@ func TestReplicaTransferReconcilerRotatesBoundedRetriesAndRequiresCurrentCapabil
 	identityState, localInfo, sourceID := replicaTransferIdentityFixture(t, identityID, now)
 	chain := []authority.SignedGrant{{Grant: authority.Grant{
 		SubjectID: ownerID, Audience: authority.Principal{Kind: authority.PrincipalNode, ID: localInfo.NodeID},
-		ArchiveID: archiveID, SnapshotID: snapshotID, Actions: []string{"archive.replicate"},
+		ArchiveID: archiveID, SnapshotID: snapshotID, Actions: []string{"archive.replicate"}, ExpiresAt: now.Add(2 * time.Hour).Format(time.RFC3339),
 	}}}
 	items := []lease.Lease{
 		replicaTransferLeaseFixtureItem("rl_0000000000000000000011", lease.StatusAccepted, localInfo.NodeID, sourceID, ownerID, archiveID, snapshotID, now.Add(time.Hour)),
@@ -275,6 +369,7 @@ func TestReplicaTransferReconcilerRotatesBoundedRetriesAndRequiresCurrentCapabil
 	var imported []string
 	allowCapability := true
 	reconciler := &replicaTransferReconciler{
+		clock:    func() time.Time { return now },
 		leases:   replicaTransferLeaseFixture{items: items},
 		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID}, found: true},
 		resolve:  func(string, string, time.Time) (authority.IdentityState, error) { return identityState, nil },
@@ -309,6 +404,19 @@ func TestReplicaTransferReconcilerRotatesBoundedRetriesAndRequiresCurrentCapabil
 	if !reflect.DeepEqual(imported, []string{"rl_0000000000000000000011", "rl_0000000000000000000012", "rl_0000000000000000000013", "rl_0000000000000000000011"}) {
 		t.Fatalf("retry rotation=%v", imported)
 	}
+	// The second connected peer must not resume on the first lease's time.
+	at := now
+	reconciler.clock = func() time.Time { return at }
+	imported = nil
+	reconciler.importReplica = func(_ context.Context, _ string, _ peerapi.RequestScope, _, _, id string) (lease.Lease, error) {
+		imported = append(imported, id)
+		at = now.Add(time.Hour)
+		return lease.Lease{}, errors.New("delayed transfer")
+	}
+	if err := reconciler.Reconcile(t.Context(), now); err == nil || len(imported) != 1 {
+		t.Fatalf("expired batch resumed %v err=%v", imported, err)
+	}
+	at = now
 	allowCapability = false
 	before := len(imported)
 	if err := reconciler.Reconcile(context.Background(), now); err == nil {

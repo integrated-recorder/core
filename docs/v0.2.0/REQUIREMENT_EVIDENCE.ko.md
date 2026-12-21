@@ -19,6 +19,8 @@
 
 ## 실행 증거
 
+- M7 자동 복제 재개 (조정기 단위). `TestReplicaTransferRechecksAfterConnection`은 연결 중 권한·계약·Tombstone 변경, 조회 중 만료 및 취소 등 12개 조건에서 import 호출을 차단한다. `TestReplicaTransferReconcilerRotatesBoundedRetriesAndRequiresCurrentCapability`는 앞선 전송 지연으로 만료된 다음 작업을 건너뛴다. `go test -race -count=50 ./cmd/control-plane -run TestReplicaTransfer` 통과. 실제 WAN 지연이나 하위 저장소의 최종 게시를 검증하는 시험은 아니다.
+
 - M6/M7 삭제 결정 영속화 (로컬). `TestReplicaTombstoneRouteRejectsRevocationDuringSignatureCheck`에서 서명 확인 중 두 번째 권한 저장소 핸들이 폐기 이벤트를 기록한다. `7cc0ff43`에서는 HTTP 200·결정 1건·전달 1건, 수정 후 403·0건·0건. `TestTombstoneRequiresAuthorityThroughPublication`은 생성/수신 양쪽의 권한 폐기와 Witness 준비 거부를 주입한다. 두 테스트 `go test -race -count=3` 통과. 로컬 권한 잠금과 관측한 체크포인트 범위에 한정하며, 미수신 원격 폐기나 물리 삭제를 입증하지 않는다.
 
 현재 추가 M7 보완: 교차 Identity 피어의 복제 Offer 조회 및 명시적 import API를 연결했다. 수신 신원은 요청 본문이 아니라 고유한 인증 peer session에서 얻고, 양쪽 Identity freshness와 Node 위임, 원격 OwnerSubject의 archive claim 및 수신 Node 대상 현재 Capability를 재검증한다. UI는 연결된 신원/Node와 동기화된 OwnerSubject를 선택해 사용자가 직접 Offer를 조회·수락하도록 하고 모호한 중복 세션은 경고하며 숨긴다. 서로 다른 서명 Identity 2개와 Discovery mirror 2개 fixture에서 offer scope, remote Node revocation 및 ambiguous session 거부를 확인했다. 갱신된 Lease의 재시작 source verification이 최초 Offer 만료 뒤에도 provider-receipted 갱신 만료까지 유지되도록 transfer reconciler도 수정했다. 전체 Go short/race, `go vet`, `go build`, 웹 60 files / 290 tests, typecheck, lint, production build 통과. 이는 fixture 및 local product 경로 검증이며 독립 Recorder 네트워크 전송, 실제 import HTTP/UI E2E, 외부 Discovery 운영 acceptance는 미완료이므로 M7은 LOCALLY VERIFIED 범위로만 남는다.

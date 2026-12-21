@@ -212,8 +212,31 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 	if err := client.VerifyFreshness(context.Background(), identitywitness.GlobalIdentity, identityID, genesisSummary.Sequence, genesisSummary.HeadHash, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
 		t.Fatalf("two stale witnesses outvoted restarted successor: %v", err)
 	}
-	rejectWrites[1].Store(false)
+	// Commit on 0 and 2 while 1 is offline. Rolling back only 2
+	// now erases the intersection between the committed and stale quorums.
+	rejectReads[1].Store(true)
 	rejectWrites[2].Store(false)
+	if err := advance(); err != nil {
+		t.Fatalf("commit successor on two witnesses: %v", err)
+	}
+	rejectReads[1].Store(false)
+	current := nodes[2].Load()
+	rolledBack, err := Open(oldRoot, current.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRestore(rolledBack, inventory, identitywitness.ErrConflict)
+	// Simulate bypassing the operator's isolation requirement. Even with
+	// the current peer offline, restore must exclude its own stale vote.
+	nodes[2].Store(rolledBack)
+	rejectReads[0].Store(true)
+	checkRestore(rolledBack, inventory, identitywitness.ErrQuorum)
+	if err := client.VerifyFreshness(t.Context(), identitywitness.GlobalIdentity, identityID, "1", nextHead, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
+		t.Fatalf("stale quorum accepted expected successor: %v", err)
+	}
+	rejectReads[0].Store(false)
+	nodes[2].Store(current)
+	rejectWrites[1].Store(false)
 	if err := advance(); err != nil {
 		t.Fatalf("retry partial publication: %v", err)
 	}

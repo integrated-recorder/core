@@ -19,6 +19,9 @@
 
 ## 실행 증거
 
+- M5/M6/M8 `8dc155a1` macOS arm64. 공급 기한 누락·만료 직후 복원 POST 시도와 대체 공급자 기한 종료 후 DEK 잔류를 재현했다(수정 전 Vitest 3건 실패). 수정 후 전체 Vitest 405/405, 타입 검사·린트·빌드, `go test -race -count=2 -run 'TestTransferSessionKeyRequiresConcurrentSupplierAndViewGrants|PeerArchive' ./internal/peerapi ./internal/server`, Chrome `IR_E2E_REKEY_TRANSFER=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 통과. 공급 기한 경계는 단위 시험, 정상 소유권 이전 및 공급 폐기는 동일 호스트 다중 프로세스 시험이다. 브라우저의 타이머 지연과 미관측 원격 변경에 대해 즉각적인 회수를 보장하지 않는다.
+- `ee460520` [CI](https://github.com/integrated-recorder/core/actions/runs/50790416925) 6/6 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50790416602) 2/2 통과. 공급자 폐기 반영 후 기한 검사 추가 이전 기준이다.
+
 - M5/M6/M8 `69ed5ae2` macOS arm64. 이전에는 재생 탭 자체를 관리 화면으로 전환해 폐기 효과를 구분할 수 없었다. 별도 탭에서 이전 제어자의 공급 권한을 폐기한 후에도 재생 탭의 영상 주소가 15초 이상 남고, 공급 권한이 사라진 직후 복원 요청을 시도하는 단위 시험도 실패했다. 수정 후 `IR_E2E_REKEY_TRANSFER=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 1/1 통과. 조회 grant 유지, 공급 후보 제외, 재생 종료, 영상 주소·키 세대 표시 제거, 기존 head·manifest·암호문 요청 거부를 확인했다. 로컬 TURN/WebKit 수신기 1/1, Vitest 402/402, 타입 검사·린트·빌드 및 `go test -race -short -count=1 ./internal/server ./internal/peerapi` 통과. 동일 호스트에서 관측한 폐기이며 이미 전달한 바이트의 원격 회수나 전역 최신성을 보장하지 않는다.
 
 - `58fa639d` [CI](https://github.com/integrated-recorder/core/actions/runs/50788412163) 6/6, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50788412206) 2/2 통과. 공급자별 권한 검사 추가 이전 기준이다.

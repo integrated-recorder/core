@@ -254,6 +254,12 @@ func TestChangedSourceIdentityAtSameSequenceStartsStablePresentationEpoch(t *tes
 }
 
 func TestSegmentHTTPStatusRefreshReplacesSourceAndRetriesLatestPlaylist(t *testing.T) {
+	t.Run("immediate forbidden", func(t *testing.T) { checkSegmentRefresh(t, false) })
+	t.Run("repoll before forbidden", func(t *testing.T) { checkSegmentRefresh(t, true) })
+}
+
+func checkSegmentRefresh(t *testing.T, delayForbidden bool) {
+	repoll := make(chan struct{})
 	const oldHeader = "Bearer old-proof"
 	const newHeader = "Bearer fresh-proof"
 	payload := []byte{0xff, 0x00, 0x43, 0x80}
@@ -261,10 +267,19 @@ func TestSegmentHTTPStatusRefreshReplacesSourceAndRetriesLatestPlaylist(t *testi
 	server := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/old.m3u8":
-			oldManifest.Add(1)
+			if oldManifest.Add(1) == 2 {
+				close(repoll)
+			}
 			_, _ = fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:4\n#EXTINF:1,old\nold.ts\n")
 		case "/old.ts":
 			oldSegment.Add(1)
+			if delayForbidden {
+				select {
+				case <-repoll:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			if r.Header.Get("Authorization") != oldHeader {
 				http.Error(w, "old auth missing", http.StatusUnauthorized)
 				return
@@ -289,6 +304,7 @@ func TestSegmentHTTPStatusRefreshReplacesSourceAndRetriesLatestPlaylist(t *testi
 		}
 	}))
 	defer server.Close()
+	defer server.CloseClientConnections()
 	policy := &adapterproto.RefreshPolicy{OnHTTPStatus: []int{http.StatusForbidden}}
 	requestPolicy := &adapterproto.RequestPolicy{HeaderForwarding: &adapterproto.HeaderForwardingPolicy{Mode: adapterproto.HeaderForwardingAllowlist, Origins: []string{server.URL}}}
 	resolver := &refreshingResolver{
@@ -299,7 +315,23 @@ func TestSegmentHTTPStatusRefreshReplacesSourceAndRetriesLatestPlaylist(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewManager(store, server.Client(), resolver, func(context.Context, string) error { return nil })
+	// Detect a return to the obsolete source at dispatch, independent of
+	// HTTP handler ordering or the completion of an already in-flight poll.
+	var refreshed, stalePoll atomic.Bool
+	client := server.Client()
+	transport := client.Transport
+	client.Transport = testRoundTripper(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/new.m3u8":
+			refreshed.Store(true)
+		case "/old.m3u8":
+			if refreshed.Load() {
+				stalePoll.Store(true)
+			}
+		}
+		return transport.RoundTrip(req)
+	})
+	manager, err := NewManager(store, client, resolver, func(context.Context, string) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,10 +347,12 @@ func TestSegmentHTTPStatusRefreshReplacesSourceAndRetriesLatestPlaylist(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Once the refreshed segment is committed, the live worker may observe one
-	// more manifest poll before Stop wins its race with the polling timer. That
-	// poll does not retry the source refresh or fetch the segment again.
-	if resolver.calls.Load() != 1 || oldManifest.Load() != 1 || oldSegment.Load() != 1 || newManifest.Load() < 1 || newSegment.Load() != 1 {
+	// The live playlist can be polled again while the first segment is
+	// awaiting its 403. Neither source may fetch its media twice.
+	if !refreshed.Load() || stalePoll.Load() {
+		t.Fatal("manifest dispatch did not switch permanently to the refreshed source")
+	}
+	if resolver.calls.Load() != 1 || oldManifest.Load() < 1 || oldSegment.Load() != 1 || newManifest.Load() < 1 || newSegment.Load() != 1 {
 		t.Fatalf("refresh/request counts = refresh:%d old manifest:%d old segment:%d new manifest:%d new segment:%d", resolver.calls.Load(), oldManifest.Load(), oldSegment.Load(), newManifest.Load(), newSegment.Load())
 	}
 	if len(stopped.Tracks["main"].Segments) != 1 {

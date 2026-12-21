@@ -544,3 +544,9 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 - M7 badc6baf · LOCALLY VERIFIED. peerapi/replication/lease 및 cmd/control-plane의 Go race 검사 통과. Pion 통합에서 갱신과 재시작 후 재전송 시 로컬 복구 봉투 누락·변조를 거부한다. 외부망 검증은 별도다.
 - M8 9e3f98ed · LOCALLY VERIFIED. web의 376개 테스트와 타입 검사·린트·빌드 통과. 합의된 Snapshot의 키 공급자 선택 중 빈 결과 또는 명시적 peer timeout만 다음 후보를 허용한다. 권한 실패 및 키 선택 후에는 전환하지 않는다.
 - M9 c517299f · PARTIAL. TestUpgradeRecoveryFixture 통과, Linux amd64 테스트 바이너리 빌드 성공. RC12 전환 이후 합성 암호문·서명 봉투·게시 사본을 생성하고 컨테이너 재생성과 오프라인 백업 복구 뒤 원본 바이트를 확인하는 Docker 단계를 추가했다. 로컬 설치기 검사 56건 통과, Docker 1건 제외. CI 실행 및 실제 사용자 데이터 이전은 별도 증거가 필요하다.
+
+### M7–M9 갱신 중 누락 봉투 수리와 재연결
+
+- `7df9b990e57bfc4be9cfc8dceaf95236fa09243f` · [CI](https://github.com/integrated-recorder/core/actions/runs/50763376186) 6개 성공. [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50763376269) 개발 작업 2개 성공, 과거 브랜치 작업 4개 제외. RC12 설치→개발 이미지 업그레이드 후 생성한 합성 암호문·봉투·게시 사본의 재생성 및 오프라인 복구를 포함한다. 실제 사용자 설치와 독립 운영 Witness 복원은 미검증.
+- `ce52ac23beb2f036463406782033fc7f84bbaa10` · LOCALLY VERIFIED. macOS에서 원본 갱신 대기 중 전체 import 재시도가 checkpoint에서 거부됨을 확인했다. 별도 봉투 복구 경로로 `TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot` race 3회, `TestRepairEnvelopeFencesPendingTerm` race 5회 성공. 서명 충돌 파일은 자동 교체하지 않는다. peerapi·lease·replication·control-plane 일반 및 race 검사, 전체 vet/build 성공.
+- 같은 제품 코드에서 web 검사 381개와 typecheck/lint/build 성공. `IR_E2E_RELAY_ONLY=1 IR_E2E_WEBKIT_RECEIVER=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 1건 통과. 기존 공급자만 재접속하고 Epoch가 변경된 경우 재생을 거부하는 조건은 UI 단위시험이 검증한다. 로컬 TURN과 데스크톱 WebKit이며 외부망이나 물리 iPhone 시험이 아니다.

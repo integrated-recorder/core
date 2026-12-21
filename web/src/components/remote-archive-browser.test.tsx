@@ -280,7 +280,7 @@ describe('remote archive browser', () => {
     expect(screen.getByRole('button', { name: '스냅샷 목록 불러오기' })).toBeEnabled()
   })
 
-  it('walks the immutable snapshot predecessor chain under the same archive capability', async () => {
+  it.each([false, true])('walks the predecessor chain under the same capability (one peer unavailable: %s)', async unavailable => {
     const previousID = `snap_${'b'.repeat(64)}`
     vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
     vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
@@ -291,6 +291,9 @@ describe('remote archive browser', () => {
       if (path === '/api/peer-archives/capabilities') return new Response(JSON.stringify(capabilities()), { status: 200, headers: { 'Content-Type': 'application/json' } })
       const requestedNode = path.match(/^\/api\/peer-archives\/([^/]+)\//u)?.[1] ?? ''
       if (path.includes('/head?')) return new Response(JSON.stringify(head(requestedNode, `snap_${'c'.repeat(64)}`, 5, previousID)), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      if (unavailable && requestedNode === nodeA && path.includes(`/snapshots/${previousID}?`)) {
+        return Response.json({ code: 'peer_unavailable', message: 'unavailable' }, { status: 503 })
+      }
       if (path.includes(`/snapshots/${previousID}?`)) return new Response(JSON.stringify(head(requestedNode, previousID, 4)), { status: 200, headers: { 'Content-Type': 'application/json' } })
       return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } })
     }))
@@ -305,6 +308,7 @@ describe('remote archive browser', () => {
     expect(recovery).toBeDisabled()
     expect(passkey).toBeDisabled()
     expect(await screen.findByText('스냅샷 4 · 객체 1개')).toBeInTheDocument()
+    if (unavailable) expect(screen.getByText('응답한 복제본 1/2개만 확인했습니다. 응답하지 않은 노드는 비교되지 않았습니다.')).toBeInTheDocument()
     expect(recovery).toBeEnabled()
     expect(passkey).toBeEnabled()
     const historicalRequests = calls.filter(path => path.includes(`/snapshots/${previousID}?`))
@@ -340,15 +344,20 @@ describe('remote archive browser', () => {
     expect(screen.queryByText('스냅샷 4 · 객체 1개')).not.toBeInTheDocument()
   })
 
-  it('refuses to auto-select when connected replicas report different immutable snapshots', async () => {
+  it.each(['snapshot', 'node', 'archive'])('refuses to auto-select when connected heads disagree on %s', async mismatch => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const path = String(input)
       if (path === '/api/peer-archives/capabilities') {
         return new Response(JSON.stringify(capabilities()), { status: 200, headers: { 'Content-Type': 'application/json' } })
       }
       const requestedNode = path.match(/^\/api\/peer-archives\/([^/]+)\/head/u)?.[1] ?? ''
-      const snapshotID = requestedNode === nodeA ? `snap_${'a'.repeat(64)}` : `snap_${'b'.repeat(64)}`
-      return new Response(JSON.stringify(head(requestedNode, snapshotID)), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      const response = head(requestedNode, `snap_${'a'.repeat(64)}`)
+      if (requestedNode === nodeB) {
+        if (mismatch === 'snapshot') response.snapshot.snapshot_id = `snap_${'b'.repeat(64)}`
+        if (mismatch === 'node') response.node_id = nodeA
+        if (mismatch === 'archive') response.snapshot.content.archive_id = `arc_${'x'.repeat(22)}`
+      }
+      return new Response(JSON.stringify(response), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }))
     renderBrowser()
 
@@ -377,7 +386,7 @@ describe('remote archive browser', () => {
     expect(screen.queryByText(/스냅샷 5/u)).not.toBeInTheDocument()
   })
 
-  it('refuses historical snapshots with matching content but different predecessor links', async () => {
+  it.each(['predecessor', 'sequence', 'sequence on both peers'])('refuses matching historical content with an inconsistent %s', async mismatch => {
     const selectedPreviousID = `snap_${'b'.repeat(64)}`
     const predecessorA = `snap_${'a'.repeat(64)}`
     const predecessorB = `snap_${'c'.repeat(64)}`
@@ -392,8 +401,9 @@ describe('remote archive browser', () => {
       if (path.includes('/head?')) {
         return new Response(JSON.stringify(head(requestedNode, `snap_${'d'.repeat(64)}`, 5, selectedPreviousID)), { status: 200, headers: { 'Content-Type': 'application/json' } })
       }
-      const predecessor = requestedNode === nodeA ? predecessorA : predecessorB
-      return new Response(JSON.stringify(head(requestedNode, selectedPreviousID, 4, predecessor)), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      const predecessor = mismatch === 'predecessor' && requestedNode === nodeB ? predecessorB : predecessorA
+      const sequence = mismatch === 'sequence on both peers' || (mismatch === 'sequence' && requestedNode === nodeB) ? 3 : 4
+      return new Response(JSON.stringify(head(requestedNode, selectedPreviousID, sequence, predecessor)), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }))
     renderBrowser()
 
@@ -876,7 +886,7 @@ describe('remote archive browser', () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const path = String(input)
       if (path === '/api/peer-archives/capabilities') return new Response(JSON.stringify(capabilities()), { status: 200, headers: { 'Content-Type': 'application/json' } })
-      if (path.includes('/head?')) return new Response(JSON.stringify(head(nodeA)), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      if (path.includes('/head?')) return new Response(JSON.stringify(head(path.includes(`/${nodeB}/`) ? nodeB : nodeA)), { status: 200, headers: { 'Content-Type': 'application/json' } })
       if (path.includes('/key-epochs?')) return new Response(JSON.stringify({ node_id: nodeA, archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, key_epochs: ['7'] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
       if (path.includes('/manifest?')) return new Response(JSON.stringify({ replica_manifest_version: 'ir.replica-manifest/1', archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, key_epoch: '7', objects: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
       if (path.includes('/key-envelope?')) return new Response(JSON.stringify({ envelope_version: 'ir.key-envelope/1' }), { status: 200, headers: { 'Content-Type': 'application/json' } })

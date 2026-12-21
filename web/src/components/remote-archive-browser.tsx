@@ -67,8 +67,7 @@ async function resolvePeerArchiveHead(
 
   const results = await Promise.allSettled(peers.map(async session => {
     const response = await peerArchivesAPI.head(session.node_id, grant.owner_subject_id, grant.archive_id, grant.grant_hash)
-    if (response.node_id !== session.node_id) throw new TypeError('peer archive response identity does not match the requested Node')
-    return { response, peerIdentityID: session.identity_id }
+    return { response, session }
   }))
   const heads = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
   if (heads.length === 0) throw new Error('No connected archive replica returned a verified snapshot.')
@@ -76,7 +75,9 @@ async function resolvePeerArchiveHead(
   const first = heads[0]
   if (!first) throw new Error('No connected archive replica returned a verified snapshot.')
   const firstSnapshot = first.response.snapshot
-  if (heads.some(item => item.response.snapshot.snapshot_id !== firstSnapshot.snapshot_id ||
+  if (heads.some(item => item.response.node_id !== item.session.node_id ||
+    item.response.snapshot.content.archive_id !== grant.archive_id ||
+    item.response.snapshot.snapshot_id !== firstSnapshot.snapshot_id ||
     item.response.snapshot.content_hash !== firstSnapshot.content_hash ||
     item.response.snapshot.sequence !== firstSnapshot.sequence ||
     item.response.snapshot.previous_snapshot_id !== firstSnapshot.previous_snapshot_id)) {
@@ -84,7 +85,7 @@ async function resolvePeerArchiveHead(
   }
   return {
     ...first.response,
-    peerIdentityID: first.peerIdentityID,
+    peerIdentityID: first.session.identity_id,
     checkedReplicaCount: heads.length,
     unavailableReplicaCount: results.length - heads.length,
   }
@@ -101,22 +102,22 @@ async function resolvePeerArchiveSnapshot(
 
   const results = await Promise.allSettled(peers.map(async session => {
     const response = await peerArchivesAPI.snapshot(session.node_id, grant.owner_subject_id, grant.archive_id, grant.grant_hash, snapshotID)
-    if (response.node_id !== session.node_id || response.snapshot.snapshot_id !== snapshotID ||
-      response.snapshot.sequence !== expectedSequence || response.snapshot.content.archive_id !== grant.archive_id) {
-      throw new TypeError('peer archive snapshot does not match its immutable predecessor reference')
-    }
-    return { response, peerIdentityID: session.identity_id }
+    return { response, session }
   }))
   const snapshots = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
   if (snapshots.length === 0) throw new Error('No connected archive replica returned the requested historical snapshot.')
   const first = snapshots[0]
   if (!first) throw new Error('No connected archive replica returned the requested historical snapshot.')
-  if (snapshots.some(item => item.response.snapshot.content_hash !== first.response.snapshot.content_hash ||
-    item.response.snapshot.sequence !== first.response.snapshot.sequence ||
+  // A conflicting response must not be counted as an unreachable peer.
+  if (snapshots.some(item => item.response.node_id !== item.session.node_id ||
+    item.response.snapshot.snapshot_id !== snapshotID ||
+    item.response.snapshot.content.archive_id !== grant.archive_id ||
+    item.response.snapshot.content_hash !== first.response.snapshot.content_hash ||
+    item.response.snapshot.sequence !== expectedSequence ||
     item.response.snapshot.previous_snapshot_id !== first.response.snapshot.previous_snapshot_id)) {
     throw new Error('Connected archive replicas disagree about the immutable snapshot history.')
   }
-  return { ...first.response, peerIdentityID: first.peerIdentityID, checkedReplicaCount: snapshots.length, unavailableReplicaCount: results.length - snapshots.length }
+  return { ...first.response, peerIdentityID: first.session.identity_id, checkedReplicaCount: snapshots.length, unavailableReplicaCount: results.length - snapshots.length }
 }
 
 export function RemoteArchiveBrowser() {

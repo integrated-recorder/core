@@ -140,6 +140,31 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 	if clock == nil {
 		clock = time.Now
 	}
+	// A pass may wait on another scan, and even a single object can
+	// require multiple network reads. Never reuse an earlier delegation
+	// across a change of command time.
+	refresh := func() error {
+		current := clock().UTC().Truncate(time.Second)
+		if current.Before(now) {
+			return replicaIntegrityReconcileError{stage: "readback"}
+		}
+		if current.After(now) {
+			now = current
+			state, resolveErr := r.resolve(identity.IdentityID, "", now)
+			if resolveErr != nil || !replicaOfferIdentityUsable(state, identity.IdentityID, now) ||
+				!equalPublicKey(state.CurrentKeys[authority.PrincipalNode+":"+info.NodeID], publicKey) {
+				return replicaIntegrityReconcileError{stage: "identity"}
+			}
+			// Witness resolution may itself outlive the lease or observation.
+			checked := clock().UTC().Truncate(time.Second)
+			if checked.Before(now) || !state.FreshUntil.After(checked) {
+				return replicaIntegrityReconcileError{stage: "identity"}
+			}
+			now = checked
+			identityState = state
+		}
+		return nil
+	}
 	sessions := r.peers.List()
 	candidates := make([]lease.Lease, 0)
 	currentIDs := make(map[string]struct{})
@@ -171,6 +196,9 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 			return ctx.Err()
 		}
 		offer := item.Offer.Offer
+		if err := refresh(); err != nil {
+			return err
+		}
 		if !item.CommittedExpiry().After(now) {
 			continue
 		}
@@ -213,7 +241,16 @@ func (r *replicaIntegrityReconciler) Reconcile(ctx context.Context, at time.Time
 		r.cursorID = offer.LeaseID
 		checkCtx, cancel := context.WithTimeout(ctx, replicaIntegrityCheckTimeout)
 		matches, checkErr := progress.verifyRemoteReplicaObjects(checkCtx, r.peers, session, r.resolve, r.node, identity.IdentityID,
-			identityState.HeadHash, info.NodeID, offer, chain, clock)
+			identityState.HeadHash, info.NodeID, offer, chain, clock, func(scope *peerapi.RequestScope) error {
+				if err := refresh(); err != nil {
+					return err
+				}
+				if !item.CommittedExpiry().After(now) {
+					return lease.ErrTransition
+				}
+				scope.IdentityHead = identityState.HeadHash
+				return nil
+			})
 		r.last[offer.LeaseID] = progress
 		checked++
 		if checkErr != nil {
@@ -276,7 +313,7 @@ func replicaIntegritySession(sessions []peerapi.SessionInfo, providerNodeID stri
 // changing the signed offer or lease revision always restarts at object zero.
 func (progress *replicaIntegrityCheck) verifyRemoteReplicaObjects(ctx context.Context, peers replicaIntegrityPeerSessions, session *peerapi.SessionInfo,
 	resolve authority.AuthorityIdentityResolver, signer peerapi.PeerCommandSigner, identityID, identityHead, sourceNodeID string,
-	offer lease.Offer, grantChain []authority.SignedGrant, clock func() time.Time) (bool, error) {
+	offer lease.Offer, grantChain []authority.SignedGrant, clock func() time.Time, refreshScope func(*peerapi.RequestScope) error) (bool, error) {
 	if ctx == nil || peers == nil || session == nil || signer == nil || identityID == "" || identityHead == "" || sourceNodeID == "" ||
 		offer.ProviderNodeID != session.NodeID || offer.ArchiveID == "" || offer.SnapshotID == "" || len(offer.EncryptedObjectSet) == 0 || clock == nil {
 		return false, errors.New("replica readback scope is invalid")
@@ -299,6 +336,11 @@ func (progress *replicaIntegrityCheck) verifyRemoteReplicaObjects(ctx context.Co
 	for ; progress.nextObject < len(offer.EncryptedObjectSet); progress.nextObject++ {
 		object := offer.EncryptedObjectSet[progress.nextObject]
 		matches, err := progress.readback.Confirm(ctx, object, func(offset, length int64) (io.ReadCloser, error) {
+			if refreshScope != nil {
+				if err := refreshScope(&scope); err != nil {
+					return nil, err
+				}
+			}
 			return peers.OpenCiphertextRange(ctx, session.NodeID, scope, offer.SnapshotID, object.ObjectID, keyEpoch, offset, length)
 		})
 		if err != nil || !matches {

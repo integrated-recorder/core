@@ -139,7 +139,7 @@ func TestVerifyRemoteReplicaObjectsReadsBoundedExactRanges(t *testing.T) {
 		EncryptedObjectSet: []lease.EncryptedObject{{ObjectID: "ob_aaaaaaaaaaaaaaaa", CiphertextSize: strconv.FormatInt(int64(len(data)), 10), CiphertextSHA256: "sha256:" + hex.EncodeToString(digest[:])}},
 	}
 	matched, err := new(replicaIntegrityCheck).verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
-		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, []authority.SignedGrant{{}}, func() time.Time { return time.Now() })
+		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, []authority.SignedGrant{{}}, func() time.Time { return time.Now() }, nil)
 	if err != nil || !matched {
 		t.Fatalf("matching remote objects: matched=%t err=%v", matched, err)
 	}
@@ -152,7 +152,7 @@ func TestVerifyRemoteReplicaObjectsReadsBoundedExactRanges(t *testing.T) {
 	peers = &replicaIntegrityRangeFixture{data: data, responses: [][]byte{data, nil}}
 	scan := func() (bool, error) {
 		return progress.verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
-			"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, []authority.SignedGrant{{}}, time.Now)
+			"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, []authority.SignedGrant{{}}, time.Now, nil)
 	}
 	if ok, err := scan(); ok || err == nil || peers.calls != 2 {
 		t.Fatalf("interrupted scan: %t %v %d", ok, err, peers.calls)
@@ -174,13 +174,13 @@ func TestVerifyRemoteReplicaObjectsDistinguishesMismatchFromUnavailable(t *testi
 	}
 	peers := &replicaIntegrityRangeFixture{data: data}
 	matched, err := new(replicaIntegrityCheck).verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
-		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, nil, func() time.Time { return time.Now() })
+		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, nil, func() time.Time { return time.Now() }, nil)
 	if err != nil || matched {
 		t.Fatalf("digest mismatch should be explicit: matched=%t err=%v", matched, err)
 	}
 	peers.err = io.ErrUnexpectedEOF
 	matched, err = new(replicaIntegrityCheck).verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
-		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, nil, func() time.Time { return time.Now() })
+		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, nil, func() time.Time { return time.Now() }, nil)
 	if err == nil || matched {
 		t.Fatalf("incomplete readback must remain unknown, not corruption: matched=%t err=%v", matched, err)
 	}
@@ -198,7 +198,7 @@ func TestVerifyRemoteReplicaObjectsUsesFreshClockAcrossLongScan(t *testing.T) {
 		EncryptedObjectSet: []lease.EncryptedObject{{ObjectID: "ob_aaaaaaaaaaaaaaaa", CiphertextSize: strconv.Itoa(len(data)), CiphertextSHA256: "sha256:" + hex.EncodeToString(digest[:])}},
 	}
 	matched, err := new(replicaIntegrityCheck).verifyRemoteReplicaObjects(context.Background(), peers, provider, nil, replicaIntegritySignerFixture{},
-		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, nil, func() time.Time { return *peers.clock })
+		"gi_bbbbbbbbbbbbbbbbbbbbbb", "head", "nd_source", offer, nil, func() time.Time { return *peers.clock }, nil)
 	if err != nil || !matched {
 		t.Fatalf("long readback with refreshed command time: matched=%t err=%v", matched, err)
 	}
@@ -307,6 +307,44 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 			}}, node: nodeStore, peers: peers, interval: time.Hour, clock: func() time.Time { return now },
 		}
 	}
+	for _, scenario := range []string{"expired", "revoked", "expired during read", "revoked during read", "expired in resolver", "rollback"} {
+		t.Run(scenario, func(t *testing.T) {
+			scan := buildReconciler()
+			current := now.Add(24 * time.Hour)
+			p := *peers
+			scan.peers = &p
+			wantCalls := 0
+			if scenario == "rollback" {
+				current = now.Add(-time.Second)
+			}
+			if scenario == "revoked" || scenario == "expired in resolver" {
+				current = now.Add(time.Minute)
+			}
+			if scenario == "expired during read" || scenario == "revoked during read" {
+				wantCalls = 1
+				current = now
+				p.clock, p.advance = &current, time.Minute
+				if scenario == "expired during read" {
+					p.advance = 24 * time.Hour
+				}
+			}
+			scan.clock = func() time.Time { return current }
+			scan.resolve = func(id, head string, at time.Time) (authority.IdentityState, error) {
+				state, err := resolver(id, head, at)
+				if scenario == "expired in resolver" && id == localIdentityID && at.After(now) {
+					current = now.Add(24 * time.Hour)
+				}
+				if id == localIdentityID && at.After(now) && (scenario == "revoked" || scenario == "revoked during read") {
+					state.CurrentKeys = nil
+				}
+				return state, err
+			}
+			err := scan.Reconcile(t.Context(), now)
+			if (err == nil) != (scenario == "expired") || p.calls != wantCalls || leaseStore.failures != 0 || (wantCalls == 0 && (scan.cursorID != "" || len(scan.last) != 0)) {
+				t.Fatalf("reads=%d failures=%d cursor=%q err=%v", p.calls, leaseStore.failures, scan.cursorID, err)
+			}
+		})
+	}
 	// A lease in its original term still uses its Offer authority.
 	initial := item
 	initial.Offer.GrantChain = item.Renewals[0].GrantChain
@@ -382,6 +420,7 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 			peers.responses = [][]byte{expected, large, large}
 		}
 		peers.objects = nil
+		scan.clock = func() time.Time { return now.Add(replicaIntegrityRetryInterval) }
 		if err := scan.Reconcile(t.Context(), now.Add(replicaIntegrityRetryInterval)); err != nil {
 			t.Fatal(err)
 		}
@@ -395,6 +434,7 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 		peers.objects = nil
 		peers.calls = 0
 		peers.responses = [][]byte{expected, large, large}
+		scan.clock = func() time.Time { return now.Add(2 * time.Hour) }
 		if err := scan.Reconcile(t.Context(), now.Add(2*time.Hour)); err != nil || !slices.Equal(peers.objects, []string{object.ObjectID, second.ObjectID, second.ObjectID}) {
 			t.Fatalf("next full scan: %v err=%v", peers.objects, err)
 		}
@@ -431,7 +471,12 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 		peers.responses = [][]byte{data, data}
 		observed = now.Add(offset)
 		retry := buildReconciler()
-		retry.clock = func() time.Time { return observed }
+		retry.clock = func() time.Time {
+			if offset < 0 && peers.calls < 2 {
+				return now
+			}
+			return observed
+		}
 		if err := retry.Reconcile(context.Background(), now); err == nil || peers.calls != 2 || leaseStore.failures != 0 || leaseStore.items[0].Status != lease.StatusActive {
 			t.Fatalf("unsafe damage transition at %s: err=%v reads=%d failures=%d", observed, err, peers.calls, leaseStore.failures)
 		}
@@ -447,6 +492,7 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 	peers.issued = nil
 	peers.err = io.ErrUnexpectedEOF
 	unavailableReconciler := buildReconciler()
+	unavailableReconciler.clock = func() time.Time { return now.Add(2 * time.Minute) }
 	if err := unavailableReconciler.Reconcile(context.Background(), now.Add(2*time.Minute)); err == nil {
 		t.Fatal("unavailable peer should produce a sanitized reconcile error")
 	}
@@ -456,9 +502,11 @@ func TestReplicaIntegrityReconcilerFailsOnlyVerifiedOutboundMismatch(t *testing.
 	if calls := peers.calls; calls != 1 {
 		t.Fatalf("unavailable readback calls=%d, want one range request", calls)
 	}
+	unavailableReconciler.clock = func() time.Time { return now.Add(6 * time.Minute) }
 	if err := unavailableReconciler.Reconcile(context.Background(), now.Add(6*time.Minute)); err != nil || peers.calls != 1 {
 		t.Fatalf("availability retry was not bounded by backoff: calls=%d err=%v", peers.calls, err)
 	}
+	unavailableReconciler.clock = func() time.Time { return now.Add(8 * time.Minute) }
 	if err := unavailableReconciler.Reconcile(context.Background(), now.Add(8*time.Minute)); err == nil || peers.calls != 2 {
 		t.Fatalf("availability retry did not resume after backoff: calls=%d err=%v", peers.calls, err)
 	}

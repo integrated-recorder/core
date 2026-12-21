@@ -405,3 +405,48 @@ func TestLookupRejectsQuorumThatExpiresDuringCollection(t *testing.T) {
 		t.Fatalf("accepted an expired quorum at lookup completion: %v", err)
 	}
 }
+
+func TestPublicationRetryRequiresFreshQuorumAfterPartialAcceptance(t *testing.T) {
+	trust, fixtures := newTestTrust(t, 2)
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	// Witnesses retain the history across client restarts. On the second
+	// attempt two witnesses have it, but only one acknowledges this PUT.
+	var accepted [3]atomic.Bool
+	var gets atomic.Int32
+	for _, attempt := range []struct {
+		online   [3]bool
+		wantErr  error
+		wantGets int32
+	}{
+		{[3]bool{true, false, false}, ErrQuorum, 0},
+		{[3]bool{false, true, false}, ErrQuorum, 0},
+		{[3]bool{true, true, false}, nil, 3},
+	} {
+		client := newHTTPTestClient(t, trust, fixtures, witnessRoundTripper(func(req *http.Request) (*http.Response, error) {
+			i := witnessIndex(req.URL.Hostname())
+			if req.Method == http.MethodGet {
+				gets.Add(1)
+			}
+			if !attempt.online[i] {
+				return nil, errors.New("witness offline")
+			}
+			if req.Method == http.MethodPut {
+				accepted[i].Store(true)
+				return publicationAckResponse(req, http.StatusOK, true, "7", testHead), nil
+			}
+			if !accepted[i].Load() {
+				return witnessResponse(req, http.StatusNotFound, ""), nil
+			}
+			return signedWitnessResponse(req, fixtures[i], GlobalIdentity, testIdentityID, "7", testHead, now)
+		}))
+		statuses, err := client.PublishHistory(context.Background(), GlobalIdentity, testIdentityID, "7", testHead, []byte(`{"history":[]}`), now)
+		if !errors.Is(err, attempt.wantErr) || gets.Load() != attempt.wantGets || len(statuses) != len(fixtures) {
+			t.Fatalf("online=%v statuses=%+v err=%v GETs=%d", attempt.online, statuses, err, gets.Load())
+		}
+		for i, status := range statuses {
+			if status.Success != attempt.online[i] || (status.Success && !accepted[i].Load()) {
+				t.Fatalf("online=%v unexpected status %+v", attempt.online, status)
+			}
+		}
+	}
+}

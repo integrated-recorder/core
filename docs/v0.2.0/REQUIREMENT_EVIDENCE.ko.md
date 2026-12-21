@@ -19,6 +19,9 @@
 
 ## 실행 증거
 
+- M7 `f6f9f549` 로컬 `go test -race -count=1` (internal/replication, internal/peerapi), replication vet, 전체 build 성공. 마지막 checkpoint 영속화와 임시 링크 제거 사이의 중단 상태를 파일로 재구성한 뒤 store를 다시 열었다. 재다운로드 없이 활성 lease 및 객체 검증 후 잔여 링크를 정리했고 다른 lease와 symlink 보호도 확인했다. 실제 전원 차단 시험은 아니다.
+- `f6e8f88a` [CI 6/6](https://github.com/integrated-recorder/core/actions/runs/50801474409), [Linux Docker 2/2](https://github.com/integrated-recorder/core/actions/runs/50801474475) 성공. `TestCiphertextResumeOnFullTmpfs`와 `TestRestoreRetryOnFullTmpfs` 실행 로그 확인. RC12 `d4a14d4f`에서 전환 및 오프라인 복구 통과. 이후 임시 링크 정리 수정에는 이 결과를 승계하지 않는다.
+
 - M7 `7bb66559`, `17917988` 로컬 `go test -race -count=1 ./internal/replication` 성공. 디스크 부족 시 단일 링크인 비공개 임시 파일에서 미확정 꼬리만 회수하고 용량 재검사. 부족하면 입력을 읽지 않고 확정 prefix 보존. 최종 체크포인트 전달 실패 전 임시 링크 제거, 재시도 시 완료 객체 재다운로드 없음. Linux tmpfs 실증은 별도이며 실제 NFS 장애를 입증하지 않는다.
 - `5edaee95` [CI 6/6](https://github.com/integrated-recorder/core/actions/runs/50798265405), [Linux Docker 2/2](https://github.com/integrated-recorder/core/actions/runs/50798265408) 성공. 격리된 RC12 복구 시험이며 실제 운영 데이터 전환과 구분한다.
 

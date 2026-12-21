@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -347,7 +348,10 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	dek, err := cryptoarchive.NewDEK()
+	rawKey := make([]byte, 32)
+	defer clear(rawKey)
+	rand.Read(rawKey)
+	dek, err := cryptoarchive.DEKFromBytes(rawKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,6 +360,22 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 	bundle, err := sourceCiphertexts.EncryptSnapshot(ctx, snapshot, replicaInboxCanonicalObject{coordinate: coordinate, data: canonical}, dek, 1, sourceAuth)
 	if err != nil || len(bundle.Objects) != 1 {
 		t.Fatalf("encrypt source snapshot: objects=%d err=%v", len(bundle.Objects), err)
+	}
+	if err := sourceCiphertexts.PersistArchiveDEK(snapshot, 1, rawKey, sourceNodeStore); err != nil {
+		t.Fatal(err)
+	}
+	clear(rawKey)
+	sourcePublic := sourceRootKey.Public().(ed25519.PublicKey)
+	signerID, err := identityprotocol.KeyID(sourcePublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := cryptoarchive.WrapDEK(dek, archiveID, 1, sourceState.RecoveryEncryptionPublicKey, signerID, sourceRootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sourceCiphertexts.PersistKeyEnvelope(snapshot, recovery, sourcePublic); err != nil {
+		t.Fatal(err)
 	}
 	publicManifest, err := replication.PublicReplicaManifest(snapshot, bundle)
 	if err != nil {
@@ -520,6 +540,16 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 	reopenedTargetCiphertexts, err := replication.Open(targetCiphertextRoot)
 	if err != nil {
 		t.Fatalf("reopen target durable ciphertext store: %v", err)
+	}
+	storedRecovery, err := reopenedTargetCiphertexts.LoadKeyEnvelope(snapshot, 1, recovery.RecipientKeyID)
+	if err != nil || storedRecovery != recovery {
+		t.Fatalf("reopened replica did not retain the exact signed owner recovery envelope: %v", err)
+	}
+	// A replica must not import the source's node-local key, even in sealed form.
+	localKey, err := reopenedTargetCiphertexts.LoadArchiveDEK(archiveID, 1, localNodeStore)
+	clear(localKey)
+	if !errors.Is(err, replication.ErrObjectUnavailable) {
+		t.Fatalf("expected no local archive DEK on replica: %v", err)
 	}
 	reopenedBundle, err := reopenedTargetCiphertexts.LoadBundle(snapshot, 1)
 	if err != nil || len(reopenedBundle.Objects) != 1 || reopenedBundle.Objects[0].CiphertextSHA256 != bundle.Objects[0].CiphertextSHA256 {

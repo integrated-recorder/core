@@ -550,7 +550,7 @@ func (s *replicaLeaseState) Checkpoint(_ context.Context, signed lease.SignedChe
 	return lease.Lease{}, lease.ErrInvalid
 }
 
-func (s *replicaLeaseState) VerifyReplica(ctx context.Context, leaseID string, reader lease.ObjectReader) (lease.Lease, error) {
+func (s *replicaLeaseState) VerifyImportedReplica(ctx context.Context, leaseID string, reader lease.ObjectReader, persistRecovery func() error) (lease.Lease, error) {
 	current, err := s.Get(ctx, leaseID)
 	if err != nil || current.Status != lease.StatusVerifying {
 		return lease.Lease{}, lease.ErrTransition
@@ -571,6 +571,9 @@ func (s *replicaLeaseState) VerifyReplica(ctx context.Context, leaseID string, r
 	defer s.mu.Unlock()
 	if s.current.Status != lease.StatusVerifying {
 		return lease.Lease{}, lease.ErrConflict
+	}
+	if err := persistRecovery(); err != nil {
+		return lease.Lease{}, err
 	}
 	s.current.Status = lease.StatusActive
 	return cloneTestLease(s.current), nil
@@ -1017,6 +1020,25 @@ func TestCiphertextImportRechecksLeaseAndTombstoneBeforePublication(t *testing.T
 	}
 }
 
+func replicaRecoveryFixture(t *testing.T, snapshot archivesnapshot.Snapshot, dek *cryptoarchive.DEK, epoch uint64, owner ed25519.PrivateKey) ReplicaRecovery {
+	t.Helper()
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := owner.Public().(ed25519.PublicKey)
+	id, err := identityprotocol.KeyID(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipient := key.PublicKey().Bytes()
+	envelope, err := cryptoarchive.WrapDEK(dek, snapshot.Content.ArchiveID, epoch, recipient, id, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ReplicaRecovery{Signer: pub, Recipient: recipient, Envelope: envelope}
+}
+
 func TestCiphertextImportResumesFromDurableProviderCheckpoint(t *testing.T) {
 	checkCiphertextResume(t, t.TempDir(), nil)
 }
@@ -1192,7 +1214,31 @@ func checkCiphertextResume(t *testing.T, dir string, pressure func(*Store) func(
 	if _, err := os.Lstat(state.checkpointPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("completed staging file retained: %v", err)
 	}
-	importedBundle, err := importer.FinalizeImportedReplica(ctx, authorization, snapshot, manifest)
+	owner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x42}, ed25519.SeedSize))
+	recovery := replicaRecoveryFixture(t, snapshot, dek, 1, owner)
+	invalid := recovery
+	invalid.Recipient = bytes.Repeat([]byte{1}, 32)
+	for _, bad := range []ReplicaRecovery{{}, invalid, replicaRecoveryFixture(t, snapshot, dek, 2, owner)} {
+		if _, err := importer.FinalizeImportedReplica(ctx, authorization, snapshot, manifest, bad); !errors.Is(err, ErrInvalid) || state.current.Status != lease.StatusVerifying {
+			t.Fatalf("invalid recovery accepted or activated: %v", err)
+		}
+	}
+	// An unreadable or conflicting recovery slot must not leave an active
+	// lease. Simulate a durable write followed by a permission failure.
+	if err := importer.PersistKeyEnvelope(snapshot, recovery.Envelope, recovery.Signer); err != nil {
+		t.Fatal(err)
+	}
+	envelopePath := importer.keyEnvelopePath(snapshot.Content.ArchiveID, recovery.Envelope.RecipientKeyID, 1)
+	if err := os.Chmod(envelopePath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importer.FinalizeImportedReplica(ctx, authorization, snapshot, manifest, recovery); err == nil || state.current.Status != lease.StatusVerifying {
+		t.Fatalf("insecure envelope publication: err=%v status=%s", err, state.current.Status)
+	}
+	if err := os.Chmod(envelopePath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	importedBundle, err := importer.FinalizeImportedReplica(ctx, authorization, snapshot, manifest, recovery)
 	if err != nil || state.current.Status != lease.StatusActive {
 		t.Fatalf("finalize/readback imported replica: status=%s err=%v", state.current.Status, err)
 	}
@@ -1553,7 +1599,8 @@ func TestCiphertextTransferIntegratesNodeKeyAndDurableLeaseStore(t *testing.T) {
 		t.Fatalf("malformed range changed durable offset=%q err=%v", stillResumable, err)
 	}
 	remoteRanges := &ciphertextRangeMap{objectID: object.ObjectID, data: ciphertext}
-	importedBundle, err := receiver.ImportReplicaFromPeer(ctx, receiveAuthorization, snapshot, manifest, remoteRanges, provider)
+	recovery := replicaRecoveryFixture(t, snapshot, dek, 3, ownerPrivate)
+	importedBundle, err := receiver.ImportReplicaFromPeer(ctx, receiveAuthorization, snapshot, manifest, recovery, remoteRanges, provider)
 	if err != nil || len(importedBundle.Objects) != len(manifest.Objects) {
 		t.Fatalf("resumed peer replica import bundle=%+v err=%v", importedBundle, err)
 	}
@@ -1563,7 +1610,7 @@ func TestCiphertextTransferIntegratesNodeKeyAndDurableLeaseStore(t *testing.T) {
 	if len(forwarded) < 2 || forwarded[len(forwarded)-1].Checkpoint.CommittedOffset != strconv.Itoa(len(ciphertext)) {
 		t.Fatalf("durable checkpoints were not forwarded and replayed after retry: %+v", forwarded)
 	}
-	completedRetry, err := receiver.ImportReplicaFromPeer(ctx, receiveAuthorization, snapshot, manifest, remoteRanges, provider)
+	completedRetry, err := receiver.ImportReplicaFromPeer(ctx, receiveAuthorization, snapshot, manifest, recovery, remoteRanges, provider)
 	if err != nil || len(completedRetry.Objects) != len(importedBundle.Objects) || len(remoteRanges.requests) != 1 {
 		t.Fatalf("completed replica retry should verify durable bytes without fetching again: ranges=%v err=%v", remoteRanges.requests, err)
 	}

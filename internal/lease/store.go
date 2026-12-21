@@ -780,6 +780,20 @@ func (s *Store) Checkpoint(ctx context.Context, signed SignedCheckpoint) (Lease,
 // checks the committed size and digest before making the retention lease active.
 // The readback is not a claim of future storage durability.
 func (s *Store) VerifyReplica(ctx context.Context, leaseID string, reader ObjectReader) (Lease, error) {
+	return s.verifyReplica(ctx, leaseID, reader, nil)
+}
+
+// VerifyImportedReplica fences provider-side recovery metadata with the
+// same authority, tombstone and revision checks as activation. The callback
+// must be an idempotent local write, with no network or lock acquisition.
+func (s *Store) VerifyImportedReplica(ctx context.Context, leaseID string, reader ObjectReader, persistRecovery func() error) (Lease, error) {
+	if persistRecovery == nil {
+		return Lease{}, ErrInvalid
+	}
+	return s.verifyReplica(ctx, leaseID, reader, persistRecovery)
+}
+
+func (s *Store) verifyReplica(ctx context.Context, leaseID string, reader ObjectReader, persistRecovery func() error) (Lease, error) {
 	if reader == nil {
 		return Lease{}, ErrInvalid
 	}
@@ -806,6 +820,14 @@ func (s *Store) VerifyReplica(ctx context.Context, leaseID string, reader Object
 	return s.mutateAuthorizedLease(ctx, lease.Offer.Offer, lease.Offer.Actor, lease.Offer.GrantChain, "", func(current *Lease) error {
 		if current.Revision != lease.Revision || current.Status != StatusVerifying || !allTransferred(*current) || !leaseExpiry(*current).After(s.now().UTC()) {
 			return ErrConflict
+		}
+		if persistRecovery != nil {
+			if err := persistRecovery(); err != nil {
+				return err
+			}
+			if !leaseExpiry(*current).After(s.now().UTC()) {
+				return ErrConflict
+			}
 		}
 		current.Status = StatusActive
 		return nil

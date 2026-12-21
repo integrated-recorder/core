@@ -1882,6 +1882,36 @@ func (c *Client) VerifyReplica(ctx context.Context, destination *lease.Store, ar
 	return nil
 }
 
+// Fetch only the encrypted Owner envelope. Neither a Provider-supplied
+// recipient nor this Provider's own key may replace the witnessed recipient.
+func (c *Client) replicaRecovery(ctx context.Context, snapshot archivesnapshot.Snapshot, epoch uint64) (replication.ReplicaRecovery, error) {
+	var recovery replication.ReplicaRecovery
+	if len(c.scope.GrantChain) == 0 || c.scope.Resolve == nil {
+		return recovery, ErrInvalidRequest
+	}
+	issuer := c.scope.GrantChain[0].Grant.Issuer
+	if issuer.Kind != authority.PrincipalIdentity || issuer.ID == "" {
+		return recovery, ErrInvalidRequest
+	}
+	now := time.Now().UTC()
+	if c.scope.Now != nil {
+		now = c.scope.Now().UTC()
+	}
+	state, err := c.scope.Resolve(issuer.ID, "", now)
+	if err != nil || state.IdentityID != issuer.ID || state.Frozen || state.HeadHash == "" ||
+		state.VerifiedAt.IsZero() || now.Before(state.VerifiedAt) || !state.FreshUntil.After(now) ||
+		len(state.RecoveryEncryptionPublicKey) != 32 {
+		return recovery, peerprotocol.ErrCommandDenied
+	}
+	recovery.Recipient = state.RecoveryEncryptionPublicKey
+	recovery.Signer = state.CurrentKeys[authority.PrincipalIdentity+":"+issuer.ID]
+	recovery.Envelope, err = c.KeyEnvelope(ctx, snapshot, epoch, cryptoarchive.RecipientKeyID(recovery.Recipient))
+	if err != nil {
+		return replication.ReplicaRecovery{}, err
+	}
+	return recovery, nil
+}
+
 // ImportReplicaFromPeer accepts or resumes a previously offered replica,
 // pulls only the offered encrypted snapshot, finalizes the provider's durable
 // ciphertext binding, then requests source-side readback before returning
@@ -1920,13 +1950,17 @@ func (c *Client) ImportReplicaFromPeer(
 		return result, fmt.Errorf("reading replica manifest: %w", err)
 	}
 	result.Manifest = manifest
+	recovery, err := c.replicaRecovery(ctx, snapshot, keyEpoch)
+	if err != nil {
+		return result, fmt.Errorf("reading replica recovery envelope: %w", err)
+	}
 	importAuthorization := replication.LeaseImportAuthorizer{
 		LeaseID: leaseID, ProviderNodeID: c.scope.NodeID, Leases: leases,
 		ForwardCheckpoint: func(checkpointCtx context.Context, checkpoint lease.SignedCheckpoint) error {
 			return c.submitReplicaCheckpoint(checkpointCtx, archiveID, snapshotID, leaseID, checkpoint, current.Status == lease.StatusActive)
 		},
 	}
-	bundle, err := store.ImportReplicaFromPeer(ctx, importAuthorization, snapshot, manifest, c, checkpointSigner)
+	bundle, err := store.ImportReplicaFromPeer(ctx, importAuthorization, snapshot, manifest, recovery, c, checkpointSigner)
 	if err != nil {
 		if latest, getErr := leases.Get(ctx, leaseID); getErr == nil {
 			result.Lease = latest

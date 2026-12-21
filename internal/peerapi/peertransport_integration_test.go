@@ -71,8 +71,13 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	sourceNode, sourceInfo := newPeerAPINode(t)
 	targetNode, targetInfo := newPeerAPINode(t)
 	verifiedAt := time.Now().UTC().Add(-time.Second)
+	recoveryPrivate, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sourceState := authority.IdentityState{
-		IdentityID: identityID, HeadHash: head, VerifiedAt: verifiedAt, FreshUntil: verifiedAt.Add(5 * time.Minute),
+		RecoveryEncryptionPublicKey: recoveryPrivate.PublicKey().Bytes(),
+		IdentityID:                  identityID, HeadHash: head, VerifiedAt: verifiedAt, FreshUntil: verifiedAt.Add(5 * time.Minute),
 		CurrentKeys: map[string]ed25519.PublicKey{
 			"identity:" + identityID:    identityPublic,
 			"node:" + sourceInfo.NodeID: nodePublicFromInfo(t, sourceInfo),
@@ -227,10 +232,6 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if err != nil || len(bundle.Objects) != 1 {
 		t.Fatalf("encrypt canonical archive for peer transfer: objects=%d err=%v", len(bundle.Objects), err)
 	}
-	recoveryPrivate, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ownerKeyID, err := identityprotocol.KeyID(identityPublic)
 	if err != nil {
 		t.Fatal(err)
@@ -375,8 +376,9 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		t.Fatalf("persist source lease offer before delivery: status=%s err=%v", issued.Status, err)
 	}
 
+	sourceObjects := &peerAPIRecoverySource{Store: ciphertextStore}
 	sourceService := Service{
-		Catalog: snapshotCatalog{snapshot: snapshot}, Ciphertexts: ciphertextStore, Leases: sourceLeases, Authorizer: authorizer,
+		Catalog: snapshotCatalog{snapshot: snapshot}, Ciphertexts: sourceObjects, Leases: sourceLeases, Authorizer: authorizer,
 		IdentityID: identityID, NodeID: sourceInfo.NodeID,
 		Resolve: resolve, Replay: nodeidentity.PeerCommandReplayConsumer{NodeStore: sourceNode}, Signer: sourceNode,
 		Now: func() time.Time { return time.Now().UTC() },
@@ -417,7 +419,8 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		stopSourceServe()
 		t.Fatalf("open received key envelope using receiving recovery key: %v", err)
 	}
-	defer recoveredDEK.Destroy()
+	recoveredDEK.Destroy()
+	dek.Destroy()
 	providerReplicaRoot := filepath.Join(t.TempDir(), "provider-replica")
 	providerReplicaStore, err := replication.Open(providerReplicaRoot)
 	if err != nil {
@@ -425,6 +428,15 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		t.Fatal(err)
 	}
 	switchableCiphertexts.Set(providerReplicaStore)
+	if !crossIdentity {
+		sourceObjects.missing.Store(true)
+		_, err := providerClient.ImportReplicaFromPeer(ctx, localLeases, providerReplicaStore, targetNode, targetNode,
+			snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+		sourceObjects.missing.Store(false)
+		if err == nil {
+			t.Fatal("import succeeded without an owner recovery envelope")
+		}
+	}
 	imported, err := providerClient.ImportReplicaFromPeer(ctx, localLeases, providerReplicaStore, targetNode, targetNode,
 		snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
 	importedManifestHash, importedHashErr := replication.ReplicaManifestHash(snapshot, imported.Manifest)
@@ -434,6 +446,9 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		t.Fatalf("authenticated offer acceptance, resumable import and source readback: status=%s objects=%d err=%v", imported.Lease.Status, len(imported.Bundle.Objects), err)
 	}
 	providerBundle := imported.Bundle
+	if got, err := providerReplicaStore.LoadKeyEnvelope(snapshot, 1, envelope.RecipientKeyID); err != nil || got != envelope {
+		t.Fatalf("imported owner recovery envelope mismatch: %v", err)
+	}
 	providerSnapshot := imported.Snapshot
 	sourceActive, err := sourceLeases.Get(ctx, offer.Offer.LeaseID)
 	if err != nil || sourceActive.Status != lease.StatusActive {
@@ -661,8 +676,20 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if copyErr != nil || closeErr != nil || !bytes.Equal(durableCiphertext.Bytes(), receivedCiphertext.Bytes()) {
 		t.Fatalf("reopened replica ciphertext differs from authenticated transfer: copy=%v close=%v", copyErr, closeErr)
 	}
+	persistedEnvelope, err := reopenedProviderStore.LoadKeyEnvelope(persistedSnapshot, 1, envelope.RecipientKeyID)
+	if err != nil || persistedEnvelope != envelope {
+		t.Fatalf("reopened owner recovery envelope mismatch: %v", err)
+	}
+	offlineDEK, err := cryptoarchive.OpenDEK(persistedEnvelope, cryptoarchive.EnvelopeExpectation{
+		ArchiveID: snapshot.Content.ArchiveID, KeyEpoch: 1, RecipientKeyID: envelope.RecipientKeyID,
+		SignerKeyID: ownerKeyID, SignerPublicKey: identityPublic, RecipientPrivate: recoveryPrivate.Bytes(),
+	})
+	if err != nil {
+		t.Fatalf("offline owner recovery: %v", err)
+	}
+	defer offlineDEK.Destroy()
 	var durableRestore bytes.Buffer
-	if err := cryptoarchive.DecryptObject(ctx, recoveredDEK, cryptoarchive.ObjectDescriptor{
+	if err := cryptoarchive.DecryptObject(ctx, offlineDEK, cryptoarchive.ObjectDescriptor{
 		ArchiveID: bundle.ArchiveID, Coordinate: object.Coordinate, ObjectType: string(object.Coordinate.Kind),
 		PlaintextSize: object.PlaintextSize, PlaintextSHA256: object.PlaintextSHA256,
 		CiphertextSize: object.CiphertextSize, CiphertextSHA256: object.CiphertextSHA256, KeyEpoch: 1,
@@ -715,7 +742,7 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		if err != nil {
 			t.Fatal(err)
 		}
-		replacementDelete = relocateDamagedCopy(t, ctx, sourceService, sourceNode, alternate, sourceState, providerState, failed, providerManifest, grant, signedAlternate, keyResolver, receivedCiphertext.Bytes())
+		replacementDelete = relocateDamagedCopy(t, ctx, sourceService, sourceNode, alternate, sourceState, providerState, failed, providerManifest, grant, signedAlternate, keyResolver, receivedCiphertext.Bytes(), envelope)
 
 	}
 	// This provider also offered the same snapshot to another Node.
@@ -819,6 +846,9 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	sourceDeleted, err := sourceLeases.Get(ctx, offer.Offer.LeaseID)
 	if err != nil || sourceDeleted.Status != lease.StatusDeleted || sourceDeleted.DeletionReport == nil || sourceDeleted.DeletionReport.Report.TombstoneHash != tombstoneRecord.Hash {
 		t.Fatalf("source did not persist the matching provider deletion report: status=%q report=%+v err=%v", sourceDeleted.Status, sourceDeleted.DeletionReport, err)
+	}
+	if _, err := providerReplicaStore.LoadKeyEnvelope(snapshot, 1, envelope.RecipientKeyID); !errors.Is(err, replication.ErrObjectUnavailable) {
+		t.Fatalf("owner recovery envelope remains after tombstone: %v", err)
 	}
 	if _, err := providerReplicaStore.LoadBundle(snapshot, 1); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("provider replica bundle remains after accepted tombstone: %v", err)
@@ -1272,6 +1302,18 @@ func TestAuthenticatedPionServesPersistedReplicaSnapshotAndCiphertext(t *testing
 	}
 }
 
+type peerAPIRecoverySource struct {
+	*replication.Store
+	missing atomic.Bool
+}
+
+func (s *peerAPIRecoverySource) LoadKeyEnvelope(snapshot archivesnapshot.Snapshot, epoch uint64, recipient string) (cryptoarchive.KeyEnvelope, error) {
+	if s.missing.Load() {
+		return cryptoarchive.KeyEnvelope{}, replication.ErrObjectUnavailable
+	}
+	return s.Store.LoadKeyEnvelope(snapshot, epoch, recipient)
+}
+
 type peerAPISwitchableCiphertextStore struct {
 	mu    sync.RWMutex
 	store CiphertextStore
@@ -1536,7 +1578,7 @@ func targetNodeInfo(t *testing.T, store *nodeidentity.Store) nodeidentity.Info {
 // relocateDamagedCopy uses the shared placement policy with the fixture's
 // signed grants and standalone lease stores. It deliberately does not assume
 // that an offer constitutes provider consent, or give the new provider a DEK.
-func relocateDamagedCopy(t *testing.T, ctx context.Context, source Service, node, alternate *nodeidentity.Store, origin, remote authority.IdentityState, failed lease.Lease, manifest replication.ReplicaManifest, grant, alternateGrant authority.SignedGrant, keys peerAPITestKeys, ciphertext []byte) func(lease.TombstoneRecord) {
+func relocateDamagedCopy(t *testing.T, ctx context.Context, source Service, node, alternate *nodeidentity.Store, origin, remote authority.IdentityState, failed lease.Lease, manifest replication.ReplicaManifest, grant, alternateGrant authority.SignedGrant, keys peerAPITestKeys, ciphertext []byte, envelope cryptoarchive.KeyEnvelope) func(lease.TombstoneRecord) {
 	src := source.Leases.(*lease.Store)
 	original := failed.Offer.Offer
 	archive, id := original.ArchiveID, original.SnapshotID
@@ -1639,6 +1681,9 @@ func relocateDamagedCopy(t *testing.T, ctx context.Context, source Service, node
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, ciphertext) {
 		t.Fatal("reopened replacement differs from original ciphertext")
 	}
+	if got, err := store.LoadKeyEnvelope(snapshot, 1, envelope.RecipientKeyID); err != nil || got != envelope {
+		t.Fatalf("reopened replacement envelope mismatch: %v", err)
+	}
 	readable.Set(store)
 	delivery, err := NewScopedClient(left, MaxPeerResponseBytes, RequestScope{
 		IdentityID: origin.IdentityID, IdentityHead: origin.HeadHash, NodeID: source.NodeID, TargetIdentityID: remote.IdentityID, TargetNodeID: provider,
@@ -1655,6 +1700,9 @@ func relocateDamagedCopy(t *testing.T, ctx context.Context, source Service, node
 		}
 		if err := RecordTombstoneReceipt(ctx, src, tomb, provider, receipt, time.Now().UTC()); err != nil {
 			t.Fatal(err)
+		}
+		if _, err := store.LoadKeyEnvelope(snapshot, 1, envelope.RecipientKeyID); !errors.Is(err, replication.ErrObjectUnavailable) {
+			t.Fatalf("owner recovery envelope remains after tombstone: %v", err)
 		}
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("replacement ciphertext not unlinked")

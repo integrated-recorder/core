@@ -1171,6 +1171,36 @@ func TestAuthorizationLostDuringReplicaReadback(t *testing.T) {
 	}
 }
 
+func TestProviderActivationRequiresDurableRecovery(t *testing.T) {
+	ctx := t.Context()
+	f := verifyingOutboundLease(t)
+	id := f.offer.LeaseID
+	objects := objectMap{f.offer.EncryptedObjectSet[0].ObjectID: f.ciphertext}
+	before, err := f.store.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unavailable := errors.New("recovery slot unavailable")
+	if _, err := f.store.VerifyImportedReplica(ctx, id, objects, func() error { return unavailable }); !errors.Is(err, unavailable) {
+		t.Fatalf("failed recovery write: %v", err)
+	}
+	if got, err := f.store.Get(ctx, id); err != nil || !reflect.DeepEqual(before, got) {
+		t.Fatalf("failed write changed verifying lease: %v", err)
+	}
+	calls := 0
+	persist := func() error { calls++; return nil }
+	saved := f.store.authorizer
+	reader := revokedReader{objects, func() { f.store.authorizer = deniedPublication{} }}
+	if _, err := f.store.VerifyImportedReplica(ctx, id, reader, persist); !errors.Is(err, ErrDenied) || calls != 0 {
+		t.Fatalf("lost authority during readback: calls=%d err=%v", calls, err)
+	}
+	f.store.authorizer = saved
+	active, err := f.store.VerifyImportedReplica(ctx, id, objects, persist)
+	if err != nil || active.Status != StatusActive || calls != 1 {
+		t.Fatalf("recovery retry: status=%s calls=%d err=%v", active.Status, calls, err)
+	}
+}
+
 type revokedReader struct {
 	objectMap
 	revoke func()

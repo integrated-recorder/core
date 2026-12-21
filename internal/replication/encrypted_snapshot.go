@@ -253,7 +253,7 @@ type leaseCheckpointWriter interface {
 }
 
 type leaseReplicaVerifier interface {
-	VerifyReplica(context.Context, string, lease.ObjectReader) (lease.Lease, error)
+	VerifyImportedReplica(context.Context, string, lease.ObjectReader, func() error) (lease.Lease, error)
 }
 
 // ReplicaCheckpointSigner signs receipts with the receiving node's protected
@@ -1069,13 +1069,28 @@ func (s *Store) ImportCiphertextObjectFromPeer(ctx context.Context, authorizatio
 	}
 }
 
+// ReplicaRecovery contains only public material. The peer client resolves
+// both keys from the current Owner identity, never from the supplying peer.
+type ReplicaRecovery struct {
+	Envelope  cryptoarchive.KeyEnvelope
+	Signer    ed25519.PublicKey
+	Recipient []byte
+}
+
+func (r ReplicaRecovery) matches(m ReplicaManifest) bool {
+	return len(r.Recipient) == 32 && r.Envelope.ArchiveID == m.ArchiveID && r.Envelope.KeyEpoch == m.KeyEpoch &&
+		r.Envelope.RecipientKeyID == cryptoarchive.RecipientKeyID(r.Recipient) &&
+		r.Envelope.RecipientPublicKeySHA256 == cryptoarchive.RecipientPublicKeyHash(r.Recipient) &&
+		cryptoarchive.VerifyKeyEnvelopeSignature(r.Envelope, r.Signer) == nil
+}
+
 // ImportReplicaFromPeer imports every object in an already accepted durable
 // lease, verifies the local readback, and finalizes the replica. Lease offer
 // creation/acceptance and owner authorization remain explicit caller steps;
 // this method only runs after the provider is in transferring, verifying or
 // active state and never changes archive plaintext.
-func (s *Store) ImportReplicaFromPeer(ctx context.Context, authorization LeaseImportAuthorizer, snapshot archivesnapshot.Snapshot, manifest ReplicaManifest, source CiphertextRangeSource, signer ReplicaCheckpointSigner) (Bundle, error) {
-	if s == nil || ctx == nil || source == nil || signer == nil || authorization.Leases == nil || archivesnapshot.Verify(snapshot) != nil {
+func (s *Store) ImportReplicaFromPeer(ctx context.Context, authorization LeaseImportAuthorizer, snapshot archivesnapshot.Snapshot, manifest ReplicaManifest, recovery ReplicaRecovery, source CiphertextRangeSource, signer ReplicaCheckpointSigner) (Bundle, error) {
+	if !recovery.matches(manifest) || s == nil || ctx == nil || source == nil || signer == nil || authorization.Leases == nil || archivesnapshot.Verify(snapshot) != nil {
 		return Bundle{}, ErrInvalid
 	}
 	if _, err := BundleFromPublicReplicaManifest(snapshot, manifest); err != nil {
@@ -1110,7 +1125,7 @@ func (s *Store) ImportReplicaFromPeer(ctx context.Context, authorization LeaseIm
 			}
 		}
 	}
-	bundle, err := s.FinalizeImportedReplica(ctx, authorization, snapshot, manifest)
+	bundle, err := s.FinalizeImportedReplica(ctx, authorization, snapshot, manifest, recovery)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("finalizing replica import: %w", err)
 	}
@@ -1155,8 +1170,8 @@ func (s *Store) peerImportObjectComplete(ctx context.Context, authorization Leas
 // FinalizeImportedReplica performs the lease's full ciphertext readback and
 // atomically persists the private coordinate binding needed to recover the
 // replica after restart. It does not publish plaintext or receive a DEK.
-func (s *Store) FinalizeImportedReplica(ctx context.Context, authorization LeaseImportAuthorizer, snapshot archivesnapshot.Snapshot, manifest ReplicaManifest) (Bundle, error) {
-	if s == nil || ctx == nil || authorization.Leases == nil || archivesnapshot.Verify(snapshot) != nil {
+func (s *Store) FinalizeImportedReplica(ctx context.Context, authorization LeaseImportAuthorizer, snapshot archivesnapshot.Snapshot, manifest ReplicaManifest, recovery ReplicaRecovery) (Bundle, error) {
+	if !recovery.matches(manifest) || s == nil || ctx == nil || authorization.Leases == nil || archivesnapshot.Verify(snapshot) != nil {
 		return Bundle{}, ErrInvalid
 	}
 	bundle, err := BundleFromPublicReplicaManifest(snapshot, manifest)
@@ -1177,7 +1192,9 @@ func (s *Store) FinalizeImportedReplica(ctx context.Context, authorization Lease
 			return Bundle{}, ErrUnauthorized
 		}
 		reader := leaseCiphertextReader{store: s, providerNodeID: authorization.ProviderNodeID, leaseID: authorization.LeaseID, objects: bundle.CiphertextRefs()}
-		if _, err := verifier.VerifyReplica(ctx, authorization.LeaseID, reader); err != nil {
+		if _, err := verifier.VerifyImportedReplica(ctx, authorization.LeaseID, reader, func() error {
+			return s.PersistKeyEnvelope(snapshot, recovery.Envelope, recovery.Signer)
+		}); err != nil {
 			return Bundle{}, err
 		}
 	} else if current.Status != lease.StatusActive {
@@ -1222,6 +1239,12 @@ func (s *Store) FinalizeImportedReplica(ctx context.Context, authorization Lease
 		return Bundle{}, ErrInvalid
 	}
 	if err := authorization.Leases.PublishReplica(ctx, current, func() error {
+		// The bundle is the visibility point. A crash before it leaves
+		// only immutable, retryable prerequisites. The lease lock fences
+		// deletion throughout; no network or private key is involved here.
+		if err := s.PersistKeyEnvelope(snapshot, recovery.Envelope, recovery.Signer); err != nil {
+			return err
+		}
 		if err := s.PersistSnapshot(snapshot); err != nil {
 			return err
 		}

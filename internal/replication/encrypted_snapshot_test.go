@@ -1040,10 +1040,10 @@ func replicaRecoveryFixture(t *testing.T, snapshot archivesnapshot.Snapshot, dek
 }
 
 func TestCiphertextImportResumesFromDurableProviderCheckpoint(t *testing.T) {
-	checkCiphertextResume(t, t.TempDir(), nil)
+	checkCiphertextResume(t, t.TempDir(), nil, nil)
 }
 
-func checkCiphertextResume(t *testing.T, dir string, pressure func(*Store) func()) {
+func checkCiphertextResume(t *testing.T, dir string, pressure func(*Store) func(), beforeResume func(string, int64) func()) {
 	t.Helper()
 	ctx := context.Background()
 	sourceStore, err := Open(filepath.Join(t.TempDir(), "source"))
@@ -1185,13 +1185,35 @@ func checkCiphertextResume(t *testing.T, dir string, pressure func(*Store) func(
 		t.Fatalf("stale sender offset accepted: %v", err)
 	}
 
+	// Reclaiming a short tail cannot substitute for rechecking capacity.
+	if beforeResume == nil {
+		f, err := os.OpenFile(state.checkpointPath, os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.Write([]byte("tail"))
+		if closeErr := f.Close(); err != nil || closeErr != nil {
+			t.Fatal("could not stage abandoned tail")
+		}
+		importer.hasSpace = func(string, int64) bool { return false }
+		unread := bytes.NewReader(ciphertext[split:])
+		_, err = importer.ImportCiphertextChunk(ctx, authorization, snapshot, manifest, object, offset, unread, provider)
+		if !errors.Is(err, ErrObjectUnavailable) || unread.Len() != len(ciphertext)-split {
+			t.Fatalf("retry admitted despite insufficient free space: %v", err)
+		}
+		if prefix, err := os.ReadFile(state.checkpointPath); err != nil || !bytes.Equal(prefix, ciphertext[:split]) {
+			t.Fatal("expected only the durable prefix after failed admission")
+		}
+		importer.hasSpace = probe
+	}
+
 	// Simulate a crash after bytes reached disk but before the next lease
 	// checkpoint was committed. Retry must truncate this uncheckpointed tail.
 	partial, err := os.OpenFile(state.checkpointPath, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := partial.Write([]byte("uncommitted-tail")); err != nil {
+	if _, err := partial.Write(bytes.Repeat([]byte{0x5a}, len(ciphertext)-split)); err != nil {
 		t.Fatal(err)
 	}
 	if err := partial.Sync(); err != nil {
@@ -1200,7 +1222,26 @@ func checkCiphertextResume(t *testing.T, dir string, pressure func(*Store) func(
 	if err := partial.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// The abandoned tail itself occupies the space needed for retry. Reopen
+	// with no memory of the previous attempt, retaining the durable offset.
+	importer, err = Open(importer.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseSpace := func() { importer.hasSpace = probe }
+	if beforeResume != nil {
+		releaseSpace = beforeResume(state.checkpointPath, int64(len(ciphertext)-split))
+	} else {
+		importer.hasSpace = func(_ string, remaining int64) bool {
+			info, err := os.Stat(state.checkpointPath)
+			if err != nil || remaining != int64(len(ciphertext)-split) {
+				t.Fatal("unexpected recovery capacity query")
+			}
+			return info.Size() == int64(split)
+		}
+	}
 	secondReceipt, err := importer.ImportCiphertextChunk(ctx, authorization, snapshot, manifest, object, offset, bytes.NewReader(ciphertext[split:]), provider)
+	releaseSpace()
 	if err != nil || secondReceipt.Checkpoint.CommittedOffset != strconv.Itoa(len(ciphertext)) {
 		t.Fatalf("final chunk receipt=%+v err=%v", secondReceipt, err)
 	}
@@ -2418,5 +2459,28 @@ func TestRepairRechecksConsentAndObservedFileAfterStaging(t *testing.T) {
 				t.Fatal("unexpected repair residue")
 			}
 		})
+	}
+}
+
+func TestTransferPartialRejectsHardLink(t *testing.T) {
+	dir := t.TempDir()
+	original := filepath.Join(dir, "published")
+	part := filepath.Join(dir, "part")
+	content := []byte("published ciphertext")
+	if err := os.WriteFile(original, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(original, part); err != nil {
+		t.Fatal(err)
+	}
+	file, _, err := openTransferPartial(part, 1)
+	if file != nil {
+		_ = file.Close()
+	}
+	if !errors.Is(err, ErrInvalid) {
+		t.Errorf("expected invalid shared staging file, got %v", err)
+	}
+	if got, err := os.ReadFile(original); err != nil || !bytes.Equal(got, content) {
+		t.Fatal("modified hard-linked ciphertext")
 	}
 }

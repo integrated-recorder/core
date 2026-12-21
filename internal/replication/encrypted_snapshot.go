@@ -912,10 +912,24 @@ func (s *Store) ImportCiphertextChunk(ctx context.Context, authorization LeaseIm
 	}
 
 	partialPath := s.transferPartialPath(authorization.LeaseID, object.ObjectID)
-	if !s.hasSpace(filepath.Dir(partialPath), size-requestedOffset) {
-		return lease.SignedCheckpoint{}, ErrObjectUnavailable
+	var partial transferPartialFile
+	var created bool
+	if s.hasSpace(filepath.Dir(partialPath), size-requestedOffset) {
+		partial, created, err = s.openPartial(partialPath, requestedOffset)
+	} else {
+		// A crash between fsync and checkpoint publication may have used the
+		// very blocks needed for a retry. Reclaim only this lease's private
+		// uncommitted tail, then require a fresh capacity check before I/O.
+		info, statErr := os.Lstat(partialPath)
+		if statErr != nil || info.Size() <= requestedOffset {
+			return lease.SignedCheckpoint{}, ErrObjectUnavailable
+		}
+		partial, err = resumeTransferPartial(partialPath, info, requestedOffset)
+		if err == nil && !s.hasSpace(filepath.Dir(partialPath), size-requestedOffset) {
+			_ = partial.Close()
+			return lease.SignedCheckpoint{}, ErrObjectUnavailable
+		}
 	}
-	partial, created, err := s.openPartial(partialPath, requestedOffset)
 	if err != nil {
 		return lease.SignedCheckpoint{}, err
 	}
@@ -1621,7 +1635,6 @@ func (s *Store) transferPartialPath(leaseID, objectID string) string {
 
 func openTransferPartial(path string, offset int64) (transferPartialFile, bool, error) {
 	info, err := os.Lstat(path)
-	created := false
 	if errors.Is(err, os.ErrNotExist) {
 		if offset != 0 {
 			return nil, false, ErrObjectUnavailable
@@ -1637,25 +1650,40 @@ func openTransferPartial(path string, offset int64) (transferPartialFile, bool, 
 		}
 		return file, true, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0600 {
+	if err != nil {
 		return nil, false, ErrInvalid
 	}
-	file, err := os.OpenFile(path, os.O_RDWR, 0600)
+	partial, err := resumeTransferPartial(path, info, offset)
+	return partial, false, err
+}
+
+func resumeTransferPartial(path string, info os.FileInfo, offset int64) (transferPartialFile, error) {
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0600 {
+		return nil, ErrInvalid
+	}
+	file, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		return nil, false, ErrObjectUnavailable
+		return nil, ErrObjectUnavailable
 	}
 	opened, statErr := file.Stat()
 	if statErr != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() || opened.Mode().Perm() != 0600 || opened.Size() < offset {
 		_ = file.Close()
-		return nil, false, ErrInvalid
+		return nil, ErrInvalid
+	}
+	// A published object may share an inode with staging after a crash.
+	// Never truncate or append to an inode reachable through another name.
+	stat, ok := opened.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink != 1 {
+		_ = file.Close()
+		return nil, ErrInvalid
 	}
 	if opened.Size() > offset {
 		if err := file.Truncate(offset); err != nil || file.Sync() != nil {
 			_ = file.Close()
-			return nil, false, ErrObjectUnavailable
+			return nil, ErrObjectUnavailable
 		}
 	}
-	return file, created, nil
+	return file, nil
 }
 
 func transferProgress(current lease.Lease, objectID string) (lease.Progress, bool) {

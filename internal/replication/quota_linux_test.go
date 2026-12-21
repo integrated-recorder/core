@@ -53,6 +53,33 @@ func TestCiphertextResumeOnFullTmpfs(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}, func(path string, remaining int64) func() {
+		// Leave room for rounding at the end of the checkpoint's block,
+		// but not for another copy of the uncheckpointed tail.
+		var fs syscall.Statfs_t
+		if err := syscall.Statfs(path, &fs); err != nil {
+			t.Fatal(err)
+		}
+		filler, err := os.CreateTemp(work, "crash-pressure-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = filler.Close() })
+		n, err := filler.Write(bytes.Repeat([]byte{1}, 2<<20))
+		if !errors.Is(err, syscall.ENOSPC) || int64(n) < fs.Bsize {
+			t.Fatal("could not fill isolated staging filesystem")
+		}
+		if err := filler.Truncate(int64(n) - fs.Bsize); err != nil {
+			t.Fatal(err)
+		}
+		if transferSpaceAvailable(work, remaining) {
+			t.Fatal("uncommitted tail does not block initial capacity check")
+		}
+		return func() {
+			if err := filler.Truncate(0); err != nil {
+				t.Fatal(err)
+			}
+		}
 	})
 }
 

@@ -99,6 +99,24 @@ jobs:
         env:
           IR_E2E_BROWSER_CHANNEL: chrome
         run: npm run test:e2e:cross-identity
+
+  replica-webkit:
+    name: Mobile WebKit replica receiver
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - working-directory: web
+        run: npm ci
       - name: Install WebKit for the receiving Recorder
         working-directory: web
         run: npx playwright install --with-deps webkit

@@ -134,6 +134,9 @@ async function nodePage(browser: Browser, url: string): Promise<{ context: Brows
     ...(browser.browserType().name() === 'webkit' ? devices['iPhone 13'] : {}),
     locale: 'ko-KR', ignoreHTTPSErrors: true,
   })
+  // Surface the stalled operation before the test-wide timeout starts
+  // tearing down both browsers. Never log credential or request bodies.
+  context.setDefaultTimeout(45_000)
   const page = await context.newPage()
   await signIn(page, `${url}/login`)
   return { context, page }
@@ -454,6 +457,7 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     }, { timeout: 20_000 }).toBe(true)
 
     await expectConnected()
+    console.info('replica lifecycle: reciprocal ICE verified')
     await b.page.goto(`${nodeBURL}/account/security`)
     await b.page.getByLabel('24개 복구 단어').fill(source.phrase)
     await expect(b.page.getByText(expectedRoute === 'relay' ? 'TURN 중계' : '직접 연결', { exact: true }).first()).toBeVisible()
@@ -463,6 +467,7 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     await b.page.getByLabel('복제본을 보관할 위임 Node').selectOption(cNode.node.node_id)
     const offerPromise = b.page.waitForResponse(response => response.url().includes(`/api/recordings/${recordingID}/replicas/offers`) && response.request().method() === 'POST')
     await b.page.getByRole('button', { name: '암호화하고 서명된 복제 Offer 만들기' }).click()
+    console.info('replica lifecycle: source offer requested')
     const offerResponse = await offerPromise
     expect(offerResponse.status(), 'Offer API').toBe(200)
     const offer = await offerResponse.json() as { lease: { lease_id: string; snapshot_id: string; key_epoch: string }; manifest: { objects: unknown[] } }
@@ -474,10 +479,12 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     await c.page.goto(`${nodeCURL}/account/security`)
     const before = await (await c.page.request.get(new URL('/api/replica-leases', nodeCURL).href)).json() as { leases: Array<{ lease_id: string }> }
     expect(before.leases.some(item => item.lease_id === offer.lease.lease_id)).toBe(false)
+    console.info('replica lifecycle: offer persisted, selecting source')
     await c.page.getByLabel('복제본 원본 Node').selectOption(source.nodeID)
     await c.page.getByLabel('수신 Archive ID').selectOption(archiveID)
     const inboxPromise = c.page.waitForResponse(response => response.url().includes(`/api/peer-archives/${source.nodeID}/replica-offers?`) && response.request().method() === 'GET')
     await c.page.getByRole('button', { name: '선택한 Node에서 대기 중인 Offer 찾기' }).click()
+    console.info('replica lifecycle: recipient inbox requested')
     const inboxResponse = await inboxPromise
     expect(inboxResponse.status()).toBe(200)
     const listed = (await inboxResponse.json() as { offers: Array<{ lease_id: string; offer_hash: string; key_epoch: string; expires_at: string }> }).offers

@@ -19,6 +19,8 @@
 
 ## 실행 증거
 
+- `b7707a2f` [CI](https://github.com/integrated-recorder/core/actions/runs/50741806703)에서 RC12 원본 첫 시퀀스 10을 0으로 표시한 회귀가 발견됐다. `284bc90f`에서 타임라인 정렬과 첫 원본 시퀀스를 분리했다. 기존 RC12 암호화·복원 시험을 수정하지 않고 일반 및 race 각각 3회 통과했다. Mac WebKit 직접·로컬 TURN 각각 통과. 별도로 Linux WebKit 수신 시험이 제한 시간에 도달해 작업을 분리하고 대기 단계별 진단을 추가했다.
+
 - `8d12d873` [CI](https://github.com/integrated-recorder/core/actions/runs/50737545074) 5개 작업 성공. [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50737545106) 격리 직접·릴레이 및 RC12 설치 후 후보 업그레이드 성공, 과거 진단 작업 4개 제외.
 - M2 `f4634cfa` 로컬 HTTPS Witness 3개 중 둘이 기록한 후 한 곳을 이전 상태로 복원했다. 최신 피어 응답 시 충돌, 그 피어가 오프라인이면 자기 표를 제외해 정족수 부족으로 복원 거부. `TestProductionHTTPClientAgainstIndependentWitnessServices` race 3회 성공. 운영자가 복원 노드의 격리를 우회하면 이전 헤드를 기대하는 클라이언트에 전역 최신성을 보장할 수 없다.
 - M5/M8 `7e1cfcea` 복원·원격 HLS 재생 순번 및 불연속, 트랙별 초기화 맵 처리. macOS arm64에서 복원 race 3회, 프런트엔드 348개, 타입·린트·빌드 통과. 기존에 게시된 복원 파일은 다시 쓰지 않는다.

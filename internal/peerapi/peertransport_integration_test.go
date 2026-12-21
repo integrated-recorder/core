@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -491,6 +492,51 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if _, err := sourceLeases.BeginRenewal(ctx, renewalRequest); err != nil {
 		t.Fatalf("persist owner renewal at source: %v", err)
 	}
+	// Losing the recovery envelope makes even intact ciphertext unusable.
+	checkEnvelopeOutage := func(phase string) {
+		t.Helper()
+		path := filepath.Join(providerReplicaRoot, "key-envelopes", snapshot.Content.ArchiveID, envelope.RecipientKeyID, "1.json")
+		original, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrupt := bytes.Clone(original)
+		offset := bytes.Index(corrupt, []byte(envelope.Signature))
+		if offset < 0 {
+			t.Fatal("stored envelope signature missing")
+		}
+		if corrupt[offset] == 'A' {
+			corrupt[offset] = 'B'
+		} else {
+			corrupt[offset] = 'A'
+		}
+		before, err := localLeases.Get(ctx, offer.Offer.LeaseID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range []string{"missing", "corrupt"} {
+			if mode == "corrupt" {
+				if err := os.WriteFile(path, corrupt, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			signer := &renewalSigningProbe{}
+			_, renewErr := providerClient.RenewReplicaLease(ctx, localLeases, providerReplicaStore, signer, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+			if signer.called || !errors.Is(renewErr, replication.ErrObjectUnavailable) {
+				t.Errorf("%s with %s envelope reached signer=%v err=%v", phase, mode, signer.called, renewErr)
+			}
+			if after, err := localLeases.Get(ctx, offer.Offer.LeaseID); err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("%s with %s envelope changed provider lease: %v", phase, mode, err)
+			}
+		}
+		if err := os.WriteFile(path, original, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkEnvelopeOutage("initial renewal")
 	// A provider that can no longer serve an object must not extend its
 	// retention commitment. A local outage is not proof of remote damage.
 	pathBeforeRenewal := filepath.Join(providerReplicaRoot, "objects", object.ObjectID+".irac")
@@ -549,6 +595,7 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if err != nil || providerPending.Status != lease.StatusRenewing || providerPending.PendingRenewal == nil {
 		t.Fatalf("provider renewal was not left restartable after source acknowledgment: status=%q pending=%t err=%v", providerPending.Status, providerPending.PendingRenewal != nil, err)
 	}
+	checkEnvelopeOutage("restarted renewal replay")
 	// After restart the durable pending request must never be signed for
 	// another authenticated Node, even one selected by the caller's scope.
 	_, otherInfo := newPeerAPINode(t)

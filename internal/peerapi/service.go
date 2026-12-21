@@ -1882,10 +1882,10 @@ func (c *Client) VerifyReplica(ctx context.Context, destination *lease.Store, ar
 	return nil
 }
 
-// Fetch only the encrypted Owner envelope. Neither a Provider-supplied
+// Use the same trusted keys for import and renewal. Neither a peer-supplied
 // recipient nor this Provider's own key may replace the witnessed recipient.
-func (c *Client) replicaRecovery(ctx context.Context, snapshot archivesnapshot.Snapshot, epoch uint64) (replication.ReplicaRecovery, error) {
-	var recovery replication.ReplicaRecovery
+func (c *Client) replicaRecoveryKeys() (replication.ReplicaRecoveryKeys, error) {
+	var recovery replication.ReplicaRecoveryKeys
 	if len(c.scope.GrantChain) == 0 || c.scope.Resolve == nil {
 		return recovery, ErrInvalidRequest
 	}
@@ -1905,6 +1905,15 @@ func (c *Client) replicaRecovery(ctx context.Context, snapshot archivesnapshot.S
 	}
 	recovery.Recipient = state.RecoveryEncryptionPublicKey
 	recovery.Signer = state.CurrentKeys[authority.PrincipalIdentity+":"+issuer.ID]
+	return recovery, nil
+}
+
+func (c *Client) replicaRecovery(ctx context.Context, snapshot archivesnapshot.Snapshot, epoch uint64) (replication.ReplicaRecovery, error) {
+	keys, err := c.replicaRecoveryKeys()
+	if err != nil {
+		return replication.ReplicaRecovery{}, err
+	}
+	recovery := replication.ReplicaRecovery{ReplicaRecoveryKeys: keys}
 	recovery.Envelope, err = c.KeyEnvelope(ctx, snapshot, epoch, cryptoarchive.RecipientKeyID(recovery.Recipient))
 	if err != nil {
 		return replication.ReplicaRecovery{}, err
@@ -2027,7 +2036,11 @@ func (c *Client) RenewReplicaLease(ctx context.Context, destination *lease.Store
 	}
 	// An unavailable provider cannot attest to a new term. Leave a pending
 	// receipt intact for retry after recovery, without declaring data damaged.
-	if err := ciphertexts.CheckReplicaAvailability(ctx, offer); err != nil {
+	keys, err := c.replicaRecoveryKeys()
+	if err != nil {
+		return current, err
+	}
+	if err := ciphertexts.CheckReplicaAvailability(ctx, offer, keys); err != nil {
 		return current, err
 	}
 	if _, err := destination.BeginRenewal(ctx, request); err != nil {

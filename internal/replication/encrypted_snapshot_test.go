@@ -1036,7 +1036,7 @@ func replicaRecoveryFixture(t *testing.T, snapshot archivesnapshot.Snapshot, dek
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ReplicaRecovery{Signer: pub, Recipient: recipient, Envelope: envelope}
+	return ReplicaRecovery{ReplicaRecoveryKeys: ReplicaRecoveryKeys{Signer: pub, Recipient: recipient}, Envelope: envelope}
 }
 
 func TestCiphertextImportResumesFromDurableProviderCheckpoint(t *testing.T) {
@@ -1629,6 +1629,17 @@ func TestCiphertextTransferIntegratesNodeKeyAndDurableLeaseStore(t *testing.T) {
 	reopenedReceiver, err := Open(receiver.root)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := reopenedReceiver.CheckReplicaAvailability(ctx, reopenedLease.Offer.Offer, recovery.ReplicaRecoveryKeys); err != nil {
+		t.Fatal(err)
+	}
+	for _, wrong := range []ReplicaRecoveryKeys{
+		{Signer: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize)).Public().(ed25519.PublicKey), Recipient: recovery.Recipient},
+		{Signer: recovery.Signer, Recipient: bytes.Repeat([]byte{9}, 32)},
+	} {
+		if err := reopenedReceiver.CheckReplicaAvailability(ctx, reopenedLease.Offer.Offer, wrong); !errors.Is(err, ErrObjectUnavailable) {
+			t.Fatalf("stale recovery keys accepted: %v", err)
+		}
 	}
 	recoveredBundle, err := reopenedReceiver.LoadBundle(snapshot, 3)
 	if err != nil {

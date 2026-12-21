@@ -1069,12 +1069,17 @@ func (s *Store) ImportCiphertextObjectFromPeer(ctx context.Context, authorizatio
 	}
 }
 
-// ReplicaRecovery contains only public material. The peer client resolves
-// both keys from the current Owner identity, never from the supplying peer.
-type ReplicaRecovery struct {
-	Envelope  cryptoarchive.KeyEnvelope
+// ReplicaRecoveryKeys are resolved from the current Owner identity, never
+// from the supplying peer or the stored envelope itself.
+type ReplicaRecoveryKeys struct {
 	Signer    ed25519.PublicKey
 	Recipient []byte
+}
+
+// ReplicaRecovery holds only public keys and a signed encrypted envelope.
+type ReplicaRecovery struct {
+	ReplicaRecoveryKeys
+	Envelope cryptoarchive.KeyEnvelope
 }
 
 func (r ReplicaRecovery) matches(m ReplicaManifest) bool {
@@ -1476,7 +1481,7 @@ func leaseMatchesReplica(current lease.Lease, authorization LeaseImportAuthorize
 // retention. Check the signed object's exact binding and ability to open every
 // range without hashing a large archive under the renewal RPC timeout.
 // Independent full readback still detects same-size content corruption.
-func (s *Store) CheckReplicaAvailability(ctx context.Context, offer lease.Offer) error {
+func (s *Store) CheckReplicaAvailability(ctx context.Context, offer lease.Offer, keys ReplicaRecoveryKeys) error {
 	if s == nil || ctx == nil {
 		return ErrInvalid
 	}
@@ -1501,6 +1506,16 @@ func (s *Store) CheckReplicaAvailability(ctx context.Context, offer lease.Offer)
 	}
 	digest, err := ReplicaManifestHash(snapshot, manifest)
 	if err != nil || !offerMatchesManifest(offer, snapshot, manifest, digest) {
+		return ErrObjectUnavailable
+	}
+	// A healthy ciphertext set alone cannot support offline recovery. Check
+	// the local copy, never fetch a replacement during a renewal.
+	if len(keys.Recipient) != 32 || len(keys.Signer) != ed25519.PublicKeySize {
+		return ErrUnauthorized
+	}
+	envelope, err := s.LoadKeyEnvelope(snapshot, epoch, cryptoarchive.RecipientKeyID(keys.Recipient))
+	recovery := ReplicaRecovery{ReplicaRecoveryKeys: keys, Envelope: envelope}
+	if err != nil || !recovery.matches(manifest) {
 		return ErrObjectUnavailable
 	}
 	for _, object := range bundle.Objects {

@@ -522,7 +522,11 @@ describe('remote archive browser', () => {
     })
   })
 
-  it('resumes only after reauthorization and isolates callbacks from retired tracks', async () => {
+  it.each([
+    { currentTime: 2.25, readyState: 4, expected: 2.25 },
+    { currentTime: 0, readyState: 0, expected: 1.25 },
+    { currentTime: 0, readyState: 4, expected: 0 },
+  ])('resumes only after reauthorization and isolates retired tracks at $currentTime with readyState $readyState', async ({ currentTime, readyState, expected }) => {
     const original = new Uint8Array(32).fill(7)
     prepareRestoreBrowser(original)
     const plan = { tracks: ['main', 'alternate'], objects: new Map(), playlist: () => '#EXTM3U' }
@@ -543,7 +547,8 @@ describe('remote archive browser', () => {
     act(() => players[0]!.fatal())
     expect(original[0]).toBe(7)
     expect(players[1]?.startPosition).toBe(1.25)
-    video.currentTime = 2.25
+    Object.defineProperty(video, 'readyState', { configurable: true, value: readyState })
+    video.currentTime = currentTime
     client.setQueryData(['peerArchives', 'capabilities'], { ...capabilities(), sessions: [] })
     await waitFor(() => expect(original.every(byte => byte === 0)).toBe(true))
     client.setQueryData(['peerArchives', 'capabilities'], capabilities())
@@ -553,7 +558,7 @@ describe('remote archive browser', () => {
     vi.mocked(openArchiveDEK).mockResolvedValueOnce(fresh)
     await authenticate()
     expect(screen.getByLabelText('트랙')).toHaveValue('alternate')
-    expect(players[2]?.startPosition).toBe(2.25)
+    expect(players[2]?.startPosition).toBe(expected)
     act(() => players[1]!.fatal())
     expect(fresh[0]).toBe(8)
     act(() => players[2]!.fatal())

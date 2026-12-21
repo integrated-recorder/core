@@ -31,7 +31,9 @@ type PlaybackScope = {
 }
 type PlaybackBookmark = PlaybackScope & { track: string; position: number }
 
-function playbackPosition(video: HTMLVideoElement | null) {
+function playbackPosition(video: HTMLVideoElement | null, startPosition: number) {
+  // Attaching a new HLS source resets currentTime before its initial seek.
+  if (video && !video.ended && video.readyState === 0 && video.currentTime === 0) return startPosition
   return video && !video.ended && Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : 0
 }
 
@@ -147,6 +149,7 @@ export function RemoteArchiveBrowser() {
   const sessionKeyPairRef = useRef<ReturnType<typeof createSessionDEKKeyPair> | null>(null)
   const playbackScopeRef = useRef<PlaybackScope | null>(null)
   const peerRecoveryScopeRef = useRef<PlaybackBookmark | null>(null)
+  const trackStartRef = useRef(0)
   const trackPlayerRef = useRef<((track: string, position: number) => void) | null>(null)
   const headRequestRef = useRef(0)
   const capabilities = useQuery({
@@ -196,6 +199,7 @@ export function RemoteArchiveBrowser() {
     playbackAttemptRef.current++
     playbackScopeRef.current = null
     setAuthorizing(null)
+    trackStartRef.current = 0
     trackPlayerRef.current = null
     const previous = hlsRef.current
     hlsRef.current = null
@@ -363,7 +367,7 @@ export function RemoteArchiveBrowser() {
     } else if (identities.size === 0) {
       if (authorizing && !active) clearPlayback()
       if (active) {
-        const position = playbackPosition(videoRef.current)
+        const position = playbackPosition(videoRef.current, trackStartRef.current)
         clearPlayback()
         peerRecoveryScopeRef.current = { ...active, track: trackID, position }
       }
@@ -399,6 +403,7 @@ export function RemoteArchiveBrowser() {
     restoreRequest.current = null
     headRequestRef.current++
     playbackAttemptRef.current++
+    trackStartRef.current = 0
     trackPlayerRef.current = null
     const previous = hlsRef.current
     hlsRef.current = null
@@ -528,6 +533,7 @@ export function RemoteArchiveBrowser() {
         fLoader: createPeerArchiveFragmentLoader(loadObject),
       })
       hlsRef.current = hls
+      trackStartRef.current = position
       setTrackID(track)
       hls.on(HlsModule.Events.ERROR, (_event, data) => {
         if (!data.fatal || hlsRef.current !== hls) return
@@ -740,7 +746,7 @@ export function RemoteArchiveBrowser() {
 
   const changeTrack = (value: string) => {
     try {
-      trackPlayerRef.current?.(value, playbackPosition(videoRef.current))
+      trackPlayerRef.current?.(value, playbackPosition(videoRef.current, trackStartRef.current))
     } catch {
       clearPlayback()
       setPlaybackMessage('')

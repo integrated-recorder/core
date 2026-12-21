@@ -185,6 +185,20 @@ def run_upgrade_archive_fixture(test: unittest.TestCase, container_id: str, acti
     test.assertNotIn("FAIL", result.stdout)
 
 
+def run_upgrade_recovery_fixture(test: unittest.TestCase, container_id: str, action: str) -> None:
+    """Exercise both product stores only in the disposable v0.2 upgrade containers."""
+    binary = os.environ.get("IR_DOCKER_RECOVERY_FIXTURE_BINARY", "")
+    test.assertTrue(Path(binary).is_file(), "missing compiled replication fixture test binary")
+    target = "/tmp/ir-upgrade-recovery.test"
+    docker(["cp", binary, f"{container_id}:{target}"])
+    result = docker([
+        "exec", "--user", f"{install.CONTAINER_UID}:{install.CONTAINER_GID}",
+        "--env", f"IR_DOCKER_RECOVERY_FIXTURE_ACTION={action}",
+        container_id, target, "-test.run", "^TestDockerUpgradeRecoveryFixture$", "-test.v",
+    ])
+    test.assertIn("--- PASS: TestDockerUpgradeRecoveryFixture", result.stdout)
+
+
 def check_upgrade_vod(test: unittest.TestCase, port: int, viewer: str) -> None:
     """Read TestDockerImageUpgradeArchiveFixture through the installed viewer API."""
     base = "/api/recordings/8a6c9c2e9d5140a8b7f00ce67a00c001/play/"
@@ -1434,6 +1448,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         'test "$(cat /data/recordings/rc12-v020-archive-marker)" = archive-preserved'])
                 assert_storage_pin(self, container, pins[1])
                 run_upgrade_archive_fixture(self, container, "verify", pins[1])
+                run_upgrade_recovery_fixture(self, container, "verify")
                 verify_restored_role_revocation(int(restored["port"]), owner, viewer, accounts)
                 check_upgrade_vod(self, int(restored["port"]), viewer)
                 docker(["exec", container, "/opt/integrated-recorder/initial/control-plane", "--check-peer-turn"])
@@ -1686,6 +1701,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertTrue(before_release_dirs.issubset(release_directories(candidate_container)))
                     assert_storage_pin(self, candidate_container, baseline_pins[1])
                     run_upgrade_archive_fixture(self, candidate_container, "verify", baseline_pins[1])
+                    run_upgrade_recovery_fixture(self, candidate_container, "create")
                     check_upgrade_vod(self, int(candidate_metadata["port"]), viewer_cookie)
                     self.assertEqual(install.wait_for_runtime(
                         int(candidate_metadata["port"]), candidate_metadata["release"], timeout=30,
@@ -1739,6 +1755,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         )), migrated_pins,
                     )
                     run_upgrade_archive_fixture(self, restarted, "verify", baseline_pins[1])
+                    run_upgrade_recovery_fixture(self, restarted, "verify")
                     check_upgrade_vod(self, int(candidate_metadata["port"]), viewer_cookie)
                     self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))

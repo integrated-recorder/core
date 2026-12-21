@@ -143,6 +143,7 @@ jobs:
         run: |
           fixture=$(mktemp -d "${RUNNER_TEMP}/replica-quota.XXXXXXXX")
           go test -c -o "$fixture/replication.test" ./internal/replication
+          echo "IR_DOCKER_RECOVERY_FIXTURE_BINARY=$fixture/replication.test" >> "$GITHUB_ENV"
           printf '%s\n' 'FROM scratch' 'COPY replication.test /replication.test' > "$fixture/Dockerfile"
           image=$(docker build --quiet "$fixture")
           docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL \

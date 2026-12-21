@@ -525,3 +525,10 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 
 - `b5a7f116`에 브라우저 시험을 먼저 적용하면 이전 목록 조회 뒤 복원 권한 폐기·교체·만료, 로컬 Node 변경, 원격 연결 단절 다섯 경우 모두 모의 복원 요청이 발생했다. 이는 키 송신 경계의 결함이며 무권한 평문 게시가 성공했다는 증거는 없다. 수정 후 전송하지 않는다. 동의 범위 변경, 사전 확인 거부·응답 불일치·도중 폐기도 회귀시험에 포함했다.
 - macOS arm64에서 프런트엔드 334개 시험, 타입 검사와 린트, 서버 복원·라우팅 race 3회, 서버 vet, Go 전체 빌드 통과. 로컬 Chrome 다중 프로세스 E2E는 사전 확인 본문의 필드 목록과 Node·Snapshot·epoch 응답, 실제 복원과 이후 재생을 검사한다. 독립 WAN·물리 iPhone 증거는 아니다.
+
+### M4·M7·M8·M9 — 복제본 응답, 갱신, RC12 감사 이력
+
+- M4/M8 · LOCALLY VERIFIED. `6dc760ad`의 원격 탐색기는 다른 노드·아카이브 응답이나 예상 순번과 다른 이력을 가용성 실패로 제외하지 않고 선택을 거부한다. 503은 비교하지 못한 노드로 표시한다. macOS에서 web의 npm run typecheck, lint, test(355건), build 통과. UI 응답 모의 시험으로 전역 최신성을 입증하지 않는다.
+- M7 · LOCALLY VERIFIED. `66a73d00`에서 현재 예약보다 길게 갱신할 수 없는 체인을 건너뛰되 양측 권한 검증을 유지한다. `go test -race -count=3 ./cmd/control-plane -run Renewal` 통과.
+- M7 · LOCALLY VERIFIED. `0beeeca7` 이전에는 삭제된 Lease를 다시 열고 대기 중인 갱신을 요청하면 세 경우 모두 명령 서명까지 도달했다. 갱신 성공이나 삭제 취소는 관측되지 않았다. 수정 후 macOS 로컬 소켓에서 `go test -race -count=3 -run TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot ./internal/peerapi` 통과. 서명 전 저장 상태를 검사하고 실제 변경은 계속 BeginRenewal이 검증한다. 동일 프로세스 Pion 시험이다.
+- M9 · [이전 시험](https://github.com/integrated-recorder/core/actions/runs/50755461528)은 RC12 초기 설치에서 실패했다. 해당 태그의 관리 저장소는 role_created를 허용하지 않는다. `510a8c2a`는 RC12에서 지원하는 user_created 이벤트의 Owner와 Viewer ID를 확인하고 이관·재시작·복구 전후 이벤트를 비교한다. 시험용 계정이며 기존 운영 데이터의 복구 증거로 사용하지 않는다.

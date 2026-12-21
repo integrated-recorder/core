@@ -835,13 +835,13 @@ func (s *Service) executeOnSession(ctx context.Context, command peerprotocol.Com
 		return responseKindLeaseReceipt, body, err
 	case "replica.verify":
 		store, ok := s.Leases.(interface {
-			Get(context.Context, string) (lease.Lease, error)
+			GetForTransfer(context.Context, string) (lease.Lease, error)
 			VerifyReplica(context.Context, string, lease.ObjectReader) (lease.Lease, error)
 		})
 		if !ok || session == nil || s.Signer == nil || !validPeerLeaseID(request.LeaseID) {
 			return 0, nil, ErrInvalidRequest
 		}
-		current, err := store.Get(ctx, request.LeaseID)
+		current, err := store.GetForTransfer(ctx, request.LeaseID)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -1630,7 +1630,7 @@ func (c *Client) AcceptReplicaOffer(ctx context.Context, destination *lease.Stor
 		(c.scope.SnapshotID != "" && c.scope.SnapshotID != snapshotID) || !validPeerLeaseID(leaseID) || signer == nil || destination == nil {
 		return lease.Lease{}, ErrInvalidRequest
 	}
-	current, err := destination.Get(ctx, leaseID)
+	current, err := destination.GetForTransfer(ctx, leaseID)
 	if c.scope.ResumeOnly && (errors.Is(err, lease.ErrNotFound) || err == nil && current.Status == lease.StatusOffered) {
 		return lease.Lease{}, ErrInvalidRequest
 	}
@@ -1674,7 +1674,7 @@ func (c *Client) AcceptReplicaOffer(ctx context.Context, destination *lease.Stor
 			// Another caller may have durably accepted the same offer between
 			// our read and mutation. Reuse that exact signed receipt; never mint
 			// a second acceptance for the same local lease.
-			latest, getErr := destination.Get(ctx, leaseID)
+			latest, getErr := destination.GetForTransfer(ctx, leaseID)
 			if getErr != nil || latest.OfferHash != current.OfferHash || latest.Acceptance.Signature == "" ||
 				latest.Acceptance.Acceptance.LeaseID != leaseID || latest.Acceptance.Acceptance.OfferHash != latest.OfferHash ||
 				latest.Acceptance.Acceptance.ProviderNodeID != c.scope.NodeID || latest.Offer.Offer.ArchiveID != archiveID ||
@@ -1692,7 +1692,7 @@ func (c *Client) AcceptReplicaOffer(ctx context.Context, destination *lease.Stor
 			current = accepted
 		}
 	} else {
-		current, err = destination.Get(ctx, leaseID)
+		current, err = destination.GetForTransfer(ctx, leaseID)
 		if err != nil {
 			return lease.Lease{}, err
 		}
@@ -1718,7 +1718,7 @@ func (c *Client) AcceptReplicaOffer(ctx context.Context, destination *lease.Stor
 	if errors.Is(err, lease.ErrTransition) {
 		// A repeated acceptance request may arrive after this provider already
 		// advanced the same durable lease beyond transfer. Do not rewind it.
-		latest, getErr := destination.Get(ctx, leaseID)
+		latest, getErr := destination.GetForTransfer(ctx, leaseID)
 		if getErr != nil || latest.OfferHash != current.OfferHash || latest.Acceptance != signed ||
 			(latest.Status != lease.StatusVerifying && latest.Status != lease.StatusActive && latest.Status != lease.StatusRenewing) {
 			return current, err
@@ -1728,11 +1728,14 @@ func (c *Client) AcceptReplicaOffer(ctx context.Context, destination *lease.Stor
 	if err != nil {
 		return current, err
 	}
+	if transferring.Status != lease.StatusTransferring {
+		return transferring, lease.ErrTransition
+	}
 	current = transferring
 	if err := c.BeginReplicaTransfer(ctx, archiveID, snapshotID, leaseID); err != nil {
 		return current, err
 	}
-	return current, nil
+	return destination.GetForTransfer(ctx, leaseID)
 }
 
 // SubmitReplicaAcceptance sends the already durable provider receipt to its
@@ -1850,7 +1853,7 @@ func (c *Client) VerifyReplica(ctx context.Context, destination *lease.Store, ar
 		(c.scope.SnapshotID != "" && c.scope.SnapshotID != snapshotID) || !validPeerLeaseID(leaseID) || destination == nil {
 		return ErrInvalidRequest
 	}
-	local, err := destination.Get(ctx, leaseID)
+	local, err := destination.GetForTransfer(ctx, leaseID)
 	if err != nil {
 		return err
 	}
@@ -1878,6 +1881,14 @@ func (c *Client) VerifyReplica(ctx context.Context, destination *lease.Store, ar
 		receipt.Version != "ir.replica-lease-receipt/1" || receipt.LeaseID != leaseID ||
 		receipt.OfferHash != local.OfferHash || receipt.Status != string(lease.StatusActive) {
 		return ErrResponseInvalid
+	}
+	// An acknowledgement can cross expiry, deletion or a local transition.
+	latest, err := destination.GetForTransfer(ctx, leaseID)
+	if err != nil {
+		return err
+	}
+	if latest.Status != lease.StatusActive || latest.OfferHash != local.OfferHash {
+		return lease.ErrTransition
 	}
 	return nil
 }
@@ -2015,7 +2026,7 @@ func (c *Client) ImportReplicaFromPeer(
 		}
 		return result, fmt.Errorf("verifying replica readback: %w", err)
 	}
-	result.Lease, err = leases.Get(ctx, leaseID)
+	result.Lease, err = leases.GetForTransfer(ctx, leaseID)
 	if err != nil {
 		return result, fmt.Errorf("reading final replica lease: %w", err)
 	}

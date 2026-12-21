@@ -237,13 +237,28 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if damage {
 		keyResolver["node:"+alternateInfo.NodeID] = nodePublicFromInfo(t, alternateInfo)
 	}
+	// Advance only the lease store, leaving the peer session and grants valid.
+	var sourceDeadline, providerDeadline, expireOnAck atomic.Int64
+	clock := func(deadline *atomic.Int64) func() time.Time {
+		return func() time.Time {
+			if deadline == &sourceDeadline {
+				if at := expireOnAck.Swap(0); at != 0 {
+					providerDeadline.Store(at)
+				}
+			}
+			if at := deadline.Load(); at != 0 {
+				return time.Unix(at, 0).UTC()
+			}
+			return time.Now().UTC()
+		}
+	}
 	localLeaseRoot := filepath.Join(t.TempDir(), "replica-leases")
-	localLeases, err := lease.Open(lease.Options{Root: localLeaseRoot, Keys: keyResolver, Authorizer: authorizer})
+	localLeases, err := lease.Open(lease.Options{Root: localLeaseRoot, Now: clock(&providerDeadline), Keys: keyResolver, Authorizer: authorizer})
 	if err != nil {
 		t.Fatalf("open receiving node durable lease store: %v", err)
 	}
 	sourceLeaseRoot := filepath.Join(t.TempDir(), "source-leases")
-	sourceLeases, err := lease.Open(lease.Options{Root: sourceLeaseRoot, Keys: keyResolver, Authorizer: authorizer, LocalProviderNodeID: sourceInfo.NodeID})
+	sourceLeases, err := lease.Open(lease.Options{Root: sourceLeaseRoot, Now: clock(&sourceDeadline), Keys: keyResolver, Authorizer: authorizer, LocalProviderNodeID: sourceInfo.NodeID})
 	if err != nil {
 		t.Fatalf("open source node durable lease store: %v", err)
 	}
@@ -534,6 +549,31 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	}
 	if err := providerClient.SubmitReplicaCheckpoint(ctx, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID, imported.Lease.Checkpoints[0]); !errors.Is(err, ErrResponseInvalid) {
 		t.Fatalf("ordinary transfer accepted an active receipt: %v", err)
+	}
+	if !crossIdentity {
+		verify := func() error {
+			return providerClient.VerifyReplica(ctx, localLeases, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+		}
+		if err := verify(); err != nil {
+			t.Fatalf("unexpired verify replay: %v", err)
+		}
+		sourceDeadline.Store(sourceActive.CommittedExpiry().Unix())
+		if err := verify(); err == nil {
+			t.Error("source returned active receipt after expiry")
+		}
+		sourceDeadline.Store(0)
+		providerDeadline.Store(imported.Lease.CommittedExpiry().Unix())
+		if err := verify(); !errors.Is(err, lease.ErrTransition) {
+			t.Errorf("provider accepted expired verification: %v", err)
+		}
+		providerDeadline.Store(0)
+		// The provider was current at submission. Only the source handling
+		// this request advances the provider clock to its deadline.
+		expireOnAck.Store(imported.Lease.CommittedExpiry().Unix())
+		if err := verify(); !errors.Is(err, lease.ErrTransition) || expireOnAck.Load() != 0 {
+			t.Errorf("response crossed provider expiry: %v", err)
+		}
+		providerDeadline.Store(0)
 	}
 	// A provider restart loses the process-local source verification cache.
 	// Replaying a fully committed import must use the same durable acceptance

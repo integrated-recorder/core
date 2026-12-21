@@ -180,6 +180,17 @@ func (s *Store) SetTombstoneDeliveryCursor(ctx context.Context, cursor Tombstone
 }
 
 func (s *Store) Get(ctx context.Context, leaseID string) (Lease, error) {
+	return s.get(ctx, leaseID, false)
+}
+
+// GetForTransfer checks committed coverage under the store lock. Expiry
+// sweeps are asynchronous and a pending renewal reserves space only.
+// Recovery, renewal and cleanup still need the full historical Get.
+func (s *Store) GetForTransfer(ctx context.Context, leaseID string) (Lease, error) {
+	return s.get(ctx, leaseID, true)
+}
+
+func (s *Store) get(ctx context.Context, leaseID string, transfer bool) (Lease, error) {
 	if !leaseIDPattern.MatchString(leaseID) {
 		return Lease{}, ErrInvalid
 	}
@@ -187,6 +198,10 @@ func (s *Store) Get(ctx context.Context, leaseID string) (Lease, error) {
 	err := s.withLocked(ctx, func(state *snapshot) (bool, error) {
 		for _, lease := range state.Leases {
 			if lease.Offer.Offer.LeaseID == leaseID {
+				if transfer && (terminal(lease.Status) || lease.Status == StatusTerminating ||
+					!leaseCommittedExpiry(lease).After(s.now().UTC()) || findTombstone(state.Tombstones, lease.Offer.Offer.ArchiveID) != nil) {
+					return false, ErrTransition
+				}
 				result = cloneLease(lease)
 				return false, nil
 			}
@@ -533,6 +548,9 @@ func (s *Store) accept(ctx context.Context, signed SignedAcceptance, enforceProv
 			return false, ErrNotFound
 		}
 		if acceptanceCanBeConfirmed(lease.Status) && lease.Acceptance.Acceptance == a && lease.Acceptance.Signature == signed.Signature {
+			if !leaseCommittedExpiry(lease).After(s.now().UTC()) || findTombstone(state.Tombstones, lease.Offer.Offer.ArchiveID) != nil {
+				return false, ErrDenied
+			}
 			result = cloneLease(lease)
 			return false, nil
 		}
@@ -698,13 +716,10 @@ func acceptanceCanBeConfirmed(status Status) bool {
 
 func (s *Store) BeginTransfer(ctx context.Context, leaseID string) (Lease, error) {
 	return s.mutateLease(ctx, leaseID, func(lease *Lease) error {
-		if lease.Status == StatusTransferring {
-			return nil
-		}
-		if lease.Status != StatusAccepted {
+		if lease.Status != StatusAccepted && lease.Status != StatusTransferring {
 			return ErrTransition
 		}
-		if !parseTime(lease.Offer.Offer.ExpiresAt).After(s.now().UTC()) {
+		if !leaseCommittedExpiry(*lease).After(s.now().UTC()) {
 			lease.Status = StatusExpired
 			return nil
 		}

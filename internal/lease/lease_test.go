@@ -277,6 +277,15 @@ func TestReplicaLeaseTransferReadbackRestartRenewAndExpiry(t *testing.T) {
 	if err != nil || storedPending.PendingRenewal == nil || !renewalRequestMatches(*storedPending.PendingRenewal, signedRenewal) {
 		t.Fatalf("stored renewal request mismatch: stored=%+v err=%v", storedPending.PendingRenewal, err)
 	}
+	// The pending term still reserves space for crash recovery, but it
+	// cannot extend a transfer receipt until the provider signature commits.
+	reopenedAgain.now = func() time.Time { return f.now.Add(25 * time.Hour) }
+	if _, err := reopenedAgain.GetForTransfer(ctx, f.offer.LeaseID); !errors.Is(err, ErrTransition) {
+		t.Fatalf("pending renewal granted transfer: %v", err)
+	}
+	if _, err := reopenedAgain.Accept(ctx, accepted.Acceptance); !errors.Is(err, ErrDenied) {
+		t.Fatalf("pending renewal confirmed stale acceptance: %v", err)
+	}
 	// A pending renewal protects the old lease deadline, but only through the
 	// signed request's own expiry. A separate copy lets the expiry path be
 	// tested without consuming the live fixture's pending transition.
@@ -317,6 +326,12 @@ func TestReplicaLeaseTransferReadbackRestartRenewAndExpiry(t *testing.T) {
 	// expiry. Only the exact signed checkpoint inside the committed lifetime
 	// is a no-op, even before the expiry worker updates the stored status.
 	reopenedAgain.now = func() time.Time { return f.now.Add(25 * time.Hour) }
+	if current, err := reopenedAgain.GetForTransfer(ctx, f.offer.LeaseID); err != nil || current.Revision != renewed.Revision {
+		t.Fatalf("committed renewal unavailable: %v", err)
+	}
+	if retry, err := reopenedAgain.Accept(ctx, accepted.Acceptance); err != nil || retry.Revision != renewed.Revision {
+		t.Fatalf("renewed acceptance replay: %v", err)
+	}
 	if replay, err := reopenedAgain.Checkpoint(ctx, finalCheckpoint); err != nil || replay.Revision != renewed.Revision || replay.Status != StatusActive {
 		t.Fatalf("renewed checkpoint replay revision=%s err=%v", replay.Revision, err)
 	}
@@ -2257,5 +2272,29 @@ func TestRenewalRequiresKnownLocalRoleAndProviderNeedsNoSourceKey(t *testing.T) 
 	f.store.localProviderNodeID = f.providerID
 	if _, err = f.store.CompleteRenewal(ctx, receipt); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTransferRetryAtCommittedExpiryBeforeSweep(t *testing.T) {
+	f := newLeaseFixture(t)
+	ctx := t.Context()
+	signed := f.signedOffer(t, f.offer.LeaseID)
+	if _, err := f.store.IssueOffer(ctx, signed); err != nil {
+		t.Fatal(err)
+	}
+	acceptance := f.signedAcceptance(t, signed)
+	if _, err := f.store.Accept(ctx, acceptance); err != nil {
+		t.Fatal(err)
+	}
+	current, err := f.store.BeginTransfer(ctx, f.offer.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.now = func() time.Time { return current.CommittedExpiry() }
+	if _, err := f.store.Accept(ctx, acceptance); !errors.Is(err, ErrDenied) {
+		t.Errorf("expired acceptance confirmed: %v", err)
+	}
+	if next, err := f.store.BeginTransfer(ctx, f.offer.LeaseID); err != nil || next.Status != StatusExpired {
+		t.Fatalf("expected expired transfer, got %s: %v", next.Status, err)
 	}
 }

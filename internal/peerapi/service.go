@@ -1969,6 +1969,12 @@ func (c *Client) RenewReplicaLease(ctx context.Context, destination *lease.Store
 		offer.OwnerSubjectID != c.scope.OwnerSubjectID || offer.ProviderNodeID != c.scope.NodeID || !c.matchesReplicaSource(current.Offer, current.OfferHash) {
 		return lease.Lease{}, ErrInvalidRequest
 	}
+	// The scheduler may have selected this lease before dialing, then
+	// erasure or revocation completed. Check durable state before signing
+	// even a request. BeginRenewal still fences concurrent mutations.
+	if current.Status != lease.StatusActive && !(current.Status == lease.StatusRenewing && current.PendingRenewal != nil) {
+		return current, lease.ErrConflict
+	}
 	// Replay the durable outbox first. Fetching the source's newest
 	// request can skip a receipt whose acknowledgment was lost.
 	var request lease.SignedRenewalRequest

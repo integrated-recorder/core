@@ -890,6 +890,26 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if _, err := reopenedErasedStore.LoadSnapshot(snapshot.Content.ArchiveID, snapshot.SnapshotID); !errors.Is(err, replication.ErrSnapshotNotFound) {
 		t.Fatalf("erased provider snapshot returned after durable reopen: %v", err)
 	}
+	// A queued automatic renewal can finish connecting after local erasure.
+	// Do not even sign a request for the now-deleted lease.
+	commandProbe := &renewalCommandProbe{}
+	staleClient := *providerClient
+	staleScope := *providerClient.scope
+	staleScope.Signer = commandProbe
+	staleClient.scope = &staleScope
+	receiptProbe := &renewalSigningProbe{}
+	_, err = staleClient.RenewReplicaLease(ctx, reopenedProviderLeases, reopenedErasedStore, receiptProbe, snapshot.Content.ArchiveID, snapshot.SnapshotID, offer.Offer.LeaseID)
+	if !errors.Is(err, lease.ErrConflict) || commandProbe.called || receiptProbe.called {
+		t.Fatalf("deleted lease renewal: command=%t receipt=%t err=%v", commandProbe.called, receiptProbe.called, err)
+	}
+}
+
+type renewalCommandProbe struct{ called bool }
+
+func (p *renewalCommandProbe) SignPeerCommand(peerprotocol.Command, peerprotocol.IdentityResolver, time.Time) (peerprotocol.Command, error) {
+	p.called = true
+	return peerprotocol.Command{}, errors.New("unexpected renewal command")
+
 }
 
 func TestAuthenticatedPionSnapshotReadAcrossGlobalIdentities(t *testing.T) {

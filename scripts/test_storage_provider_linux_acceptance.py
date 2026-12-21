@@ -314,7 +314,47 @@ class UpgradeSettingsTests(unittest.TestCase):
             check_integrity_setting(state, pending=False)
 
 
-def prepare_installed_accounts(port: int, owner: str) -> tuple[str, dict]:
+def login_upgrade_viewer(port: int, viewer: dict) -> str:
+    origin = f"http://127.0.0.1:{port}"
+    request = urllib.request.Request(
+        origin + "/api/auth/login", data=json.dumps(viewer).encode(), method="POST",
+        headers={"Content-Type": "application/json", "Origin": origin},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return session_cookies(response.headers.get_all("Set-Cookie") or [])
+
+
+def check_viewer_relogin(port: int, viewer: dict, original_cookie: str, expected_id: str) -> None:
+    # Existing sessions can survive even if the password verifier is lost.
+    fresh = login_upgrade_viewer(port, viewer)
+    if fresh.split(";", 1)[0] == original_cookie.split(";", 1)[0]:
+        raise AssertionError("viewer login reused the RC12 session")
+    if installed_api(port, fresh, "/api/user").get("user_id") != expected_id:
+        raise AssertionError("RC12 password did not authenticate the original viewer")
+
+
+class UpgradeCredentialTests(unittest.TestCase):
+    def test_relogin_requires_new_session_and_original_identity(self):
+        viewer = {"login": "migration-viewer", "password": "fixture"}
+        original = "ir_session=old; ir_csrf=first"
+        with mock.patch.object(urllib.request, "urlopen") as send, mock.patch(
+            __name__ + ".installed_api", return_value={"user_id": "viewer-id"}
+        ) as api:
+            cookies = send.return_value.__enter__.return_value.headers.get_all
+            cookies.return_value = ["ir_session=new", "ir_csrf=second"]
+            check_viewer_relogin(8080, viewer, original, "viewer-id")
+            request = send.call_args.args[0]
+            self.assertFalse(request.has_header("Cookie"))
+            self.assertEqual(json.loads(request.data), viewer)
+            api.assert_called_once_with(8080, "ir_session=new; ir_csrf=second", "/api/user")
+            with self.assertRaisesRegex(AssertionError, "original viewer"):
+                check_viewer_relogin(8080, viewer, original, "other-id")
+            cookies.return_value = ["ir_session=old", "ir_csrf=second"]
+            with self.assertRaisesRegex(AssertionError, "reused"):
+                check_viewer_relogin(8080, viewer, original, "viewer-id")
+
+
+def prepare_installed_accounts(port: int, owner: str, viewer: dict) -> tuple[str, dict]:
     """Exercise completed setup and independent local RBAC on the published baseline."""
     installed_api(port, owner, "/api/setup/begin", "POST", {})
     probe = installed_api(port, owner, "/api/setup/storage-test", "POST", {})
@@ -322,18 +362,11 @@ def prepare_installed_accounts(port: int, owner: str) -> tuple[str, dict]:
         raise AssertionError("RC12 setup storage probe did not verify durability")
     if installed_api(port, owner, "/api/setup/complete", "POST", {}).get("state") != "ready":
         raise AssertionError("RC12 installation did not reach ready")
-    viewer = {"login": "migration-viewer", "password": uuid.uuid4().hex}
     reader = installed_api(port, owner, "/api/roles", "POST", {
         "name": "Migration audit reader", "permissions": ["audit.read"],
     })
     installed_api(port, owner, "/api/users", "POST", {**viewer, "roles": ["viewer", reader["id"]]})
-    origin = f"http://127.0.0.1:{port}"
-    request = urllib.request.Request(
-        origin + "/api/auth/login", data=json.dumps(viewer).encode(), method="POST",
-        headers={"Content-Type": "application/json", "Origin": origin},
-    )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        viewer_cookie = session_cookies(response.headers.get_all("Set-Cookie") or [])
+    viewer_cookie = login_upgrade_viewer(port, viewer)
     for cookie, preferences in (
         (owner, {"locale": "ko-KR", "theme": "dark", "timezone": "Asia/Seoul"}),
         (viewer_cookie, {"locale": "en-US", "theme": "light", "timezone": "America/Los_Angeles"}),
@@ -1597,7 +1630,8 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         f"printf state-preserved > /data/{state_marker}; printf archive-preserved > /data/recordings/{archive_marker}",
                     ])
                     owner_cookie = bootstrap_and_capture_session(int(baseline_metadata["port"]))
-                    viewer_cookie, accounts = prepare_installed_accounts(int(baseline_metadata["port"]), owner_cookie)
+                    viewer = {"login": "migration-viewer", "password": uuid.uuid4().hex}
+                    viewer_cookie, accounts = prepare_installed_accounts(int(baseline_metadata["port"]), owner_cookie, viewer)
                     run_upgrade_archive_fixture(self, baseline_container, "create", baseline_pins[1])
                     check_upgrade_vod(self, int(baseline_metadata["port"]), viewer_cookie)
                     before_release_dirs = release_directories(baseline_container)
@@ -1782,6 +1816,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     check_upgrade_vod(self, int(candidate_metadata["port"]), viewer_cookie)
                     self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
+                    check_viewer_relogin(port, viewer, viewer_cookie, accounts["viewer"][0])
                     self.check_node_key(restarted, port, owner_cookie, node)
                     self.check_provider_quota(port, owner_cookie, "1048576", "1048576")
                     self.assert_offline_restore(install_dir, candidate_metadata, active_id, migrated_pins,

@@ -603,6 +603,38 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 		t.Fatalf("fixture bundle object count=%d", len(bundle.Objects))
 	}
 	objectPath := "/api/restored-archives/" + restored.RecordingID + "/play/objects/" + bundle.Objects[0].ObjectID + ".payload"
+	t.Run("local playback rechecks read permission independently of export", func(t *testing.T) {
+		// This session lost export during staging. Local read still governs an
+		// already published copy. Reuse the session after another process edits RBAC.
+		paths := []string{"/api/restored-archives", restored.PlaylistURL, "/api/restored-archives/" + restored.RecordingID + "/play/playlists/track-001.m3u8", objectPath}
+		verify := func(allowed bool) {
+			t.Helper()
+			for _, path := range paths {
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					req := authenticatedIdentityRequest(method, "https://recorder.example.com"+path, "", exporter)
+					want := http.StatusOK
+					if path == objectPath {
+						req.Header.Set("Range", "bytes=2-7")
+						want = http.StatusPartialContent
+					}
+					if !allowed {
+						want = http.StatusForbidden
+					}
+					res := httptest.NewRecorder()
+					handler.ServeHTTP(res, req)
+					if res.Code != want || !allowed && (res.Header().Get("Content-Range") != "" || bytes.Contains(res.Body.Bytes(), []byte(restored.RecordingID)) || bytes.Contains(res.Body.Bytes(), payload[2:8])) {
+						t.Fatalf("local access %s %s: got %d want %d", method, path, res.Code, want)
+					}
+				}
+			}
+		}
+		verify(true)
+		if _, err := otherProcess.UpdateCustomRole(role.ID, role.Name, []authn.Permission{authn.PermissionRecordingExport}); err != nil {
+			t.Fatal(err)
+		}
+		verify(false)
+	})
+
 	objectResponse := httptest.NewRecorder()
 	handler.ServeHTTP(objectResponse, authenticatedIdentityRequest(http.MethodGet, "https://recorder.example.com"+objectPath, "", login))
 	if objectResponse.Code != http.StatusOK || !bytes.Equal(objectResponse.Body.Bytes(), payload) {

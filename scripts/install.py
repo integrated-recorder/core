@@ -329,7 +329,7 @@ def identity_network_settings(args: argparse.Namespace, prior: dict[str, Any] | 
         providers, witnesses, threshold = config["discovery"], config["witnesses"], config["threshold"]
         if not isinstance(providers, list) or not 2 <= len(providers) <= 8:
             raise ValueError
-        if not isinstance(witnesses, list) or type(threshold) is not int or not 2 <= threshold <= len(witnesses) <= 16:
+        if not isinstance(witnesses, list) or type(threshold) is not int or not 2 <= len(witnesses) <= 16 or not len(witnesses) // 2 < threshold <= len(witnesses):
             raise ValueError
         hosts = {_identity_origin(provider) for provider in providers}
         if len(hosts) != len(providers):
@@ -349,7 +349,7 @@ def identity_network_settings(args: argparse.Namespace, prior: dict[str, Any] | 
             keys.add(key)
         return config
     except (OSError, ValueError, RecursionError):
-        raise InstallError("Invalid identity network configuration. Supply distinct HTTPS Discovery and Witness origins, an explicit quorum and unique public Ed25519 pins.") from None
+        raise InstallError("Invalid identity network configuration. Supply distinct HTTPS Discovery and Witness origins, a strict majority quorum and unique public Ed25519 pins.") from None
 
 
 def peer_ice_settings(args: argparse.Namespace, existing: dict[str, Any] | None) -> dict[str, Any]:

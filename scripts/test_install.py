@@ -436,7 +436,15 @@ class ReleaseSelectionTests(unittest.TestCase):
             self.assertNotIn("IR_IDENTITY_WITNESS_CONFIG", install.render_compose(deployment_config()))
             self.assertEqual(install.identity_network_settings(parser.parse_args(["--disable-identity-network"]), deployment), {})
             first, second, _ = config["witnesses"]
+            four = [*config["witnesses"], {
+                "url": "https://w4.example.test",
+                "public_key": base64.urlsafe_b64encode(bytes([4]) * 32).decode().rstrip("="),
+            }]
+            majority = {**config, "threshold": 3, "witnesses": four}
+            path.write_text(json.dumps(majority))
+            self.assertEqual(install.identity_network_settings(args, None), majority)
             for invalid in (
+                {"witnesses": four},
                 {"threshold": 1}, {"threshold": True}, {"threshold": 4},
                 {"private_key": "not-for-compose"},
                 {"discovery": ["https://a.example.test", "https://A.example.test:8443"]},

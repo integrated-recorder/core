@@ -19,6 +19,8 @@
 
 ## 실행 증거
 
+- M2/M6/M7 Witness 정족수. 수정 전 Go와 installer 모두 독립된 2/4 두 집합을 허용했다. `TestQuorumsMustIntersect`는 4~16개 키에서 비과반을 거부하고 과반을 수락한다. `internal/witnessservice/http_integration_test.go`는 소수만 수락한 후속 이력과 오프라인 상황을 구별한다. 로컬 Witness 3개 패키지 race 통과, 설치기 56개 통과·Docker 1개 제외. 운영자 독립성, 과거 상태 복원이나 이중 서명에 대한 합의 보장은 없다.
+
 - M2 `a42714e6`의 `TestPublicationRetryRequiresFreshQuorumAfterPartialAcceptance`는 각기 다른 Witness의 단독 응답이 클라이언트 재생성 후 합산되지 않으며 새 quorum과 서명된 조회가 필요함을 확인한다. 메모리 Witness fixture이며 실제 Witness 디스크 롤백 검증은 아니다.
 - M8 `878f92c4`의 원격 브라우저 테스트는 grant 교체 및 이전 스냅샷 조회 중 기존 선택에 대한 키 요청을 제한한다.
 - M6 반복 소유권 이전. `TestRepeatedTransferRejectsPreviouslyAcknowledgedRekey`는 첫 번째 수신자에게 다시 이전할 때 예전 완료 증거를 새 이벤트로 서명해도 거부하고 정상 키 회전과 이력 증가·중복 재시도를 허용한다. `f9c72d16`에서 회귀 재현 후 수정본 race 10회 통과. 브라우저 수신 파일은 출발 정책 세대를 묶는 v3이며 v1/v2는 거부한다. 프런트엔드 339건, typecheck/lint/build, 임시 소스 복사본에서 `IR_E2E_BROWSER_CHANNEL=chrome IR_E2E_REKEY_TRANSFER=1 npm run test:e2e:replica-lifecycle` 1건 통과. 같은 Mac의 다중 프로세스와 로컬 미디어로 최초 이전을 검증했다. 반복 이전 자체는 서명 저장소 시험 범위다.

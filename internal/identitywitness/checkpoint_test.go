@@ -316,3 +316,18 @@ func FuzzWitnessFieldNames(f *testing.F) {
 		}
 	})
 }
+
+func TestQuorumsMustIntersect(t *testing.T) {
+	keys := make([]WitnessKey, 16)
+	for i := range keys {
+		keys[i] = newWitnessFixture(t).key
+	}
+	for n := 4; n <= len(keys); n++ {
+		if _, err := NewTrustSet(keys[:n], n/2); !errors.Is(err, ErrTrustSet) {
+			t.Errorf("accepted two disjoint groups of %d in %d pins: %v", n/2, n, err)
+		}
+		if _, err := NewTrustSet(keys[:n], n/2+1); err != nil {
+			t.Fatalf("rejected majority of %d: %v", n, err)
+		}
+	}
+}

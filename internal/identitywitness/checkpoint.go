@@ -91,10 +91,12 @@ func KeyID(publicKey ed25519.PublicKey) (string, error) {
 	return "iw_" + base64.RawURLEncoding.EncodeToString(digest[:]), nil
 }
 
-// NewTrustSet rejects duplicate keys/IDs and requires an explicit threshold.
+// NewTrustSet rejects duplicate keys/IDs and requires intersecting quorums.
+// Otherwise an isolated old half can attest a stale head after the other
+// half acknowledged a revocation. Intersection assumes non-equivocation.
 // It does not claim that distinct keys have distinct operators or infrastructure.
 func NewTrustSet(keys []WitnessKey, threshold int) (*TrustSet, error) {
-	if len(keys) < 2 || len(keys) > 16 || threshold < 2 || threshold > len(keys) {
+	if len(keys) < 2 || len(keys) > 16 || threshold <= len(keys)/2 || threshold > len(keys) {
 		return nil, ErrTrustSet
 	}
 	copyKeys := make(map[string]ed25519.PublicKey, len(keys))

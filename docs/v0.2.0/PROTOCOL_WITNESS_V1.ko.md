@@ -6,7 +6,7 @@
 
 - Discovery는 광고와 공개 서명 이력의 전달 수단이다. witness 키, 최신성, 권한을 결정하지 않는다.
 - Witness는 Discovery와 별도로 운영되는 단조 증가 checkpoint 서비스다. witness endpoint와 Ed25519 공개키는 로컬 관리자가 out-of-band로 고정한다. Discovery가 제시한 키는 신뢰하지 않는다.
-- 기본 운영 정책은 독립된 운영자가 관리하는 3개 witness 중 2개 서명 quorum이다. 키 개수가 2개 미만이거나 quorum에 이르지 못하면 외부 신원 기반 관리 동작은 거부한다. 서로 다른 공개키가 서로 다른 운영자나 인프라를 보장하지는 않는다.
+- 기본 운영 정책은 독립된 운영자가 관리하는 3개 witness 중 2개 서명 quorum이다. 동일한 고정 집합에서 두 정족수가 겹치도록 임계값은 전체 키 수의 절반을 초과해야 한다. 교집합의 Witness가 이중 서명하거나 과거 상태로 돌아간 경우까지 안전함을 보장하지 않는다. 키 개수가 2개 미만이거나 quorum에 이르지 못하면 외부 신원 기반 관리 동작은 거부한다. 서로 다른 공개키가 서로 다른 운영자나 인프라를 보장하지는 않는다.
 - witness private key는 각 witness 서비스에만 둔다. Recorder에는 공개 trust root만 저장한다.
 - 운영자는 Runtime Host에 `IR_IDENTITY_WITNESS_CONFIG`로 strict JSON trust 설정을 전달한다(최대 32 KiB). Host는 이를 Control Plane 자식에만 그대로 전달하고 Recorder Engine에는 전달하지 않는다. 크기 초과나 NUL이 포함된 설정은 원문을 전달하지 않고 Control Plane witness 기능만 fail-closed 처리하므로 로컬 녹화는 계속된다. 유효 크기의 JSON/schema와 공개키 pin 검증은 Control Plane이 수행하며 설정 내용은 로그에 기록하지 않는다.
 

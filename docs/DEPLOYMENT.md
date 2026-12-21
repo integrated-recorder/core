@@ -134,7 +134,7 @@ Local recording needs no network configuration. On a compatible installation pas
 }
 ```
 
-Replace all origins and placeholders. Supply distinct HTTPS hosts for 2–8 Discovery services and 2–16 witnesses. Verify each 32-byte Ed25519 public key out of band with its independent operator and use unpadded base64url. Different hostnames cannot establish operator independence. Two of three receipts do not prove global consensus. Keep credentials and private keys out of this file because the public configuration persists in Compose and installation metadata.
+Replace all origins and placeholders. Supply distinct HTTPS hosts for 2–8 Discovery services and 2–16 witnesses. Set the threshold to more than half the pins (at least 3 for 4 witnesses). Smaller thresholds are rejected, including saved settings. Coordinate the same trust set and threshold across nodes before enabling remote operations. Verify each 32-byte Ed25519 public key out of band with its independent operator and use unpadded base64url. Different hostnames cannot establish operator independence. Two of three receipts do not prove global consensus. Keep credentials and private keys out of this file because the public configuration persists in Compose and installation metadata.
 
 Omit the option to reuse pinned values. Complete any pending installation with unchanged pins first. Use `--disable-identity-network` to remove both service settings while retaining local data and key history. Remote operations requiring fresh authority fail closed without the configuration or a quorum.
 

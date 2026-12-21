@@ -198,6 +198,17 @@ func TestProductionHTTPClientAgainstIndependentWitnessServices(t *testing.T) {
 		t.Fatal(err)
 	}
 	nodes[0].Store(reopened)
+	// The successor reached only one witness and remains uncommitted.
+	// While it is unreachable, both other witnesses can still attest to
+	// genesis. A caller already expecting the successor must reject it.
+	rejectReads[0].Store(true)
+	if err := client.VerifyFreshness(t.Context(), identitywitness.GlobalIdentity, identityID, genesisSummary.Sequence, genesisSummary.HeadHash, time.Now().UTC()); err != nil {
+		t.Fatalf("genesis quorum with uncommitted minority offline: %v", err)
+	}
+	if err := client.VerifyFreshness(t.Context(), identitywitness.GlobalIdentity, identityID, "1", nextHead, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
+		t.Fatalf("genesis quorum against expected successor: %v", err)
+	}
+	rejectReads[0].Store(false)
 	if err := client.VerifyFreshness(context.Background(), identitywitness.GlobalIdentity, identityID, genesisSummary.Sequence, genesisSummary.HeadHash, time.Now().UTC()); !errors.Is(err, identitywitness.ErrConflict) {
 		t.Fatalf("two stale witnesses outvoted restarted successor: %v", err)
 	}

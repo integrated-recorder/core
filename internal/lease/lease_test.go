@@ -1597,8 +1597,27 @@ func TestProviderCapacityNeverAcceptedTerminalOffers(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := f.store.ReportDeletion(ctx, report); !errors.Is(err, ErrTransition) {
+				if _, err := f.store.ReportDeletion(ctx, report); err != ErrUnmatchedAcceptance || !errors.Is(err, ErrTransition) {
 					t.Errorf("deletion report for never-reserved offer: %v", err)
+				}
+				for _, invalid := range []string{"offer", "timestamp", "signature"} {
+					bad := report.Report
+					switch invalid {
+					case "offer":
+						bad.OfferHash = "sha256:" + strings.Repeat("a", 64)
+					case "timestamp":
+						bad.ReportedAt = f.now.Format(time.RFC3339)
+					}
+					signed, err := SignDeletionReport(bad, f.providerPrivate)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if invalid == "signature" {
+						signed.Signature = ""
+					}
+					if _, err := f.store.ReportDeletion(ctx, signed); err == nil || errors.Is(err, ErrUnmatchedAcceptance) {
+						t.Fatalf("%s mismatch accepted as delivery evidence: %v", invalid, err)
+					}
 				}
 			} else if ids, err := f.store.Expire(ctx, f.now.Add(25*time.Hour)); err != nil || len(ids) != 1 {
 				t.Fatalf("expiry: %v %v", ids, err)

@@ -62,6 +62,10 @@ var (
 	nodeIDPattern       = regexp.MustCompile(`^nd_[A-Za-z0-9_-]{22}$`)
 	hashPattern         = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	decimalPattern      = regexp.MustCompile(`^(0|[1-9][0-9]{0,19})$`)
+
+	// ErrUnmatchedAcceptance means a valid tombstone report could not be
+	// attached because this store never received the provider's acceptance.
+	ErrUnmatchedAcceptance = fmt.Errorf("verified report without local acceptance: %w", ErrTransition)
 )
 
 type Status string

@@ -33,7 +33,10 @@ func RecordTombstoneReceipt(ctx context.Context, store TombstoneDeliveryStore, r
 		if report.Report.ProviderNodeID != target || report.Report.TombstoneHash != record.Hash || report.Report.Status != string(lease.StatusDeleted) {
 			return ErrResponseInvalid
 		}
-		if _, err := store.ReportDeletion(ctx, report); err != nil {
+		// A provider may have persisted acceptance but lost its reply. Its
+		// verified receipt can acknowledge delivery without changing the
+		// local offer. All other leases still require independent evidence.
+		if _, err := store.ReportDeletion(ctx, report); err != nil && err != lease.ErrUnmatchedAcceptance {
 			return err
 		}
 	}

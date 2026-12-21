@@ -1321,11 +1321,6 @@ func (s *Store) ReportDeletion(ctx context.Context, signed SignedDeletionReport)
 			result = cloneLease(lease)
 			return false, nil
 		}
-		// A never-accepted offer has no reservation to release. Persisting
-		// a deletion receipt without acceptance would invalidate the store.
-		if lease.Acceptance.Acceptance.LeaseID == "" {
-			return false, ErrTransition
-		}
 		if lease.OfferHash != r.OfferHash || lease.Offer.Offer.ProviderNodeID != r.ProviderNodeID {
 			return false, ErrTransition
 		}
@@ -1339,6 +1334,15 @@ func (s *Store) ReportDeletion(ctx context.Context, signed SignedDeletionReport)
 		}
 		if requested.IsZero() || parseTime(r.ReportedAt).Before(requested) {
 			return false, ErrDenied
+		}
+		// Only after verifying the provider, offer, decision and report time
+		// can a delivery caller distinguish lost acceptance from bad evidence.
+		// Never manufacture acceptance or attach a report to an empty lease.
+		if lease.Acceptance.Acceptance.LeaseID == "" {
+			if r.TombstoneHash != "" && lease.EndedBeforeAcceptance() {
+				return false, ErrUnmatchedAcceptance
+			}
+			return false, ErrTransition
 		}
 		copyReport := cloneDeletionReport(signed)
 		lease.DeletionReport = &copyReport

@@ -741,6 +741,33 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if _, err := localLeases.Accept(ctx, acceptanceBack); err != nil {
 		t.Fatal(err)
 	}
+	// The provider persists acceptance before submitting it to the source.
+	// Lose that submission and deliver the tombstone before either can retry.
+	split := offer.Offer
+	split.LeaseID = "rl_" + strings.Repeat("D", 22)
+	split.AuthorizedEvidence = ""
+	lost, err := sourceNode.SignReplicaOffer(split, []authority.SignedGrant{grant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sourceLeases.IssueOffer(ctx, lost); err != nil {
+		t.Fatal(err)
+	}
+	remoteOffer, err := localLeases.IssueOffer(ctx, lost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptedOnlyThere, err := targetNode.SignReplicaAcceptance(lease.Acceptance{
+		Version: lease.ProtocolVersion, LeaseID: split.LeaseID, OfferHash: remoteOffer.OfferHash,
+		ProviderNodeID: targetInfo.NodeID, ReservedBytes: split.ReservedBytes,
+		AcceptedAt: time.Now().UTC().Truncate(time.Second).Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localLeases.Accept(ctx, acceptedOnlyThere); err != nil {
+		t.Fatal(err)
+	}
 	// Exercise the complete deletion path over the authenticated peer session.
 	// The owner Node signs a durable source tombstone, the provider records it,
 	// erases only its replica files, and the source persists the provider's
@@ -772,11 +799,11 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 	if tombstoneReceipt.TombstoneHash != tombstoneRecord.Hash || tombstoneReceipt.Erasure == nil ||
 		tombstoneReceipt.Erasure.ArchiveID != snapshot.Content.ArchiveID || tombstoneReceipt.Erasure.TombstoneHash != tombstoneRecord.Hash ||
 		tombstoneReceipt.Erasure.BundleFilesRemoved == 0 || tombstoneReceipt.Erasure.PrivateFilesRemoved == 0 || tombstoneReceipt.Erasure.CiphertextRemoved == 0 ||
-		len(tombstoneReceipt.DeletionReports) != 1 {
+		len(tombstoneReceipt.DeletionReports) != 2 {
 		t.Fatalf("provider tombstone receipt did not report completed scoped erasure: %+v", tombstoneReceipt)
 	}
 	if err := RecordTombstoneReceipt(ctx, sourceLeases, tombstoneRecord, targetInfo.NodeID, tombstoneReceipt, time.Now().UTC()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("record provider receipt after lost acceptance: %v", err)
 	}
 	if replacementDelete != nil {
 		replacementDelete(tombstoneRecord)
@@ -812,17 +839,15 @@ func runAuthenticatedPionLeaseLifecycle(t *testing.T, crossIdentity, damage bool
 		retryReceipt.Erasure.BundleFilesRemoved != 0 || retryReceipt.Erasure.PrivateFilesRemoved != 0 || retryReceipt.Erasure.CiphertextRemoved != 0 {
 		t.Fatalf("same tombstone retry was not idempotent: erasure=%+v err=%v", retryReceipt.Erasure, err)
 	}
-	for _, report := range retryReceipt.DeletionReports {
-		if _, err := sourceLeases.ReportDeletion(ctx, report); err != nil {
-			t.Fatalf("idempotently persist retried provider report: %v", err)
-		}
-	}
-	if err := sourceLeases.MarkTombstoneDelivered(ctx, snapshot.Content.ArchiveID, targetInfo.NodeID, tombstoneRecord.Hash, time.Now().UTC()); err != nil {
-		t.Fatalf("idempotently persist repeated tombstone delivery acknowledgement: %v", err)
-	}
 	reopenedSourceLeases, err := lease.Open(lease.Options{Root: sourceLeaseRoot, Keys: keyResolver, Authorizer: authorizer, LocalProviderNodeID: sourceInfo.NodeID})
 	if err != nil {
 		t.Fatalf("reopen source lease store after tombstone acknowledgement: %v", err)
+	}
+	if err := RecordTombstoneReceipt(ctx, reopenedSourceLeases, tombstoneRecord, targetInfo.NodeID, retryReceipt, time.Now().UTC()); err != nil {
+		t.Fatalf("replay provider receipt after restart: %v", err)
+	}
+	if item, err := reopenedSourceLeases.Get(ctx, split.LeaseID); err != nil || !item.EndedBeforeAcceptance() || item.DeletionReport != nil {
+		t.Fatalf("receipt invented provider acceptance at source: %v", err)
 	}
 	reopenedSourceLease, err := reopenedSourceLeases.Get(ctx, offer.Offer.LeaseID)
 	if err != nil || reopenedSourceLease.Status != lease.StatusDeleted || reopenedSourceLease.DeletionReport == nil ||

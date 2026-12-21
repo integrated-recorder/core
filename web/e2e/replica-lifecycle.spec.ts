@@ -22,6 +22,18 @@ const recordingID = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
 const password = 'browser-e2e-strong-password'
 
 async function verifyPlaybackAndSeek(video: Locator) {
+  // The player can be visible before HLS attaches its MediaSource. Start
+  // only once the current source has metadata, and propagate play failures.
+  await video.scrollIntoViewIfNeeded()
+  await expect.poll(() => video.evaluate(element => {
+    const media = element as HTMLVideoElement
+    return media.readyState >= HTMLMediaElement.HAVE_METADATA && media.duration > 2.5
+  }), { timeout: 20_000 }).toBe(true)
+  await video.evaluate(async element => {
+    const media = element as HTMLVideoElement
+    media.muted = true
+    await media.play()
+  })
   await expect.poll(() => video.evaluate(element => (element as HTMLVideoElement).currentTime)).toBeGreaterThan(0.2)
   await video.evaluate(element => {
     const media = element as HTMLVideoElement
@@ -346,11 +358,6 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
     expect(key.status()).toBe(200)
     await expect(destination.getByText(`확인된 키 Epoch: ${verification.new_key_epoch}`)).toBeVisible()
     const playback = destination.locator('video')
-    await playback.evaluate(element => {
-      const media = element as HTMLVideoElement
-      media.muted = true
-      void media.play().catch(() => undefined)
-    })
     await verifyPlaybackAndSeek(playback)
     expect(mediaManifest.status()).toBe(200)
     const stale = new URL(mediaManifest.url())
@@ -630,15 +637,6 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     await expect(c.page.getByText('복구 키가 브라우저에서 검증되었습니다. 재생 버튼을 누르세요.', { exact: true })).toBeVisible({ timeout: 15_000 })
     const video = c.page.locator('video')
     await expect(video).toBeVisible()
-    await video.evaluate(element => {
-      const media = element as HTMLVideoElement
-      media.muted = true
-      void media.play().catch(() => undefined)
-    })
-    await c.page.waitForFunction(() => {
-      const media = document.querySelector('video')
-      return Boolean(media && media.readyState >= HTMLMediaElement.HAVE_METADATA && media.duration > 2.5)
-    }, undefined, { timeout: 20_000 })
     await verifyPlaybackAndSeek(video)
     expect(encryptedObjects.length).toBeGreaterThan(0)
     expect(encryptedObjects.every(item => item.status === 200 && item.url.startsWith('https://'))).toBe(true)
@@ -789,11 +787,6 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     await c.page.getByRole('button', { name: '복원본 재생', exact: true }).click()
     const localVideo = c.page.locator('video')
     await expect(localVideo).toBeVisible()
-    await localVideo.evaluate(element => {
-      const media = element as HTMLVideoElement
-      media.muted = true
-      void media.play().catch(() => undefined)
-    })
     await verifyPlaybackAndSeek(localVideo)
     await c.page.getByRole('button', { name: '복원본 플레이어 닫기', exact: true }).click()
     await expect(localVideo).toHaveCount(0)

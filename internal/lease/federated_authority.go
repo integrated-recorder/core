@@ -21,13 +21,15 @@ type FederatedAuthority struct {
 }
 
 func (a FederatedAuthority) Authorize(ctx context.Context, subjectID, archiveID, snapshotID, action string, audience authority.Principal, chain []authority.SignedGrant, now time.Time) error {
-	if ctx == nil || ctx.Err() != nil || a.Store == nil || a.Federation == nil || a.Witness == nil || a.Resolve == nil || now.IsZero() || len(chain) == 0 {
+	if len(chain) == 0 {
 		return ErrDenied
 	}
-	if err := a.Store.SynchronizeFederatedHistory(ctx, subjectID, a.Federation, a.Witness, a.Resolve, now); err != nil {
+	start := time.Now()
+	prepared, err := a.PreparePublication(ctx, subjectID, now)
+	if err != nil {
 		return ErrDenied
 	}
-	return (DurableAuthority{Store: a.Store, Resolve: a.Resolve}).Authorize(ctx, subjectID, archiveID, snapshotID, action, audience, chain, now)
+	return prepared.Authorize(ctx, subjectID, archiveID, snapshotID, action, audience, chain, now.Add(time.Since(start)))
 }
 
 // The non-caching verifier alone does not carry a validity deadline

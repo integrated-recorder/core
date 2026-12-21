@@ -555,6 +555,24 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
+		federated := lease.FederatedAuthority{Store: ownerStore, Federation: federation, Witness: allowServerIdentityWitness{}, Resolve: resolve}
+		prepared, err := federated.PreparePublication(ctx, subject.ID, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(a lease.DurableAuthority, at time.Time) error {
+			return a.Authorize(ctx, subject.ID, archiveID, snapshot.SnapshotID, "archive.replicate", sourceAuth.Actor, sourceAuth.Chain, at)
+		}
+		if err := check(prepared, now); err != nil {
+			t.Fatalf("fresh prepared authority denied: %v", err)
+		}
+		expiry := now.Add(time.Minute)
+		if err := check(lease.DurableAuthority{Store: ownerStore, Resolve: resolve}, expiry); err != nil {
+			t.Fatalf("fixture grant must outlive witness: %v", err)
+		}
+		if !errors.Is(check(prepared, expiry), lease.ErrDenied) {
+			t.Fatal("prepared preflight accepted expired witness")
+		}
 		clock := now
 		planned, err := lease.Open(lease.Options{
 			LocalProviderNodeID: sourceNode.NodeID,

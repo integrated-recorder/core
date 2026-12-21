@@ -20,39 +20,30 @@ type DurableAuthority struct {
 }
 
 func (a DurableAuthority) Authorize(ctx context.Context, subjectID, archiveID, snapshotID, action string, audience authority.Principal, chain []authority.SignedGrant, now time.Time) error {
+	if ctx == nil || now.IsZero() {
+		return ErrDenied
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if a.Store == nil || a.Resolve == nil || now.IsZero() || len(chain) == 0 {
-		return ErrDenied
+	clock := func() time.Time { return now }
+	if observed := a.observation; observed != nil {
+		// Stay in the caller's clock domain. Include elapsed time while
+		// resolving the controller or waiting for the authority lock.
+		if now.Before(observed.ObservedAt) || !now.Before(observed.ExpiresAt) {
+			return ErrDenied
+		}
+		start := time.Now()
+		clock = func() time.Time { return now.Add(time.Since(start)) }
 	}
-	subject, err := a.Store.Snapshot(subjectID, a.Resolve, now)
-	if err != nil || subject.Frozen {
-		return ErrDenied
-	}
-	identity, err := a.Resolve(subject.Subject.Controller.ID, "", now)
-	if err != nil || identity.Frozen {
-		return ErrDenied
-	}
-	verification := authority.VerificationContext{
-		Subject: subject.Subject, SubjectPolicyEpoch: subject.Subject.PolicyEpoch,
-		RevokedGrantHashes: subject.RevokedHashes, Identity: identity, Now: now,
-	}
-	if err := authority.VerifyGrantChain(verification, chain, audience, archiveID, snapshotID, action); err != nil {
-		return ErrDenied
-	}
-	lastHash, err := authority.GrantHash(chain[len(chain)-1].Grant)
+	// A preflight authorizes no later mutation. Use the publication checks
+	// with an empty effect so a stale head cannot pass just this path.
+	err := a.AuthorizeAndRun(ctx, subjectID, archiveID, snapshotID, action, audience, chain, clock,
+		func(check func() error) error { return check() }, ctx.Err)
 	if err != nil {
 		return ErrDenied
 	}
-	committed, ok := subject.Grants[lastHash]
-	if !ok {
-		return ErrDenied
-	}
-	if equalGrantChains(committed, chain) {
-		return nil
-	}
-	return ErrDenied
+	return nil
 }
 
 // AuthorizeAndRun rechecks the exact grant against durable authority while

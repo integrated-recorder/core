@@ -42,8 +42,9 @@ const (
 )
 
 var (
-	errUnsafeEntry = errors.New("local storage entry is not a safe regular file")
-	errListLimit   = errors.New("local storage listing exceeds traversal limits")
+	errUnsafeEntry   = errors.New("local storage entry is not a safe regular file")
+	errUnlinkedEntry = fmt.Errorf("%w: unlinked during open", errUnsafeEntry)
+	errListLimit     = errors.New("local storage listing exceeds traversal limits")
 )
 
 // Provider implements the local filesystem storage provider.
@@ -431,6 +432,20 @@ func (p *Provider) openAndDescribe(ctx context.Context, key string) (*os.File, s
 		return nil, storageproto.ObjectInfo{}, err
 	}
 	defer closeFD(parent)
+	file, info, err := p.describeAt(ctx, key, rootEpoch, parent, leaf)
+	if !errors.Is(err, errUnlinkedEntry) {
+		return file, info, err
+	}
+	// Another process may have atomically published a replacement while
+	// we described the old inode. Never serve the unlinked descriptor or
+	// its cached digest. Reopen once under the same pinned parent directory.
+	if err := contextError(ctx); err != nil {
+		return nil, storageproto.ObjectInfo{}, err
+	}
+	return p.describeAt(ctx, key, rootEpoch, parent, leaf)
+}
+
+func (p *Provider) describeAt(ctx context.Context, key string, rootEpoch uint64, parent int, leaf string) (*os.File, storageproto.ObjectInfo, error) {
 	file, before, err := openRegularAt(parent, leaf)
 	if err != nil {
 		if isMissing(err) {
@@ -445,10 +460,10 @@ func (p *Provider) openAndDescribe(ctx context.Context, key string) (*os.File, s
 	beforeVersion, versioned := versionOf(before)
 	if versioned {
 		if digest, hit := p.cachedDigest(key, rootEpoch, beforeVersion); hit {
-			after, statErr := file.Stat()
-			if statErr != nil || !after.Mode().IsRegular() || fileLinkCount(after) != 1 || after.Size() != before.Size() || !os.SameFile(before, after) {
+			after, statErr := checkedDescription(file, before)
+			if statErr != nil {
 				_ = file.Close()
-				return nil, storageproto.ObjectInfo{}, fmt.Errorf("local storage object changed while reading")
+				return nil, storageproto.ObjectInfo{}, statErr
 			}
 			afterVersion, afterVersioned := versionOf(after)
 			if !afterVersioned || afterVersion != beforeVersion {
@@ -468,10 +483,14 @@ func (p *Provider) openAndDescribe(ctx context.Context, key string) (*os.File, s
 		_ = file.Close()
 		return nil, storageproto.ObjectInfo{}, err
 	}
-	after, err := file.Stat()
-	if err != nil || !after.Mode().IsRegular() || fileLinkCount(after) != 1 || count != before.Size() || after.Size() != before.Size() || !os.SameFile(before, after) {
+	if count != before.Size() {
 		_ = file.Close()
 		return nil, storageproto.ObjectInfo{}, fmt.Errorf("local storage object changed while reading")
+	}
+	after, err := checkedDescription(file, before)
+	if err != nil {
+		_ = file.Close()
+		return nil, storageproto.ObjectInfo{}, err
 	}
 	afterVersion, afterVersioned := versionOf(after)
 	if versioned && (!afterVersioned || afterVersion != beforeVersion) {
@@ -487,6 +506,20 @@ func (p *Provider) openAndDescribe(ctx context.Context, key string) (*os.File, s
 		p.storeDigest(key, rootEpoch, beforeVersion, digest)
 	}
 	return file, storageproto.ObjectInfo{Size: count, SHA256: digest}, nil
+}
+
+func checkedDescription(file *os.File, before os.FileInfo) (os.FileInfo, error) {
+	after, err := file.Stat()
+	if err != nil || !after.Mode().IsRegular() || after.Size() != before.Size() || !os.SameFile(before, after) {
+		return nil, errors.New("local storage object changed while reading")
+	}
+	if fileLinkCount(after) == 0 {
+		return nil, errUnlinkedEntry
+	}
+	if fileLinkCount(after) != 1 {
+		return nil, errUnsafeEntry
+	}
+	return after, nil
 }
 
 func (p *Provider) cachedDigest(key string, rootEpoch uint64, version objectVersion) (string, bool) {
@@ -845,6 +878,10 @@ func openRegularAt(parent int, name string) (*os.File, os.FileInfo, error) {
 	if err != nil {
 		_ = file.Close()
 		return nil, nil, err
+	}
+	if info.Mode().IsRegular() && fileLinkCount(info) == 0 {
+		_ = file.Close()
+		return nil, nil, errUnlinkedEntry
 	}
 	if !info.Mode().IsRegular() || fileLinkCount(info) != 1 {
 		_ = file.Close()

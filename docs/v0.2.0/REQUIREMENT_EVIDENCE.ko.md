@@ -453,3 +453,9 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 ### M8 — WebKit 시험 범위
 
 - macOS arm64의 격리된 `3833a79b` checkout에서 Playwright WebKit 2359를 사용했다. `cd web && npm run test:e2e:peer-mobile` 2/2, `node e2e/run-playwright.mjs --config=playwright.peer-webkit.config.ts` 3/3 통과. 암호화 미디어의 재생·탐색과 Go 세션 봉투 벡터를 검증하고 데스크톱에서 QR 복호를 확인했다. 실제 iPhone Safari나 외부 피어 연결, 실제 Passkey 사용의 증거는 아니다.
+
+### M4·M9 — 기록 중인 V2 루트의 원자적 교체
+
+- [e52da2aa CI](https://github.com/integrated-recorder/core/actions/runs/50714406417)는 Go 일반·race, 프런트엔드, Chrome 복제·소유권 이전에 성공했으나 Production process E2E 첫 iteration에서 20개 미디어 게시 직후 상세 API가 500을 반환했다. 동일 SHA의 macOS 서명 업데이트 3회와 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50714406588)는 통과했다. CI에는 내부 오류가 남지 않아 아래 경쟁이 당시 발생했다고 단정할 수 없다.
+- `TestRecordingDetailWhileLocalProviderHashesReplacedRoot`는 실제 HTTP 핸들러와 storage.local의 Stat을 사용하고 나머지 읽기는 동일한 합성 V2 데이터로 처리한다. 열린 루트의 해시를 읽는 동안 다른 공급자 인스턴스가 같은 바이트를 원자적으로 재게시하면 `166e8e71`에서 500을 재현했다. 파일이 교체돼 기존 파일의 링크가 0개일 때만 기존 FD를 폐기하고 고정된 부모에서 한 번 다시 열어 검사한 뒤 200 및 20개 세그먼트를 확인했다.
+- macOS에서 상세·범위 회귀시험 race 20회, `TestReadRootDuringAtomicPublication` race 50회, storage·storageprocess·storageproto·storagelocal short race, vet 및 build 통과. 취소, 삭제, 링크 삽입, 제자리 변경은 성공 처리하지 않는다. 이 시험은 과거 운영 서버의 번들 실행 파일 import 장애나 NFS 특유의 unlink 처리에 대한 증거가 아니다.

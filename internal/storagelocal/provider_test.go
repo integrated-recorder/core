@@ -779,3 +779,105 @@ func TestListAndPutRejectInvalidLimitsAndPrivatePrefixExposure(t *testing.T) {
 		t.Fatal(fmt.Errorf("private namespace was not created: %w", err))
 	}
 }
+
+// On a cold digest cache the first context check is at entry and the next
+// is in contextReader.Read, after opening and statting the file. Publish from
+// a separate provider there, without a sleep or a production test hook.
+type publishDuringDigest struct {
+	context.Context
+	checks, publishAt int
+	publish           func()
+}
+
+func (c *publishDuringDigest) Err() error {
+	c.checks++
+	if c.checks == c.publishAt {
+		c.publish()
+	}
+	return c.Context.Err()
+}
+
+func TestReadRootDuringAtomicPublication(t *testing.T) {
+	for _, op := range []string{"stat", "open", "range", "remove", "hardlink", "symlink", "in-place", "cancel"} {
+		t.Run(op, func(t *testing.T) {
+			writer, root := configuredProvider(t)
+			reader := New()
+			if err := reader.Configure(context.Background(), rootConfig(t, root)); err != nil {
+				t.Fatal(err)
+			}
+			const key = "recordings/live/recording.json"
+			path := filepath.Join(root, "live", "recording.json")
+			old := []byte(`{"format_version":2,"revision":2}`)
+			updated := []byte(`{"format_version":2,"revision":3}`)
+			put := func(payload []byte) {
+				if _, err := writer.Put(context.Background(), key, bytes.NewReader(payload), int64(len(payload))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put(old)
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx := &publishDuringDigest{Context: parent, publishAt: 2, publish: func() {
+				var err error
+				switch op {
+				case "cancel":
+					put(updated)
+					cancel()
+				case "symlink":
+					if err = os.WriteFile(path+".other", updated, 0600); err == nil {
+						if err = os.Remove(path); err == nil {
+							err = os.Symlink("recording.json.other", path)
+						}
+					}
+				case "remove":
+					err = os.Remove(path)
+				case "hardlink":
+					err = os.Link(path, path+".link")
+				case "in-place":
+					err = os.WriteFile(path, append(updated, ' '), 0600)
+				default:
+					put(updated)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}}
+			var r io.ReadCloser
+			var info storageproto.ObjectInfo
+			var err error
+			switch op {
+			case "stat":
+				info, err = reader.Stat(ctx, key)
+			case "range":
+				ctx.publishAt++ // OpenRange checks cancellation once before openAndDescribe.
+				r, info, err = reader.OpenRange(ctx, key, 0, int64(len(updated)))
+			default:
+				r, info, err = reader.Open(ctx, key)
+			}
+			if r != nil {
+				defer r.Close()
+			}
+			if ctx.checks < ctx.publishAt {
+				t.Fatal("replacement did not run")
+			}
+			if op == "cancel" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancellation lost: %v", err)
+			}
+			if op == "hardlink" || op == "in-place" || op == "remove" || op == "symlink" || op == "cancel" {
+				if err == nil || r != nil {
+					t.Fatalf("unsafe read accepted for %s", op)
+				}
+				return
+			}
+			if err != nil || info != objectInfo(updated) {
+				t.Fatalf("root metadata after replacement: %v", err)
+			}
+			if r != nil {
+				got, err := io.ReadAll(r)
+				if err != nil || !bytes.Equal(got, updated) {
+					t.Fatalf("root bytes mismatch: %v", err)
+				}
+			}
+		})
+	}
+}

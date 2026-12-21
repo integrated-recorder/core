@@ -19,6 +19,9 @@
 
 ## 실행 증거
 
+- M5/M6/M8 `a21e2627` macOS arm64. 기존 브라우저에서 사전 확인 응답과 같은 시점에 조회·복원 권한 또는 연결이 사라져도 복원 POST를 시도하고, 수신 노드 교체 뒤 미제출 복구 자료가 남거나 Passkey 결과를 전송하는 경우를 재현했다. 서버 게시 성공을 관측한 것은 아니다. 수정 후 원격 브라우저 Vitest 88/88, 전체 401/401, 타입 검사·린트·빌드 통과. `IR_E2E_RELAY_ONLY=1 IR_E2E_WEBKIT_RECEIVER=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 1/1 통과. 동일 호스트 다중 프로세스와 로컬 TURN, WebKit 수신기 범위다. 미관측 원격 폐기나 실기기 검증을 포함하지 않는다.
+- M9 `3c4b8d40` [CI](https://github.com/integrated-recorder/core/actions/runs/50784360657) 6/6, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50784360788) 2/2 통과. 격리 RC12 업그레이드 및 오프라인 복구에서 볼륨·아카이브·핀·세션·릴레이·HTTPS 인증서·307 readiness 확인. 실제 운영 데이터 검증은 남아 있다.
+
 - M9 `42cc2ff2` macOS arm64 Python 3.9.6. 자체 서명 HTTPS로 307 전환하는 격리 HTTP 서버에서 기존 설치기는 setup-status 검증 실패, 수정 후 동일 시나리오에서 ready (Compose 공개 인증서 응답만 대역). `python3 -B scripts/test_install.py` 58 통과, 로컬 Docker 1 생략. TLS·HTTP API·runtime-host 일반/race와 전체 vet/build 통과. IPv6 사용자 지정 포트 이중 괄호는 Go listener 시험에서 재현 후 수정. 복원된 컨테이너의 307 설치 검증은 이 SHA의 로컬 결과에 포함하지 않는다.
 - M9 `fe704f52` [CI](https://github.com/integrated-recorder/core/actions/runs/50782377157) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50782377138) 통과. RC12 자체 서명 인증서 원본 DER·파일 권한과 기존 Owner 세션·CSRF 쿠키를 후보 이미지, 재생성, 독립 볼륨 복원 후 TLS로 검증했다. HTTP 리다이렉트는 이 시험에서 꺼져 있었다. 실제 사용자 백업 또는 외부 인증기관 검증은 아니다.
 - M7/M8 `c95ee45e` [CI](https://github.com/integrated-recorder/core/actions/runs/50779868104) 6개 작업 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50779868149) 2개 대상 작업 통과. 양측 계약 갱신을 포함한 브라우저 시험은 동일 호스트 프로세스에서 실행했다.

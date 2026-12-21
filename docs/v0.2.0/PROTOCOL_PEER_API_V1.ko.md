@@ -52,4 +52,4 @@
 
 브라우저는 현재 선택한 로컬 Node, 원격 Node와 신원, 조회 및 복원 grant, Archive, Snapshot, 키 세대에만 사용자의 평문 저장 동의를 적용한다. 동의한 뒤 목록을 새로 조회하고 HTTPS `POST /api/replica-restores/preflight`로 `owner_subject_id`, `grant_hash`, `archive_id`, `snapshot_id`, `key_epoch`, `confirm_plaintext_restore: true`를 전송한다. 이 요청에 `data_key`는 허용하지 않는다. 세션·CSRF·`recording.export`와 현재 위임, Witness, `archive.restore`, Tombstone, 로컬 Snapshot 및 Bundle 메타데이터를 검사하고 `local_node_id`, `snapshot_id`, `key_epoch`만 반환한다. 사전 확인은 객체 전체의 가용성이나 이후 권한 유지를 보장하지 않는다.
 
-브라우저는 응답과 현재 재생 범위가 일치해야 DEK를 직렬화한다. 확인 결과는 권한 토큰으로 사용할 수 없다. 기존 클라이언트의 실제 복원 POST는 그대로 검증하며, 서버는 평문 원자적 게시 시점에 권한을 재검증한다. 사전 확인과 전송 사이의 폐기 경쟁 자체를 없애거나 이미 보낸 키를 회수하는 기능은 없다.
+브라우저는 사전 확인 응답 직후 렌더링을 기다리지 않고 최신 로컬 조회 결과에서 수신 Node, 연결 상대와 신원, 조회·복원 grant 및 만료 시각을 다시 확인한다. 응답과 현재 재생 범위가 일치해야 DEK를 직렬화한다. Passkey 인증 중과 재생 구간 요청·복호화 시에도 수신 Node와 재생 권한을 확인한다. 수신 Node가 바뀌면 미제출 복구 자료를 지운다. 연결 중단 시 재개용 위치만 남길 수 있으며 복원 동의나 키는 재사용하지 않는다. 확인 결과는 권한 토큰으로 사용할 수 없다. 기존 클라이언트의 실제 복원 POST는 그대로 검증하며, 서버는 평문 원자적 게시 시점에 권한을 재검증한다. 사전 확인과 전송 사이의 폐기 경쟁 자체를 없애거나 이미 보낸 키를 회수하는 기능은 없다.

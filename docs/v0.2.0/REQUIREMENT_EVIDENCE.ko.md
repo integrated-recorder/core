@@ -550,3 +550,10 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 - `7df9b990e57bfc4be9cfc8dceaf95236fa09243f` · [CI](https://github.com/integrated-recorder/core/actions/runs/50763376186) 6개 성공. [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50763376269) 개발 작업 2개 성공, 과거 브랜치 작업 4개 제외. RC12 설치→개발 이미지 업그레이드 후 생성한 합성 암호문·봉투·게시 사본의 재생성 및 오프라인 복구를 포함한다. 실제 사용자 설치와 독립 운영 Witness 복원은 미검증.
 - `ce52ac23beb2f036463406782033fc7f84bbaa10` · LOCALLY VERIFIED. macOS에서 원본 갱신 대기 중 전체 import 재시도가 checkpoint에서 거부됨을 확인했다. 별도 봉투 복구 경로로 `TestAuthenticatedPionSessionServesCapabilityCheckedSnapshot` race 3회, `TestRepairEnvelopeFencesPendingTerm` race 5회 성공. 서명 충돌 파일은 자동 교체하지 않는다. peerapi·lease·replication·control-plane 일반 및 race 검사, 전체 vet/build 성공.
 - 같은 제품 코드에서 web 검사 381개와 typecheck/lint/build 성공. `IR_E2E_RELAY_ONLY=1 IR_E2E_WEBKIT_RECEIVER=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 1건 통과. 기존 공급자만 재접속하고 Epoch가 변경된 경우 재생을 거부하는 조건은 UI 단위시험이 검증한다. 로컬 TURN과 데스크톱 WebKit이며 외부망이나 물리 iPhone 시험이 아니다.
+
+### M6–M9 권한 폐기와 갱신 재시도 (20c64d04a710b19b1b2751a9ac0d9a157275d23e)
+
+- `3809911c` [CI](https://github.com/integrated-recorder/core/actions/runs/50765203610) 6개와 [Docker](https://github.com/integrated-recorder/core/actions/runs/50765203657) 개발 작업 2개 통과. macOS에서 identityprotocol·cryptoarchive·archivesnapshot·authority의 7개 Fuzz 함수를 각 30초 실행해 통과했다.
+- M7 · LOCALLY VERIFIED. 만료 순간 미확정 요청·확정 요청·확정 영수증 재전송과 제공자 조회가 성공하던 4개 실패를 재현했다. `ea0c2aca`에서 검증 후 기한·영속 상태를 확인한다. 별도 Store가 권한 검사 중 Tombstone을 기록하는 2개 사례를 포함해 `go test -race -count=20 -run TestRenewalReplayCannotCrossDeadlineOrDeletion ./internal/lease` 통과. 관련 5개 패키지 일반·race 및 전체 vet/build 통과.
+- M6/M8 · LOCALLY VERIFIED. macOS 동일 호스트의 `IR_E2E_REKEY_TRANSFER=1` Chrome 다중 프로세스 시나리오에서 수신자의 새 Epoch 재생·탐색 후 공급자 권한을 폐기했다. 성공했던 head·manifest·암호문 범위 URL 재요청은 모두 409 peer_session_not_connected로 거부됐다. 이미 받은 데이터의 회수를 의미하지 않는다. 별도로 WebKit 수신기와 로컬 TURN 경로 통과.
+- M9 · `539c0bc7`에서 Linux tmpfs 쓰기 불가 원인 구분과 초기화 전 복원 권한 대조를 추가했다. macOS에서 설치기 56건 통과, Docker 1건 제외, Linux amd64 시험 바이너리 교차 빌드 성공. 실제 NFS는 별도 게이트다.

@@ -808,6 +808,37 @@ describe('remote archive browser', () => {
     return { start, dek, requests, epochs, client }
   }
 
+  it('does not retain new recovery input or start another authorization during pending or active playback', async () => {
+    const { start } = prepareProviderPlayback()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    vi.mocked(openArchiveDEK).mockImplementationOnce(async () => {
+      await gate
+      return new Uint8Array(32).fill(7)
+    })
+    const user = userEvent.setup()
+    await start()
+    const phrase = screen.getByLabelText('Global Identity 복구 문구')
+    const file = screen.getByLabelText<HTMLInputElement>('복구 파일')
+    const passkey = screen.getByRole('button', { name: 'Passkey로 재생 키 받기' })
+    const checkLocked = async () => {
+      await user.type(phrase, 'second phrase')
+      expect(phrase).toHaveValue('')
+      await user.upload(file, new File(['fixture'], 'test.irrc'))
+      expect(file.files).toHaveLength(0)
+      expect(passkey).toBeDisabled()
+      expect(screen.getByRole('button', { name: '복호화 재생' })).toBeDisabled()
+    }
+    await checkLocked()
+    await act(async () => { release() })
+    await screen.findByText('확인된 키 Epoch: 7')
+    await checkLocked()
+    fireEvent.click(screen.getByRole('button', { name: '재생 종료' }))
+    expect(phrase).toBeEnabled()
+    expect(file).toBeEnabled()
+    expect(passkey).toBeEnabled()
+  })
+
   it.each(['empty', 'peer timeout'])('binds playback and disconnect cleanup to the second provider after %s', async reason => {
     const { start, dek, requests, epochs, client } = prepareProviderPlayback()
     if (reason === 'peer timeout') epochs.mockRejectedValueOnce(new APIError(504, 'timeout', undefined, 'peer_archive_timeout'))

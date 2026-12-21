@@ -220,6 +220,9 @@ export function RemoteArchiveBrowser() {
   const selectedRestoreGrant = capabilities.data?.restore_capabilities?.find(item =>
     item.owner_subject_id === selectedGrant?.owner_subject_id && item.archive_id === selectedGrant?.archive_id &&
     (!item.snapshot_id || item.snapshot_id === selectedSnapshot?.snapshot.snapshot_id) && Date.parse(item.expires_at) > Date.now())
+  // Another attempt would discard a pending reconnect's bookmark and accept
+  // credentials that the current playback session will never consume.
+  const playbackBusy = Boolean(authorizing || playbackPlan)
   const canStartPlayback = !snapshotLoading && !capabilities.error && selectedPeerConnected && selectedGrantActive && Boolean(selectedSnapshot && nodeID)
 
   const clearRecoveryFile = useCallback(() => {
@@ -655,7 +658,7 @@ export function RemoteArchiveBrowser() {
   }
 
   const startPlayback = async () => {
-    if (!canStartPlayback || !nodeID || !selectedGrant || !selectedSnapshot) return
+    if (playbackBusy || !canStartPlayback || !nodeID || !selectedGrant || !selectedSnapshot) return
     const { bookmark, attemptID } = beginPlayback({
       identityID: selectedSnapshot.peerIdentityID, nodeID, ownerSubjectID: selectedGrant.owner_subject_id,
       archiveID: selectedGrant.archive_id, grantHash: selectedGrant.grant_hash, snapshotID: selectedSnapshot.snapshot.snapshot_id,
@@ -717,7 +720,7 @@ export function RemoteArchiveBrowser() {
   }
 
   const startPlaybackWithPasskey = async () => {
-    if (!canStartPlayback || !nodeID || !selectedGrant || !selectedSnapshot) return
+    if (playbackBusy || !canStartPlayback || !nodeID || !selectedGrant || !selectedSnapshot) return
     const { bookmark, attemptID } = beginPlayback({
       identityID: selectedSnapshot.peerIdentityID, nodeID, ownerSubjectID: selectedGrant.owner_subject_id,
       archiveID: selectedGrant.archive_id, grantHash: selectedGrant.grant_hash, snapshotID: selectedSnapshot.snapshot.snapshot_id,
@@ -870,11 +873,11 @@ export function RemoteArchiveBrowser() {
           <p className="text-xs text-muted-foreground">{t('identity.remotePlaybackHelp')}</p>
           <p className="text-xs text-muted-foreground">{t('identity.remotePlaybackPasskeyHelp')}</p>
           {playbackKeyEpoch && <p role="status" className="text-xs text-muted-foreground">{t('identity.remotePlaybackSelectedEpoch', { epoch: playbackKeyEpoch })}</p>}
-          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryPhrase')}<textarea className="min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" value={recoveryPhrase} onChange={event => { setRecoveryPhrase(event.target.value); clearRecoveryFile() }} autoComplete="off" spellCheck={false} /></label>
-          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryFile')}<Input ref={bindRecoveryInput} type="file" accept=".irrc,application/octet-stream" onChange={event => { setRecoveryFile(event.target.files?.[0] ?? null); if (event.target.files?.[0]) setRecoveryPhrase('') }} /></label>
+          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryPhrase')}<textarea disabled={playbackBusy} className="min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" value={recoveryPhrase} onChange={event => { setRecoveryPhrase(event.target.value); clearRecoveryFile() }} autoComplete="off" spellCheck={false} /></label>
+          <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryFile')}<Input ref={bindRecoveryInput} disabled={playbackBusy} type="file" accept=".irrc,application/octet-stream" onChange={event => { setRecoveryFile(event.target.files?.[0] ?? null); if (event.target.files?.[0]) setRecoveryPhrase('') }} /></label>
           <div className="flex flex-wrap gap-2">
-            <Button type="button" size="sm" disabled={Boolean(playbackPlan) || !canStartPlayback || head.isPending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void startPlayback()}>{t('identity.remotePlaybackStart')}</Button>
-            <Button type="button" size="sm" variant="outline" disabled={Boolean(playbackPlan) || !canStartPlayback || head.isPending} onClick={() => void startPlaybackWithPasskey()}>{t('identity.remotePlaybackPasskey')}</Button>
+            <Button type="button" size="sm" disabled={playbackBusy || !canStartPlayback || head.isPending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void startPlayback()}>{t('identity.remotePlaybackStart')}</Button>
+            <Button type="button" size="sm" variant="outline" disabled={playbackBusy || !canStartPlayback || head.isPending} onClick={() => void startPlaybackWithPasskey()}>{t('identity.remotePlaybackPasskey')}</Button>
             {playbackPlan && <>
               {playbackPlan.tracks.length > 1 && <label className="flex items-center gap-2 text-sm">{t('identity.remotePlaybackTrack')}<select aria-label={t('identity.remotePlaybackTrack')} className="h-9 rounded-md border border-input bg-background px-3" value={trackID} onChange={event => changeTrack(event.target.value)}>{playbackPlan.tracks.map(track => <option key={track} value={track}>{track}</option>)}</select></label>}
               <Button type="button" size="sm" variant="outline" onClick={clearPlayback}>{t('identity.remotePlaybackStop')}</Button>

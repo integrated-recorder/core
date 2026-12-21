@@ -19,6 +19,8 @@
 
 ## 실행 증거
 
+- M0/RC12 캡처 회귀. [차단된 첫 요청](https://github.com/integrated-recorder/core/actions/runs/50748761596) 및 [403 전 재조회](https://github.com/integrated-recorder/core/actions/runs/50750601326) 실패를 임시 시험 오버레이로 요청 순서를 제어해 재현했다. `a481fe5e`는 첫 HTTP 처리와 후속 응답을 동기화했다(일반 30회, race 20회). `6cc50d6a`는 403 즉시·지연 응답 각각 일반 및 race 20회 검증했다. 새 목록 요청 이후 이전 주소 재사용, 중복 미디어, 바이트·순서 손상은 계속 거부한다. 제품 수집 코드는 변경하지 않았다.
+
 - `135afda5` [Linux WebKit 수신 시험](https://github.com/integrated-recorder/core/actions/runs/50747116433/job/156595353593), Chrome 다중 프로세스, Go race, 프런트엔드, Production E2E 성공. 일반 Go에서 `TestReplicaSourceCapture`의 수명주기 충돌이 발생했다. 변경 전 Mac 100회에서 자연 재현되지는 않았다. `a4b22c86`에서 ENDLIST 완료와 워커 종료 사이를 모사했다. 기존 10초 이내 단독 충돌만 다시 확인하며 영속화 오류는 즉시 반환한다. 실제 HLS 캡처·봉인 및 모사 시험 일반 100회, race 20회 통과. 제품 봉인 조건은 변경하지 않았다.
 
 - M8 `48506a78` [Linux WebKit](https://github.com/integrated-recorder/core/actions/runs/50745485137/job/156590188691)에서 HTTPS 수신 브라우저가 Credential Management API 없이 제안 조회와 복제에 성공했다. 재생 위치 0초에서 실패했다. 시험이 기존에 무시하던 play() 거부를 전달하고 미디어 준비 후 재생을 시작하도록 변경했다. Mac WebKit 직접 및 로컬 TURN에서 재생·탐색·재접속·복원·폐기·재시작을 확인했다.

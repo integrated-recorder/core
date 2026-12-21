@@ -174,7 +174,7 @@ export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], ma
         previous = item
       }
       return ['#EXTM3U', '#EXT-X-VERSION:7', `#EXT-X-TARGETDURATION:${targetDuration}`,
-        `#EXT-X-MEDIA-SEQUENCE:${media[0].timeline_ordinal - 1}`, '#EXT-X-PLAYLIST-TYPE:VOD', ...entries, '#EXT-X-ENDLIST', ''].join('\n')
+        `#EXT-X-MEDIA-SEQUENCE:${media[0].coordinate.sequence}`, '#EXT-X-PLAYLIST-TYPE:VOD', ...entries, '#EXT-X-ENDLIST', ''].join('\n')
     },
   }
 }

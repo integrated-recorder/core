@@ -848,7 +848,7 @@ func TestRestoreSnapshotRebuildsInitMapAndVODOrderWithoutChangingBytes(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(trackPlaylist, []byte("#EXT-X-MEDIA-SEQUENCE:0\n")) ||
+	if !bytes.Contains(trackPlaylist, []byte("#EXT-X-MEDIA-SEQUENCE:1\n")) ||
 		!bytes.Contains(trackPlaylist, []byte("#EXT-X-DISCONTINUITY\n#EXTINF:2.5,")) ||
 		bytes.Contains(trackPlaylist, []byte("BYTERANGE")) {
 		t.Fatalf("invalid restored timeline or repeated source range: %s", trackPlaylist)

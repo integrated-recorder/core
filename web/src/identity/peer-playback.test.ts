@@ -104,14 +104,14 @@ describe('encrypted peer HLS playback', () => {
     expect(playlist).toContain('#EXT-X-ENDLIST')
   })
 
-  it('uses playback ordinals and emits a single marker for each timeline boundary', () => {
+  it('preserves the initial source sequence and emits a single marker for each timeline boundary', () => {
     const { snapshot, manifest } = fixture()
     snapshot.content.objects[1].discontinuity = true
     snapshot.content.objects[2].discontinuity = true
     snapshot.content.objects[2].coordinate.discontinuity_sequence = 1
     manifest.objects[2].coordinate.discontinuity_sequence = 1
     const playlist = createPeerPlaybackPlan(snapshot, manifest).playlist('main')
-    expect(playlist).toContain('#EXT-X-MEDIA-SEQUENCE:0\n')
+    expect(playlist).toContain('#EXT-X-MEDIA-SEQUENCE:1\n')
     expect(playlist).toContain('#EXT-X-DISCONTINUITY\n#EXT-X-MAP:')
     expect(playlist).toContain('#EXT-X-DISCONTINUITY\n#EXTINF:3,')
     expect(playlist.match(/#EXT-X-DISCONTINUITY\n/gu)).toHaveLength(2)

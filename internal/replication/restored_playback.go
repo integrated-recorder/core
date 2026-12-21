@@ -146,7 +146,7 @@ func buildRestoredMediaPlaylist(track string, media []archivesnapshot.Object, by
 	output.WriteString(strconv.FormatInt(targetDuration, 10))
 	output.WriteByte('\n')
 	output.WriteString("#EXT-X-MEDIA-SEQUENCE:")
-	output.WriteString(strconv.FormatUint(media[0].TimelineOrdinal-1, 10))
+	output.WriteString(strconv.FormatUint(media[0].Coordinate.Sequence, 10))
 	output.WriteByte('\n')
 	lastInit := ""
 	for i, object := range media {

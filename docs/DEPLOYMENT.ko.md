@@ -35,7 +35,7 @@ Installer는 private deployment metadata와 Compose 파일을 운영체제별 �
 
 Compose는 `integrated-recorder`라는 독립 project와 `integrated-recorder_application-state` named volume을 사용하며 이 volume을 `/data`에 mount합니다. `/data`에는 application config, 인증과 session, Runtime Host owner/generation state, plugin catalog와 artifact, storage-provider metadata, 복구 조정 상태 등 durable application state가 저장됩니다. 단순 cache가 아니며 삭제하면 안 됩니다.
 
-Archive root만 host bind mount입니다. 사용자가 지정한 디렉터리가 `/data/recordings`에 mount됩니다. 이 nested bind mount는 parent `/data` named volume 내부에서 overlay되어 media가 Docker application-state volume에 조용히 저장되지 않습니다. Compose는 host path 자동 생성을 끈 long bind 형식을 사용하고, Installer는 service 시작 전에 실제 경로를 검사합니다. 기존 archive 파일을 복사하거나 이동하지 않습니다.
+Compose는 사용자가 지정한 호스트 디렉터리를 `/data/recordings`에 바인드 마운트합니다. TURN을 설정하면 공유 비밀 파일도 `/run/secrets/ir-peer-turn-secret`에 읽기 전용으로 마운트합니다. 이 nested bind mount는 parent `/data` named volume 내부에서 overlay되어 media가 Docker application-state volume에 조용히 저장되지 않습니다. Compose는 host path 자동 생성을 끈 long bind 형식을 사용하고, Installer는 service 시작 전에 실제 경로를 검사합니다. 기존 archive 파일을 복사하거나 이동하지 않습니다.
 
 ## 소유권과 NFS/POSIX 저장소
 
@@ -108,7 +108,13 @@ Host/container 교체는 Runtime Host의 restartless application-generation hand
 
 ## Backup과 복구
 
-Named `/data` volume과 host recording directory를 모두 백업하세요. Archive가 bind mount일 때 두 경로는 배포 데이터의 서로 다른 부분입니다. Archive만 있으면 인증/generation/provider/plugin metadata가 보존되지 않고, `/data`만으로는 media archive가 보존되지 않습니다. 일관된 파일 backup을 위해 service를 정상 정지하거나 동등한 consistency를 제공하는 filesystem/storage snapshot을 사용하세요. `/data`에는 credential과 secret config가 있으므로 backup 접근을 제한하세요. 기본 file store는 권한으로 보호하지만 저장값을 암호화하지 않습니다.
+서비스를 정지하거나 모든 저장소의 일관된 스냅샷을 같은 시점에 만드세요. 백업 접근을 제한하세요. `/data`의 인증 정보와 비밀 설정은 기본적으로 저장 시 암호화되지 않으며, 게시된 복원본에는 평문이 포함됩니다.
+
+1. `/data` named volume 전체와 `/data/recordings`에 별도로 마운트한 호스트 디렉터리를 숨김 파일까지 백업하세요. 숫자 UID·GID와 비공개 권한을 보존하세요. v0.2 볼륨에는 신원·권한 이력, 리스, `/data/security/node-key-v1.json`(생성된 경우 10001:10001, 0600), 서명된 키 봉투를 포함하는 `/data/replication/ciphertext`가 있습니다. 녹화 디렉터리에는 `.ir-restored-copies`가 있습니다. 소유자의 브라우저 복구 자료는 별도로 보호하세요. 키 봉투만으로는 아카이브를 복호화할 수 없습니다.
+2. `deployment.json`, `compose.yaml`, `source/<commit>/`과 진행 중인 배포 관련 파일을 포함해 설치 디렉터리를 백업하세요. 메타데이터와 Compose에는 Discovery 주소, 고정한 Witness 공개키와 임계값이 저장됩니다. 외부 TURN 공유 비밀 파일은 안전하게 백업하거나 릴레이 운영자와 교체를 준비하세요.
+3. 복원한 노드를 시작하기 전에 기존 노드를 정지하고 오프라인으로 유지하세요. 두 데이터 경로와 설치 디렉터리를 복원하고 호스트 경로, TURN 파일 권한, 고정한 신뢰 설정을 확인한 뒤 동일한 릴리스를 시작하세요. 노드 ID가 같은지 확인하고 기존 녹화를 재생한 뒤 복원본이 있으면 확인하세요. 최신 권한 확인이 필요한 원격 작업에는 정족수를 충족하는 Witness 연결도 필요합니다.
+
+Witness 운영자는 [Witness 상태를 별도로 백업하고 검증해야 합니다](v0.2.0/PROTOCOL_WITNESS_V1.ko.md). `identity-witness backup-inventory`가 출력한 해시를 백업과 독립된 곳에 보관하세요. `identity-witness verify-restore --expected-inventory "$BACKUP_INVENTORY"`가 성공하고 운영자가 키와 주소를 확인할 때까지 복원한 Witness의 외부 요청 수신을 차단하세요. 해당 Witness를 제외한 나머지만으로 기존 임계값을 충족해야 합니다. 2곳 중 2곳이 필요한 구성에서는 이 검증을 통과할 수 없습니다.
 
 문제 해결을 위해 application-state volume을 지우거나 재생성하지 마세요. Startup 문제가 있으면 해당 배포의 logs와 `docker compose ... ps`를 먼저 확인하세요. Archive 권한 오류는 전용 archive directory의 소유권을 수정한 뒤 Installer를 다시 실행하세요. Metadata가 없거나 깨졌으면 새 project를 시작하기 전에 기존 volume을 조사하세요. Password recovery는 로컬 전용이며 Runtime Host의 `reset-password` 명령을 사용합니다.
 

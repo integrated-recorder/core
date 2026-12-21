@@ -301,7 +301,7 @@ func (a LeaseImportAuthorizer) authorize(ctx context.Context, snapshot archivesn
 		return ErrUnauthorized
 	}
 	offer := current.Offer.Offer
-	if current.Status != lease.StatusTransferring || offer.ProviderNodeID != a.ProviderNodeID || offer.KeyEpoch != manifest.KeyEpoch ||
+	if current.Status != lease.StatusTransferring || offer.LeaseID != a.LeaseID || offer.ProviderNodeID != a.ProviderNodeID || offer.KeyEpoch != manifest.KeyEpoch ||
 		offer.ArchiveID != manifest.ArchiveID || offer.SnapshotID != manifest.SnapshotID ||
 		offer.PlaintextManifestHash != snapshot.ContentHash || offer.ReplicaManifestHash != manifestHash {
 		return ErrUnauthorized
@@ -891,13 +891,8 @@ func (s *Store) ImportCiphertextChunk(ctx context.Context, authorization LeaseIm
 		if _, err := writer.Checkpoint(ctx, checkpoint); err != nil {
 			return lease.SignedCheckpoint{}, err
 		}
-		partialPath := s.transferPartialPath(authorization.LeaseID, object.ObjectID)
-		if err := os.Remove(partialPath); err == nil {
-			if err := syncDirectory(filepath.Dir(partialPath)); err != nil {
-				return lease.SignedCheckpoint{}, ErrObjectUnavailable
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return lease.SignedCheckpoint{}, ErrObjectUnavailable
+		if err := s.cleanupCompletedTransfer(authorization.LeaseID, object.ObjectID); err != nil {
+			return lease.SignedCheckpoint{}, err
 		}
 		if err := authorization.forwardCheckpoint(ctx, checkpoint); err != nil {
 			return checkpoint, err
@@ -996,11 +991,8 @@ func (s *Store) ImportCiphertextChunk(ctx context.Context, authorization LeaseIm
 		return lease.SignedCheckpoint{}, err
 	}
 	if endOffset == size {
-		if err := os.Remove(partialPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return lease.SignedCheckpoint{}, ErrObjectUnavailable
-		}
-		if err := syncDirectory(filepath.Dir(partialPath)); err != nil {
-			return lease.SignedCheckpoint{}, ErrObjectUnavailable
+		if err := s.cleanupCompletedTransfer(authorization.LeaseID, object.ObjectID); err != nil {
+			return lease.SignedCheckpoint{}, err
 		}
 	}
 	if err := authorization.forwardCheckpoint(ctx, checkpoint); err != nil {
@@ -1121,7 +1113,7 @@ func (s *Store) ImportReplicaFromPeer(ctx context.Context, authorization LeaseIm
 		return Bundle{}, ErrInvalid
 	}
 	current, err := authorization.Leases.Get(ctx, authorization.LeaseID)
-	if err != nil || current.Offer.Offer.LeaseID != authorization.LeaseID || !leaseMatchesReplica(current, authorization, snapshot, manifest, manifestHash) ||
+	if err != nil || !leaseMatchesReplica(current, authorization, snapshot, manifest, manifestHash) ||
 		(current.Status != lease.StatusTransferring && current.Status != lease.StatusVerifying && current.Status != lease.StatusActive) {
 		return Bundle{}, ErrUnauthorized
 	}
@@ -1259,6 +1251,13 @@ func (s *Store) FinalizeImportedReplica(ctx context.Context, authorization Lease
 		return Bundle{}, ErrInvalid
 	}
 	if err := authorization.Leases.PublishReplica(ctx, current, func() error {
+		// A crash after the last checkpoint skips ImportCiphertextChunk on
+		// retry. Readback and both locks now fence cleanup of this lease only.
+		for _, object := range bundle.Objects {
+			if err := s.cleanupCompletedTransfer(authorization.LeaseID, object.ObjectID); err != nil {
+				return err
+			}
+		}
 		// The bundle is the visibility point. A crash before it leaves
 		// only immutable, retryable prerequisites. The lease lock fences
 		// deletion throughout; no network or private key is involved here.
@@ -1478,7 +1477,7 @@ func (r leaseCiphertextReader) OpenCiphertext(ctx context.Context, providerNodeI
 
 func leaseMatchesReplica(current lease.Lease, authorization LeaseImportAuthorizer, snapshot archivesnapshot.Snapshot, manifest ReplicaManifest, manifestHash string) bool {
 	offer := current.Offer.Offer
-	if offer.ProviderNodeID != authorization.ProviderNodeID {
+	if offer.LeaseID != authorization.LeaseID || offer.ProviderNodeID != authorization.ProviderNodeID {
 		return false
 	}
 	expiresAt := offer.ExpiresAt
@@ -1627,6 +1626,26 @@ func validateImportObject(snapshot archivesnapshot.Snapshot, manifest ReplicaMan
 		}
 	}
 	return ErrInvalid
+}
+
+// cleanupCompletedTransfer removes only the staging name, never the
+// verified object, even when both names still reference the same inode.
+func (s *Store) cleanupCompletedTransfer(leaseID, objectID string) error {
+	path := s.transferPartialPath(leaseID, objectID)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return ErrObjectUnavailable
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		return ErrInvalid
+	}
+	if os.Remove(path) != nil || syncDirectory(filepath.Dir(path)) != nil {
+		return ErrObjectUnavailable
+	}
+	return nil
 }
 
 func (s *Store) transferPartialPath(leaseID, objectID string) string {

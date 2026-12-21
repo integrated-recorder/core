@@ -1664,10 +1664,23 @@ func checkCheckpointRetry(t *testing.T, loseFinal bool) {
 		if _, err := os.Lstat(receiver.transferPartialPath(leaseID, object.ObjectID)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("completed transfer retained staging link after lost acknowledgement")
 		}
+		// Recreate the disk state after process death between persisting the
+		// last checkpoint and unlinking the staging name.
+		published := filepath.Join(receiver.root, objectDir, object.ObjectID+".irac")
+		if err := os.Link(published, receiver.transferPartialPath(leaseID, object.ObjectID)); err != nil {
+			t.Fatal(err)
+		}
+		receiver, err = Open(receiver.root)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	importedBundle, err := receiver.ImportReplicaFromPeer(ctx, receiveAuthorization, snapshot, manifest, recovery, remoteRanges, provider)
 	if err != nil || len(importedBundle.Objects) != len(manifest.Objects) {
 		t.Fatalf("resumed peer replica import bundle=%+v err=%v", importedBundle, err)
+	}
+	if _, err := os.Lstat(receiver.transferPartialPath(leaseID, object.ObjectID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("finalization left crash residue after verified readback")
 	}
 	if len(remoteRanges.requests) != 1 || remoteRanges.requests[0] != [2]int64{int64(split), int64(len(ciphertext) - split)} {
 		t.Fatalf("peer range requests=%v; resume should request only the uncommitted tail", remoteRanges.requests)
@@ -2506,5 +2519,41 @@ func TestTransferPartialRejectsHardLink(t *testing.T) {
 	}
 	if got, err := os.ReadFile(original); err != nil || !bytes.Equal(got, content) {
 		t.Fatal("modified hard-linked ciphertext")
+	}
+}
+
+func TestCompletedTransferCleanupIsLeaseScoped(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "replicas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := "rl_AAAAAAAAAAAAAAAAAAAAAA", "rl_BBBBBBBBBBBBBBBBBBBBBB"
+	id := "ob_" + strings.Repeat("A", 43)
+	partial, neighbor := s.transferPartialPath(a, id), s.transferPartialPath(b, id)
+	if err := os.WriteFile(neighbor, []byte("checkpoint"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(neighbor, partial); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cleanupCompletedTransfer(a, id); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unexpected symlink result: %v", err)
+	}
+	if err := os.Remove(partial); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(partial, []byte("obsolete prefix"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.cleanupCompletedTransfer(a, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Lstat(partial); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("completed prefix still present")
+	}
+	if got, err := os.ReadFile(neighbor); err != nil || string(got) != "checkpoint" {
+		t.Fatal("neighbor checkpoint changed")
 	}
 }

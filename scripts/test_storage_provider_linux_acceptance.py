@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -333,7 +334,70 @@ def check_viewer_relogin(port: int, viewer: dict, original_cookie: str, expected
         raise AssertionError("RC12 password did not authenticate the original viewer")
 
 
+def verify_https_cookies(headers, owner):
+    jar = http.cookies.SimpleCookie()
+    for header in headers:
+        jar.load(header)
+    for name in ("ir_session", "ir_csrf"):
+        cookie = jar.get(name)
+        if not cookie or not cookie["secure"] or cookie["samesite"].lower() != "strict":
+            raise AssertionError("HTTPS cookie security policy changed")
+    if not jar["ir_session"]["httponly"] or jar["ir_csrf"]["httponly"]:
+        raise AssertionError("HTTPS session or CSRF cookie visibility changed")
+    if session_cookies(headers) != owner:
+        raise AssertionError("HTTPS did not preserve the original Owner session and CSRF cookie")
+
+
+def check_pinned_https(container, metadata, owner, certificate):
+    docker(["exec", container, "sh", "-ec",
+            'key=/data/security/https.json; test -f "$key" && test ! -L "$key" && '
+            'test "$(stat -c %u:%g:%a "$key")" = 10001:10001:600'])
+    # Trust only this disposable RC12 installation's original self-signed leaf.
+    # Require the same DER before sending cookies, without following redirects.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cadata=certificate)
+    conn = http.client.HTTPSConnection("127.0.0.1", int(metadata["https_port"]), timeout=10, context=context)
+    try:
+        conn.connect()
+        if conn.sock.getpeercert(binary_form=True) != ssl.PEM_cert_to_DER_cert(certificate):
+            raise AssertionError("RC12 HTTPS certificate changed")
+        conn.request("GET", "/api/runtime/https", headers={"Cookie": owner})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise AssertionError("RC12 Owner could not read HTTPS status over pinned TLS")
+        verify_https_cookies(response.headers.get_all("Set-Cookie", []), owner)
+        status = json.loads(response.read())
+        if (not all(status.get(k) is True for k in ("configured", "enabled", "listening", "certificate_ready", "self_signed"))
+                or status.get("redirect_http") is not False or status.get("redirect_active") is not False
+                or status.get("port") != int(metadata["https_port"]) or "127.0.0.1" not in status["hosts"]):
+            raise AssertionError("RC12 HTTPS listener settings changed")
+    finally:
+        conn.close()
+
+
 class UpgradeCredentialTests(unittest.TestCase):
+    def test_changed_leaf_blocks_credentials(self):
+        with mock.patch(__name__ + ".docker"), mock.patch.object(ssl, "SSLContext"), \
+                mock.patch.object(ssl, "PEM_cert_to_DER_cert", return_value=b"initial"), \
+                mock.patch.object(http.client, "HTTPSConnection") as connect:
+            conn = connect.return_value
+            conn.sock.getpeercert.return_value = b"replacement"
+            with self.assertRaisesRegex(AssertionError, "certificate changed"):
+                check_pinned_https("fixture", {"https_port": 8443}, "owner", "fixture")
+            conn.request.assert_not_called()
+            conn.close.assert_called_once()
+
+    def test_https_cookie_policy(self):
+        original = "ir_session=owner; ir_csrf=nonce"
+        headers = ["ir_session=owner; Secure; HttpOnly; SameSite=Strict", "ir_csrf=nonce; Secure; SameSite=Strict"]
+        verify_https_cookies(headers, original)
+        for index, old, new in [(0, "Secure", ""), (1, "Secure", ""), (0, "HttpOnly", ""),
+                                (1, "Strict", "Lax"), (1, "nonce", "changed"), (0, "owner", "changed")]:
+            modified = headers.copy()
+            modified[index] = modified[index].replace(old, new)
+            with self.assertRaises(AssertionError):
+                verify_https_cookies(modified, original)
+
     def test_relogin_requires_new_session_and_original_identity(self):
         viewer = {"login": "migration-viewer", "password": "fixture"}
         original = "ir_session=old; ir_csrf=first"
@@ -1418,7 +1482,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 'key=/data/security/node-key-v1.json; test -f "$key" && test ! -L "$key" && '
                 'test "$(stat -c %u:%g:%a "$key")" = 10001:10001:600'])
 
-    def assert_offline_restore(self, original, metadata, generation_id, pins, accounts, owner, viewer, node):
+    def assert_offline_restore(self, original, metadata, generation_id, pins, accounts, owner, viewer, node, certificate):
         """Restore a stopped disposable fixture into independent state and media storage."""
         source_project = install.COMPOSE_PROJECT
         self.assertRegex(source_project, r"^ir-rc12-v020-[0-9a-f]{12}$")
@@ -1496,6 +1560,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 self.assertEqual(status["registry"]["active_generation_id"], generation_id)
                 self.assertEqual(generation_pins(status["generation"]), pins)
                 self.assertEqual(installed_accounts(int(restored["port"]), owner, viewer), accounts)
+                check_pinned_https(container, restored, owner, certificate)
                 self.check_node_key(container, restored["port"], owner, node)
                 self.check_provider_quota(restored["port"], owner, "1048576", "1048576")
                 docker(["exec", container, "sh", "-ec",
@@ -1632,6 +1697,11 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     owner_cookie = bootstrap_and_capture_session(int(baseline_metadata["port"]))
                     viewer = {"login": "migration-viewer", "password": uuid.uuid4().hex}
                     viewer_cookie, accounts = prepare_installed_accounts(int(baseline_metadata["port"]), owner_cookie, viewer)
+                    installed_api(int(baseline_metadata["port"]), owner_cookie, "/api/runtime/https", "PUT",
+                                  {"hosts": ["127.0.0.1"], "redirect_http": False})
+                    # Anonymous first contact only on the runner's isolated loopback port.
+                    certificate = ssl.get_server_certificate(("127.0.0.1", int(baseline_metadata["https_port"])), timeout=10)
+                    check_pinned_https(baseline_container, baseline_metadata, owner_cookie, certificate)
                     run_upgrade_archive_fixture(self, baseline_container, "create", baseline_pins[1])
                     check_upgrade_vod(self, int(baseline_metadata["port"]), viewer_cookie)
                     before_release_dirs = release_directories(baseline_container)
@@ -1779,6 +1849,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     # The Control Plane was started without a Node Key. Create it
                     # through the migrated RC12 session while witnesses are offline.
                     port = int(candidate_metadata["port"])
+                    check_pinned_https(candidate_container, candidate_metadata, owner_cookie, certificate)
                     self.assertEqual(installed_api(port, owner_cookie, "/api/node-identity/status"),
                                      {"created": False, "node": None})
                     created = installed_api(port, owner_cookie, "/api/node-identity/create", "POST", {})
@@ -1816,11 +1887,12 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     check_upgrade_vod(self, int(candidate_metadata["port"]), viewer_cookie)
                     self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
+                    check_pinned_https(restarted, candidate_metadata, owner_cookie, certificate)
                     check_viewer_relogin(port, viewer, viewer_cookie, accounts["viewer"][0])
                     self.check_node_key(restarted, port, owner_cookie, node)
                     self.check_provider_quota(port, owner_cookie, "1048576", "1048576")
                     self.assert_offline_restore(install_dir, candidate_metadata, active_id, migrated_pins,
-                                                accounts, owner_cookie, viewer_cookie, node)
+                                                accounts, owner_cookie, viewer_cookie, node, certificate)
                     print(
                         "RC12 -> v0.2 candidate Docker acceptance PASS: "
                         f"RC12={RC12_COMMIT}; candidate={candidate_commit}; active_generation={active_id}; "

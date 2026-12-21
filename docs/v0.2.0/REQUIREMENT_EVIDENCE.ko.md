@@ -19,6 +19,9 @@
 
 ## 실행 증거
 
+- M2/M6 `39247be5` 로컬 Go 가상 시계. Discovery 조회 중 1초가 경과하면 만료 경계의 nonce 결속 Ed25519 서명 2개가 수락되던 문제와 OwnerSubject 이력 검증 지연 누락을 각각 재현했다. 수정 후 기한이 지난 응답 거부 및 같은 지연에서 새 영수증 수락 확인. `go test -race -count=10 -run 'TestFederatedResolverChargesDiscoveryTime|TestSynchronizeFederatedAuthorityImportsCurrentHistory' ./internal/authority` 성공. 신원 시험은 같은 프로세스의 HTTP transport, OwnerSubject 시험은 시각을 검사하는 verifier fixture다. 독립 운영자나 전역 최신성을 증명하지 않는다.
+- `42aa13cc` [CI 6/6](https://github.com/integrated-recorder/core/actions/runs/50806112378), [Linux Docker 2/2](https://github.com/integrated-recorder/core/actions/runs/50806112340) 성공. 동일 호스트 Chrome 복제·복원·폐기·tombstone·재시작 및 재키잉·소유권 이전은 별도 시나리오로 확인했다.
+
 - M7 `6148a10b` 로컬 Go fixture. 이전 키 세대가 bundle에만 남은 상태에서 임시 파일 검사 실패 후 Store를 다시 열어 삭제 재시도. 수정 전 성공 응답에도 이전 암호문이 남았고, 수정 후 두 세대 모두 제거됨. 저장 경로 교체 시 키 삭제 전 거부. `go test -race -count=10 -run 'Tombstone|Erase' ./internal/replication`, lease·replication·peerapi·replicacoordinator race, replication vet, 전체 build 통과. 파일 시스템의 안전 덮어쓰기나 과거 색인이 이미 유실된 고아 객체의 삭제는 입증하지 않는다.
 - `8e63f252` [CI 6/6](https://github.com/integrated-recorder/core/actions/runs/50803547880), [Linux Docker 2/2](https://github.com/integrated-recorder/core/actions/runs/50803547870) 성공. RC12 전환과 tmpfs 재시도, 격리 Docker 네트워크 연결 확인.
 

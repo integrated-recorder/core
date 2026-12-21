@@ -14,7 +14,7 @@
 
 Checkpoint는 subject kind (`global_identity` 또는 `owner_subject`), stable ID, decimal-string sequence, 정확한 signed-event head hash, 256-bit query nonce, 짧은 발행·만료 시각 및 witness key ID를 포함한다. Witness는 RFC 8785 호환 canonical bytes의 domain-separated Ed25519 서명을 반환한다. Client는 응답마다 새 nonce를 사용하고, 고정된 trust set의 서로 다른 witness가 quorum을 이룬 동일 subject, sequence, head, nonce 응답만 수락한다. 오래되거나 미래 시각인 receipt, 재전송된 nonce, 서로 다른 유효 head, 알 수 없는 key는 fail-closed다.
 
-정족수 계산은 정규 인코딩·서명·주체·nonce·이력·시간 검사를 모두 통과한 서로 다른 영수증만 한 번씩 센다. 일치한 영수증의 유효기간이 서로 다르면 가장 이른 만료 시각을 사용한다. 평문 복사본의 최종 게시 전에는 OwnerSubject 이력을 새로 확인하고, 로컬 게시 잠금 아래 동일한 head인지와 관측 시각 이상·만료 시각 미만인지 다시 검사한다. 확인된 만료 시각이 없으면 게시하지 않는다. 이 검사는 관측되지 않은 원격 변경까지 배제하지 않는다.
+정족수 계산은 정규 인코딩·서명·주체·nonce·이력·시간 검사를 모두 통과한 서로 다른 영수증만 한 번씩 센다. 일치한 영수증의 유효기간이 서로 다르면 가장 이른 만료 시각을 사용한다. 신원 확인을 시작한 시각에 로컬 저장소 조회, Discovery 응답 대기, 이력 검증에 소요된 단조 시계 경과 시간을 더해 Witness를 조회한다. 클라이언트는 정족수 응답 대기와 서명 검증 시간도 반영한다. 신원 키를 반환할 때도 만료 시각 이상이면 거부한다. 지연만큼 서명된 기한을 연장하지 않는다. 평문 복사본의 최종 게시 전에는 OwnerSubject 이력을 새로 확인하고, 로컬 게시 잠금 아래 동일한 head인지와 관측 시각 이상·만료 시각 미만인지 다시 검사한다. 확인된 만료 시각이 없으면 게시하지 않는다. 이 검사는 관측되지 않은 원격 변경까지 배제하지 않는다.
 
 각 witness는 subject별 checkpoint를 durable하게 저장한다. 전진은 이미 저장된 `(sequence, head)`의 직계 successor일 때만 허용한다. 같은 predecessor에 서로 다른 유효 successor가 관측되거나 quorum receipt가 충돌하면 subject를 동결하고 운영자 해결 전 권한을 부여하지 않는다. checkpoint 응답은 witness의 현재 저장 head를 증명하며, Discovery가 제공한 history도 그 정확한 head까지 검증되어야 한다.
 

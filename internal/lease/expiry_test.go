@@ -218,3 +218,65 @@ func TestMaintenanceLoopKeepsExpiryResponsiveWhileOutboxIsSlowAndJoinsOnStop(t *
 		t.Fatal("maintenance loop returned before joining its outbox pass")
 	}
 }
+
+func TestMaintenanceRenewalsContinueDuringReadbackAndJoinOnHandoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ticks := make(chan time.Time, 2)
+	store := &expiryFixture{observed: make(chan time.Time, 3)}
+	done := make(chan struct{})
+	readback := make(chan struct{}, 3)
+	renewed := make(chan struct{}, 3)
+	joined := make(chan struct{}, 2)
+	reported := make(chan error, 2)
+	retry := errors.New("renewal pending")
+	var attempts atomic.Int32
+	block := func(ctx context.Context, _ time.Time) error {
+		<-ctx.Done()
+		joined <- struct{}{}
+		return ctx.Err()
+	}
+	go func() {
+		defer close(done)
+		runMaintenanceLoop(ctx, store, time.Now, ticks, func(ctx context.Context, at time.Time) error { readback <- struct{}{}; return block(ctx, at) }, func(err error) { reported <- err }, func(ctx context.Context, at time.Time) error {
+			if attempts.Add(1) == 1 {
+				return retry
+			}
+			renewed <- struct{}{}
+			return block(ctx, at)
+		})
+	}()
+	deadline := time.After(5 * time.Second)
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-deadline:
+			t.Fatal("worker stalled")
+		}
+	}
+	wait(readback)
+	select {
+	case err := <-reported:
+		if err != retry {
+			t.Fatal(err)
+		}
+	case <-deadline:
+		t.Fatal("renewal blocked behind readback")
+	}
+	ticks <- time.Now()
+	wait(renewed)
+	ticks <- time.Now()
+	for range 3 {
+		select {
+		case <-store.observed:
+		case <-deadline:
+			t.Fatal("expiry starved")
+		}
+	}
+	cancel()
+	wait(done)
+	if attempts.Load() != 2 || len(joined) != 2 || len(readback)+len(renewed) != 0 || len(reported) != 0 {
+		t.Fatalf("attempts=%d joined=%d extra starts=%d errors=%d", attempts.Load(), len(joined), len(readback)+len(renewed), len(reported))
+	}
+}

@@ -459,3 +459,9 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 - [e52da2aa CI](https://github.com/integrated-recorder/core/actions/runs/50714406417)는 Go 일반·race, 프런트엔드, Chrome 복제·소유권 이전에 성공했으나 Production process E2E 첫 iteration에서 20개 미디어 게시 직후 상세 API가 500을 반환했다. 동일 SHA의 macOS 서명 업데이트 3회와 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50714406588)는 통과했다. CI에는 내부 오류가 남지 않아 아래 경쟁이 당시 발생했다고 단정할 수 없다.
 - `TestRecordingDetailWhileLocalProviderHashesReplacedRoot`는 실제 HTTP 핸들러와 storage.local의 Stat을 사용하고 나머지 읽기는 동일한 합성 V2 데이터로 처리한다. 열린 루트의 해시를 읽는 동안 다른 공급자 인스턴스가 같은 바이트를 원자적으로 재게시하면 `166e8e71`에서 500을 재현했다. 파일이 교체돼 기존 파일의 링크가 0개일 때만 기존 FD를 폐기하고 고정된 부모에서 한 번 다시 열어 검사한 뒤 200 및 20개 세그먼트를 확인했다.
 - macOS에서 상세·범위 회귀시험 race 20회, `TestReadRootDuringAtomicPublication` race 50회, storage·storageprocess·storageproto·storagelocal short race, vet 및 build 통과. 취소, 삭제, 링크 삽입, 제자리 변경은 성공 처리하지 않는다. 이 시험은 과거 운영 서버의 번들 실행 파일 import 장애나 NFS 특유의 unlink 처리에 대한 증거가 아니다.
+
+### M7 — 긴 읽기 검사 중 갱신 및 배치 내 시각 재검증
+
+- `65adf077` 기반 변경. 기존에는 전송과 전체 읽기 검사가 끝나야 다음 갱신을 실행할 수 있었다. 만료 처리는 계속되지만 갱신 시도가 밀렸다. 이제 갱신과 나머지 작업은 각각 하나씩만 실행하며 Control 전환 시 둘 다 취소하고 종료를 기다린다.
+- `TestMaintenanceRenewalsContinueDuringReadbackAndJoinOnHandoff`는 읽기 작업을 막은 상태에서 갱신 오류, 다음 tick 재시도, 만료 처리, 중복 실행 방지와 종료 대기를 확인한다. `TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals`는 모의 시계로 두 번째 요청의 시각, 만료 경계, 시계 역행, 최신성 상실을 확인한다. 수정 전 네 사례에서 이전 시각을 재사용했고 수정 후 통과했다. 실제 서명 요청 생성까지의 시험이며 기존 저장소가 만료된 요청을 승인했다는 의미는 아니다.
+- macOS arm64에서 `go test -race -count=50 -run 'TestMaintenance|TestExpiryLoop|TestReplicaRenewal' ./internal/lease ./cmd/control-plane` 통과. 독립 노드의 지연과 부하에서 갱신 기한 준수는 별도 검증 대상이다.

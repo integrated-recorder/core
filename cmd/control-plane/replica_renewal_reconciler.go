@@ -56,6 +56,7 @@ type replicaRenewalReconciler struct {
 	peers       replicaRenewalPeers
 	store       *lease.Store
 	maxPerPass  int
+	clock       func() time.Time
 	sourceEpoch func(context.Context, string, string) (uint64, error)
 
 	mu       sync.Mutex
@@ -131,12 +132,34 @@ func (r *replicaRenewalReconciler) Reconcile(ctx context.Context, at time.Time) 
 	if limit > len(eligible) {
 		limit = len(eligible)
 	}
+	clock := r.clock
+	if clock == nil {
+		clock = time.Now
+	}
 	var firstErr error
 	for offset := 0; offset < limit; offset++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		item := eligible[(start+offset)%len(eligible)]
+		// A preceding connection attempt can outlast a witness receipt or
+		// even the committed term. The batch snapshot is only a work list.
+		current := clock().UTC().Truncate(time.Second)
+		if current.Before(now) {
+			return errors.New("replica renewal clock moved backwards")
+		}
+		if current.After(now) {
+			now = current
+			identityState, err = r.resolve(localIdentity.IdentityID, "", now)
+			if err != nil || !replicaOfferIdentityUsable(identityState, localIdentity.IdentityID, now) ||
+				!equalPublicKey(identityState.CurrentKeys[authority.PrincipalNode+":"+info.NodeID], localPublic) {
+				return errors.New("replica renewal delegation is no longer current")
+			}
+		}
+		if !replicaRenewalEligibleForNode(item, info.NodeID, now) {
+			r.cursorID = item.Offer.Offer.LeaseID
+			continue
+		}
 		var renewErr error
 		if item.Offer.Offer.ProviderNodeID == info.NodeID {
 			renewErr = r.completeProviderRenewal(ctx, now, localIdentity.IdentityID, identityState, info.NodeID, item)

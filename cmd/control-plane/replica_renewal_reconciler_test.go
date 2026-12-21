@@ -138,6 +138,7 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 	store := &renewalTestLeaseStore{items: []lease.Lease{item}}
 	currentEpoch := uint64(1)
 	reconciler := &replicaRenewalReconciler{
+		clock: func() time.Time { return now },
 		sourceEpoch: func(_ context.Context, archive, snapshot string) (uint64, error) {
 			if archive != archiveID || snapshot != snapshotID {
 				t.Fatal("wrong renewal scope")
@@ -187,6 +188,47 @@ func TestReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals(t *testing.T
 		t.Fatalf("renewal request signature is invalid: %v", err)
 	}
 
+	// The second lease can expire during the first peer exchange.
+	second := item
+	second.Offer.Offer.LeaseID = "rl_" + stringsRepeat("e", 22)
+	for _, tc := range []struct {
+		name            string
+		delta, lifetime time.Duration
+		reject          bool
+	}{
+		{"still due", 30 * time.Second, time.Hour, false},
+		{"expired", 30 * time.Second, 30 * time.Second, false},
+		{"clock rollback", -time.Second, time.Hour, true},
+		{"stale witness", 5 * time.Minute, time.Hour, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			second.Offer.Offer.ExpiresAt = now.Add(tc.lifetime).Format(time.RFC3339)
+			store.items = []lease.Lease{item, second}
+			store.request = lease.SignedRenewalRequest{}
+			reconciler.cursorID = ""
+			reconciler.clock = func() time.Time {
+				if store.request.OwnerSignature != "" {
+					return now.Add(tc.delta)
+				}
+				return now
+			}
+			err := reconciler.Reconcile(t.Context(), now)
+			if (err != nil) != tc.reject {
+				t.Fatalf("unexpected renewal result: %v", err)
+			}
+			want := item.Offer.Offer.LeaseID
+			issued := now
+			if !tc.reject && tc.delta < tc.lifetime {
+				want = second.Offer.Offer.LeaseID
+				issued = now.Add(tc.delta)
+			}
+			if store.request.Renewal.LeaseID != want || store.request.Renewal.IssuedAt != issued.Format(time.RFC3339) {
+				t.Fatalf("unexpected lease or issuance time: %s %s", store.request.Renewal.LeaseID, store.request.Renewal.IssuedAt)
+			}
+		})
+	}
+	reconciler.clock = func() time.Time { return now }
+	store.items = []lease.Lease{item}
 	store.request = lease.SignedRenewalRequest{}
 	store.items[0].Offer.Offer.RenewalPolicy = "manual"
 	if err := reconciler.Reconcile(context.Background(), now); err != nil {

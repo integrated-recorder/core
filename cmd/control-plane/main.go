@@ -884,10 +884,11 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 		leases: replicaLeaseStore, identity: globalIdentityStore, registry: globalIdentityRegistry,
 		federated: identityFederation, witness: identityWitnessClient, authority: ownerAuthorityStore, node: nodeIdentityStore, peers: peerSessions,
 	}
-	// Run full readback after the deadline-sensitive stages.
+	// A full readback or transfer can span many expiry ticks. Keep renewals
+	// independently scheduled and joined to the same generation lifetime.
 	replicaMaintenancePass := replicaMaintenanceStages(time.Now, tombstoneDelivery.Reconcile,
-		replicaRenewalPass, replicaTransferPass, replicaOfferPass, replicaIntegrityPass)
-	return &controlApplication{adapters: adapters, manager: manager, store: store, storageRuntime: storageRuntime, peerSessions: peerSessions, peerConnectionPass: peerConnectionPass, replicaLeases: replicaLeaseStore, replicaMaintenancePass: replicaMaintenancePass, integrity: integrityService, exports: exportService, previews: previewService, watches: watchService, api: api, gate: gate, lifetime: processCtx, dataDir: config.dataDir, installationManaged: config.installationManaged}, nil
+		replicaTransferPass, replicaOfferPass, replicaIntegrityPass)
+	return &controlApplication{adapters: adapters, manager: manager, store: store, storageRuntime: storageRuntime, peerSessions: peerSessions, peerConnectionPass: peerConnectionPass, replicaLeases: replicaLeaseStore, replicaMaintenancePass: replicaMaintenancePass, replicaRenewalPass: replicaMaintenanceStages(time.Now, replicaRenewalPass), integrity: integrityService, exports: exportService, previews: previewService, watches: watchService, api: api, gate: gate, lifetime: processCtx, dataDir: config.dataDir, installationManaged: config.installationManaged}, nil
 }
 
 func configureRuntimeResources(store *storage.Store, config processConfig) error {
@@ -1008,6 +1009,7 @@ type controlApplication struct {
 	leaseExpiryRestart     bool
 	leaseExpiryStopping    bool
 	replicaMaintenancePass func(context.Context, time.Time) error
+	replicaRenewalPass     lease.MaintenancePass
 	peerConnectionPass     func(context.Context) error
 	peerConnectionCancel   context.CancelFunc
 	peerConnectionDone     chan struct{}
@@ -1453,7 +1455,7 @@ func (a *controlApplication) startReplicaLeaseExpiryLoop(parent context.Context)
 				return
 			}
 			log.Printf("Control replica maintenance pass failed")
-		})
+		}, a.replicaRenewalPass)
 	}()
 	return nil
 }

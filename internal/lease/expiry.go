@@ -2,6 +2,7 @@ package lease
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
@@ -20,113 +21,93 @@ func RunExpiryLoop(ctx context.Context, store Expirer, interval time.Duration, o
 }
 
 // MaintenancePass runs after lease expiry in the same joined lifecycle loop.
-// It may block on networking without delaying later expiry ticks; passes never
-// overlap, and the parent loop cancels and joins the active pass before return.
+// It may block on networking without delaying later expiry ticks; calls to the same stage never
+// overlap, and the parent loop cancels and joins the active passes before return.
 // This lets durable replica outboxes retry without leaving an unowned goroutine
 // across Control generation handoff.
 type MaintenancePass func(context.Context, time.Time) error
 
-func RunMaintenanceLoop(ctx context.Context, store Expirer, interval time.Duration, maintenance MaintenancePass, onError func(error)) {
+// RunMaintenanceLoop schedules each independent pass at most once per tick.
+// Stages requiring serial ordering must be composed into a single pass.
+// Each pass is single-flight, even when another pass spans multiple ticks.
+func RunMaintenanceLoop(ctx context.Context, store Expirer, interval time.Duration, maintenance MaintenancePass, onError func(error), independent ...MaintenancePass) {
 	if ctx == nil || store == nil || interval <= 0 {
 		return
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	runMaintenanceLoop(ctx, store, time.Now, ticker.C, maintenance, onError)
+	runMaintenanceLoop(ctx, store, time.Now, ticker.C, maintenance, onError, independent...)
 }
 
 func runExpiryLoop(ctx context.Context, store Expirer, now func() time.Time, ticks <-chan time.Time, onError func(error)) {
 	runMaintenanceLoop(ctx, store, now, ticks, nil, onError)
 }
 
-func runMaintenanceLoop(ctx context.Context, store Expirer, now func() time.Time, ticks <-chan time.Time, maintenance MaintenancePass, onError func(error)) {
+func runMaintenanceLoop(ctx context.Context, store Expirer, now func() time.Time, ticks <-chan time.Time, maintenance MaintenancePass, onError func(error), independent ...MaintenancePass) {
 	if ctx == nil || store == nil || now == nil || ticks == nil {
 		return
 	}
-	type maintenanceResult struct {
-		done chan struct{}
-		err  error
+	passes := append([]MaintenancePass{maintenance}, independent...)
+	type result struct {
+		index int
+		err   error
 	}
-	type maintenanceRun struct {
-		cancel context.CancelFunc
-		done   chan struct{}
-	}
-	results := make(chan maintenanceResult, 1)
-	var active *maintenanceRun
-	startMaintenance := func(at time.Time) {
-		if maintenance == nil || active != nil || ctx.Err() != nil {
-			return
-		}
-		workCtx, cancel := context.WithCancel(ctx)
-		run := &maintenanceRun{cancel: cancel, done: make(chan struct{})}
-		active = run
-		go func() {
-			err := maintenance(workCtx, at)
-			results <- maintenanceResult{done: run.done, err: err}
-			close(run.done)
-		}()
-	}
-	finishMaintenance := func(result maintenanceResult) {
-		if active == nil || active.done != result.done {
-			return
-		}
-		<-result.done
-		active.cancel()
-		active = nil
-		if result.err != nil && ctx.Err() == nil && onError != nil {
-			onError(result.err)
-		}
-	}
-	expire := func(at time.Time) bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		_, err := store.Expire(ctx, at)
+	// At most one unconsumed result per pass. Workers must be able to
+	// finish even when the supervisor has stopped reading during handoff.
+	results := make(chan result, len(passes))
+	busy := make([]bool, len(passes))
+	workCtx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	report := func(err error) {
 		if err != nil && ctx.Err() == nil && onError != nil {
 			onError(err)
 		}
+	}
+	finish := func(r result) {
+		busy[r.index] = false
+		report(r.err)
+	}
+	tick := func() {
 		if ctx.Err() != nil {
-			return false
+			return
 		}
-		startMaintenance(at)
-		return true
+		at := now().UTC()
+		_, err := store.Expire(ctx, at)
+		report(err)
+		// A completion and tick may both be ready. Drain only the previous
+		// runs before starting any new work for this tick.
+		for len(results) > 0 {
+			finish(<-results)
+		}
+		for i, pass := range passes {
+			if pass == nil || busy[i] || ctx.Err() != nil {
+				continue
+			}
+			busy[i] = true
+			workers.Go(func() {
+				if workCtx.Err() != nil {
+					return
+				}
+				passCtx, stop := context.WithCancel(workCtx)
+				err := pass(passCtx, at)
+				stop()
+				results <- result{i, err}
+			})
+		}
 	}
-	if !expire(now().UTC()) {
-		return
-	}
+	tick()
 	for {
 		select {
 		case <-ctx.Done():
-			if active != nil {
-				active.cancel()
-				<-active.done
-			}
 			return
-		case result := <-results:
-			finishMaintenance(result)
+		case r := <-results:
+			finish(r)
 		case _, ok := <-ticks:
 			if !ok {
-				if active != nil {
-					active.cancel()
-					<-active.done
-				}
 				return
 			}
-			// Consume a completed outbox result before deciding whether this tick
-			// can start another pass. A slow peer operation never delays durable
-			// lease expiry, and outbox passes never overlap.
-			select {
-			case result := <-results:
-				finishMaintenance(result)
-			default:
-			}
-			if !expire(now().UTC()) {
-				if active != nil {
-					active.cancel()
-					<-active.done
-				}
-				return
-			}
+			tick()
 		}
 	}
 }

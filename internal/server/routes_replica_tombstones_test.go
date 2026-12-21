@@ -52,6 +52,14 @@ func (r replicaTombstoneKeys) VerifiedKey(_ context.Context, principal authority
 }
 
 func TestReplicaTombstoneRoutePersistsAndRetriesExactDecision(t *testing.T) {
+	exerciseTombstoneRoute(t, false)
+}
+
+func TestReplicaTombstoneRouteRejectsRevocationDuringSignatureCheck(t *testing.T) {
+	exerciseTombstoneRoute(t, true)
+}
+
+func exerciseTombstoneRoute(t *testing.T, revoke bool) {
 	root := t.TempDir()
 	users, err := authn.Open(filepath.Join(root, "auth"))
 	if err != nil {
@@ -172,10 +180,41 @@ func TestReplicaTombstoneRoutePersistsAndRetriesExactDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	keyResolve := resolve
+	revoked := false
+	if revoke {
+		// A second authority writer commits between the initial grant check
+		// and the lease store finishing signature verification.
+		writer, err := authority.Open(filepath.Join(root, "owner-authority"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := writer.Snapshot(subject.ID, resolve, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event, err := authority.NewAuthorityEvent(subject.ID, "3", head.HeadHash, authority.AuthorityRevokeGrant, authority.GrantRevokePayload{GrantHash: grantHash}, identityState, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed, err := authority.SignAuthorityEvent(event, rootKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyResolve = func(id, hash string, at time.Time) (authority.IdentityState, error) {
+			if !revoked {
+				if err := writer.Apply(signed, resolve, now); err != nil {
+					t.Fatal(err)
+				}
+				revoked = true
+			}
+			return resolve(id, hash, at)
+		}
+	}
 	leases, err := lease.Open(lease.Options{
 		Root:       filepath.Join(root, "leases"),
 		Authorizer: lease.DurableAuthority{Store: ownerStore, Resolve: resolve},
-		Keys:       replicaTombstoneKeys{identityID: identityID, resolve: resolve},
+		Keys:       replicaTombstoneKeys{identityID: identityID, resolve: keyResolve},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +252,13 @@ func TestReplicaTombstoneRoutePersistsAndRetriesExactDecision(t *testing.T) {
 	}
 	peers.err = errors.New("peer transport unavailable")
 	first := request()
+	if revoke {
+		_, records, err := leases.Snapshot(t.Context())
+		if !revoked || first.Code != http.StatusForbidden || err != nil || len(records) != 0 || peers.calls != 0 {
+			t.Fatalf("revoked=%v status=%d records=%d peer calls=%d err=%v", revoked, first.Code, len(records), peers.calls, err)
+		}
+		return
+	}
 	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"physical_deletion_performed":false`) || !strings.Contains(first.Body.String(), `"status":"pending"`) || strings.Contains(first.Body.String(), "peer transport unavailable") {
 		t.Fatalf("first tombstone request status=%d body=%s", first.Code, first.Body.String())
 	}

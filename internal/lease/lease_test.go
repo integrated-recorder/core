@@ -1992,3 +1992,41 @@ func TestFederatedProviderRequiresLocalConsentBeforeReceiptProcessing(t *testing
 		}
 	}
 }
+
+func TestTombstoneRequiresAuthorityThroughPublication(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		for _, failure := range []string{"witness", "revocation"} {
+			t.Run(map[bool]string{true: "create", false: "receive"}[local]+"/"+failure, func(t *testing.T) {
+				f, active := activeOutboundLease(t)
+				ctx := t.Context()
+				if failure == "witness" {
+					f.store.authorizer = deniedPublication{}
+				} else {
+					f.store.authorizer = advanceAfterAuthorization{advance: func() { f.store.authorizer = allowAuthority{denied: true} }}
+				}
+				sign := func(ts Tombstone) (SignedTombstone, error) {
+					return SignTombstone(ts, f.offer.OwnerSubjectID, f.owner, f.chain, f.ownerPrivate)
+				}
+				at := f.now.Add(time.Minute)
+				var result TombstoneRecord
+				var err error
+				if local {
+					result, err = f.store.CreateTombstone(ctx, f.offer.OwnerSubjectID, f.offer.ArchiveID, "owner_requested", at, sign)
+				} else {
+					signed, e := sign(Tombstone{Version: TombstoneVersion, ArchiveID: f.offer.ArchiveID, DeletionEpoch: "1", ReasonCode: "owner_requested", IssuedAt: at.Format(time.RFC3339)})
+					if e != nil {
+						t.Fatal(e)
+					}
+					result, err = f.store.AddTombstone(ctx, signed)
+				}
+				if !errors.Is(err, ErrDenied) || result.Hash != "" {
+					t.Errorf("denied deletion returned hash=%q err=%v", result.Hash, err)
+				}
+				leases, decisions, e := f.store.Snapshot(ctx)
+				if e != nil || len(decisions) != 0 || len(leases) != 1 || leases[0].Status != active.Status || leases[0].Revision != active.Revision {
+					t.Fatalf("changed durable state: decisions=%d leases=%d err=%v", len(decisions), len(leases), e)
+				}
+			})
+		}
+	}
+}

@@ -1063,70 +1063,10 @@ func (s *Store) Expire(ctx context.Context, now time.Time) ([]string, error) {
 // replication and moves existing leases to terminating, but does not delete
 // original local archives or assert that a remote peer erased its copy.
 func (s *Store) AddTombstone(ctx context.Context, signed SignedTombstone) (TombstoneRecord, error) {
-	hash, err := s.validateSignedTombstone(ctx, signed)
-	if err != nil {
+	if _, err := CanonicalTombstone(signed.Tombstone); err != nil {
 		return TombstoneRecord{}, err
 	}
-	t := signed.Tombstone
-	var result TombstoneRecord
-	err = s.withLocked(ctx, func(state *snapshot) (bool, error) {
-		current := findTombstone(state.Tombstones, t.ArchiveID)
-		if current != nil {
-			if current.Frozen {
-				return false, ErrFrozen
-			}
-			old := current.Signed.Tombstone
-			if t.DeletionEpoch == old.DeletionEpoch && hash == current.Hash {
-				result = cloneTombstone(*current)
-				return false, nil
-			}
-			oldEpoch, _ := strconv.ParseUint(old.DeletionEpoch, 10, 64)
-			newEpoch, _ := strconv.ParseUint(t.DeletionEpoch, 10, 64)
-			if newEpoch == oldEpoch && hash != current.Hash {
-				if t.OwnerSubjectID != old.OwnerSubjectID || t.PreviousHead != old.PreviousHead {
-					return false, ErrConflict
-				}
-				current.Frozen = true
-				current.ForkHashes = sortedUnique(append(current.ForkHashes, current.Hash, hash))
-				current.ForkEvidence = append(current.ForkEvidence, cloneSignedTombstone(signed))
-				result = cloneTombstone(*current)
-				return true, ErrFrozen
-			}
-			if newEpoch != oldEpoch+1 || t.PreviousHead != current.Hash || t.OwnerSubjectID != old.OwnerSubjectID {
-				return false, ErrConflict
-			}
-		} else if t.DeletionEpoch != "1" || t.PreviousHead != "" {
-			return false, ErrConflict
-		}
-		record := TombstoneRecord{Signed: cloneSignedTombstone(signed), Hash: hash}
-		if current == nil {
-			state.Tombstones = append(state.Tombstones, record)
-		} else {
-			*current = record
-		}
-		for i := range state.Leases {
-			lease := &state.Leases[i]
-			if lease.Offer.Offer.ArchiveID == t.ArchiveID && !terminal(lease.Status) {
-				if lease.Status == StatusOffered {
-					lease.Status = StatusFailed
-					lease.FailureCode = "tombstoned_before_acceptance"
-				} else {
-					lease.Status = StatusTerminating
-					lease.TerminationRequestedAt = t.IssuedAt
-					lease.PendingRenewal = nil
-				}
-				if err := bumpLease(lease); err != nil {
-					return false, err
-				}
-			}
-		}
-		sort.Slice(state.Tombstones, func(i, j int) bool {
-			return state.Tombstones[i].Signed.Tombstone.ArchiveID < state.Tombstones[j].Signed.Tombstone.ArchiveID
-		})
-		result = cloneTombstone(record)
-		return true, nil
-	})
-	return result, err
+	return s.commitTombstone(ctx, signed.Tombstone.OwnerSubjectID, signed.Tombstone.ArchiveID, func(*TombstoneRecord) (SignedTombstone, error) { return signed, nil })
 }
 
 // CreateTombstone atomically creates the first archive tombstone or returns
@@ -1139,20 +1079,15 @@ func (s *Store) CreateTombstone(ctx context.Context, ownerSubjectID, archiveID, 
 		return TombstoneRecord{}, ErrInvalid
 	}
 	issuedAt := now.UTC().Truncate(time.Second).Format(time.RFC3339)
-	var result TombstoneRecord
-	err := s.withLocked(ctx, func(state *snapshot) (bool, error) {
-		if current := findTombstone(state.Tombstones, archiveID); current != nil {
+	return s.commitTombstone(ctx, ownerSubjectID, archiveID, func(current *TombstoneRecord) (SignedTombstone, error) {
+		if current != nil {
 			if current.Frozen {
-				return false, ErrFrozen
+				return SignedTombstone{}, ErrFrozen
 			}
 			if current.Signed.Tombstone.OwnerSubjectID != ownerSubjectID {
-				return false, ErrConflict
+				return SignedTombstone{}, ErrConflict
 			}
-			if _, err := s.validateSignedTombstone(ctx, current.Signed); err != nil {
-				return false, err
-			}
-			result = cloneTombstone(*current)
-			return false, nil
+			return current.Signed, nil
 		}
 		tombstone := Tombstone{
 			Version: TombstoneVersion, ArchiveID: archiveID, OwnerSubjectID: ownerSubjectID,
@@ -1160,52 +1095,139 @@ func (s *Store) CreateTombstone(ctx context.Context, ownerSubjectID, archiveID, 
 		}
 		signed, err := sign(tombstone)
 		if err != nil {
-			return false, err
+			return SignedTombstone{}, err
 		}
 		unsigned := signed.Tombstone
 		unsigned.AuthorizedEvidence = ""
 		if unsigned != tombstone {
-			return false, ErrInvalid
+			return SignedTombstone{}, ErrInvalid
 		}
-		hash, err := s.validateSignedTombstone(ctx, signed)
+		return signed, nil
+	})
+}
+
+// Synchronize before locking leases. Serialize signing and retries, then
+// hold the authority mutation lock through publication of both decisions
+// and fork evidence. Never let withLocked flush a rejected candidate.
+func (s *Store) commitTombstone(ctx context.Context, subject, archive string, selectSigned func(*TombstoneRecord) (SignedTombstone, error)) (TombstoneRecord, error) {
+	if s == nil || ctx == nil {
+		return TombstoneRecord{}, ErrInvalid
+	}
+	prepared, err := s.prepareAuthority(ctx, subject, "")
+	if err != nil {
+		return TombstoneRecord{}, err
+	}
+	var result TombstoneRecord
+	err = s.withLocked(ctx, func(state *snapshot) (bool, error) {
+		signed, err := selectSigned(findTombstone(state.Tombstones, archive))
 		if err != nil {
 			return false, err
 		}
-		record := TombstoneRecord{Signed: cloneSignedTombstone(signed), Hash: hash}
-		state.Tombstones = append(state.Tombstones, record)
-		sort.Slice(state.Tombstones, func(i, j int) bool {
-			return state.Tombstones[i].Signed.Tombstone.ArchiveID < state.Tombstones[j].Signed.Tombstone.ArchiveID
-		})
-		for i := range state.Leases {
-			current := &state.Leases[i]
-			if current.Offer.Offer.ArchiveID != archiveID || terminal(current.Status) {
-				continue
+		hash, err := s.validateSignedTombstone(ctx, signed, prepared)
+		if err != nil {
+			return false, err
+		}
+		publish := func() error {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			if current.Status == StatusOffered {
-				current.Status = StatusFailed
-				current.FailureCode = "tombstoned_before_acceptance"
-			} else {
-				current.Status = StatusTerminating
-				current.TerminationRequestedAt = issuedAt
-				current.PendingRenewal = nil
+			changed, decisionErr := applyTombstone(state, signed, hash, &result)
+			if changed {
+				if err := s.writeState(*state); err != nil {
+					return err
+				}
 			}
-			if err := bumpLease(current); err != nil {
+			return decisionErr
+		}
+		if prepared == nil {
+			if err := s.authorize(ctx, subject, archive, "", "archive.delete", signed.Actor, signed.GrantChain); err != nil {
 				return false, err
 			}
+			return false, publish()
 		}
-		result = cloneTombstone(record)
-		return true, nil
+		entered := false
+		err = prepared.AuthorizeAndRun(ctx, subject, archive, "", "archive.delete", signed.Actor, signed.GrantChain, s.now, func(next func() error) error { return next() }, func() error { entered = true; return publish() })
+		if !entered {
+			return false, ErrDenied
+		}
+		return false, err
 	})
+	if err != nil && !errors.Is(err, ErrFrozen) {
+		return TombstoneRecord{}, err
+	}
 	return result, err
 }
 
-func (s *Store) validateSignedTombstone(ctx context.Context, signed SignedTombstone) (string, error) {
+func applyTombstone(state *snapshot, signed SignedTombstone, hash string, result *TombstoneRecord) (bool, error) {
+	t := signed.Tombstone
+	current := findTombstone(state.Tombstones, t.ArchiveID)
+	if current != nil {
+		if current.Frozen {
+			return false, ErrFrozen
+		}
+		old := current.Signed.Tombstone
+		if t.DeletionEpoch == old.DeletionEpoch && hash == current.Hash {
+			*result = cloneTombstone(*current)
+			return false, nil
+		}
+		oldEpoch, _ := strconv.ParseUint(old.DeletionEpoch, 10, 64)
+		newEpoch, _ := strconv.ParseUint(t.DeletionEpoch, 10, 64)
+		if newEpoch == oldEpoch && hash != current.Hash {
+			if t.OwnerSubjectID != old.OwnerSubjectID || t.PreviousHead != old.PreviousHead {
+				return false, ErrConflict
+			}
+			current.Frozen = true
+			current.ForkHashes = sortedUnique(append(current.ForkHashes, current.Hash, hash))
+			current.ForkEvidence = append(current.ForkEvidence, cloneSignedTombstone(signed))
+			*result = cloneTombstone(*current)
+			return true, ErrFrozen
+		}
+		if newEpoch != oldEpoch+1 || t.PreviousHead != current.Hash || t.OwnerSubjectID != old.OwnerSubjectID {
+			return false, ErrConflict
+		}
+	} else if t.DeletionEpoch != "1" || t.PreviousHead != "" {
+		return false, ErrConflict
+	}
+	record := TombstoneRecord{Signed: cloneSignedTombstone(signed), Hash: hash}
+	if current == nil {
+		state.Tombstones = append(state.Tombstones, record)
+	} else {
+		*current = record
+	}
+	for i := range state.Leases {
+		lease := &state.Leases[i]
+		if lease.Offer.Offer.ArchiveID == t.ArchiveID && !terminal(lease.Status) {
+			if lease.Status == StatusOffered {
+				lease.Status = StatusFailed
+				lease.FailureCode = "tombstoned_before_acceptance"
+			} else {
+				lease.Status = StatusTerminating
+				lease.TerminationRequestedAt = t.IssuedAt
+				lease.PendingRenewal = nil
+			}
+			if err := bumpLease(lease); err != nil {
+				return false, err
+			}
+		}
+	}
+	sort.Slice(state.Tombstones, func(i, j int) bool {
+		return state.Tombstones[i].Signed.Tombstone.ArchiveID < state.Tombstones[j].Signed.Tombstone.ArchiveID
+	})
+	*result = cloneTombstone(record)
+	return true, nil
+}
+
+func (s *Store) validateSignedTombstone(ctx context.Context, signed SignedTombstone, prepared *DurableAuthority) (string, error) {
 	tombstone := signed.Tombstone
 	canonical, err := CanonicalTombstone(tombstone)
 	if err != nil {
 		return "", err
 	}
-	if err := s.authorize(ctx, tombstone.OwnerSubjectID, tombstone.ArchiveID, "", "archive.delete", signed.Actor, signed.GrantChain); err != nil {
+	if prepared != nil {
+		if err := prepared.Authorize(ctx, tombstone.OwnerSubjectID, tombstone.ArchiveID, "", "archive.delete", signed.Actor, signed.GrantChain, s.now().UTC()); err != nil {
+			return "", ErrDenied
+		}
+	} else if err := s.authorize(ctx, tombstone.OwnerSubjectID, tombstone.ArchiveID, "", "archive.delete", signed.Actor, signed.GrantChain); err != nil {
 		return "", err
 	}
 	evidence, err := grantEvidenceHash(signed.GrantChain)
@@ -1353,11 +1375,11 @@ func (s *Store) pinSource(ctx context.Context, o Offer) (func(), error) {
 	return unlock, nil
 }
 
-func (s *Store) replicationGuard(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string, consent *ProviderConsent) (authority.PublicationGuard, error) {
+func (s *Store) prepareAuthority(ctx context.Context, subject, head string) (*DurableAuthority, error) {
 	var prepared DurableAuthority
 	if federated, ok := s.authorizer.(publicationPreparer); ok {
 		var err error
-		prepared, err = federated.PreparePublication(ctx, o.OwnerSubjectID, s.now().UTC())
+		prepared, err = federated.PreparePublication(ctx, subject, s.now().UTC())
 		if err != nil || prepared.observation == nil || head != "" && prepared.observation.HeadHash != head {
 			return nil, ErrDenied
 		}
@@ -1374,15 +1396,26 @@ func (s *Store) replicationGuard(ctx context.Context, o Offer, actor authority.P
 			}
 			prepared = *a
 		default:
-			if consent != nil {
-				return nil, ErrDenied
-			}
-			// Standalone stores may use a synchronous authorizer without federation.
-			if err := s.authorize(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain); err != nil {
-				return nil, err
-			}
-			return func(run func() error) error { return run() }, nil
+			return nil, nil
 		}
+	}
+	return &prepared, nil
+}
+
+func (s *Store) replicationGuard(ctx context.Context, o Offer, actor authority.Principal, chain []authority.SignedGrant, head string, consent *ProviderConsent) (authority.PublicationGuard, error) {
+	prepared, err := s.prepareAuthority(ctx, o.OwnerSubjectID, head)
+	if err != nil {
+		return nil, err
+	}
+	if prepared == nil {
+		if consent != nil {
+			return nil, ErrDenied
+		}
+		// Standalone stores may use a synchronous authorizer without federation.
+		if err := s.authorize(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain); err != nil {
+			return nil, err
+		}
+		return func(run func() error) error { return run() }, nil
 	}
 	if err := prepared.Authorize(ctx, o.OwnerSubjectID, o.ArchiveID, o.SnapshotID, "archive.replicate", actor, chain, s.now().UTC()); err != nil {
 		return nil, ErrDenied

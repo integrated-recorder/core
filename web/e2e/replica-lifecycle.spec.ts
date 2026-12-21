@@ -400,7 +400,7 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
   }
 }
 
-test(transferScenario ? 'real capture → replication → encrypted playback → local restore → rekey → recipient verification → transfer' : 'same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone → node restart', async ({ browser, receiver, request }) => {
+test(transferScenario ? 'real capture → replication → renewal → encrypted playback → local restore → rekey → recipient verification → transfer' : 'same-host processes: signed Offer → recipient inbox → import → encrypted playback → local restore → revoke → tombstone → node restart', async ({ browser, receiver, request }) => {
   test.setTimeout(transferScenario ? 360_000 : 240_000)
   const dataDir = process.env.IR_E2E_DATA_DIR
   if (!dataDir) throw new Error('isolated E2E data directory is missing')
@@ -549,6 +549,50 @@ test(transferScenario ? 'real capture → replication → encrypted playback →
     expect(confirmed.status()).toBe(200)
     const confirmedState = await confirmed.json() as typeof sourceLeases
     expect(confirmedState.leases.find(item => item.lease_id === offer.lease.lease_id)?.status).toBe('active')
+
+    if (transferScenario) {
+      // The provider has consented and both parties have committed the first term.
+      // Only now enable the signed retention policy through the owner UI.
+      if (!selected) throw new Error('missing accepted offer')
+      const original = { lease_id: selected.lease_id, status: 'active', expires_at: selected.expires_at }
+      expect(confirmedState.leases.find(item => item.lease_id === selected.lease_id)).toMatchObject(original)
+      expect(targetLeases.leases.find(item => item.lease_id === selected.lease_id)).toMatchObject(original)
+      await b.page.getByLabel('24개 복구 단어').fill(source.phrase)
+      const policy = b.page.getByRole('region', { name: 'OwnerSubject 복제 보존 정책' })
+      await policy.getByLabel('최소 복제본 수 (0–16)').fill('1')
+      const [saved] = await Promise.all([
+        b.page.waitForResponse(r => new URL(r.url()).pathname === '/api/owner-authority/events' && r.request().method() === 'POST'),
+        policy.getByRole('button', { name: '서명된 정책 저장' }).click(),
+      ])
+      expect(saved.ok()).toBe(true)
+      expect((await saved.json()).replication_policy.minimum_replicas).toBe('1')
+      await c.page.getByLabel('동기화할 OwnerSubject ID').fill(authority.ownerSubjectID)
+      const [sync] = await Promise.all([
+        c.page.waitForResponse(r => new URL(r.url()).pathname === `/api/owner-authority/subjects/${authority.ownerSubjectID}/sync` && r.request().method() === 'POST'),
+        c.page.getByRole('button', { name: '서명 이력 동기화' }).click(),
+      ])
+      expect(sync.ok()).toBe(true)
+      expect((await sync.json()).replication_policy.minimum_replicas).toBe('1')
+      async function committedExpiry(page: Page) {
+        const response = await page.request.get(new URL('/api/replica-leases', page.url()).href)
+        expect(response.ok()).toBe(true)
+        const { leases } = await response.json() as { leases: Array<{ lease_id: string; expires_at: string; status: string }> }
+        const matches = leases.filter(item => item.lease_id === offer.lease.lease_id)
+        expect(matches).toHaveLength(1)
+        expect(matches[0]).toMatchObject({ snapshot_id: offer.lease.snapshot_id, key_epoch: offer.lease.key_epoch })
+        if (matches[0].status === 'renewing') {
+          expect(matches[0].expires_at).toBe(selected?.expires_at)
+          return null
+        }
+        expect(matches[0].status).toBe('active')
+        return matches[0].expires_at
+      }
+      await expect.poll(async () => {
+        const [left, right] = await Promise.all([committedExpiry(b.page), committedExpiry(c.page)])
+        return left !== null && left === right && Date.parse(left) > Date.parse(selected.expires_at) + 86_400_000
+      }, { timeout: 30_000 }).toBe(true)
+      console.info('replica lifecycle: both nodes committed the extended term')
+    }
 
     const providerObjects = resolve(dataDir, 'identity-peer-c', 'cross-replica', 'ciphertexts', 'objects')
     const storedObjects = (await readdir(providerObjects)).filter(name => name.endsWith('.irac'))

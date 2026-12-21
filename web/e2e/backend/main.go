@@ -38,6 +38,7 @@ import (
 	"github.com/integrated-recorder/core/internal/pluginconfig"
 	"github.com/integrated-recorder/core/internal/preview"
 	"github.com/integrated-recorder/core/internal/recorderengine"
+	"github.com/integrated-recorder/core/internal/replicacoordinator"
 	"github.com/integrated-recorder/core/internal/replication"
 	"github.com/integrated-recorder/core/internal/runtimehost/httpapi"
 	"github.com/integrated-recorder/core/internal/runtimehost/tlsserver"
@@ -773,7 +774,8 @@ func runIdentityPeerProcess() error {
 				return err
 			}
 		}
-		replicaLeases, replicaCiphertexts, archive.authorizer, _, err = newE2ECrossLeaseState(filepath.Join(dataDir, "cross-replica"), replicaCatalog, identity, registry, ownerAuthority, node, identityFederation, identityWitness)
+		var resolveRenewal authority.AuthorityIdentityResolver
+		replicaLeases, replicaCiphertexts, archive.authorizer, resolveRenewal, err = newE2ECrossLeaseState(filepath.Join(dataDir, "cross-replica"), replicaCatalog, identity, registry, ownerAuthority, node, identityFederation, identityWitness)
 		if err != nil {
 			return fmt.Errorf("prepare durable identity peer replica state: %w", err)
 		}
@@ -796,9 +798,25 @@ func runIdentityPeerProcess() error {
 			return err
 		}
 		defer peerSessions.Close()
+		if lifecycle && os.Getenv("IR_E2E_REKEY_TRANSFER") == "1" {
+			pass := replicacoordinator.NewRenewalPass(replicacoordinator.RenewalConfig{Leases: replicaLeases, Identity: identity, Resolve: resolveRenewal, Owners: ownerAuthority, Node: node, Peers: peerSessions, Catalog: replicaCatalog, Ciphertexts: replicaCiphertexts})
+			maintenanceCtx, stop := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				lease.RunMaintenanceLoop(maintenanceCtx, replicaLeases, 2*time.Second, pass, nil)
+			}()
+			defer func() { stop(); <-done }()
+		}
+
 	}
 	serverOptions := server.Options{Auth: auth, GlobalIdentity: identity, GlobalIdentityRegistry: registry, IdentityFederation: identityFederation, IdentityWitness: identityWitness, OwnerAuthority: ownerAuthority, NodeIdentity: node, Management: products}
 	if replicaLeases != nil {
+		// Propose a shorter first term so the real scheduler is due without
+		// advancing witness clocks or rewriting signed records.
+		if lifecycle && os.Getenv("IR_E2E_REKEY_TRANSFER") == "1" {
+			serverOptions.InitialReplicaTerm = time.Hour
+		}
 		serverOptions.ArchiveCatalog = replicaCatalog
 		serverOptions.ReplicaLeases = replicaLeases
 		serverOptions.ReplicaCiphertexts = replicaCiphertexts

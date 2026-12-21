@@ -372,9 +372,13 @@ func (s *Server) archiveReplicaEncryptMode(w http.ResponseWriter, r *http.Reques
 	response := archiveReplicaEncryptResponse{Manifest: &manifest}
 	if createOffer {
 		issuedAt := time.Now().UTC().Truncate(time.Second)
+		term := 7 * 24 * time.Hour
+		if s.initialReplicaTerm > 0 && s.initialReplicaTerm < term {
+			term = s.initialReplicaTerm
+		}
 		offer, offerErr := replication.BuildLeaseOffer(snapshot, manifest, replication.LeaseOfferSpec{
 			LeaseID: request.LeaseID, ProviderNodeID: request.ProviderNodeID, OwnerSubjectID: request.OwnerSubjectID,
-			KeyEpoch: request.KeyEpoch, IssuedAt: issuedAt, ExpiresAt: issuedAt.Add(7 * 24 * time.Hour),
+			KeyEpoch: request.KeyEpoch, IssuedAt: issuedAt, ExpiresAt: issuedAt.Add(term),
 		})
 		if offerErr != nil {
 			writeCodedError(w, http.StatusConflict, "archive_replication_failed", "The encrypted archive could not be bound to a replica lease.")

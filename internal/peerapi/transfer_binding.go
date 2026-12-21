@@ -11,25 +11,37 @@ import (
 )
 
 // TransferredArchiveBinding requires verified replay of the handoff and an independent current supplier grant.
-func TransferredArchiveBinding(state authority.AuthoritySnapshot, controller authority.IdentityState, peerIdentity, nodeID, archiveID string, now time.Time) *authority.ArchiveRekeyEvidence {
+func TransferredArchiveBinding(state authority.AuthoritySnapshot, controller authority.IdentityState, peerIdentity, nodeID, archiveID string, now time.Time) (*authority.ArchiveRekeyEvidence, time.Time) {
 	evidence, ok := state.CompletedRekeys[archiveID]
 	if !ok || peerIdentity == controller.IdentityID || state.Subject.Controller.Kind != authority.PrincipalIdentity || evidence.ArchiveID != archiveID || state.Frozen || len(state.RekeyRequiredArchives) != 0 ||
 		state.PreviousController != (authority.Principal{Kind: authority.PrincipalIdentity, ID: peerIdentity}) ||
 		!IdentityHeadFresh(controller, state.Subject.Controller.ID, now) {
-		return nil
+		return nil, time.Time{}
 	}
 	check := authority.VerificationContext{
 		Subject: state.Subject, SubjectPolicyEpoch: state.Subject.PolicyEpoch,
 		RevokedGrantHashes: state.RevokedHashes, Identity: controller, Now: now,
 	}
 	supplier := authority.Principal{Kind: authority.PrincipalNode, ID: nodeID}
+	// Overlapping grants are alternatives. Only a currently verified chain
+	// can extend the deadline. Delegation cannot outlive its parent.
+	var until time.Time
 	for _, chain := range state.Grants {
 		if len(chain) != 0 && chain[len(chain)-1].Grant.Audience == supplier &&
 			authority.VerifyGrantChain(check, chain, supplier, archiveID, "", "archive.replicate") == nil {
-			return &evidence
+			end, err := time.Parse(time.RFC3339, chain[len(chain)-1].Grant.ExpiresAt)
+			if err == nil && end.After(until) {
+				until = end
+			}
 		}
 	}
-	return nil
+	if !until.After(now) {
+		return nil, time.Time{}
+	}
+	if controller.FreshUntil.Before(until) {
+		until = controller.FreshUntil
+	}
+	return &evidence, until
 }
 
 func (s *Service) sessionKeyEpochConstraint(ctx context.Context, command peerprotocol.Command, now time.Time) (string, error) {
@@ -68,7 +80,7 @@ func (s *Service) sessionKeyEpochConstraint(ctx context.Context, command peerpro
 	if err != nil || authority.VerifyGrantChain(check, subject.Grants[hash], viewer, command.ArchiveID, command.SnapshotID, "archive.view") != nil {
 		return "", peerprotocol.ErrCommandDenied
 	}
-	binding := TransferredArchiveBinding(subject, state, s.IdentityID, s.NodeID, command.ArchiveID, now)
+	binding, _ := TransferredArchiveBinding(subject, state, s.IdentityID, s.NodeID, command.ArchiveID, now)
 	if binding == nil || binding.NewKeyEpoch == "" || !replication.MatchesTransferredSnapshot(ctx, *binding, command.SnapshotID, func(id string) (archivesnapshot.Snapshot, error) { return s.snapshot(ctx, command.ArchiveID, id) }, func(item archivesnapshot.Snapshot, epoch uint64) (replication.ReplicaManifest, error) {
 		if s.Ciphertexts == nil {
 			return replication.ReplicaManifest{}, ErrInvalidRequest

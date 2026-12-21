@@ -66,8 +66,13 @@ function isSafeRestoredPlaylistURL(copy: RestoredArchiveCopy) {
     copy.playlist_url === `/api/restored-archives/${copy.recording_id}/play/index.m3u8`
 }
 
+function playbackDeadline(grant: ArchiveGrant, node: string) {
+  const until = grant.supplier_valid_until?.[node]
+  return typeof until === 'string' ? Math.min(Date.parse(until), Date.parse(grant.expires_at)) : Number.NaN
+}
+
 function permitsSupplier(grant: ArchiveGrant, node: string) {
-  return Array.isArray(grant.supplier_node_ids) && grant.supplier_node_ids.includes(node)
+  return Array.isArray(grant.supplier_node_ids) && grant.supplier_node_ids.includes(node) && playbackDeadline(grant, node) > Date.now()
 }
 
 function uniquePeerSessions(sessions: PeerArchiveCapabilities['sessions']) {
@@ -265,8 +270,8 @@ export function RemoteArchiveBrowser() {
       clearRecoveryInputs()
       return
     }
-    return scheduleGrantExpiry(Date.parse(selectedGrant.expires_at), clearRecoveryInputs)
-  }, [hasRecoveryInput, inputReceiver, destination, selectedGrant, selectedPeerConnected, capabilities.error, clearRecoveryInputs])
+    return scheduleGrantExpiry(playbackDeadline(selectedGrant, nodeID), clearRecoveryInputs)
+  }, [hasRecoveryInput, inputReceiver, destination, nodeID, selectedGrant, selectedPeerConnected, capabilities.error, clearRecoveryInputs])
 
   const clearPlayback = useCallback(() => {
     clearRecoveryInputs()
@@ -463,7 +468,7 @@ export function RemoteArchiveBrowser() {
       item.owner_subject_id === scope.ownerSubjectID && item.archive_id === scope.archiveID && item.grant_hash === scope.grantHash)
     if (!grant) return // The capability watcher above handles revocation.
     const attempt = playbackAttemptRef.current
-    return scheduleGrantExpiry(Date.parse(grant.expires_at), () => {
+    return scheduleGrantExpiry(playbackDeadline(grant, scope.nodeID), () => {
       if (playbackAttemptRef.current !== attempt) return
       clearPlayback()
       setPlaybackMessage('')

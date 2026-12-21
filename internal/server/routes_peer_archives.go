@@ -73,12 +73,13 @@ type peerArchiveCapabilitiesResponse struct {
 }
 
 type peerArchiveCapabilityView struct {
-	SupplierNodeIDs []string `json:"supplier_node_ids,omitempty"`
-	OwnerSubjectID  string   `json:"owner_subject_id"`
-	ArchiveID       string   `json:"archive_id"`
-	SnapshotID      string   `json:"snapshot_id,omitempty"`
-	GrantHash       string   `json:"grant_hash"`
-	ExpiresAt       string   `json:"expires_at"`
+	SupplierValidUntil map[string]time.Time `json:"supplier_valid_until,omitempty"`
+	SupplierNodeIDs    []string             `json:"supplier_node_ids,omitempty"`
+	OwnerSubjectID     string               `json:"owner_subject_id"`
+	ArchiveID          string               `json:"archive_id"`
+	SnapshotID         string               `json:"snapshot_id,omitempty"`
+	GrantHash          string               `json:"grant_hash"`
+	ExpiresAt          string               `json:"expires_at"`
 }
 
 // peerArchiveCapabilities returns current archive-wide and snapshot-scoped capabilities
@@ -147,7 +148,11 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, r *http.Request)
 		// A session may remain connected for other archives after a supplier
 		// grant is revoked. Project the local binding per archive for polling.
 		// Actual reads still synchronize and authorize independently.
-		suppliers := make(map[string][]string)
+		type supplierSet struct {
+			ids       []string
+			deadlines map[string]time.Time
+		}
+		suppliers := make(map[string]supplierSet)
 		for hash, chain := range subject.Grants {
 			if len(chain) == 0 {
 				continue
@@ -165,20 +170,30 @@ func (s *Server) peerArchiveCapabilities(w http.ResponseWriter, r *http.Request)
 				continue
 			}
 			if _, known := suppliers[grant.ArchiveID]; !known {
-				var ids []string
+				set := supplierSet{deadlines: make(map[string]time.Time)}
 				for _, peer := range response.Sessions {
-					if peer.IdentityID == controller.IdentityID ||
-						(localIdentity.IdentityID == controller.IdentityID && s.federatedIdentityResolver != nil &&
-							peerapi.TransferredArchiveBinding(subject, controller, peer.IdentityID, peer.NodeID, grant.ArchiveID, now) != nil) {
-						ids = append(ids, peer.NodeID)
+					until := controller.FreshUntil
+					if peer.IdentityID != controller.IdentityID {
+						if localIdentity.IdentityID != controller.IdentityID || s.federatedIdentityResolver == nil {
+							continue
+						}
+						_, until = peerapi.TransferredArchiveBinding(subject, controller, peer.IdentityID, peer.NodeID, grant.ArchiveID, now)
+					}
+					if identityState.FreshUntil.Before(until) {
+						until = identityState.FreshUntil
+					}
+					if until.After(now) {
+						set.ids = append(set.ids, peer.NodeID)
+						set.deadlines[peer.NodeID] = until
 					}
 				}
-				sort.Strings(ids)
-				suppliers[grant.ArchiveID] = ids
+				sort.Strings(set.ids)
+				suppliers[grant.ArchiveID] = set
 			}
 			response.Capabilities = append(response.Capabilities, peerArchiveCapabilityView{
-				SupplierNodeIDs: suppliers[grant.ArchiveID],
-				OwnerSubjectID:  subject.Subject.ID, ArchiveID: grant.ArchiveID, SnapshotID: grant.SnapshotID, GrantHash: hash, ExpiresAt: grant.ExpiresAt,
+				SupplierNodeIDs:    suppliers[grant.ArchiveID].ids,
+				SupplierValidUntil: suppliers[grant.ArchiveID].deadlines,
+				OwnerSubjectID:     subject.Subject.ID, ArchiveID: grant.ArchiveID, SnapshotID: grant.SnapshotID, GrantHash: hash, ExpiresAt: grant.ExpiresAt,
 			})
 		}
 	}
@@ -521,7 +536,7 @@ func (s *Server) peerArchiveRequestScope(w http.ResponseWriter, r *http.Request)
 			current, readErr := s.ownerAuthority.Snapshot(subjectID, resolve, now)
 			if readErr == nil && current.HeadHash == ownerState.HeadHash &&
 				peerapi.AuthorizeSession(controllerID, node.NodeID, connectedIdentity, nodeID, resolve, s.ownerAuthority, now) == nil {
-				binding = peerapi.TransferredArchiveBinding(current, controller, connectedIdentity, nodeID, archiveID, now)
+				binding, _ = peerapi.TransferredArchiveBinding(current, controller, connectedIdentity, nodeID, archiveID, now)
 			}
 		}
 	}

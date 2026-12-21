@@ -1805,6 +1805,35 @@ func TestTransferSessionKeyRequiresConcurrentSupplierAndViewGrants(t *testing.T)
 		FreshUntil:  now.Add(time.Minute),
 		CurrentKeys: map[string]ed25519.PublicKey{authority.PrincipalIdentity + ":" + id: pub},
 	}
+	t.Run("supplier deadline uses only current grants and controller freshness", func(t *testing.T) {
+		short := grants[replicate][0].Grant
+		deadline := now.Add(20 * time.Second)
+		short.ExpiresAt = deadline.Format(time.RFC3339)
+		nonce := sha256.Sum256([]byte("short supplier"))
+		short.Nonce = base64.RawURLEncoding.EncodeToString(nonce[:])
+		signed, err := authority.SignGrant(short, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := authority.GrantHash(short)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grants[hash] = []authority.SignedGrant{signed}
+		defer delete(grants, hash)
+		current := projection.state
+		verify := func(at, want time.Time) {
+			t.Helper()
+			binding, until := TransferredArchiveBinding(current, state, former, supplier, archive, at)
+			if (binding == nil) != want.IsZero() || !until.Equal(want) {
+				t.Fatalf("binding=%v until=%v want %v", binding != nil, until, want)
+			}
+		}
+		verify(now, state.FreshUntil)
+		current.RevokedHashes = map[string]struct{}{replicate: {}}
+		verify(now, deadline)
+		verify(deadline, time.Time{})
+	})
 	s := Service{
 		Authorizer: projection,
 		IdentityID: former,

@@ -73,7 +73,8 @@ function capabilities() {
       { identity_id: `gi_${'I'.repeat(22)}`, node_id: nodeB, connected_at: new Date().toISOString() },
       { identity_id: `gi_${'I'.repeat(22)}`, node_id: nodeA, connected_at: new Date().toISOString() },
     ],
-    capabilities: [{ supplier_node_ids: [nodeA, nodeB], owner_subject_id: ownerSubjectID, archive_id: archiveID, grant_hash: grantHash, expires_at: new Date(Date.now() + 60_000).toISOString() }],
+    capabilities: [{ supplier_node_ids: [nodeA, nodeB],
+      supplier_valid_until: { [nodeA]: new Date(Date.now() + 60_000).toISOString(), [nodeB]: new Date(Date.now() + 60_000).toISOString() }, owner_subject_id: ownerSubjectID, archive_id: archiveID, grant_hash: grantHash, expires_at: new Date(Date.now() + 60_000).toISOString() }],
   }
 }
 
@@ -922,6 +923,18 @@ describe('remote archive browser', () => {
     expect(dek.every(byte => byte === 0)).toBe(true)
   })
 
+  it('clears the selected fallback key at its supplier deadline without another poll', async () => {
+    const { start, client, dek } = prepareProviderPlayback()
+    await start()
+    await screen.findByText('확인된 키 Epoch: 7')
+    const next = capabilitiesWithRestore()
+    next.capabilities[0]!.supplier_valid_until[nodeB] = new Date(Date.now() + 150).toISOString()
+    client.setQueryData(['peerArchives', 'capabilities'], next)
+    expect(await screen.findByRole('alert')).toHaveTextContent('아카이브 권한이 만료되거나 철회되어')
+    expect(dek.every(byte => byte === 0)).toBe(true)
+    expect(players).toHaveLength(1)
+  })
+
   it.each(['only B', 'A now usable', 'epoch changed', 'B empty', 'B timeout'])('pins reconnect authorization to the previous provider and epoch when %s', async change => {
     const { start, dek, epochs, client, requests } = prepareProviderPlayback()
     await start()
@@ -1139,7 +1152,7 @@ describe('remote archive browser', () => {
     expect(requests.some(item => item.path === '/api/replica-restores')).toBe(false)
   })
 
-  it.each(['denied', 'mismatched', 'revoked while waiting', 'replaced before click', 'revoke', 'view loss', 'receiver change', 'peer loss', 'supplier revoked'])('binds consent to the exact keyless preflight: %s', async change => {
+  it.each(['denied', 'mismatched', 'revoked while waiting', 'replaced before click', 'revoke', 'view loss', 'receiver change', 'peer loss', 'supplier revoked', 'supplier expired', 'supplier expiry missing'])('binds consent to the exact keyless preflight: %s', async change => {
     const dek = new Uint8Array(32).fill(9)
     const requests = prepareRestoreBrowser(dek)
     const client = renderBrowser()
@@ -1168,13 +1181,15 @@ describe('remote archive browser', () => {
     if (change === 'revoked while waiting') check.mockReturnValue(new Promise(resolve => { finish = resolve }))
     // React Query has already observed a newer denial, but React has not
     // committed the render that aborts the pending preflight yet.
-    if (['revoke', 'view loss', 'receiver change', 'peer loss', 'supplier revoked'].includes(change)) {
+    if (['revoke', 'view loss', 'receiver change', 'peer loss', 'supplier revoked', 'supplier expired', 'supplier expiry missing'].includes(change)) {
       check.mockImplementationOnce(async () => {
         const next = capabilitiesWithRestore()
         if (change === 'revoke') next.restore_capabilities = []
         if (change === 'view loss') next.capabilities = []
         if (change === 'receiver change') next.local_node_id = nodeB
         if (change === 'peer loss') next.sessions = []
+        if (change === 'supplier expired') next.capabilities[0]!.supplier_valid_until[nodeA] = new Date(0).toISOString()
+        if (change === 'supplier expiry missing') next.capabilities[0]!.supplier_valid_until = {}
         if (change === 'supplier revoked') next.capabilities = next.capabilities.map(item => ({ ...item, supplier_node_ids: [] }))
         client.setQueryData(key, next)
         return result

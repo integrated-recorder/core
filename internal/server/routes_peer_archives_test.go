@@ -246,7 +246,8 @@ func TestPeerArchiveHeadUsesCurrentCommittedArchiveCapability(t *testing.T) {
 	}
 	var projection peerArchiveCapabilitiesResponse
 	if err := json.Unmarshal(capabilityList.Body.Bytes(), &projection); err != nil || len(projection.Capabilities) != 1 ||
-		len(projection.Capabilities[0].SupplierNodeIDs) != 1 || projection.Capabilities[0].SupplierNodeIDs[0] != remoteNodeID {
+		len(projection.Capabilities[0].SupplierNodeIDs) != 1 || projection.Capabilities[0].SupplierNodeIDs[0] != remoteNodeID ||
+		!projection.Capabilities[0].SupplierValidUntil[remoteNodeID].After(time.Now()) {
 		t.Fatal("controller session missing from archive supplier projection")
 	}
 	path := "/api/peer-archives/" + remoteNodeID + "/head?owner_subject_id=" + subject.ID + "&archive_id=" + archiveID + "&grant_hash=" + grantHash

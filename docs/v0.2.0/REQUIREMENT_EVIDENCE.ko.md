@@ -19,6 +19,10 @@
 
 ## 실행 증거
 
+- M9 `42cc2ff2` macOS arm64 Python 3.9.6. 자체 서명 HTTPS로 307 전환하는 격리 HTTP 서버에서 기존 설치기는 setup-status 검증 실패, 수정 후 동일 시나리오에서 ready (Compose 공개 인증서 응답만 대역). `python3 -B scripts/test_install.py` 58 통과, 로컬 Docker 1 생략. TLS·HTTP API·runtime-host 일반/race와 전체 vet/build 통과. IPv6 사용자 지정 포트 이중 괄호는 Go listener 시험에서 재현 후 수정. 복원된 컨테이너의 307 설치 검증은 이 SHA의 로컬 결과에 포함하지 않는다.
+- M9 `fe704f52` [CI](https://github.com/integrated-recorder/core/actions/runs/50782377157) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50782377138) 통과. RC12 자체 서명 인증서 원본 DER·파일 권한과 기존 Owner 세션·CSRF 쿠키를 후보 이미지, 재생성, 독립 볼륨 복원 후 TLS로 검증했다. HTTP 리다이렉트는 이 시험에서 꺼져 있었다. 실제 사용자 백업 또는 외부 인증기관 검증은 아니다.
+- M7/M8 `c95ee45e` [CI](https://github.com/integrated-recorder/core/actions/runs/50779868104) 6개 작업 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50779868149) 2개 대상 작업 통과. 양측 계약 갱신을 포함한 브라우저 시험은 동일 호스트 프로세스에서 실행했다.
+
 - M7/M8 `14e417bd` macOS arm64, 동일 호스트의 별도 Recorder 시험 프로세스와 Chrome. `cd web && IR_E2E_BROWSER_CHANNEL=chrome IR_E2E_REKEY_TRANSFER=1 npm run test:e2e:replica-lifecycle` 1건 통과(2.4분). 실제 HLS 캡처와 공급자 수락 후 Owner가 UI에서 최소 복제본 1 정책을 서명하고 공급자가 동기화한다. Control Plane과 공유하는 `internal/replicacoordinator.NewRenewalPass`를 양쪽에서 실행해 같은 계약·snapshot·키 세대가 양측 active로 하루 넘게 연장된 뒤 재생·복원·재키잉·소유권 이전까지 확인했다. 시험 한정 최초 서명 기간 1시간, 주기 2초. 기존 계약과 시계는 수정하지 않는다. 실제 장기 보존·외부망·물리 기기 검증 제외.
 - `5cbf89d5` [CI](https://github.com/integrated-recorder/core/actions/runs/50777813697) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50777813693) 통과. RC12 격리 설치에서 업그레이드 및 재시작 후 기존 세션과 별개로 Viewer가 원래 암호로 새 세션을 만들고 동일 사용자로 인증되는지 검사한다. 이후 갱신 E2E 변경에는 이 결과를 승계하지 않는다.
 

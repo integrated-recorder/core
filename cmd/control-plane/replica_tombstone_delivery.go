@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -36,6 +37,7 @@ type replicaTombstoneDeliveryReconciler struct {
 	node      *nodeidentity.Store
 	peers     replicaTombstonePeerSessions
 	resolve   authority.AuthorityIdentityResolver
+	clock     func() time.Time
 
 	mu sync.Mutex
 }
@@ -141,6 +143,24 @@ func (r *replicaTombstoneDeliveryReconciler) Reconcile(ctx context.Context, now 
 		o := item.Offer.Offer
 		delete(acknowledged[hashByArchive[o.ArchiveID]], o.ProviderNodeID)
 	}
+	clock := r.clock
+	if clock == nil {
+		clock = time.Now
+	}
+	authorized := func(signed lease.SignedTombstone, now time.Time) bool {
+		decision := signed.Tombstone
+		owner, err := r.authority.Snapshot(decision.OwnerSubjectID, resolve, now)
+		if err != nil || owner.Frozen || owner.Subject.Controller != (authority.Principal{Kind: authority.PrincipalIdentity, ID: local.IdentityID}) || !containsArchiveID(owner.ArchiveIDs, decision.ArchiveID) {
+			return false
+		}
+		chain := signed.GrantChain
+		audience := authority.Principal{Kind: authority.PrincipalNode, ID: nodeInfo.NodeID}
+		if r.authority.AuthorizeChain(decision.OwnerSubjectID, chain, resolve, now, audience, decision.ArchiveID, "", "archive.delete") != nil ||
+			r.authority.AuthorizeChain(decision.OwnerSubjectID, chain, resolve, now, audience, decision.ArchiveID, "", "archive.replicate") != nil {
+			return false
+		}
+		return true
+	}
 	pending := false
 	work := make([]replicaTombstoneDeliveryTarget, 0)
 	for _, tombstone := range tombstones {
@@ -151,18 +171,11 @@ func (r *replicaTombstoneDeliveryReconciler) Reconcile(ctx context.Context, now 
 			continue
 		}
 		decision := tombstone.Signed.Tombstone
-		owner, err := r.authority.Snapshot(decision.OwnerSubjectID, resolve, now)
-		if err != nil || owner.Frozen || owner.Subject.Controller != (authority.Principal{Kind: authority.PrincipalIdentity, ID: local.IdentityID}) || !containsArchiveID(owner.ArchiveIDs, decision.ArchiveID) {
+		if !authorized(tombstone.Signed, now) {
 			pending = true
 			continue
 		}
 		chain := tombstone.Signed.GrantChain
-		audience := authority.Principal{Kind: authority.PrincipalNode, ID: nodeInfo.NodeID}
-		if r.authority.AuthorizeChain(decision.OwnerSubjectID, chain, resolve, now, audience, decision.ArchiveID, "", "archive.delete") != nil ||
-			r.authority.AuthorizeChain(decision.OwnerSubjectID, chain, resolve, now, audience, decision.ArchiveID, "", "archive.replicate") != nil {
-			pending = true
-			continue
-		}
 		providerSet := providersByArchive[decision.ArchiveID]
 		if unresolvedProviders[decision.ArchiveID] {
 			pending = true
@@ -215,8 +228,14 @@ func (r *replicaTombstoneDeliveryReconciler) Reconcile(ctx context.Context, now 
 					continue
 				}
 			}
+			head, ok := r.currentDeliveryHead(passCtx, target, resolve, local.IdentityID, nodeInfo.NodeID, localPublic, now, clock, authorized)
+			if !ok {
+				cancel()
+				pending = true
+				continue
+			}
 			scope := peerapi.RequestScope{
-				IdentityID: local.IdentityID, IdentityHead: identityState.HeadHash, NodeID: nodeInfo.NodeID,
+				IdentityID: local.IdentityID, IdentityHead: head, NodeID: nodeInfo.NodeID,
 				TargetIdentityID: target.identityID, TargetNodeID: target.targetNodeID,
 				OwnerSubjectID: decision.OwnerSubjectID, ArchiveID: decision.ArchiveID,
 				Action: "archive.replicate", GrantChain: target.grantChain,
@@ -224,7 +243,7 @@ func (r *replicaTombstoneDeliveryReconciler) Reconcile(ctx context.Context, now 
 			}
 			receipt, deliveryErr := r.peers.SubmitTombstoneWithReceipt(passCtx, target.targetNodeID, scope, tombstone.Signed)
 			cancel()
-			if deliveryErr != nil || peerapi.RecordTombstoneReceipt(ctx, r.leases, tombstone, target.targetNodeID, receipt, now) != nil {
+			if deliveryErr != nil || peerapi.RecordTombstoneReceipt(ctx, r.leases, tombstone, target.targetNodeID, receipt, clock().UTC()) != nil {
 				pending = true
 				continue
 			}
@@ -241,6 +260,58 @@ func (r *replicaTombstoneDeliveryReconciler) Reconcile(ctx context.Context, now 
 		return err
 	}
 	return nil
+}
+
+// Dialing and earlier batch entries can outlive a delegation, a grant, or
+// the deletion decision itself. Read durable state after blocking resolution.
+func (r *replicaTombstoneDeliveryReconciler) currentDeliveryHead(ctx context.Context, target replicaTombstoneDeliveryTarget, resolve authority.AuthorityIdentityResolver, identityID, nodeID string, public ed25519.PublicKey, started time.Time, clock func() time.Time, authorized func(lease.SignedTombstone, time.Time) bool) (string, bool) {
+	now := clock().UTC()
+	if now.Before(started) || ctx.Err() != nil {
+		return "", false
+	}
+	provider, err := resolve(target.identityID, "", now)
+	if err != nil || !replicaTransferIdentityUsable(provider, target.identityID, now) {
+		return "", false
+	}
+	derived, err := identityprotocol.NodeID(provider.CurrentKeys[authority.PrincipalNode+":"+target.targetNodeID])
+	authAt := clock().UTC()
+	if err != nil || derived != target.targetNodeID || authAt.Before(now) || !authorized(target.tombstone.Signed, authAt) {
+		return "", false
+	}
+	at := clock().UTC()
+	if at.Before(authAt) || ctx.Err() != nil {
+		return "", false
+	}
+	source, err := resolve(identityID, "", at)
+	if err != nil || !replicaTransferIdentityUsable(source, identityID, at) || !equalPublicKey(source.CurrentKeys[authority.PrincipalNode+":"+nodeID], public) {
+		return "", false
+	}
+	if target.identityID == identityID && provider.HeadHash != source.HeadHash {
+		return "", false
+	}
+	_, records, err := r.leases.Snapshot(ctx)
+	if err != nil {
+		return "", false
+	}
+	for _, record := range records {
+		if record.Hash != target.tombstone.Hash {
+			continue
+		}
+		if record.Frozen || !reflect.DeepEqual(record.Signed, target.tombstone.Signed) {
+			return "", false
+		}
+		checked := clock().UTC()
+		if ctx.Err() != nil || checked.Before(at) || !source.FreshUntil.After(checked) || !provider.FreshUntil.After(checked) {
+			return "", false
+		}
+		for _, grant := range target.grantChain {
+			if !parseReplicaExpiry(grant.Grant.ExpiresAt).After(checked) {
+				return "", false
+			}
+		}
+		return source.HeadHash, true
+	}
+	return "", false
 }
 
 func tombstoneDeliveryCursorKey(cursor lease.TombstoneDeliveryCursor) string {

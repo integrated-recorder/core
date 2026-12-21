@@ -45,6 +45,7 @@ func (keys tombstoneRetryKeys) VerifiedKey(_ context.Context, principal authorit
 }
 
 type tombstoneRetryPeer struct {
+	onConnect  func()
 	identityID string
 	nodeID     string
 	provider   *lease.Store
@@ -53,10 +54,18 @@ type tombstoneRetryPeer struct {
 }
 
 func (p *tombstoneRetryPeer) List() []peerapi.SessionInfo {
+	if p.onConnect != nil {
+		return nil
+	}
 	return []peerapi.SessionInfo{{IdentityID: p.identityID, NodeID: p.nodeID}}
 }
 
 func (p *tombstoneRetryPeer) Connect(context.Context, string, string) error {
+	if p.onConnect != nil {
+		p.onConnect()
+		p.onConnect = nil
+		return nil
+	}
 	return errors.New("unexpected peer connect for an already connected session")
 }
 
@@ -294,13 +303,19 @@ func TestReplicaTombstoneProviderTargetsFailClosedForStaleOrAmbiguousIdentity(t 
 }
 
 func TestReplicaTombstoneDeliveryRetriesAfterAckPersistenceFailure(t *testing.T) {
-	testTombstoneDeliveryRecovery(t, false)
+	testTombstoneDeliveryRecovery(t, false, "")
 }
 func TestReplicaTombstoneDeliveryRepairsLegacyAckWithoutReport(t *testing.T) {
-	testTombstoneDeliveryRecovery(t, true)
+	testTombstoneDeliveryRecovery(t, true, "")
 }
 
-func testTombstoneDeliveryRecovery(t *testing.T, legacyAck bool) {
+func TestReplicaTombstoneDeliveryRechecksAfterDial(t *testing.T) {
+	for _, change := range []string{"fork", "replacement", "source revoked", "provider revoked", "expired grant", "clock rollback"} {
+		t.Run(change, func(t *testing.T) { testTombstoneDeliveryRecovery(t, false, change) })
+	}
+}
+
+func testTombstoneDeliveryRecovery(t *testing.T, legacyAck bool, change string) {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -403,9 +418,61 @@ func testTombstoneDeliveryRecovery(t *testing.T, legacyAck bool) {
 	peers := &tombstoneRetryPeer{identityID: identityID, nodeID: providerNode.NodeID, provider: providerStore, report: report}
 	failingAcks := &failFirstTombstoneAckStore{Store: sourceStore}
 	reconciler := &replicaTombstoneDeliveryReconciler{
+		clock:  func() time.Time { return now.Add(10 * time.Second) },
 		leases: failingAcks, identity: identity, registry: registry, authority: ownerStore,
 		node: localNode.Store, peers: peers,
 		resolve: authority.IdentityStateResolverFromStores(map[string]*globalidentity.Store{identityID: identity}),
+	}
+	if change != "" {
+		checked := now.Add(3 * time.Second)
+		reconciler.clock = func() time.Time { return checked }
+		var revoked string
+		reconciler.resolve = func(id, head string, at time.Time) (authority.IdentityState, error) {
+			state, err := resolve(id, head, at)
+			if revoked != "" {
+				delete(state.CurrentKeys, authority.PrincipalNode+":"+revoked)
+			}
+			return state, err
+		}
+		peers.onConnect = func() {
+			switch change {
+			case "clock rollback":
+				checked = now
+			case "expired grant":
+				checked = now.Add(time.Hour)
+			case "fork", "replacement":
+				next := tombstone.Signed.Tombstone
+				next.IssuedAt = now.Add(2 * time.Second).Format(time.RFC3339)
+				if change == "replacement" {
+					next.DeletionEpoch = "2"
+					next.PreviousHead = tombstone.Hash
+				}
+				signed, err := localNode.Store.SignReplicaTombstone(next, []authority.SignedGrant{grant})
+				requireTombstoneRetry(t, err)
+				_, err = sourceStore.AddTombstone(ctx, signed)
+				if change == "fork" {
+					if !errors.Is(err, lease.ErrFrozen) {
+						t.Fatalf("expected frozen fork, got %v", err)
+					}
+				} else {
+					requireTombstoneRetry(t, err)
+				}
+			default:
+				revoked = localNode.NodeID
+				if change == "provider revoked" {
+					revoked = providerNode.NodeID
+				}
+			}
+		}
+		if err := reconciler.Reconcile(ctx, now.Add(3*time.Second)); err == nil || len(peers.seen) != 0 || peers.onConnect != nil {
+			t.Fatalf("dial change did not block submission: attempts=%d err=%v", len(peers.seen), err)
+		}
+		cursor, err := sourceStore.GetTombstoneDeliveryCursor(ctx)
+		requireTombstoneRetry(t, err)
+		if cursor.TombstoneHash != tombstone.Hash || cursor.NodeID != providerNode.NodeID {
+			t.Fatal("planned cursor lost")
+		}
+		return
 	}
 	if legacyAck {
 		// Model the older HTTP handler storing the delivery before the report.

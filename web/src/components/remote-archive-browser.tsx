@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useInfiniteQuery, useMutation, useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { globalIdentityAPI, peerArchivesAPI, replicaRestoresAPI } from '@/api'
+import { APIError } from '@/api/client'
 import { RecordingPlayer } from '@/components/recording/player'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -38,7 +39,11 @@ function playbackPosition(video: HTMLVideoElement | null, startPosition: number)
 }
 
 type ArchiveGrant = PeerArchiveCapabilities['capabilities'][number]
-type ResolvedArchiveHead = PeerArchiveHead & { peerIdentityID: string; checkedReplicaCount: number; unavailableReplicaCount: number }
+type ResolvedArchiveHead = PeerArchiveHead & {
+  peerIdentityID: string
+  providers: PeerArchiveCapabilities['sessions']
+  unavailableReplicaCount: number
+}
 
 function isSafeRestoredPlaylistURL(copy: RestoredArchiveCopy) {
   return /^rec_[A-Za-z0-9_-]{21}[AQgw]$/u.test(copy.recording_id) &&
@@ -86,7 +91,7 @@ async function resolvePeerArchiveHead(
   return {
     ...first.response,
     peerIdentityID: first.session.identity_id,
-    checkedReplicaCount: heads.length,
+    providers: heads.map(item => item.session),
     unavailableReplicaCount: results.length - heads.length,
   }
 }
@@ -133,7 +138,7 @@ async function resolvePeerArchiveSnapshot(
     item.response.snapshot.previous_snapshot_id !== first.response.snapshot.previous_snapshot_id)) {
     throw new Error('Connected archive replicas disagree about the immutable snapshot history.')
   }
-  return { ...first.response, peerIdentityID: first.session.identity_id, checkedReplicaCount: snapshots.length, unavailableReplicaCount: results.length - snapshots.length }
+  return { ...first.response, peerIdentityID: first.session.identity_id, providers: snapshots.map(item => item.session), unavailableReplicaCount: results.length - snapshots.length }
 }
 
 export function RemoteArchiveBrowser() {
@@ -169,6 +174,7 @@ export function RemoteArchiveBrowser() {
   const trackStartRef = useRef(0)
   const trackPlayerRef = useRef<((track: string, position: number) => void) | null>(null)
   const headRequestRef = useRef(0)
+  const queryClient = useQueryClient()
   const capabilities = useQuery({
     queryKey: ['peerArchives', 'capabilities'],
     queryFn: peerArchivesAPI.capabilities,
@@ -499,16 +505,67 @@ export function RemoteArchiveBrowser() {
     return { bookmark, attemptID: playbackAttemptRef.current }
   }
 
-  const installPlayback = async (dek: Uint8Array, epoch: string, attemptID: number, bookmark: PlaybackBookmark | null, verifiedManifest?: ReplicaManifest, keySource: 'recovery' | 'passkey' = 'recovery') => {
-    const assertCurrentAttempt = () => {
-      if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) {
-        throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
-      }
+  const assertProvider = (scope: Omit<PlaybackScope, 'keyEpoch'>, attemptID: number) => {
+    const current = queryClient.getQueryState<PeerArchiveCapabilities>(['peerArchives', 'capabilities'])
+    const peers = current?.data?.sessions.filter(peer => peer.node_id === scope.nodeID)
+    if (attemptID !== playbackAttemptRef.current || isDocumentHidden() || current?.error ||
+      !peers?.length || peers.some(peer => peer.identity_id !== scope.identityID) ||
+      !current?.data?.capabilities.some(grant => grant.grant_hash === scope.grantHash &&
+        grant.owner_subject_id === scope.ownerSubjectID && grant.archive_id === scope.archiveID &&
+        (grant.snapshot_id === undefined || grant.snapshot_id === scope.snapshotID) && Date.parse(grant.expires_at) > Date.now())) {
+      throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
     }
+  }
+
+  // Only discovery can move to another metadata-agreeing provider. Once an
+  // epoch is selected, all reads and key material belong to that one scope.
+  const selectProvider = async (source: ResolvedArchiveHead, grant: ArchiveGrant, attemptID: number,
+    lookup: typeof peerArchivesAPI.keyEpochs, recoveryIdentity?: string): Promise<PlaybackScope> => {
+    const snapshotID = source.snapshot.snapshot_id
+    const providers = source.providers.filter(peer => recoveryIdentity === undefined || peer.identity_id === recoveryIdentity)
+    if (!providers.length) throw new Error(t('identity.remotePlaybackWrongRecovery'))
+    for (const peer of providers) {
+      const scope = {
+        identityID: peer.identity_id, nodeID: peer.node_id, ownerSubjectID: grant.owner_subject_id,
+        archiveID: grant.archive_id, grantHash: grant.grant_hash, snapshotID,
+      }
+      assertProvider(scope, attemptID)
+      setAuthorizing(scope)
+      let response
+      try {
+        response = await lookup(scope.nodeID, scope.ownerSubjectID, scope.archiveID, scope.grantHash, snapshotID)
+      } catch (cause) {
+        assertProvider(scope, attemptID)
+        // 503 can mean local identity or authority is unavailable. Only
+        // an explicit peer timeout permits trying another matching source.
+        if (cause instanceof APIError && cause.status === 504 && cause.errorCode === 'peer_archive_timeout') continue
+        throw cause
+      }
+      assertProvider(scope, attemptID)
+      if (response.node_id !== scope.nodeID || response.archive_id !== scope.archiveID || response.snapshot_id !== snapshotID ||
+        !Array.isArray(response.key_epochs) || response.key_epochs.length > 64) {
+        throw new TypeError('remote archive key epoch response is invalid')
+      }
+      let previous = 1n << 64n
+      for (const epoch of response.key_epochs) {
+        if (typeof epoch !== 'string' || !/^[1-9][0-9]{0,19}$/u.test(epoch) || BigInt(epoch) >= previous) {
+          throw new TypeError('remote archive key epoch list is invalid')
+        }
+        previous = BigInt(epoch)
+      }
+      const keyEpoch = response.key_epochs[0]
+      if (!keyEpoch) continue
+      setSelectedSnapshot({ ...source, node_id: scope.nodeID, peerIdentityID: scope.identityID })
+      setNodeID(scope.nodeID)
+      return { ...scope, keyEpoch }
+    }
+    throw new Error(t('identity.remotePlaybackNoKeyEpoch'))
+  }
+
+  const installPlayback = async (scope: PlaybackScope, dek: Uint8Array, attemptID: number, bookmark: PlaybackBookmark | null, manifest: ReplicaManifest, keySource: 'recovery' | 'passkey' = 'recovery') => {
+    const assertCurrentAttempt = () => assertProvider(scope, attemptID)
     const snapshot = selectedSnapshot?.snapshot
-    const grant = selectedGrant
-    if (!snapshot || !grant || !nodeID) throw new Error(t('identity.remotePlaybackUnavailable'))
-    const manifest = verifiedManifest ?? await peerArchivesAPI.manifest(nodeID, grant.owner_subject_id, grant.archive_id, grant.grant_hash, snapshot.snapshot_id, epoch)
+    if (!snapshot) throw new Error(t('identity.remotePlaybackUnavailable'))
     assertCurrentAttempt()
     const plan = createPeerPlaybackPlan(snapshot, manifest)
     const firstTrack = plan.tracks[0]
@@ -517,17 +574,7 @@ export function RemoteArchiveBrowser() {
     if (!video) throw new Error(t('identity.remotePlaybackUnavailable'))
     const HlsModule = (await import('hls.js')).default
     assertCurrentAttempt()
-    if (!(Date.parse(grant.expires_at) > Date.now())) throw new Error(t('identity.remotePlaybackGrantEnded'))
     if (!HlsModule.isSupported()) throw new Error(t('identity.remotePlaybackMSEUnsupported'))
-    const scope = {
-      identityID: selectedSnapshot.peerIdentityID,
-      nodeID,
-      ownerSubjectID: grant.owner_subject_id,
-      archiveID: grant.archive_id,
-      grantHash: grant.grant_hash,
-      snapshotID: snapshot.snapshot_id,
-      keyEpoch: epoch,
-    }
     const loadObject = (objectID: string, signal: AbortSignal) => {
       const object = plan.objects.get(objectID)
       if (!object) throw new TypeError('remote archive object is not in the verified manifest')
@@ -538,10 +585,10 @@ export function RemoteArchiveBrowser() {
     }
     // Only retain a position across disconnects. Never retain the old DEK
     // or reuse a bookmark for a different provider, grant, snapshot or epoch.
-    const resume = bookmark && bookmark.nodeID === nodeID && bookmark.identityID === scope.identityID &&
+    const resume = bookmark && bookmark.nodeID === scope.nodeID && bookmark.identityID === scope.identityID &&
       bookmark.ownerSubjectID === scope.ownerSubjectID && bookmark.archiveID === scope.archiveID &&
       bookmark.grantHash === scope.grantHash && bookmark.snapshotID === scope.snapshotID &&
-      bookmark.keyEpoch === epoch && plan.tracks.includes(bookmark.track) ? bookmark : null
+      bookmark.keyEpoch === scope.keyEpoch && plan.tracks.includes(bookmark.track) ? bookmark : null
     const playTrack = (track: string, position: number) => {
       assertCurrentAttempt()
       if (playbackScopeRef.current !== scope || dekRef.current !== dek || !plan.tracks.includes(track)) return
@@ -569,7 +616,7 @@ export function RemoteArchiveBrowser() {
     dekRef.current = dek
     playbackScopeRef.current = scope
     setAuthorizing(null)
-    setPlaybackKeyEpoch(epoch)
+    setPlaybackKeyEpoch(scope.keyEpoch)
     setPlaybackPlan(plan)
     trackPlayerRef.current = playTrack
     playTrack(resume?.track ?? firstTrack, resume?.position ?? 0)
@@ -601,60 +648,24 @@ export function RemoteArchiveBrowser() {
       recoveryKeysRef.current = keys
       entropy.fill(0)
       entropy = null
-      const matchingSessions = sessions.filter(item => item.node_id === nodeID)
-      if (new Set(matchingSessions.map(item => item.identity_id)).size !== 1 ||
-        matchingSessions[0]?.identity_id !== selectedSnapshot.peerIdentityID ||
-        keys.identityId !== selectedSnapshot.peerIdentityID) {
-        throw new Error(t('identity.remotePlaybackWrongRecovery'))
+      const scope = await selectProvider(selectedSnapshot, selectedGrant, attemptID, peerArchivesAPI.keyEpochs, keys.identityId)
+      assertProvider(scope, attemptID)
+      const { nodeID: supplier, ownerSubjectID, archiveID, grantHash: hash, snapshotID, keyEpoch } = scope
+      const [manifest, envelope] = await Promise.all([
+        peerArchivesAPI.manifest(supplier, ownerSubjectID, archiveID, hash, snapshotID, keyEpoch),
+        peerArchivesAPI.keyEnvelope(supplier, ownerSubjectID, archiveID, hash, snapshotID, keyEpoch),
+      ])
+      assertProvider(scope, attemptID)
+      if (manifest.snapshot_id !== snapshotID || manifest.archive_id !== archiveID || manifest.key_epoch !== keyEpoch) {
+        throw new TypeError('remote replica manifest binding is invalid')
       }
-      const snapshot = selectedSnapshot.snapshot
-      const keyEpochResponse = await peerArchivesAPI.keyEpochs(nodeID, selectedGrant.owner_subject_id, selectedGrant.archive_id, selectedGrant.grant_hash, snapshot.snapshot_id)
-      if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
-      if (keyEpochResponse.node_id !== nodeID || keyEpochResponse.archive_id !== snapshot.content.archive_id || keyEpochResponse.snapshot_id !== snapshot.snapshot_id ||
-        !Array.isArray(keyEpochResponse.key_epochs) || keyEpochResponse.key_epochs.length === 0 || keyEpochResponse.key_epochs.length > 64) {
-        throw new Error(t('identity.remotePlaybackNoKeyEpoch'))
-      }
-      let manifest: ReplicaManifest | null = null
-      let epoch = ''
-      let previousEpoch = BigInt(Number.MAX_SAFE_INTEGER)
-      for (const [index, candidate] of keyEpochResponse.key_epochs.entries()) {
-        if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
-        if (!/^[1-9][0-9]{0,19}$/u.test(candidate)) throw new TypeError('remote archive key epoch list is invalid')
-        const candidateEpoch = BigInt(candidate)
-        if (index > 0 && candidateEpoch >= previousEpoch) throw new TypeError('remote archive key epoch list is invalid')
-        previousEpoch = candidateEpoch
-        const [candidateManifest, envelope] = await Promise.all([
-          peerArchivesAPI.manifest(nodeID, selectedGrant.owner_subject_id, selectedGrant.archive_id, selectedGrant.grant_hash, snapshot.snapshot_id, candidate),
-          peerArchivesAPI.keyEnvelope(nodeID, selectedGrant.owner_subject_id, selectedGrant.archive_id, selectedGrant.grant_hash, snapshot.snapshot_id, candidate),
-        ])
-        if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
-        if (candidateManifest.snapshot_id !== snapshot.snapshot_id || candidateManifest.archive_id !== snapshot.content.archive_id || candidateManifest.key_epoch !== candidate) {
-          throw new TypeError('remote replica manifest binding is invalid')
-        }
-        try {
-          dek = await openArchiveDEK(envelope as KeyEnvelope, {
-            archiveId: snapshot.content.archive_id,
-            keyEpoch: candidate,
-            signerKeyId: keys.signerKeyId,
-            signerPublicKey: keys.signingPublicKey,
-            recipientPrivateKey: keys.encryptionPrivateKey,
-          })
-          if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) {
-            dek.fill(0)
-            dek = null
-            throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
-          }
-          dekRef.current = dek
-          manifest = candidateManifest
-          epoch = candidate
-          break
-        } catch {
-          dek?.fill(0)
-          dek = null
-        }
-      }
-      if (!manifest || !dek || !epoch) throw new Error(t('identity.remotePlaybackNoKeyEpoch'))
-      await installPlayback(dek, epoch, attemptID, bookmark, manifest)
+      dek = await openArchiveDEK(envelope as KeyEnvelope, {
+        archiveId: archiveID, keyEpoch, signerKeyId: keys.signerKeyId,
+        signerPublicKey: keys.signingPublicKey, recipientPrivateKey: keys.encryptionPrivateKey,
+      })
+      assertProvider(scope, attemptID)
+      dekRef.current = dek
+      await installPlayback(scope, dek, attemptID, bookmark, manifest)
       dek = null
       setRecoveryPhrase('')
       setRecoveryFile(null)
@@ -702,33 +713,17 @@ export function RemoteArchiveBrowser() {
       }
 
       const snapshot = selectedSnapshot.snapshot
-      const epochResponse = await globalIdentityAPI.sessionKeyEpochs(
-        nodeID, selectedGrant.owner_subject_id, selectedGrant.archive_id, selectedGrant.grant_hash, snapshot.snapshot_id,
-      )
-      if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
-      if (epochResponse.node_id !== nodeID || epochResponse.archive_id !== snapshot.content.archive_id ||
-        epochResponse.snapshot_id !== snapshot.snapshot_id || !Array.isArray(epochResponse.key_epochs) ||
-        epochResponse.key_epochs.length === 0 || epochResponse.key_epochs.length > 64) {
-        throw new Error(t('identity.remotePlaybackNoKeyEpoch'))
-      }
-      let previousEpoch = BigInt(Number.MAX_SAFE_INTEGER)
-      for (const [index, candidate] of epochResponse.key_epochs.entries()) {
-        if (!/^[1-9][0-9]{0,19}$/u.test(candidate)) throw new TypeError('remote archive key epoch list is invalid')
-        const parsedEpoch = BigInt(candidate)
-        if (index > 0 && parsedEpoch >= previousEpoch) throw new TypeError('remote archive key epoch list is invalid')
-        previousEpoch = parsedEpoch
-      }
-
-      const epoch = epochResponse.key_epochs[0]
-      if (!epoch) throw new Error(t('identity.remotePlaybackNoKeyEpoch'))
+      const scope = await selectProvider(selectedSnapshot, selectedGrant, attemptID, globalIdentityAPI.sessionKeyEpochs)
+      assertProvider(scope, attemptID)
+      const { nodeID: supplier, keyEpoch: epoch } = scope
       const [manifest, envelope] = await Promise.all([
-        peerArchivesAPI.manifest(nodeID, selectedGrant.owner_subject_id, selectedGrant.archive_id, selectedGrant.grant_hash, snapshot.snapshot_id, epoch),
+        peerArchivesAPI.manifest(supplier, selectedGrant.owner_subject_id, selectedGrant.archive_id, selectedGrant.grant_hash, snapshot.snapshot_id, epoch),
         globalIdentityAPI.sessionDEKEnvelope(
-          nodeID, selectedGrant.owner_subject_id, selectedGrant.archive_id, selectedGrant.grant_hash,
+          supplier, selectedGrant.owner_subject_id, selectedGrant.archive_id, selectedGrant.grant_hash,
           snapshot.snapshot_id, epoch, passkeySession.global_csrf_token,
         ),
       ])
-      if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
+      assertProvider(scope, attemptID)
       if (manifest.snapshot_id !== snapshot.snapshot_id || manifest.archive_id !== snapshot.content.archive_id || manifest.key_epoch !== epoch) {
         throw new TypeError('remote replica manifest binding is invalid')
       }
@@ -738,7 +733,7 @@ export function RemoteArchiveBrowser() {
         keyEpoch: epoch,
         ownerSubjectId: selectedGrant.owner_subject_id,
         grantHash: selectedGrant.grant_hash,
-        supplierNodeId: nodeID,
+        supplierNodeId: supplier,
       }
       dek = await openSessionDEKEnvelope(envelope, activeKeyPair.privateKey, binding)
       if (attemptID !== playbackAttemptRef.current || isDocumentHidden()) {
@@ -747,7 +742,7 @@ export function RemoteArchiveBrowser() {
         throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
       }
       dekRef.current = dek
-      await installPlayback(dek, epoch, attemptID, bookmark, manifest, 'passkey')
+      await installPlayback(scope, dek, attemptID, bookmark, manifest, 'passkey')
       dek = null
     } catch (cause) {
       if (attemptID === playbackAttemptRef.current) {
@@ -826,7 +821,7 @@ export function RemoteArchiveBrowser() {
       </Button>
       {playbackError && !selectedSnapshot && <p role="alert" className="text-sm text-destructive">{playbackError}</p>}
       {selectedSnapshot && <>
-        {selectedSnapshot.unavailableReplicaCount ? <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{t('identity.remoteArchivePartialReplicas', { checked: selectedSnapshot.checkedReplicaCount, total: selectedSnapshot.checkedReplicaCount + selectedSnapshot.unavailableReplicaCount })}</p> : null}
+        {selectedSnapshot.unavailableReplicaCount ? <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{t('identity.remoteArchivePartialReplicas', { checked: selectedSnapshot.providers.length, total: selectedSnapshot.providers.length + selectedSnapshot.unavailableReplicaCount })}</p> : null}
         <div className="max-h-80 space-y-2 overflow-y-auto rounded-md border border-border bg-muted/30 p-3 text-xs">
           <p>{t(scoped ? 'identity.remoteArchiveExactSequence' : 'identity.remoteArchiveSequence', { sequence: selectedSnapshot.snapshot.sequence, count: selectedSnapshot.snapshot.content.objects.length })}</p>
           <p className="break-all font-mono">{selectedSnapshot.snapshot.snapshot_id}</p>

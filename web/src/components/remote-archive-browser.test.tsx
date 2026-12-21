@@ -2,8 +2,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { globalIdentityAPI, peerArchivesAPI, replicaRestoresAPI } from '@/api'
+import { APIError } from '@/api/client'
 import { createPeerPlaybackPlan } from '@/identity/peer-playback'
-import { createSessionDEKKeyPair, openArchiveDEK } from '@/identity/cryptoarchive'
+import { createSessionDEKKeyPair, openArchiveDEK, openSessionDEKEnvelope } from '@/identity/cryptoarchive'
 import { RemoteArchiveBrowser } from './remote-archive-browser'
 
 vi.mock('@/identity/recovery', () => ({
@@ -316,7 +317,7 @@ describe('remote archive browser', () => {
     expect(screen.queryByRole('button', { name: '최신 스냅샷' })).not.toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
     fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
-    await waitFor(() => expect(calls.some(path => path.includes(`/${nodeA}/snapshots/${scopedID}/key-epochs?`))).toBe(true))
+    await waitFor(() => expect(calls.filter(path => path.includes('/key-epochs?')).map(path => path.split('/')[3])).toEqual([nodeA, nodeB]))
     expect(calls.filter(path => path.includes(`/snapshots/${scopedID}?`))).toHaveLength(2)
     for (const path of calls.filter(path => path !== '/api/peer-archives/capabilities')) {
       expect(path).toContain(`/snapshots/${scopedID}`)
@@ -714,7 +715,89 @@ describe('remote archive browser', () => {
     expect(players).toHaveLength(0)
   })
 
-  it('uses Passkey-bound ephemeral key delivery without recovery input', async () => {
+  function prepareProviderPlayback() {
+    const dek = new Uint8Array(32).fill(0x4a)
+    const requests = prepareRestoreBrowser(dek)
+    const epochs = vi.spyOn(peerArchivesAPI, 'keyEpochs').mockImplementation(async node => ({
+      node_id: node, archive_id: archiveID, snapshot_id: scopedID, key_epochs: node === nodeA ? [] : ['7'],
+    }))
+    const client = renderBrowser()
+    const start = async () => {
+      fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+      await screen.findByText('스냅샷 5 · 객체 1개')
+      fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+      fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
+    }
+    return { start, dek, requests, epochs, client }
+  }
+
+  it.each(['empty', 'peer timeout'])('binds playback and disconnect cleanup to the second provider after %s', async reason => {
+    const { start, dek, requests, epochs, client } = prepareProviderPlayback()
+    if (reason === 'peer timeout') epochs.mockRejectedValueOnce(new APIError(504, 'timeout', undefined, 'peer_archive_timeout'))
+    await start()
+    await screen.findByText('확인된 키 Epoch: 7')
+    expect(epochs.mock.calls.map(call => call[0])).toEqual([nodeA, nodeB])
+    const reads = requests.filter(({ path }) => path.includes('/manifest?') || path.includes('/key-envelope?'))
+    expect(reads).toHaveLength(2)
+    for (const { path } of reads) expect(path).toContain(`/${nodeB}/snapshots/${scopedID}/`)
+    const changed = capabilitiesWithRestore()
+    changed.sessions = changed.sessions.filter(peer => peer.node_id !== nodeB)
+    client.setQueryData(['peerArchives', 'capabilities'], changed)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Recorder 연결이 끊겨')
+    expect(dek.every(byte => byte === 0)).toBe(true)
+  })
+
+  it('discards late epochs when the replacement session changes identity during discovery', async () => {
+    const { start, epochs, requests, client } = prepareProviderPlayback()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    epochs.mockImplementation(async node => {
+      if (node === nodeB) await gate
+      return { node_id: node, archive_id: archiveID, snapshot_id: scopedID, key_epochs: node === nodeB ? ['7'] : [] }
+    })
+    await start()
+    await waitFor(() => expect(epochs).toHaveBeenCalledTimes(2))
+    const changed = capabilitiesWithRestore()
+    changed.sessions = changed.sessions.map(peer => peer.node_id === nodeB ? { ...peer, identity_id: `gi_${'X'.repeat(22)}` } : peer)
+    client.setQueryData(['peerArchives', 'capabilities'], changed)
+    await screen.findByRole('alert')
+    await act(async () => { release() })
+    expect(requests.some(({ path }) => path.includes('/manifest?') || path.includes('/key-envelope?'))).toBe(false)
+  })
+
+  it('checks the selected replacement provider again before restoring plaintext', async () => {
+    const { start, dek, requests } = prepareProviderPlayback()
+    await start()
+    await screen.findByText('확인된 키 Epoch: 7')
+    const changed = capabilitiesWithRestore()
+    changed.sessions = changed.sessions.filter(peer => peer.node_id !== nodeB)
+    vi.spyOn(peerArchivesAPI, 'capabilities').mockResolvedValue(changed)
+    fireEvent.click(screen.getByLabelText('이 장치에 평문 복사본을 저장하는 것을 확인합니다.'))
+    fireEvent.click(screen.getByRole('button', { name: '읽기 전용 복사본 복원' }))
+    await waitFor(() => expect(dek.every(byte => byte === 0)).toBe(true))
+    expect(requests.some(({ path }) => path.startsWith('/api/replica-restores'))).toBe(false)
+  })
+
+  it.each(['denied', 'authority', 'gateway', 'network', 'binding', 'malformed', 'envelope', 'unwrap'])('stops provider discovery on %s failure', async failure => {
+    const { start, epochs, requests } = prepareProviderPlayback()
+    if (failure === 'denied') epochs.mockRejectedValueOnce(new APIError(403, 'denied'))
+    else if (failure === 'authority') epochs.mockRejectedValueOnce(new APIError(503, 'unavailable', undefined, 'peer_archive_authority_unavailable'))
+    else if (failure === 'gateway') epochs.mockRejectedValueOnce(new APIError(504, 'gateway timeout'))
+    else if (failure === 'network') epochs.mockRejectedValueOnce(new APIError(0, 'offline'))
+    else epochs.mockResolvedValueOnce({
+      node_id: failure === 'binding' ? nodeB : nodeA, archive_id: archiveID, snapshot_id: scopedID,
+      key_epochs: failure === 'binding' ? [] : failure === 'malformed' ? ['7', '8'] : ['7', '5'],
+    })
+    if (failure === 'envelope') vi.spyOn(peerArchivesAPI, 'keyEnvelope').mockRejectedValueOnce(new APIError(503, 'unavailable'))
+    if (failure === 'unwrap') vi.mocked(openArchiveDEK).mockRejectedValueOnce(new Error('invalid envelope'))
+    await start()
+    await screen.findByRole('alert')
+    expect(epochs.mock.calls.map(call => call[0])).toEqual([nodeA])
+    expect(requests.filter(({ path }) => path.includes('/manifest?'))).toHaveLength(['envelope', 'unwrap'].includes(failure) ? 1 : 0)
+    expect(screen.queryByText(/확인된 키 Epoch/u)).not.toBeInTheDocument()
+  })
+
+  it.each([nodeA, nodeB])('uses one Passkey prompt and binds ephemeral key delivery to %s', async supplier => {
     vi.stubGlobal('crypto', { subtle: {} })
     Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true })
     const NativeURL = URL
@@ -730,12 +813,12 @@ describe('remote archive browser', () => {
       global_csrf_token: 'test-global-csrf',
       playback_key_bound: true,
     })
-    const keyEpochs = vi.spyOn(globalIdentityAPI, 'sessionKeyEpochs').mockResolvedValue({
-      node_id: nodeA,
+    const keyEpochs = vi.spyOn(globalIdentityAPI, 'sessionKeyEpochs').mockImplementation(async node => ({
+      node_id: node,
       archive_id: archiveID,
       snapshot_id: `snap_${'c'.repeat(64)}`,
-      key_epochs: ['7'],
-    })
+      key_epochs: node === supplier ? ['7'] : [],
+    }))
     const sessionEnvelope = vi.spyOn(globalIdentityAPI, 'sessionDEKEnvelope').mockResolvedValue({ envelope_version: 'ir.session-dek-envelope/1' } as never)
     vi.spyOn(peerArchivesAPI, 'manifest').mockResolvedValue({
       replica_manifest_version: 'ir.replica-manifest/1',
@@ -763,7 +846,10 @@ describe('remote archive browser', () => {
     expect(loginFinish).toHaveBeenCalledWith({ id: 'test-assertion' })
     expect(identitySession).toHaveBeenCalledOnce()
     expect(keyEpochs).toHaveBeenCalledWith(nodeA, ownerSubjectID, archiveID, grantHash, `snap_${'c'.repeat(64)}`)
-    expect(sessionEnvelope).toHaveBeenCalledWith(nodeA, ownerSubjectID, archiveID, grantHash, `snap_${'c'.repeat(64)}`, '7', 'test-global-csrf')
+    expect(navigator.credentials.get).toHaveBeenCalledOnce()
+    expect(keyEpochs.mock.calls.map(call => call[0])).toEqual(supplier === nodeA ? [nodeA] : [nodeA, nodeB])
+    expect(openSessionDEKEnvelope).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ supplierNodeId: supplier }))
+    expect(sessionEnvelope).toHaveBeenCalledWith(supplier, ownerSubjectID, archiveID, grantHash, `snap_${'c'.repeat(64)}`, '7', 'test-global-csrf')
     expect(calls.some(path => path.includes('/key-envelope?'))).toBe(false)
     expect(screen.queryByText('복구 문구 또는 복구 파일을 제공하세요.')).not.toBeInTheDocument()
   })

@@ -19,6 +19,9 @@
 
 ## 실행 증거
 
+- M7/M8 `14e417bd` macOS arm64, 동일 호스트의 별도 Recorder 시험 프로세스와 Chrome. `cd web && IR_E2E_BROWSER_CHANNEL=chrome IR_E2E_REKEY_TRANSFER=1 npm run test:e2e:replica-lifecycle` 1건 통과(2.4분). 실제 HLS 캡처와 공급자 수락 후 Owner가 UI에서 최소 복제본 1 정책을 서명하고 공급자가 동기화한다. Control Plane과 공유하는 `internal/replicacoordinator.NewRenewalPass`를 양쪽에서 실행해 같은 계약·snapshot·키 세대가 양측 active로 하루 넘게 연장된 뒤 재생·복원·재키잉·소유권 이전까지 확인했다. 시험 한정 최초 서명 기간 1시간, 주기 2초. 기존 계약과 시계는 수정하지 않는다. 실제 장기 보존·외부망·물리 기기 검증 제외.
+- `5cbf89d5` [CI](https://github.com/integrated-recorder/core/actions/runs/50777813697) 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50777813693) 통과. RC12 격리 설치에서 업그레이드 및 재시작 후 기존 세션과 별개로 Viewer가 원래 암호로 새 세션을 만들고 동일 사용자로 인증되는지 검사한다. 이후 갱신 E2E 변경에는 이 결과를 승계하지 않는다.
+
 - M0/RC12 캡처 회귀. [차단된 첫 요청](https://github.com/integrated-recorder/core/actions/runs/50748761596) 및 [403 전 재조회](https://github.com/integrated-recorder/core/actions/runs/50750601326) 실패를 임시 시험 오버레이로 요청 순서를 제어해 재현했다. `a481fe5e`는 첫 HTTP 처리와 후속 응답을 동기화했다(일반 30회, race 20회). `6cc50d6a`는 403 즉시·지연 응답 각각 일반 및 race 20회 검증했다. 새 목록 요청 이후 이전 주소 재사용, 중복 미디어, 바이트·순서 손상은 계속 거부한다. 제품 수집 코드는 변경하지 않았다.
 
 - `135afda5` [Linux WebKit 수신 시험](https://github.com/integrated-recorder/core/actions/runs/50747116433/job/156595353593), Chrome 다중 프로세스, Go race, 프런트엔드, Production E2E 성공. 일반 Go에서 `TestReplicaSourceCapture`의 수명주기 충돌이 발생했다. 변경 전 Mac 100회에서 자연 재현되지는 않았다. `a4b22c86`에서 ENDLIST 완료와 워커 종료 사이를 모사했다. 기존 10초 이내 단독 충돌만 다시 확인하며 영속화 오류는 즉시 반환한다. 실제 HLS 캡처·봉인 및 모사 시험 일반 100회, race 20회 통과. 제품 봉인 조건은 변경하지 않았다.

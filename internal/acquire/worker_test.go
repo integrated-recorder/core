@@ -258,6 +258,18 @@ func TestBlockedHeadDoesNotBlockNewerSegmentsAndKeepsArchiveOrder(t *testing.T) 
 		defer active.Add(-1)
 		for old := maximum.Load(); current > old && !maximum.CompareAndSwap(old, current); old = maximum.Load() {
 		}
+		// FIFO worker claims do not order HTTP handler entry. A fast request
+		// can otherwise finish before the head handler even starts. Hold
+		// fast responses until 100 is in flight. Count all requests above.
+		if sequence != 100 && requestNumber == 1 {
+			select {
+			case <-headStarted:
+			case <-releaseHead:
+				return
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if sequence == 100 {
 			if requestNumber == 1 {
 				close(headStarted)

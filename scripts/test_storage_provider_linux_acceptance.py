@@ -427,6 +427,49 @@ def safe_startup_failure_class(output: str) -> str:
     return "not_reported"
 
 
+class ArchiveMountAcceptance(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("IR_RUN_ARCHIVE_MOUNT") == "1", "isolated Linux Docker only")
+    def test_storage_local_restart(self) -> None:
+        self.assertFalse(os.environ.get("DOCKER_HOST"), "use a local Unix socket context")
+        arch = install.docker_preflight()
+        requested = os.environ.get("IR_NFS_SCRATCH")
+        if requested is not None:
+            path = Path(requested)
+            self.assertTrue(path.is_absolute() and path != Path("/") and path.resolve(strict=True) == path)
+            self.assertFalse(any(c in requested for c in ',\"\n\r'))
+            self.assertTrue(path.is_dir() and not any(path.iterdir()), "dedicated empty directory required")
+
+        with tempfile.TemporaryDirectory(prefix="ir-storage-mount-") as directory:
+            root = Path(directory)
+            env = dict(os.environ, GOOS="linux", GOARCH=arch, CGO_ENABLED="0")
+            for args in (["test", "-c", "-o", str(root / "fixture"), "./internal/storageprocess"],
+                         ["build", "-trimpath", "-o", str(root / "storage.local"), "./cmd/storage-local"]):
+                subprocess.run(["go", *args], check=True, env=env, cwd=Path(__file__).resolve().parents[1])
+            (root / "Dockerfile").write_text("FROM scratch\nCOPY fixture storage.local /\n")
+            image = docker(["build", "--quiet", directory]).stdout.strip()
+            self.assertRegex(image, r"^sha256:[0-9a-f]{64}$")
+            base = ["run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",
+                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                    "--tmpfs", "/tmp:rw,nosuid,nodev,exec,size=192m,mode=1777"]
+            tmpfs = ["--tmpfs", "/archive:rw,nosuid,nodev,noexec,size=32m,mode=1777"]
+            command = [image, "/fixture", "-test.v", "-test.run", "^TestStorageLocalSeparateArchiveRestart$", "-test.timeout", "3m"]
+            # Ensure a fallback to local storage cannot count as NFS evidence.
+            negative = docker(base + tmpfs + ["-e", "IR_ARCHIVE_MOUNT_TEST=nfs"] + command, check=False)
+            self.assertNotEqual(negative.returncode, 0)
+            self.assertIn("archive mount filesystem does not match", negative.stdout)
+            restricted = ["--tmpfs", "/archive:rw,nosuid,nodev,noexec,size=1m,mode=0555"]
+            denied = docker(base + restricted + ["-e", "IR_ARCHIVE_MOUNT_TEST=tmpfs"] + command, check=False)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn("archive root denies test directory creation", denied.stdout)
+            mount = tmpfs if requested is None else ["--mount", f"type=bind,src={requested},dst=/archive"]
+            mode = "tmpfs" if requested is None else "nfs"
+            result = docker(base + mount + ["-e", f"IR_ARCHIVE_MOUNT_TEST={mode}"] + command)
+            self.assertIn("--- PASS: TestStorageLocalSeparateArchiveRestart", result.stdout)
+            if requested is not None:
+                self.assertFalse(any(path.iterdir()), "test directory was not cleaned up")
+            print(f"archive mount={mode} uid=10001 gid=10001 provider_restart=verified image={image}")
+
+
 class DiagnosticStartupClassificationTests(unittest.TestCase):
     def test_known_bootstrap_failures_map_to_bounded_classes(self):
         cases = {

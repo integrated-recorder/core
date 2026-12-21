@@ -133,6 +133,10 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: go test -c -o "${RUNNER_TEMP}/storageprocess-upgrade-fixture.test" ./internal/storageprocess
+      - name: Reopen a separate tmpfs archive as UID 10001 and reject false NFS evidence
+        env:
+          IR_RUN_ARCHIVE_MOUNT: '1'
+        run: python3 scripts/test_storage_provider_linux_acceptance.py ArchiveMountAcceptance -v
       - name: Retry ciphertext transfer and plaintext restore after kernel ENOSPC on a private tmpfs
         env:
           CGO_ENABLED: '0'

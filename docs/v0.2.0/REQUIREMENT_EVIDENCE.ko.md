@@ -433,3 +433,23 @@ M4 수정 후 수직 회귀 (`1342d2dd5b060df2e00a568f6ffeb8e88fdd2ba1`, macOS/C
 - macOS 같은 호스트의 세 프로세스와 Chrome에서 `cd web && IR_E2E_BROWSER_CHANNEL=chrome IR_E2E_REKEY_TRANSFER=1 npm run test:e2e:replica-lifecycle`을 실행했다. 이전 직후 새 소유자가 공급·열람 권한을 명시적으로 발급해도 기존 공급 노드의 head 요청이 409로 거부되던 현상을 재현했다. 변경 후 실제 녹화부터 암호화 복제·복원·재키잉·소유권 이전을 거쳐 새 소유자의 가상 Passkey로 세션 키를 받고 재생·탐색했다. 이전 키 세대의 매니페스트는 403, 공급 권한 폐기 후 head는 409로 차단됐다.
 - `TestTransferSessionKeyRequiresConcurrentSupplierAndViewGrants`는 브라우저 없이 세션 키 세대 목록과 봉투 요청을 직접 검사한다. `TestTransferredSnapshotMatchesSignedBundleHistory`는 두 Snapshot을 가진 격리 카탈로그에서 공개 매니페스트로 계산한 이력과 원본 검증 결과의 일치, 이전 매니페스트 누락·순서 오류·다른 이력 거부를 검사한다. 두 테스트와 이전·세션 키 회귀 테스트를 race 모드로 10회 실행했다.
 - **LOCALLY VERIFIED**. 독립 운영 노드, WAN, 실제 보안키 및 iPhone은 이 시험에 포함되지 않는다. 과거 Snapshot 요청은 양쪽 세대의 공개 매니페스트가 필요하며 긴 이력의 WAN 지연은 미검증이다. 권한 폐기로 이미 받은 평문을 회수할 수 없다.
+
+### M5·M9 — 복원본의 로컬 인가와 실제 마운트 구분
+
+- `3833a79b30cbe7d9e371422345ba865e19d63622`의 `TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability/local_playback`은 macOS에서 race 통과. 내보내기 권한이 사라진 로컬 계정은 읽기 권한으로 기존 사본에 접근했다. 다른 인증 저장소 핸들에서 읽기를 제거하고 내보내기만 허용하자 같은 세션의 목록, master·track 재생 목록, 객체 범위 요청에서 GET과 HEAD가 모두 403을 반환했다. 사본의 보존 및 삭제 정책은 변경하지 않았다.
+- `TestStorageLocalSeparateArchiveRestart`는 macOS에서 실제 storage.local 실행 파일을 빌드하고 두 번 기동해 같은 공급자 세트로 V2 합성 아카이브를 읽었다. 파일시스템에서 미디어 바이트도 직접 대조했다. Linux에서는 아래 전용 시험이 UID/GID와 파일시스템 유형까지 확인한다. CI의 tmpfs 성공을 NFS 성공으로 집계하지 않는다.
+
+#### 격리된 Linux NFS 재현 절차
+
+전용 Linux 개발 러너에 로컬 Docker Engine·Compose와 go.mod가 요구하는 Go를 준비한다. 운영 공유 경로나 백업을 사용하지 않는다. 별도 NFS 테스트 export에 비어 있고 러너가 목록을 읽을 수 있는 디렉터리를 준비한다. UID/GID 10001이 해당 디렉터리에 하위 디렉터리를 생성하고 삭제할 수 있어야 한다. 마운트, 권한, 소유권은 시험이 변경하지 않는다.
+
+```sh
+IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
+  python3 scripts/test_storage_provider_linux_acceptance.py ArchiveMountAcceptance -v
+```
+
+`IR_NFS_SCRATCH`를 생략하면 CI와 동일하게 tmpfs만 사용한다. 두 모드 모두 잘못된 파일시스템과 쓰기 금지 경로의 거부를 먼저 확인한다. NFS 모드는 컨테이너 내부 statfs가 NFS가 아니면 쓰기 전에 실패한다. 랜덤 하위 디렉터리에만 합성 데이터를 쓰고 테스트 종료 시 해당 디렉터리만 제거한다. 성공해도 다중 클라이언트 일관성, 네트워크 단절, NFS 서버의 디스크 고갈, 실제 운영 설치 이전은 별도 검증 대상이다.
+
+### M8 — WebKit 시험 범위
+
+- macOS arm64의 격리된 `3833a79b` checkout에서 Playwright WebKit 2359를 사용했다. `cd web && npm run test:e2e:peer-mobile` 2/2, `node e2e/run-playwright.mjs --config=playwright.peer-webkit.config.ts` 3/3 통과. 암호화 미디어의 재생·탐색과 Go 세션 봉투 벡터를 검증하고 데스크톱에서 QR 복호를 확인했다. 실제 iPhone Safari나 외부 피어 연결, 실제 Passkey 사용의 증거는 아니다.

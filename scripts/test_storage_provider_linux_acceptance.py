@@ -356,7 +356,8 @@ def installed_accounts(port: int, owner: str, viewer: str) -> dict:
         accounts[role] = (account["user_id"], account["login"], preferences, sorted(effective["permissions"]))
     if "audit.read" not in accounts["viewer"][3]:
         raise AssertionError("custom role did not grant audit access")
-    # Compare the original RC12 event across boots, ignoring newer runtime events.
+    # RC12's audit allowlist includes user_created but not role_created.
+    # Match the original Viewer creation by stable target and actor across boots.
     created = []
     cursor = ""
     seen = set()
@@ -364,7 +365,7 @@ def installed_accounts(port: int, owner: str, viewer: str) -> dict:
         query = urllib.parse.urlencode({"limit": 500, "cursor": cursor})
         audit = installed_api(port, viewer, "/api/audit?" + query)
         created.extend(event for event in audit["items"]
-                       if event["type"] == "role_created" and event.get("object_id") == custom[0]["id"])
+                       if event["type"] == "user_created" and event.get("object_id") == accounts["viewer"][0])
         cursor = audit.get("next_cursor")
         if not cursor:
             break
@@ -373,8 +374,8 @@ def installed_accounts(port: int, owner: str, viewer: str) -> dict:
         seen.add(cursor)
     if (len(created) != 1 or not created[0].get("id") or not created[0].get("at")
             or created[0].get("actor") != {"type": "user", "user_id": accounts["owner"][0]}):
-        raise AssertionError("expected one RC12 role creation audit event attributed to the Owner")
-    accounts["role_created"] = created[0]
+        raise AssertionError("expected one RC12 Viewer creation audit event attributed to the Owner")
+    accounts["viewer_created"] = created[0]
     if len(installed_api(port, owner, "/api/users")["items"]) != 2:
         raise AssertionError("unexpected local account count")
     try:

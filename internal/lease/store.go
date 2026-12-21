@@ -624,6 +624,12 @@ func neverReserved(item Lease) bool {
 		reflect.DeepEqual(item.Progress, initialProgress(item.Offer.Offer))
 }
 
+// EndedBeforeAcceptance distinguishes terminal offers without storage
+// consent from expired replicas that still require deletion evidence.
+func (item Lease) EndedBeforeAcceptance() bool {
+	return terminal(item.Status) && neverReserved(item)
+}
+
 // providerReservedBytes conservatively counts every lease that might still
 // occupy this Node's provider storage. Outbound leases belong to the remote
 // provider and must not consume local capacity. Only a never-accepted
@@ -1314,6 +1320,11 @@ func (s *Store) ReportDeletion(ctx context.Context, signed SignedDeletionReport)
 		if lease.DeletionReport != nil && reflect.DeepEqual(*lease.DeletionReport, signed) && lease.Status == Status(r.Status) {
 			result = cloneLease(lease)
 			return false, nil
+		}
+		// A never-accepted offer has no reservation to release. Persisting
+		// a deletion receipt without acceptance would invalidate the store.
+		if lease.Acceptance.Acceptance.LeaseID == "" {
+			return false, ErrTransition
 		}
 		if lease.OfferHash != r.OfferHash || lease.Offer.Offer.ProviderNodeID != r.ProviderNodeID {
 			return false, ErrTransition

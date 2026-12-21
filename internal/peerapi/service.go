@@ -678,8 +678,8 @@ func (s *Service) executeOnSession(ctx context.Context, command peerprotocol.Com
 					deletionReports = append(deletionReports, *item.DeletionReport)
 					continue
 				}
-				if item.Status != lease.StatusTerminating && item.Status != lease.StatusExpired && item.Status != lease.StatusUnconfirmed &&
-					!(item.Status == lease.StatusFailed && item.FailureCode != "tombstoned_before_acceptance") {
+				if item.EndedBeforeAcceptance() || (item.Status != lease.StatusTerminating && item.Status != lease.StatusExpired &&
+					item.Status != lease.StatusUnconfirmed && item.Status != lease.StatusFailed) {
 					continue
 				}
 				reporter, reportStoreOK := s.Leases.(interface {

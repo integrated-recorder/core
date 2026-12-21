@@ -16,14 +16,7 @@ type TombstoneDeliveryStore interface {
 // NeedsDeletionReport distinguishes delivery of the decision from the
 // authenticated provider observation. Neither proves physical erasure.
 func NeedsDeletionReport(item lease.Lease) bool {
-	switch item.Status {
-	case lease.StatusDeleted:
-		return false
-	case lease.StatusFailed:
-		return item.FailureCode != "tombstoned_before_acceptance"
-	default:
-		return true
-	}
+	return item.Status != lease.StatusDeleted && !item.EndedBeforeAcceptance()
 }
 
 // RecordTombstoneReceipt is shared by immediate UI delivery and recovery.

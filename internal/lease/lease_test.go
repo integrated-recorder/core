@@ -1585,8 +1585,20 @@ func TestProviderCapacityNeverAcceptedTerminalOffers(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := f.store.AddTombstone(ctx, decision); err != nil {
+				stored, err := f.store.AddTombstone(ctx, decision)
+				if err != nil {
 					t.Fatal(err)
+				}
+				report, err := SignDeletionReport(DeletionReport{
+					Version: ProtocolVersion, LeaseID: f.offer.LeaseID, OfferHash: f.offerHash,
+					ProviderNodeID: f.providerID, Status: string(StatusDeleted), TombstoneHash: stored.Hash,
+					ReportedAt: f.now.Add(6 * time.Second).Format(time.RFC3339),
+				}, f.providerPrivate)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.store.ReportDeletion(ctx, report); !errors.Is(err, ErrTransition) {
+					t.Errorf("deletion report for never-reserved offer: %v", err)
 				}
 			} else if ids, err := f.store.Expire(ctx, f.now.Add(25*time.Hour)); err != nil || len(ids) != 1 {
 				t.Fatalf("expiry: %v %v", ids, err)

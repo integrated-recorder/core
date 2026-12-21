@@ -1823,3 +1823,22 @@ func TestTransferSessionKeyRequiresConcurrentSupplierAndViewGrants(t *testing.T)
 	state.FreshUntil = now
 	check("expired identity", false)
 }
+
+func TestExpiredOfferDeletionReportBoundary(t *testing.T) {
+	item := lease.Lease{
+		Status: lease.StatusExpired, Revision: "2",
+		Progress: []lease.Progress{{ObjectID: "object", CommittedOffset: "0"}},
+	}
+	item.Offer.Offer.EncryptedObjectSet = []lease.EncryptedObject{{ObjectID: "object", CiphertextSize: "123"}}
+	if NeedsDeletionReport(item) {
+		t.Fatal("expiry before consent cannot produce a deletion report")
+	}
+	item.Revision = "3"
+	if !NeedsDeletionReport(item) {
+		t.Fatal("ambiguous expiry treated as a never-accepted offer")
+	}
+	item.Acceptance.Acceptance.LeaseID = "rl_aaaaaaaaaaaaaaaaaaaaaa"
+	if !NeedsDeletionReport(item) {
+		t.Fatal("expiry released an accepted reservation without deletion evidence")
+	}
+}

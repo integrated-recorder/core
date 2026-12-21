@@ -443,6 +443,7 @@ func runPeerTransportProcessHelper(t *testing.T) {
 		peer, err = AcceptIncoming(ctx, options)
 	}
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "peer_stage=establish result=failed")
 		t.Fatalf("establish peer transport: %v", err)
 	}
 	defer peer.Close()
@@ -489,6 +490,7 @@ func runPeerTransportProcessHelper(t *testing.T) {
 		switch command.Operation {
 		case "send":
 			if err := peer.Data.Send(context.Background(), []byte(command.Payload)); err != nil {
+				fmt.Fprintln(os.Stderr, "peer_stage=send result=failed")
 				t.Fatalf("send authenticated data frame: %v", err)
 			}
 		case "oversize":
@@ -496,6 +498,7 @@ func runPeerTransportProcessHelper(t *testing.T) {
 			writePeerProcessEvent(peerProcessEvent{Kind: "oversize-result", Bounded: errors.Is(err, ErrFrameTooLarge)})
 		case "stop":
 			if err := peer.Close(); err != nil {
+				fmt.Fprintln(os.Stderr, "peer_stage=close result=failed")
 				t.Fatalf("close peer: %v", err)
 			}
 			writePeerProcessEvent(peerProcessEvent{Kind: "stopped"})

@@ -501,17 +501,34 @@ func (s *AuthenticatedDataChannel) ReceiveAuthorizedCommand(ctx context.Context,
 
 // Close closes the application data channel. It does not close its peer.
 func (s *AuthenticatedDataChannel) Close() error {
+	return s.closeChannels(nil)
+}
+
+// A closed PeerConnection already shut down its SCTP association. Sending
+// another stream reset on that transport can race remote teardown.
+func (s *AuthenticatedDataChannel) closeChannels(closed *webrtc.SCTPTransport) error {
 	if s == nil {
 		return nil
 	}
-	var dataErr, controlErr error
-	if s.channel != nil {
-		dataErr = s.channel.Close()
+	finish := func(channel *webrtc.DataChannel, sender *Sender) error {
+		if channel == nil {
+			return nil
+		}
+		if closed != nil && channel.Transport() == closed {
+			// OnClose runs asynchronously. Wake readers and blocked senders
+			// even when the stream was detached during association shutdown.
+			if sender != nil {
+				sender.markClosed()
+			}
+			return nil
+		}
+		return channel.Close()
 	}
-	if s.control != nil {
-		controlErr = s.control.Close()
-	}
-	return errors.Join(dataErr, controlErr)
+	return errors.Join(finish(s.channel, s.sender), finish(s.control, s.controlSender))
+}
+
+func (s *Sender) markClosed() {
+	s.closeOnce.Do(func() { close(s.closed) })
 }
 
 func NewSender(channel *webrtc.DataChannel, maxBytes int) (*Sender, error) {
@@ -526,7 +543,7 @@ func NewSender(channel *webrtc.DataChannel, maxBytes int) (*Sender, error) {
 		default:
 		}
 	})
-	channel.OnClose(func() { sender.closeOnce.Do(func() { close(sender.closed) }) })
+	channel.OnClose(sender.markClosed)
 	return sender, nil
 }
 

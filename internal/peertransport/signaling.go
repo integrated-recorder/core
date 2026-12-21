@@ -187,14 +187,12 @@ func (p *EstablishedPeer) Close() error {
 	if p == nil {
 		return nil
 	}
-	var dataErr, peerErr error
-	if p.Data != nil {
-		dataErr = p.Data.Close()
+	if p.PeerConnection == nil {
+		return p.Data.Close()
 	}
-	if p.PeerConnection != nil {
-		peerErr = p.PeerConnection.Close()
-	}
-	return errors.Join(dataErr, peerErr)
+	transport := p.PeerConnection.SCTP()
+	err := p.PeerConnection.Close()
+	return errors.Join(err, p.Data.closeChannels(transport))
 }
 
 func (o SignalingOptions) validate() error {

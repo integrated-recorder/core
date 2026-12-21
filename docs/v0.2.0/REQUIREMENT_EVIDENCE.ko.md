@@ -19,6 +19,9 @@
 
 ## 실행 증거
 
+- `30567327` [CI](https://github.com/integrated-recorder/core/actions/runs/50731811079) 프런트엔드·프로세스·브라우저 성공, Fast Go 일반·race 실패. [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50731811024) RC12 전환과 direct/relay 통과. M7의 HTTP fixture에서 리비전과 초기 progress를 생략해 새 수락 경계에서 pending이 유지되는 현상을 로컬 재현했다. `145cac21`에서 불명확한 경우와 완전한 이력 양쪽을 검사하고 일반·race 3회 통과.
+- M3 같은 실행의 하위 프로세스 종료 실패는 이전 구현의 자연 반복 80회로 재현되지 않았다. 실제 Pion SCTP를 먼저 중지한 회귀시험에서 닫힌 스트림에 reset을 보내는 오류를 확인했다. 단순 종료 순서 변경은 반복 시험에 실패했다. PeerConnection 소유 채널의 중복 종료를 제거한 뒤 별도 프로세스 TURN 및 조기 SCTP 종료를 함께 race 10회 통과했다. 원격 실패의 최초 내부 오류는 기록되지 않아 동일 원인인지는 미확정이다.
+
 - M6 재게시. `TestOwnerAuthorityMutationPublishesHistoryToEveryConfiguredMirror`는 미러 부분 실패, Witness 실패, 저장소 재개방, CSRF·head 불일치 차단, 동일 head 재시도, 감사 및 저장 중 이력 변경을 검사한다. API 분류와 함께 macOS race 3회 통과. 동일 호스트 Chrome 이전 시나리오에서 재게시 후 순번·해시 보존과 소유권 이전을 검증했다. 실제 외부망 장애 재현은 미실시.
 - M7 `2405732f` 수락 없는 삭제 보고의 영속화 차단, 제안 만료 시 예약·삭제 보고 경계 검사. lease·peerapi·control-plane race 통과. 기존 손상 파일을 자동 복구하지 않는다.
 - M8 `f3e29c53` 트랙 전환 중 연결 단절과 명시적 0초 탐색을 구분한다. 프런트엔드 전체 단위시험 345개 통과. 해당 시점의 단절은 모의 플레이어에서 확인했으며 실기기 재현은 미실시.

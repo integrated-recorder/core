@@ -238,6 +238,26 @@ func TestEncryptedSignalingEstablishesMutuallyAuthenticatedPeer(t *testing.T) {
 			}
 		}
 	}
+
+	// Force SCTP shutdown before channel teardown, as can happen on remote exit.
+	if err := responderPeer.PeerConnection.SCTP().Stop(); err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range []*EstablishedPeer{responderPeer, initiatorPeer} {
+		if err := peer.Close(); err != nil {
+			t.Fatalf("close after SCTP shutdown: %v", err)
+		}
+	}
+	closedCtx, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	if _, err := initiatorPeer.Data.Receive(closedCtx); !errors.Is(err, ErrChannelClosed) {
+		t.Fatalf("receive after close: %v", err)
+	}
+	if _, err := initiatorPeer.Data.ReceiveAuthorizedCommand(closedCtx, resolvePeer,
+		&transportCommandAuthorizer{deny: true}, nodeidentity.PeerCommandReplayConsumer{NodeStore: initiatorStore},
+		identityID, initiatorNode.NodeID); !errors.Is(err, ErrChannelClosed) {
+		t.Fatalf("receive control after close: %v", err)
+	}
 }
 
 type retryingTestSignalBroker struct {

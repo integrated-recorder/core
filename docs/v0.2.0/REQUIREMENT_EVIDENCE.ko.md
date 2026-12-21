@@ -538,3 +538,9 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 - `0b3b0996` · LOCALLY VERIFIED. 한정된 archive.view가 목록에서 누락되던 현상을 재현했다. 서버·peer·웹 테스트에서 정확한 ID의 조회와 재생만 허용하고 head, 다른 ID, 폐기 후 재사용을 거부한다. 전체 이력 확인이 필요한 이전 소유자의 non-head는 제한된 권한으로 탐색하지 않는다. macOS에서 프런트엔드 363건, lint, typecheck, build 및 서버·peerapi·authority의 short race 통과.
 - `e46e779a` · LOCALLY VERIFIED. 수정 전 복제본을 다시 열면 암호문만 남고 Owner 봉투가 없었다. Pion 통합 시험에서 재시작 후 저장된 봉투와 테스트 전용 오프라인 키로 원본 바이트를 복구하고, 교체 Provider로 재배치 및 Tombstone 후 봉투 삭제를 확인했다. 서버 통합 시험은 수신자에게 노드 로컬 DEK가 없음을 검사한다. 잘못된 세대·수신자 및 0644 봉투를 거부한다. `go test -race -count=10 -run TestProviderActivationRequiresDurableRecovery ./internal/lease`로 readback 중 권한 상실, 저장 실패와 재시도를 확인했다.
 - `89058acf` · 같은 호스트 다중 프로세스. `IR_E2E_WEBKIT_RECEIVER=1 npm run test:e2e:replica-lifecycle`에 C의 복제본을 B의 브라우저가 역방향으로 조회하고 키 봉투·암호문을 받아 재생·탐색하는 검사를 포함했다. 동일 시나리오의 macOS 개발 실행은 통과했다. 최종 활성화 순서 변경 이후의 실행은 해당 SHA의 CI로 별도 확인한다. B도 실행 중이므로 원본 서버 전원 차단 시험은 아니다. 복구 키 자체는 서버에 보내지 않는다. 물리 iOS, 독립 WAN, 운영 백업 및 독립 보안 검토는 미검증이다.
+
+### M7–M9 복제 갱신과 복원본 보존 (c517299f)
+
+- M7 badc6baf · LOCALLY VERIFIED. peerapi/replication/lease 및 cmd/control-plane의 Go race 검사 통과. Pion 통합에서 갱신과 재시작 후 재전송 시 로컬 복구 봉투 누락·변조를 거부한다. 외부망 검증은 별도다.
+- M8 9e3f98ed · LOCALLY VERIFIED. web의 376개 테스트와 타입 검사·린트·빌드 통과. 합의된 Snapshot의 키 공급자 선택 중 빈 결과 또는 명시적 peer timeout만 다음 후보를 허용한다. 권한 실패 및 키 선택 후에는 전환하지 않는다.
+- M9 c517299f · PARTIAL. TestUpgradeRecoveryFixture 통과, Linux amd64 테스트 바이너리 빌드 성공. RC12 전환 이후 합성 암호문·서명 봉투·게시 사본을 생성하고 컨테이너 재생성과 오프라인 백업 복구 뒤 원본 바이트를 확인하는 Docker 단계를 추가했다. 로컬 설치기 검사 56건 통과, Docker 1건 제외. CI 실행 및 실제 사용자 데이터 이전은 별도 증거가 필요하다.

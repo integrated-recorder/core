@@ -27,6 +27,7 @@ import (
 	"github.com/integrated-recorder/core/internal/discovery"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/management"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
@@ -585,7 +586,9 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		federated := lease.FederatedAuthority{Store: ownerStore, Federation: federation, Witness: allowServerIdentityWitness{}, Resolve: resolve}
+		clock := now
+		witness := &publicationClockWitness{clock: &clock}
+		federated := lease.FederatedAuthority{Store: ownerStore, Federation: federation, Witness: witness, Resolve: resolve}
 		prepared, err := federated.PreparePublication(ctx, subject.ID, now)
 		if err != nil {
 			t.Fatal(err)
@@ -593,24 +596,26 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		check := func(a lease.DurableAuthority, at time.Time) error {
 			return a.Authorize(ctx, subject.ID, archiveID, snapshot.SnapshotID, "archive.replicate", sourceAuth.Actor, sourceAuth.Chain, at)
 		}
-		if err := check(prepared, now); err != nil {
+		if !errors.Is(check(prepared, witness.observed.Add(-time.Nanosecond)), lease.ErrDenied) {
+			t.Fatal("prepared preflight accepted time before witness observation")
+		}
+		if err := check(prepared, clock); err != nil {
 			t.Fatalf("fresh prepared authority denied: %v", err)
 		}
-		expiry := now.Add(time.Minute)
+		expiry := witness.expires
 		if err := check(lease.DurableAuthority{Store: ownerStore, Resolve: resolve}, expiry); err != nil {
 			t.Fatalf("fixture grant must outlive witness: %v", err)
 		}
 		if !errors.Is(check(prepared, expiry), lease.ErrDenied) {
 			t.Fatal("prepared preflight accepted expired witness")
 		}
-		clock := now
 		planned, err := lease.Open(lease.Options{
 			LocalProviderNodeID: sourceNode.NodeID,
 			LockSourceEpoch: func(ctx context.Context, o lease.Offer) (func(), error) {
 				return sourceCiphertexts.LockSourceEpoch(ctx, snapshot, o.KeyEpoch)
 			},
 			Root: filepath.Join(t.TempDir(), "leases"), Keys: keys, Now: func() time.Time { return clock },
-			Authorizer: lease.FederatedAuthority{Store: ownerStore, Federation: federation, Witness: allowServerIdentityWitness{}, Resolve: resolve},
+			Authorizer: lease.FederatedAuthority{Store: ownerStore, Federation: federation, Witness: witness, Resolve: resolve},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -705,8 +710,9 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
+		witness := &publicationClockWitness{clock: &clock}
 		delay := true
-		auth := delayedPublication{lease.FederatedAuthority{Store: ownerStore, Federation: federation, Witness: allowServerIdentityWitness{}, Resolve: resolve}, func() {
+		auth := delayedPublication{lease.FederatedAuthority{Store: ownerStore, Federation: federation, Witness: witness, Resolve: resolve}, func() {
 			if delay {
 				clock = clock.Add(time.Minute)
 			}
@@ -724,8 +730,8 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 				t.Fatalf("unexpected durable renewal state: %s revision %s %v", got.Status, got.Revision, err)
 			}
 		}
-		before := clock
-		if _, err := open().BeginRenewal(ctx, request); err == nil || !clock.Equal(before.Add(time.Minute)) {
+		before := witness.observed
+		if _, err := open().BeginRenewal(ctx, request); err == nil || !witness.observed.After(before) || !clock.Equal(witness.observed.Add(time.Minute)) {
 			t.Fatal("stale checkpoint published a request")
 		}
 		assertState(sourceActive)
@@ -742,8 +748,8 @@ func TestReplicaInboxHTTPImportsCrossIdentityCiphertextThroughPeerAPI(t *testing
 			t.Fatal(err)
 		}
 		delay = true
-		before = clock
-		if _, err := open().CompleteRenewal(ctx, signed); err == nil || !clock.Equal(before.Add(time.Minute)) {
+		before = witness.observed
+		if _, err := open().CompleteRenewal(ctx, signed); err == nil || !witness.observed.After(before) || !clock.Equal(witness.observed.Add(time.Minute)) {
 			t.Fatal("stale checkpoint published a receipt")
 		}
 		assertState(pending)
@@ -867,6 +873,23 @@ func replicaInboxNodePublic(t *testing.T, info nodeidentity.Info) ed25519.Public
 		t.Fatalf("decode node public key: %v", err)
 	}
 	return ed25519.PublicKey(key)
+}
+
+// Advance the fixture clock through history replay to the actual witness
+// observation. Keeping it at the preflight start simulates a clock rollback.
+type publicationClockWitness struct {
+	allowServerIdentityWitness
+	clock             *time.Time
+	observed, expires time.Time
+}
+
+func (w *publicationClockWitness) Lookup(ctx context.Context, kind identitywitness.SubjectKind, subject, sequence, head string, at time.Time) (identitywitness.Checkpoint, []identitywitness.Status, error) {
+	cp, status, err := w.allowServerIdentityWitness.Lookup(ctx, kind, subject, sequence, head, at)
+	if err == nil {
+		w.expires, err = time.Parse(time.RFC3339, cp.ExpiresAt)
+		w.observed, *w.clock = at, at
+	}
+	return cp, status, err
 }
 
 type delayedPublication struct {

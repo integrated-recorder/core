@@ -221,9 +221,16 @@ func exerciseTombstoneRoute(t *testing.T, revoke bool) {
 	}
 	tombstoneStore := replicaTombstoneStoreFixture{
 		Store: leases,
-		providerLeases: []lease.Lease{{Status: lease.StatusFailed, FailureCode: "tombstoned_before_acceptance", Offer: lease.SignedOffer{Offer: lease.Offer{
-			ArchiveID: archiveID, ProviderNodeID: remoteNode.NodeID,
-		}}}},
+		// An unaccepted offer transitions directly from revision 1 to 2.
+		// Its progress still contains every object at offset zero.
+		providerLeases: []lease.Lease{{
+			Status: lease.StatusFailed, FailureCode: "tombstoned_before_acceptance", Revision: "2",
+			Offer: lease.SignedOffer{Offer: lease.Offer{
+				ArchiveID: archiveID, ProviderNodeID: remoteNode.NodeID,
+				EncryptedObjectSet: []lease.EncryptedObject{{ObjectID: "object", CiphertextSize: "123"}},
+			}},
+			Progress: []lease.Progress{{ObjectID: "object", CommittedOffset: "0"}},
+		}},
 	}
 	peers := &replicaPeerSessionFixture{sessions: []peerapi.SessionInfo{{IdentityID: identityID, NodeID: remoteNode.NodeID}}}
 	handler := NewWithOptions(nil, nil, nil, Options{
@@ -279,10 +286,18 @@ func exerciseTombstoneRoute(t *testing.T, revoke bool) {
 	}
 	tombstoneStore.providerLeases[0].Status = lease.StatusFailed
 	tombstoneStore.providerLeases[0].FailureCode = "tombstoned_before_acceptance"
+	// A reason code alone cannot prove that consent never happened.
+	tombstoneStore.providerLeases[0].Revision = ""
+	ambiguous := request()
+	_, unknown, err := leases.Snapshot(context.Background())
+	if err != nil || ambiguous.Code != http.StatusOK || !strings.Contains(ambiguous.Body.String(), `"status":"pending"`) || len(unknown) != 1 || len(unknown[0].Deliveries) != 0 {
+		t.Fatal("ambiguous offer history suppressed deletion retry")
+	}
+	tombstoneStore.providerLeases[0].Revision = "2"
 	second := request()
 	_, secondTombstones, err := leases.Snapshot(context.Background())
-	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"status":"durable_receipt"`) || err != nil || len(secondTombstones) != 1 || secondTombstones[0].Hash != firstHash || len(secondTombstones[0].Deliveries) != 1 || secondTombstones[0].Deliveries[0].NodeID != remoteNode.NodeID || peers.calls != 3 || peers.tombstone.Signature != firstSignature {
-		t.Fatalf("retry status=%d tombstones=%+v calls=%d err=%v body=%s", second.Code, secondTombstones, peers.calls, err, second.Body.String())
+	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"status":"durable_receipt"`) || err != nil || len(secondTombstones) != 1 || secondTombstones[0].Hash != firstHash || len(secondTombstones[0].Deliveries) != 1 || secondTombstones[0].Deliveries[0].NodeID != remoteNode.NodeID || peers.calls != 4 || peers.tombstone.Signature != firstSignature {
+		t.Fatalf("retry status=%d tombstone count=%d calls=%d err=%v", second.Code, len(secondTombstones), peers.calls, err)
 	}
 	if strings.Contains(first.Body.String(), peers.tombstone.Signature) || peers.tombstone.Actor != (authority.Principal{Kind: authority.PrincipalNode, ID: localNode.NodeID}) {
 		t.Fatal("API leaked the signature or signed as the wrong Node")

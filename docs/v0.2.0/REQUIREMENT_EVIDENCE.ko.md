@@ -19,6 +19,9 @@
 
 ## 실행 증거
 
+- M7 `6148a10b` 로컬 Go fixture. 이전 키 세대가 bundle에만 남은 상태에서 임시 파일 검사 실패 후 Store를 다시 열어 삭제 재시도. 수정 전 성공 응답에도 이전 암호문이 남았고, 수정 후 두 세대 모두 제거됨. 저장 경로 교체 시 키 삭제 전 거부. `go test -race -count=10 -run 'Tombstone|Erase' ./internal/replication`, lease·replication·peerapi·replicacoordinator race, replication vet, 전체 build 통과. 파일 시스템의 안전 덮어쓰기나 과거 색인이 이미 유실된 고아 객체의 삭제는 입증하지 않는다.
+- `8e63f252` [CI 6/6](https://github.com/integrated-recorder/core/actions/runs/50803547880), [Linux Docker 2/2](https://github.com/integrated-recorder/core/actions/runs/50803547870) 성공. RC12 전환과 tmpfs 재시도, 격리 Docker 네트워크 연결 확인.
+
 - M7 `f6f9f549` 로컬 `go test -race -count=1` (internal/replication, internal/peerapi), replication vet, 전체 build 성공. 마지막 checkpoint 영속화와 임시 링크 제거 사이의 중단 상태를 파일로 재구성한 뒤 store를 다시 열었다. 재다운로드 없이 활성 lease 및 객체 검증 후 잔여 링크를 정리했고 다른 lease와 symlink 보호도 확인했다. 실제 전원 차단 시험은 아니다.
 - `f6e8f88a` [CI 6/6](https://github.com/integrated-recorder/core/actions/runs/50801474409), [Linux Docker 2/2](https://github.com/integrated-recorder/core/actions/runs/50801474475) 성공. `TestCiphertextResumeOnFullTmpfs`와 `TestRestoreRetryOnFullTmpfs` 실행 로그 확인. RC12 `d4a14d4f`에서 전환 및 오프라인 복구 통과. 이후 임시 링크 정리 수정에는 이 결과를 승계하지 않는다.
 

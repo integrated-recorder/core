@@ -267,6 +267,19 @@ describe('remote archive browser', () => {
     expect(screen.queryByText('스냅샷 5 · 객체 1개')).not.toBeInTheDocument()
   })
 
+  it('does not reuse a loaded snapshot under a replacement grant', async () => {
+    prepareRestoreBrowser(new Uint8Array(32).fill(5))
+    const client = renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    const next = capabilities()
+    next.capabilities[0]!.grant_hash = restoreGrantHash
+    client.setQueryData(['peerArchives', 'capabilities'], next)
+    await waitFor(() => expect(screen.queryByText('스냅샷 5 · 객체 1개')).not.toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: 'Passkey로 재생 키 받기' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '스냅샷 목록 불러오기' })).toBeEnabled()
+  })
+
   it('walks the immutable snapshot predecessor chain under the same archive capability', async () => {
     const previousID = `snap_${'b'.repeat(64)}`
     vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
@@ -286,7 +299,14 @@ describe('remote archive browser', () => {
     fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
     expect(await screen.findByText('스냅샷 5 · 객체 1개')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '이전 스냅샷' }))
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    const recovery = screen.getByRole('button', { name: '복호화 재생' })
+    const passkey = screen.getByRole('button', { name: 'Passkey로 재생 키 받기' })
+    expect(recovery).toBeDisabled()
+    expect(passkey).toBeDisabled()
     expect(await screen.findByText('스냅샷 4 · 객체 1개')).toBeInTheDocument()
+    expect(recovery).toBeEnabled()
+    expect(passkey).toBeEnabled()
     const historicalRequests = calls.filter(path => path.includes(`/snapshots/${previousID}?`))
     expect(historicalRequests).toHaveLength(2)
     for (const request of historicalRequests) {

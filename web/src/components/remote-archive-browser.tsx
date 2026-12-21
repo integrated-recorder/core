@@ -120,7 +120,7 @@ async function resolvePeerArchiveSnapshot(
 export function RemoteArchiveBrowser() {
   const { t } = useI18n()
   const [nodeID, setNodeID] = useState('')
-  const [selectedSnapshot, setSelectedSnapshot] = useState<ResolvedArchiveHead | null>(null)
+  const [loadedSnapshot, setSelectedSnapshot] = useState<ResolvedArchiveHead | null>(null)
   const [snapshotLoading, setSnapshotLoading] = useState(false)
   const [grantHash, setGrantHash] = useState('')
   const [playbackKeyEpoch, setPlaybackKeyEpoch] = useState('')
@@ -174,6 +174,8 @@ export function RemoteArchiveBrowser() {
   const sessions = capabilities.data?.sessions ?? []
   const grants = capabilities.data?.capabilities ?? []
   const selectedGrant = grants.find(item => item.grant_hash === grantHash) ?? grants[0]
+  // A refreshed grant list can change the default while a head request is in flight.
+  const selectedSnapshot = selectedGrant?.grant_hash === grantHash ? loadedSnapshot : null
   const selectedNodeSessions = sessions.filter(session => session.node_id === nodeID)
   const selectedPeerConnected = Boolean(selectedSnapshot && selectedNodeSessions.length > 0 &&
     new Set(selectedNodeSessions.map(session => session.identity_id)).size === 1 &&
@@ -183,7 +185,7 @@ export function RemoteArchiveBrowser() {
   const selectedRestoreGrant = capabilities.data?.restore_capabilities?.find(item =>
     item.owner_subject_id === selectedGrant?.owner_subject_id && item.archive_id === selectedGrant?.archive_id &&
     (!item.snapshot_id || item.snapshot_id === selectedSnapshot?.snapshot.snapshot_id) && Date.parse(item.expires_at) > Date.now())
-  const canStartPlayback = !capabilities.error && selectedPeerConnected && selectedGrantActive && Boolean(selectedSnapshot && nodeID)
+  const canStartPlayback = !snapshotLoading && !capabilities.error && selectedPeerConnected && selectedGrantActive && Boolean(selectedSnapshot && nodeID)
 
   const clearPlayback = useCallback(() => {
     // Abort is best effort. Publication may already have committed on the
@@ -414,6 +416,7 @@ export function RemoteArchiveBrowser() {
   const loadSnapshot = () => {
     if (!selectedGrant || sessions.length === 0) return
     clearPlayback()
+    setGrantHash(selectedGrant.grant_hash)
     setSnapshotLoading(false)
     setSelectedSnapshot(null)
     setNodeID('')

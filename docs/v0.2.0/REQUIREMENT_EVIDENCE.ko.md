@@ -19,6 +19,9 @@
 
 ## 실행 증거
 
+- M2/M6/M8 `57844c0a` macOS arm64. 서명된 공급 노드 폐기 후 연결을 유지한 HTTP fixture에서 수정 전 공급자 목록 잔류와 head·manifest·epoch·envelope·object 요청의 피어 호출을 재현했다. 테스트 피어 응답이며 실제 원격 데이터 유출 증거는 아니다. 수정 후 조회 grant를 보존하며 공급자 제외 및 409 거부를 확인했다. 타 신원 폐기는 두 인프로세스 Discovery 저장소와 시험 Witness를 사용했다. `go test -race -count=3 -run '^TestPeerArchiveHead|^TestArchiveControllerPin' ./internal/server`, 관련 vet, 전체 빌드, `IR_E2E_REKEY_TRANSFER=1 IR_E2E_BROWSER_CHANNEL=chrome npm run test:e2e:replica-lifecycle` 통과. Chrome은 동일 호스트의 정상 이전·재키잉 및 공급 grant 폐기 시험이다. 동기화 중 신원 변경과 위임 폐기 경쟁은 Go 시험 범위다.
+- M3/M9 `fb7edcee` [CI](https://github.com/integrated-recorder/core/actions/runs/50794941393) 6/6 및 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50794941512) 2/2 통과. RC12 격리 설치, 후보 전환, 재시작 및 오프라인 복원 시 인증서 고정 HTTPS API의 번들 세대와 영속 레지스트리 대조를 포함한다. 서로 다른 물리 노드에서의 외부망 검증은 남아 있다.
+
 - M3/M9 `164bf81c` 경로 관찰 도구의 `--bundled` 검사. macOS arm64 `cd web && node --test scripts/observe-peer-route.test.mjs` 5건 및 ESLint 통과. 세대 전환, 버전·역할 불일치, 중복 활성 세대 거부는 합성 응답으로 확인했다. 실제 외부망 관측은 남아 있다. `e717d049`의 Docker 검사는 원래 RC12 인증서를 각 연결에서 대조한 뒤 관리 API와 영속 세대 ID를 비교한다. 로컬 Python UpgradeSettingsTests, UpgradeCredentialTests, DiagnosticStartupClassificationTests 6건 통과.
 - `5cf0e30e` [CI](https://github.com/integrated-recorder/core/actions/runs/50793121879) 6/6, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50793122016) 2/2 통과. 공급 기한 검사 포함, 위 세대 교차 검증 추가 이전이다.
 

@@ -570,3 +570,10 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH=/mnt/isolated-nfs/empty-test-dir \
 - 선행 a1ff99fb의 [CI](https://github.com/integrated-recorder/core/actions/runs/50772407584)와 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50772407598)는 통과했다. 아래 전송 계층 변경 전 결과다.
 - macOS의 로컬 Discovery·TURN 시험에서 양쪽 각각 마지막 signaling 검사 이후 권한을 철회해도 세션이 반환되는 상황을 재현했다. 명령 인가 우회가 입증된 것은 아니다. 수정 후 `go test -race -count=6 -run ^TestSignalingRevocationDuringHandshake ./internal/peertransport` 통과. 다른 신원 경로의 Hello 거부, 정상 경로의 재전송 거부, 제어 채널 종료 직후 대기 종료도 검사했다. peertransport, peerprotocol, peerapi, cmd/control-plane 일반·race 시험과 전체 vet 및 build 통과.
 - 동일 소스에서 `npm run test:e2e:replica-lifecycle` Chrome의 IR_E2E_REKEY_TRANSFER=1 및 로컬 TURN의 IR_E2E_RELAY_ONLY=1 IR_E2E_WEBKIT_RECEIVER=1 각각 통과. 전자는 녹화부터 키 교체·이전까지, 후자는 복제·재생·복원·폐기·재시작을 검사한다. 서로 다른 시나리오이며 독립 장비·실제 NAT 및 물리 Safari 증거는 아니다.
+
+### M7–M9 — 만료 처리 전 재시도와 RC12 인증 (17c67485a8fc8f36d6b8f6743b3c4d0216f59fa7)
+
+- 6c302fcf의 [CI](https://github.com/integrated-recorder/core/actions/runs/50774537682)와 [Docker](https://github.com/integrated-recorder/core/actions/runs/50774537651)는 이 변경 이전의 증거다.
+- 45b8640c에서 만료 처리 전 서명 수락·전송 재시도와 양쪽 active 영수증 오판을 수정했다. macOS의 임시 저장소 및 같은 프로세스 Pion 시험에서 원본과 수신 노드 각각의 기한, 응답 중 수신 노드 만료, 재시작 후 pending과 확정 기한을 구분했다. 해당 회귀시험 race 3회, 관련 Go 5개 패키지 일반·race, 전체 vet·build 통과.
+- 2bd8cc6f에서 재생 인가 대기 및 재생 중 중복 인증과 추가 복구 입력을 차단했다. Web 391건, 타입·lint·build, 같은 호스트의 WebKit 수신기와 로컬 TURN을 이용한 다중 프로세스 복제·복원·폐기 E2E 1건 통과. 물리 Safari와 WAN은 미검증이다.
+- 17c67485에서 RC12 Viewer의 기존 세션 유지와 별개로 후보 재시작 후 같은 암호로 새 세션을 발급받아 원래 사용자 ID를 검증한다. 로컬 Python 검증기 3건 및 설치기 56건 통과, 별도 실 Docker 신규 설치 1건 미실행. 실제 RC12 사용자 설치와 NFS는 별도 검증 대상이다.

@@ -139,13 +139,14 @@ describe('recipient OwnerSubject rekey completion signing', () => {
     }
     try {
       const receipt = signRekeyReceipt({
-        format: rekeyEvidenceFormat, archive_id: archiveID, evidence,
+        format: rekeyEvidenceFormat, source_policy_epoch: '1', archive_id: archiveID, evidence,
         source_identity_id: `gi_${'B'.repeat(22)}`, recipient_identity_id: identity.identity_id,
         owner_subject_id: subject.subject.subject_id,
       }, keys)
       expect(validRekeyReceipt(receipt, identity)).toBe(true)
       for (const changed of [
         { ...receipt, source_identity_id: identity.identity_id },
+        { ...receipt, source_policy_epoch: '2' },
         { ...receipt, owner_subject_id: `os_${'A'.repeat(22)}` },
         { ...receipt, evidence: { ...evidence, new_key_epoch: '9' } },
         { ...receipt, recipient_signature: 'x'.repeat(86) },

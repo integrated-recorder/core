@@ -161,7 +161,9 @@ type AuthoritySnapshot struct {
 	// completion. Neither is an independent grant or a mutable disk field.
 	PreviousController Principal                       `json:"-"`
 	CompletedRekeys    map[string]ArchiveRekeyEvidence `json:"-"`
-	usedNonces         map[string]struct{}
+	// Replay-only lower bounds, never usable as pending supplier grants.
+	priorRekeys map[string]ArchiveRekeyEvidence
+	usedNonces  map[string]struct{}
 }
 
 type AuthorityForkEvidence struct {
@@ -901,6 +903,7 @@ func applyNextEvent(state *AuthoritySnapshot, event SignedAuthorityEvent, resolv
 			return err
 		}
 		state.PreviousController = state.Subject.Controller
+		state.priorRekeys = state.CompletedRekeys
 		state.CompletedRekeys = nil
 		state.Subject = result.Subject
 		state.Grants = map[string][]SignedGrant{}
@@ -945,7 +948,20 @@ func applyNextEvent(state *AuthoritySnapshot, event SignedAuthorityEvent, resolv
 			if evidence.ArchiveID != pending[index] || evidence.RecipientKeyID != expectedRecipientKeyID {
 				return ErrInvalid
 			}
+			if prior, ok := state.priorRekeys[evidence.ArchiveID]; ok {
+				// Both payloads passed validCompleteRekeyPayload. Local rotations
+				// may skip epochs, but a later transfer cannot start below the
+				// last committed key or replace the head at the same sequence.
+				floor, _ := strconv.ParseUint(prior.NewKeyEpoch, 10, 64)
+				start, _ := strconv.ParseUint(evidence.PreviousKeyEpoch, 10, 64)
+				oldCount, _ := strconv.ParseUint(prior.SnapshotCount, 10, 64)
+				count, _ := strconv.ParseUint(evidence.SnapshotCount, 10, 64)
+				if start < floor || count < oldCount || (count == oldCount) != (evidence.HeadSnapshotID == prior.HeadSnapshotID) {
+					return ErrAuthorityStale
+				}
+			}
 		}
+		state.priorRekeys = nil
 		state.CompletedRekeys = make(map[string]ArchiveRekeyEvidence, len(payload.Archives))
 		for _, evidence := range payload.Archives {
 			state.CompletedRekeys[evidence.ArchiveID] = evidence

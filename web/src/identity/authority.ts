@@ -168,11 +168,12 @@ function transferBytes(domain: Uint8Array, value: unknown): Uint8Array {
 
 // Offline handoff between verification and completion. This authenticates
 // the recipient's file, not the behaviour of a potentially dishonest signer.
-const RECEIPT_DOMAIN = new TextEncoder().encode('IR/owner-subject-rekey-evidence/v2/sign\0')
-export const rekeyEvidenceFormat = 'ir.owner-subject-rekey-evidence/2'
+const RECEIPT_DOMAIN = new TextEncoder().encode('IR/owner-subject-rekey-evidence/v3/sign\0')
+export const rekeyEvidenceFormat = 'ir.owner-subject-rekey-evidence/3'
 type RekeyReceipt = {
   format: typeof rekeyEvidenceFormat
   owner_subject_id: string
+  source_policy_epoch: string
   source_identity_id: string
   recipient_identity_id: string
   archive_id: string
@@ -181,7 +182,7 @@ type RekeyReceipt = {
 export type RekeyEvidenceFile = RekeyReceipt & { recipient_signature: string }
 
 export function signRekeyReceipt(receipt: RekeyReceipt, keys: RecoveryKeyMaterial): RekeyEvidenceFile {
-  if (receipt.format !== rekeyEvidenceFormat || receipt.recipient_identity_id !== keys.identityId ||
+  if (!/^(0|[1-9][0-9]{0,8})$/u.test(receipt.source_policy_epoch) || receipt.format !== rekeyEvidenceFormat || receipt.recipient_identity_id !== keys.identityId ||
       receipt.archive_id !== receipt.evidence.archive_id || receipt.evidence.recipient_key_id !== recipientKeyId(keys.encryptionPublicKey)) {
     throw new TypeError('rekey receipt scope mismatch')
   }

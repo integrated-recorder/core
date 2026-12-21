@@ -205,7 +205,7 @@ async function parseRekeyPreparationFile(file: File): Promise<RekeyPreparationFi
 
 async function parseRekeyEvidenceFile(file: File): Promise<RekeyEvidenceFile> {
   const record = await parseJsonObjectFile(file)
-  if (!hasExactFields(record, ['format', 'owner_subject_id', 'source_identity_id', 'recipient_identity_id', 'archive_id', 'evidence', 'recipient_signature']) ||
+  if (!hasExactFields(record, ['format', 'owner_subject_id', 'source_identity_id', 'recipient_identity_id', 'archive_id', 'evidence', 'source_policy_epoch', 'recipient_signature']) ||
       record.format !== rekeyEvidenceFormat || !record.evidence || typeof record.evidence !== 'object' || Array.isArray(record.evidence)) {
     throw new TypeError('verified owner transfer evidence file is invalid')
   }
@@ -699,7 +699,15 @@ export function GlobalIdentityPanel() {
           snapshotID, keyEpoch, objectID, offset, length, signal,
         ),
       })
+      // Observe the source policy from verified history, never from the supplied file.
+      const owner = await globalIdentityAPI.ownerAuthoritySubject(preparation.owner_subject_id)
+      if (owner.frozen || owner.fork_count !== 0 || owner.subject.subject_id !== preparation.owner_subject_id ||
+          owner.subject.controller.kind !== 'identity' || owner.subject.controller.id !== preparation.source_identity_id ||
+          !owner.archive_ids.includes(preparation.archive_id) || owner.rekey_required_archives?.length) {
+        return setError(t('identity.rekeyFileDoesNotMatch'))
+      }
       downloadJSON('integrated-recorder-owner-subject-rekey-evidence.json', signRekeyReceipt({
+        source_policy_epoch: owner.subject.policy_epoch,
         format: rekeyEvidenceFormat,
         owner_subject_id: preparation.owner_subject_id,
         source_identity_id: preparation.source_identity_id,
@@ -720,7 +728,9 @@ export function GlobalIdentityPanel() {
     const files = rekeyEvidenceFiles
     if (files.length > 4096 || files.reduce((sum, file) => sum + file.size, 0) > 8 * 1024 * 1024) throw new Error(t('identity.rekeyFilesTooLarge'))
     const parsed = await Promise.all(files.map(parseRekeyEvidenceFile)).catch(() => null)
-    if (!parsed) return setError(t('identity.rekeyReceiptInvalid'))
+    if (!parsed || !parsed.every(file => file.source_identity_id === subject.rekey_source_identity_id &&
+      typeof file.source_policy_epoch === 'string' && /^(0|[1-9][0-9]{0,8})$/u.test(file.source_policy_epoch) &&
+      (BigInt(file.source_policy_epoch) + 1n).toString() === subject.subject.policy_epoch)) return setError(t('identity.rekeyReceiptInvalid'))
     const evidence = parsed.map(file => {
       if (file.owner_subject_id !== subject.subject.subject_id || file.recipient_identity_id !== current.identity_id ||
           file.archive_id !== file.evidence.archive_id) throw new Error(t('identity.rekeyFileDoesNotMatch'))

@@ -33,6 +33,7 @@ type ownerAuthorityGrantView struct {
 }
 
 type ownerAuthoritySnapshotView struct {
+	RekeySourceIdentityID  string                      `json:"rekey_source_identity_id,omitempty"`
 	Subject                authority.OwnerSubject      `json:"subject"`
 	ReplicationPolicy      authority.ReplicationPolicy `json:"replication_policy"`
 	ArchiveIDs             []string                    `json:"archive_ids"`
@@ -298,6 +299,9 @@ func (s *Server) ownerAuthorityDependencies(w http.ResponseWriter) (*authority.S
 
 func ownerAuthorityView(snapshot authority.AuthoritySnapshot) ownerAuthoritySnapshotView {
 	view := ownerAuthoritySnapshotView{Subject: snapshot.Subject, ReplicationPolicy: snapshot.ReplicationPolicy, ArchiveIDs: append([]string(nil), snapshot.ArchiveIDs...), RekeyRequiredSinceHash: snapshot.RekeyRequiredSinceHash, Sequence: snapshot.Sequence, HeadHash: snapshot.HeadHash, Frozen: snapshot.Frozen, ForkCount: snapshot.ForkCount}
+	if len(snapshot.RekeyRequiredArchives) > 0 && snapshot.PreviousController.Kind == authority.PrincipalIdentity {
+		view.RekeySourceIdentityID = snapshot.PreviousController.ID
+	}
 	if view.ArchiveIDs == nil {
 		view.ArchiveIDs = []string{}
 	}

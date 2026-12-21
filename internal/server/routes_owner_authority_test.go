@@ -36,12 +36,16 @@ func (w *toggleServerWitnessPublisher) PublishHistory(ctx context.Context, kind 
 
 func TestOwnerAuthorityViewReportsSortedRekeyRequiredArchives(t *testing.T) {
 	view := ownerAuthorityView(authority.AuthoritySnapshot{
-		ArchiveIDs: []string{}, ReplicationPolicy: authority.ReplicationPolicy{MinimumReplicas: "2", GracePeriodSeconds: "60", CapacityLimitBytes: "4096", RelocateAfterGrace: true}, RekeyRequiredSinceHash: "sha256:" + strings.Repeat("1", 64), RekeyRequiredArchives: map[string]struct{}{
+		PreviousController: authority.Principal{Kind: authority.PrincipalIdentity, ID: "gi_0123456789abcdefghijkl"},
+		ArchiveIDs:         []string{}, ReplicationPolicy: authority.ReplicationPolicy{MinimumReplicas: "2", GracePeriodSeconds: "60", CapacityLimitBytes: "4096", RelocateAfterGrace: true}, RekeyRequiredSinceHash: "sha256:" + strings.Repeat("1", 64), RekeyRequiredArchives: map[string]struct{}{
 			"arc_ZZZZZZZZZZZZZZZZZZZZZZ": {},
 			"arc_AAAAAAAAAAAAAAAAAAAAAA": {},
 		},
 	})
 	want := []string{"arc_AAAAAAAAAAAAAAAAAAAAAA", "arc_ZZZZZZZZZZZZZZZZZZZZZZ"}
+	if view.RekeySourceIdentityID != "gi_0123456789abcdefghijkl" {
+		t.Fatal("missing previous controller for pending transfer")
+	}
 	if !reflect.DeepEqual(view.RekeyRequiredArchives, want) {
 		t.Fatalf("rekey-required archives=%v, want %v", view.RekeyRequiredArchives, want)
 	}

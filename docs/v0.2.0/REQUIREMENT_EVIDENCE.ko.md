@@ -19,6 +19,11 @@
 
 ## 실행 증거
 
+- M2 `a42714e6`의 `TestPublicationRetryRequiresFreshQuorumAfterPartialAcceptance`는 각기 다른 Witness의 단독 응답이 클라이언트 재생성 후 합산되지 않으며 새 quorum과 서명된 조회가 필요함을 확인한다. 메모리 Witness fixture이며 실제 Witness 디스크 롤백 검증은 아니다.
+- M8 `878f92c4`의 원격 브라우저 테스트는 grant 교체 및 이전 스냅샷 조회 중 기존 선택에 대한 키 요청을 제한한다.
+- M6 반복 소유권 이전. `TestRepeatedTransferRejectsPreviouslyAcknowledgedRekey`는 첫 번째 수신자에게 다시 이전할 때 예전 완료 증거를 새 이벤트로 서명해도 거부하고 정상 키 회전과 이력 증가·중복 재시도를 허용한다. `f9c72d16`에서 회귀 재현 후 수정본 race 10회 통과. 브라우저 수신 파일은 출발 정책 세대를 묶는 v3이며 v1/v2는 거부한다. 프런트엔드 339건, typecheck/lint/build, 임시 소스 복사본에서 `IR_E2E_BROWSER_CHANNEL=chrome IR_E2E_REKEY_TRANSFER=1 npm run test:e2e:replica-lifecycle` 1건 통과. 같은 Mac의 다중 프로세스와 로컬 미디어로 최초 이전을 검증했다. 반복 이전 자체는 서명 저장소 시험 범위다.
+- `f9c72d16`의 [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50726254083)에서 RC12 설정 보존 업그레이드와 격리 Direct/Relay 통과, 과거 4개 시나리오 제외.
+
 - M6 재키잉 파일. 수신 브라우저가 전체 이력 검증 직후 별도 도메인으로 증거를 서명하고 완료 전 파일 변조를 검사한다. `global-identity.test.tsx`의 정상·무서명·변조 및 `authority.test.ts`의 범위 변경 시험 포함 프런트엔드 336건, typecheck/lint/build 통과. 개발용 무서명 v1 파일 호환 제한은 `PROTOCOL_AUTHORITY_V1.ko.md` 참조. 악의적인 수신자의 실제 복호화를 증명하지 않는다.
 - M7/M9. `86f49b48`·`200c399f`에서 범위 읽기 중 만료·위임 및 연결 후 삭제 결정 변경을 확인한다. Control Plane short 일반·race 및 vet 통과. `e422dc32`에서 RC12 무결성 검사 동시성 설정과 재시작 필요 상태를 Docker 전환 하네스에 추가했다. 로컬 Python 2건 통과, Docker 5건 제외.
 - `98530e9c` [CI](https://github.com/integrated-recorder/core/actions/runs/50724781757) 5개 성공, [Linux Docker](https://github.com/integrated-recorder/core/actions/runs/50724781905) 대상 2개 성공·과거 시나리오 4개 제외. 이후 변경에는 승계하지 않는다.

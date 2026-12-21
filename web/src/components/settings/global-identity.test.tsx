@@ -937,7 +937,7 @@ describe('global identity account panel', () => {
     expect((await screen.findAllByText(subjectID)).length).toBeGreaterThan(0)
   })
 
-  it.each(['valid', 'unsigned', 'edited'])('checks recipient rekey evidence before completion (%s)', async scenario => {
+  it.each(['valid', 'unsigned', 'edited', 'prior transfer', 'different source'])('checks recipient rekey evidence before completion (%s)', async scenario => {
     vi.stubGlobal('crypto', webcrypto as unknown as Crypto)
     const browserWindow = window
     Object.defineProperty(browserWindow, 'isSecureContext', { configurable: true, value: true })
@@ -971,6 +971,7 @@ describe('global identity account panel', () => {
     const subjectBase = {
       subject: { subject_id: subjectID, subject_type: 'person' as const, controller: { kind: 'identity' as const, id: identityID }, controller_policy: 'global_identity_recovery_root/1', policy_epoch: '2', created_at: new Date().toISOString() },
       archive_ids: [archiveID], rekey_required_archives: [archiveID], rekey_required_since_event_hash: transferHash,
+      rekey_source_identity_id: `gi_${'T'.repeat(22)}`,
       sequence: '5', head_hash: subjectHead, frozen: false, fork_count: 0, grants: [],
     }
     type SubjectView = Omit<typeof subjectBase, 'rekey_required_since_event_hash'> & { rekey_required_since_event_hash?: string }
@@ -1020,7 +1021,10 @@ describe('global identity account panel', () => {
       },
     }
     const signer = await deriveRecoveryKeys(entropy.slice())
-    const receipt = scenario === 'unsigned' ? evidence : signRekeyReceipt({ ...evidence, format: rekeyEvidenceFormat }, signer)
+    const receipt = scenario === 'unsigned' ? evidence : signRekeyReceipt({
+      ...evidence, format: rekeyEvidenceFormat, source_policy_epoch: scenario === 'prior transfer' ? '0' : '1',
+      source_identity_id: scenario === 'different source' ? `gi_${'Z'.repeat(22)}` : evidence.source_identity_id,
+    }, signer)
     signer.destroy()
     if (scenario === 'edited') receipt.evidence.snapshot_count = '3'
     const file = new File([JSON.stringify(receipt)], 'verified-rekey-evidence.json', { type: 'application/json' })

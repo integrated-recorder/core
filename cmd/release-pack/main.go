@@ -27,18 +27,19 @@ import (
 const signingKeyEnv = "IR_RELEASE_SIGNING_PRIVATE_KEY_BASE64"
 
 type options struct {
-	version        string
-	commit         string
-	buildTime      string
-	channel        string
-	platform       string
-	architecture   string
-	keyID          string
-	output         string
-	runtimeHost    string
-	controlPlane   string
-	recorderEngine string
-	adapterRuntime string
+	includePublicKey bool
+	version          string
+	commit           string
+	buildTime        string
+	channel          string
+	platform         string
+	architecture     string
+	keyID            string
+	output           string
+	runtimeHost      string
+	controlPlane     string
+	recorderEngine   string
+	adapterRuntime   string
 }
 
 type sourceArtifact struct {
@@ -57,6 +58,7 @@ func run(args []string, getenv func(string) string) error {
 	flags := flag.NewFlagSet("release-pack", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var opts options
+	flags.BoolVar(&opts.includePublicKey, "include-public-key", false, "include a public Ed25519 trust document for operator verification")
 	flags.StringVar(&opts.version, "version", "", "release version (SemVer)")
 	flags.StringVar(&opts.commit, "commit", "", "source commit SHA")
 	flags.StringVar(&opts.buildTime, "build-time", "", "RFC3339 build timestamp")
@@ -186,6 +188,18 @@ func packageRelease(opts options, privateKey ed25519.PrivateKey) error {
 		return errors.New("release manifest could not be encoded")
 	}
 	manifestJSON = append(manifestJSON, '\n')
+	if opts.includePublicKey {
+		public := privateKey.Public().(ed25519.PublicKey)
+		document, err := json.Marshal([]map[string]string{{
+			"key_id": opts.keyID, "public_key_base64": base64.StdEncoding.EncodeToString(public),
+		}})
+		if err != nil {
+			return errors.New("cannot encode public key")
+		}
+		if err := writeAtomic(staging, "release-trust.json", append(document, '\n'), 0600); err != nil {
+			return err
+		}
+	}
 	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, manifestJSON)) + "\n"
 	if err := writeAtomic(staging, "release.json", manifestJSON, 0600); err != nil {
 		return err

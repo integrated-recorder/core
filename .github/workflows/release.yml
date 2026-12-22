@@ -77,13 +77,18 @@ jobs:
               -channel "${CHANNEL}" \
               -platform linux \
               -architecture "${ARCH}" \
-              -key-id "${IR_RELEASE_SIGNING_KEY_ID}" \
+              -include-public-key -key-id "${IR_RELEASE_SIGNING_KEY_ID}" \
               -output "dist/package-${TARGET}" \
               -runtime-host "dist/bin-${TARGET}/runtime-host" \
               -control-plane "dist/bin-${TARGET}/control-plane" \
               -recorder-engine "dist/bin-${TARGET}/recorder-engine" \
               -adapter-runtime "dist/bin-${TARGET}/adapter-runtime"
 
+            if [[ "${ARCH}" == amd64 ]]; then
+              cp "dist/package-${TARGET}/release-trust.json" dist/release-trust.json
+            else
+              cmp dist/release-trust.json "dist/package-${TARGET}/release-trust.json"
+            fi
             cp "dist/package-${TARGET}/release.json" "dist/release-${TARGET}.json"
             cp "dist/package-${TARGET}/release.json.sig" "dist/release-${TARGET}.json.sig"
             for ROLE in runtime-host control-plane recorder-engine adapter-runtime; do
@@ -98,7 +103,7 @@ jobs:
               runtime-host-linux-amd64 control-plane-linux-amd64 recorder-engine-linux-amd64 adapter-runtime-linux-amd64 \
               release-linux-arm64.json release-linux-arm64.json.sig \
               runtime-host-linux-arm64 control-plane-linux-arm64 recorder-engine-linux-arm64 adapter-runtime-linux-arm64 \
-              > SHA256SUMS
+              release-trust.json > SHA256SUMS
           )
           rm -f dist/release-pack
       - uses: actions/upload-artifact@v4
@@ -134,5 +139,9 @@ jobs:
               gh release create "${TAG}" dist/* --title "${TAG}" --generate-notes --prerelease
             fi
           else
-            gh release create "${TAG}" dist/* --title "${TAG}" --generate-notes
+            if [[ "${TAG}" == "v0.2.0" ]]; then
+              gh release create "${TAG}" dist/* --verify-tag --title "${TAG}" --notes-file docs/RELEASE_NOTES_v0.2.0.md --latest
+            else
+              gh release create "${TAG}" dist/* --title "${TAG}" --generate-notes
+            fi
           fi

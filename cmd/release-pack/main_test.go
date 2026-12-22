@@ -54,7 +54,7 @@ func TestReleasePackSignsVerifiedArtifactsForEachTarget(t *testing.T) {
 				"-version", "1.2.3", "-commit", strings.Repeat("a", 40),
 				"-build-time", "2026-09-29T12:00:00Z", "-channel", "stable",
 				"-platform", "linux", "-architecture", architecture,
-				"-key-id", "production-2026", "-output", output,
+				"-key-id", "production-2026", "-output", output, "-include-public-key",
 				"-runtime-host", paths[release.RoleRuntimeHost],
 				"-control-plane", paths[release.RoleControlPlane],
 				"-recorder-engine", paths[release.RoleRecorderEngine],
@@ -64,6 +64,11 @@ func TestReleasePackSignsVerifiedArtifactsForEachTarget(t *testing.T) {
 				t.Fatalf("run(): %v", err)
 			}
 
+			document, err := os.ReadFile(filepath.Join(output, "release-trust.json"))
+			want := `[{"key_id":"production-2026","public_key_base64":"` + base64.StdEncoding.EncodeToString(publicKey) + `"}]` + "\n"
+			if err != nil || string(document) != want {
+				t.Fatal("expected only the matching public verification key and its ID")
+			}
 			manifestBytes, err := os.ReadFile(filepath.Join(output, "release.json"))
 			if err != nil {
 				t.Fatal(err)

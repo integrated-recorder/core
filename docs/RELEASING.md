@@ -95,3 +95,33 @@ cross-plugin-set Recording handover. See
 [`PLUGIN_REGISTRY_V1.md`](PLUGIN_REGISTRY_V1.md) and
 [`PLUGIN_TRUST_MODEL.md`](PLUGIN_TRUST_MODEL.md) for the Registry schemas,
 trust provenance, and runtime contract.
+
+## Transition from a v0.2 development Host to 0.2.0
+
+The official workflow exports only the validated Ed25519 public key in
+`release-trust.json`. Verify it against a separately trusted fingerprint or
+an independently retained, known-good signed release before enrollment.
+The checksum list provides corruption detection and cannot establish trust
+by itself. Never replace a key with a different value under the same ID.
+
+An installed development Host cannot change its trust roots or source through
+the web UI. Its development inbox requires a development version and its
+prerelease GitHub channel excludes stable releases. For a one-time transition,
+verify the official assets for the installed Linux architecture, copy the four
+executables under their manifest names, and copy the manifest and signature
+unchanged as `release.json` and `release.json.sig` into a dedicated directory.
+Mount that directory read-only, readable by UID 10001. Set
+`IR_RELEASE_BUNDLE_DIR` to the absolute container directory,
+`IR_DEVELOPMENT_UPDATES=0`, and configure `IR_RELEASE_TRUSTED_KEYS_JSON`.
+Retain any keys needed for already installed applications. Only trust keys
+authorized to sign applications on this Host. Restrict write access to the
+bundle to the deployment administrator.
+
+Recreate only the Recorder service with the same image, mounts, ports and
+project. Check the current application is healthy before using the UI.
+Verify the offered version, commit and verified status before activation.
+After activation keep the public trust configuration across recreations.
+Removing the local source override on a subsequent restart selects GitHub
+stable for the active stable application. Do not run an older installer that
+would discard this configuration. If activation fails, inspect the active
+generation before retrying. Do not delete state or force a downgrade.

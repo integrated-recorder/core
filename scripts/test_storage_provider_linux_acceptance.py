@@ -782,6 +782,15 @@ class ArchiveMountAcceptance(unittest.TestCase):
                     self.assertIn(expected, denied.stdout)
             mount = tmpfs if requested is None else ["--mount", f"type=bind,src={requested},dst=/archive"]
             mode = "tmpfs" if requested is None else "nfs"
+            if denied_path := os.environ.get("IR_NFS_DENIED"):
+                self.assertIsNotNone(requested)
+                self.assertEqual(Path(denied_path), path.with_name("denied"))
+                self.assertEqual(Path(denied_path).resolve(strict=True), Path(denied_path))
+                restricted = ["--mount", f"type=bind,src={denied_path},dst=/archive"]
+                denied = docker(base + restricted + ["-e", "IR_ARCHIVE_MOUNT_TEST=nfs"] + command, check=False)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertIn("archive root denies test directory creation (EACCES)", denied.stdout)
+                self.assertFalse(any(Path(denied_path).iterdir()))
             result = docker(base + mount + ["-e", f"IR_ARCHIVE_MOUNT_TEST={mode}"] + command)
             self.assertIn("--- PASS: TestStorageLocalSeparateArchiveRestart", result.stdout)
             if requested is not None:

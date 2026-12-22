@@ -14,9 +14,10 @@ FRONT = "Frontend checks"
 BROWSER = "Same-host replica playback and restore"
 MOBILE = "Mobile WebKit replica receiver"
 MIGRATION = "RC12 install and v0.2 candidate upgrade"
+NFS = "NFSv4 archive on an isolated runner"
 PEERS = "Direct and relayed peers in isolated Docker networks"
 CI = {FAST, FRONT, BROWSER, MOBILE, "Fast Go race", "Production process E2E"}
-DOCKER = {MIGRATION, PEERS}
+DOCKER = {MIGRATION, PEERS, NFS}
 REQUIRED_STEPS = {
     FAST: {"Local writer dependency boundaries", "Test and verify v0.2 Go requirements",
            "Bounded protocol fuzzing", "Discovery and witness process recovery", "Vet", "Build"},
@@ -30,6 +31,7 @@ REQUIRED_STEPS = {
     MIGRATION: {"Install published RC12 and upgrade to exact v0.2 development image",
                 "Retry ciphertext transfer and plaintext restore after kernel ENOSPC on a private tmpfs",
                 "Reopen a separate tmpfs archive as UID 10001 and reject false NFS evidence"},
+    NFS: {"Verify root squash, UID 10001 denial and storage.local restart on NFSv4"},
     PEERS: {"Exchange authenticated frames and restart both nodes"},
     "Fast Go race": {"Race test"},
     "Production process E2E": {"Runtime Host process acceptance", "Storage provider process acceptance"},
@@ -40,6 +42,7 @@ SOURCES = {
     BROWSER: "identity reenroll tracks play resume transfer cross vertical",
     MOBILE: "webkit",
     MIGRATION: "upgrade logout mount quota secrets",
+    NFS: "nfs",
     PEERS: "direct relay",
 }
 JOB = {"@" + label: job for job, labels in SOURCES.items() for label in labels.split()}
@@ -92,7 +95,11 @@ def main(ci_id, docker_id):
                 result, url = "VERIFIED", " ".join(runs)
             elif row["automation"] == "NA":
                 result, url = "MANUAL", ""
-            elif row["automation"] != "PASS" or row["product"] != "YES" or row["integration"] != "YES":
+            elif row["product"] != "YES" or row["integration"] != "YES":
+                result, url = "OPEN", ""
+            elif ref == "@nfs":
+                result, url = "VERIFIED", links[NFS]
+            elif row["automation"] != "PASS":
                 result, url = "OPEN", ""
             else:
                 result, url = "VERIFIED", links[JOB[ref] if ref.startswith("@") else FAST]

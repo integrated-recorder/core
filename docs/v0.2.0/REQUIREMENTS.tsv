@@ -155,3 +155,4 @@ M9.09	기존 archive의 명시적 OwnerSubject 전환	YES	YES	PASS	MIG	server.V0
 M9.10	RC12 외부 플러그인 secret·비공개 설정 파일 보존	YES	YES	PASS	MIG	@secrets
 M9.11	독립 보안 검토	NA	NA	NA	SEC	@review
 M9.12	동일 최종 SHA의 CI 전 게이트	NA	NA	OPEN	-	@ci
+M9.13	격리 NFSv4에서 root squash·UID 10001 권한 거부와 저장소 재시작 후 미디어 검증	YES	YES	OPEN	-	@nfs

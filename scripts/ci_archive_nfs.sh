@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Disposable GitHub-hosted VM only. No inputs for external servers or exports.
+set -euo pipefail
+if [[ ${GITHUB_ACTIONS:-} != true || ${IR_RUNNER_KIND:-} != github-hosted ||
+      ${RUNNER_OS:-} != Linux || ${GITHUB_REPOSITORY:-} != integrated-recorder/core ||
+      $(uname -s) != Linux || ${GITHUB_REF:-} != refs/heads/feat/v0.2-m0-foundation ]]; then
+  echo 'Requires the disposable Linux acceptance workflow' >&2
+  exit 1
+fi
+if [[ -e /etc/nfs.conf.d/ir-local.conf ]] || grep -qs '^[^#[:space:]]' /etc/exports /etc/exports.d/*.exports; then
+  echo 'Refusing to modify existing export configuration' >&2
+  exit 1
+fi
+if systemctl is-active --quiet nfs-server; then
+  echo 'Refusing to reconfigure an existing NFS server' >&2
+  exit 1
+fi
+sudo apt-get update -qq
+if ! modinfo nfsd >/dev/null 2>&1; then
+  sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+fi
+sudo modprobe nfsd
+sudo modprobe nfs
+sudo install -d /etc/nfs.conf.d
+sudo tee /etc/nfs.conf.d/ir-local.conf >/dev/null <<'CONFIG'
+[nfsd]
+host=127.0.0.1
+vers3=n
+vers4=y
+udp=n
+grace-time=10
+lease-time=10
+CONFIG
+sudo apt-get install -y --no-install-recommends nfs-kernel-server nfs-common
+
+root=$(mktemp -d /tmp/ir-archive-nfs.XXXXXXXX)
+exported="$root/export"
+client="$root/client"
+cleanup() {
+  if mountpoint -q "$client"; then sudo umount "$client"; fi
+  sudo exportfs -u "127.0.0.1:$exported"
+  sudo systemctl stop nfs-server
+}
+sudo install -d -m 0755 "$exported" "$client"
+sudo install -d -m 0755 -o 10001 -g 10001 "$exported/archive"
+sudo install -d -m 0555 -o 10001 -g 10001 "$exported/denied"
+sudo systemctl start nfs-server
+sudo exportfs -i -o rw,sync,root_squash,no_subtree_check,fsid=0 "127.0.0.1:$exported"
+trap cleanup EXIT
+sudo mount -t nfs4 -o vers=4.2,proto=tcp,hard,nosuid,nodev,noexec 127.0.0.1:/ "$client"
+findmnt -n -o FSTYPE,SOURCE,OPTIONS --mountpoint "$client"
+[[ $(stat -c '%u:%g:%a' "$client/archive") == 10001:10001:755 ]]
+# A client root write must be squashed, even on loopback.
+sudo python3 - "$client/archive/forbidden" <<'PYTHON'
+import pathlib
+import sys
+
+try:
+    pathlib.Path(sys.argv[1]).touch(exist_ok=False)
+except PermissionError:
+    print("NFS root write denied")
+else:
+    raise SystemExit("NFS root write unexpectedly succeeded")
+PYTHON
+IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH="$client/archive" IR_NFS_DENIED="$client/denied" \
+  python3 scripts/test_storage_provider_linux_acceptance.py ArchiveMountAcceptance -v
+[[ $(stat -c '%u:%g:%a' "$exported/archive") == 10001:10001:755 ]]
+[[ $(stat -c '%u:%g:%a' "$exported/denied") == 10001:10001:555 ]]

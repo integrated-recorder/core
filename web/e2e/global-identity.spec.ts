@@ -196,6 +196,7 @@ test('real Go backend: recoverable identity, independent Node enrollment and rev
   await nodeB.getByLabel('안정된 신원 ID').fill(ownerStatus.identity.identity_id)
   await nodeB.getByLabel('현재 이력 머리값').fill(ownerStatus.identity.head_hash)
   await nodeB.getByRole('button', { name: '일회용 등록 증명 발급' }).click()
+  await expect(nodeB.getByLabel('Node 등록 증명 JSON')).toHaveValue(/"enrollment_nonce"/u)
   const proofText = await nodeB.getByLabel('Node 등록 증명 JSON').inputValue()
   const proof = JSON.parse(proofText) as { node_id: string }
   expect(proof.node_id).toMatch(/^nd_/u)
@@ -366,7 +367,6 @@ test('real Go backend: recoverable identity, independent Node enrollment and rev
   const identityAfterRestart = (await identityAfterRestartResponse.json() as { identity: { sequence: string; node_ids: string[] } }).identity
   expect(identityAfterRestart.sequence).toBe('3')
   expect(identityAfterRestart.node_ids).not.toContain(proof.node_id)
-  await restartedNodeBContext.close()
 
   // Recovery models a replacement device: remove the first virtual
   // authenticator before adding a fresh one with no credential for this RP.
@@ -400,10 +400,17 @@ test('real Go backend: recoverable identity, independent Node enrollment and rev
 
   await page.getByLabel('24개 복구 단어').fill(recoveryPhrase)
   page.once('dialog', dialog => dialog.accept())
-  await page.getByRole('button', { name: '이 Passkey 폐기' }).first().click()
+  const revokeFor = (event: string) => {
+    const { payload } = JSON.parse(event) as { payload: { credential_id: string } }
+    return page.getByRole('button', { name: `이 Passkey 폐기 ${payload.credential_id}`, exact: true })
+  }
+  await expect(revokeFor(addEvent)).toBeVisible()
+  await revokeFor(firstEvent).click()
   await expect(page.getByText('복구 서명 이력에 따라 Passkey를 폐기했습니다.', { exact: false })).toBeVisible()
   await expect(page.getByText('등록된 Passkey').locator('..')).toContainText('1')
   await expect(page.getByRole('button', { name: 'Passkey로 글로벌 신원 인증' })).toBeVisible()
+  await expect(revokeFor(firstEvent)).toHaveCount(0)
+  await expect(revokeFor(addEvent)).toBeVisible()
   const localSessionAfterRevoke = await page.request.get('/api/auth/session')
   expect((await localSessionAfterRevoke.json()).authenticated).toBe(true)
 
@@ -417,6 +424,40 @@ test('real Go backend: recoverable identity, independent Node enrollment and rev
   const restoredIdentity = await page.request.get('/api/global-identity/status')
   expect(restoredIdentity.ok()).toBe(true)
   expect((await restoredIdentity.json() as { identity: { identity_id: string } }).identity.identity_id).toBe(ownerStatus.identity.identity_id)
+
+  // Bring the revoked node to the current head before issuing a fresh proof.
+  // The previous proof was consumed by the original delegation.
+  await restartedNodeB.goto(`${restartedNodeBURL}/account/security`)
+  const currentHistoryDownload = page.waitForEvent('download')
+  await page.getByRole('button', { name: '공개 신원 이력 다운로드' }).click()
+  const currentHistoryPath = await (await currentHistoryDownload).path()
+  if (!currentHistoryPath) throw new Error('current identity history download is unavailable')
+  await restartedNodeB.getByLabel('서명된 신원 이력 JSON').setInputFiles({ name: 'identity-history.json', mimeType: 'application/json', buffer: await readFile(currentHistoryPath) })
+  await restartedNodeB.getByRole('button', { name: '서명된 이력 동기화' }).click()
+  await expect(restartedNodeB.getByText('서명과 Node 위임을 검증한 신원 이력을 가져왔습니다.', { exact: false })).toBeVisible()
+  await restartedNodeB.getByRole('button', { name: '일회용 등록 증명 발급' }).click()
+  await expect(restartedNodeB.getByLabel('Node 등록 증명 JSON')).toHaveValue(/"enrollment_nonce"/u)
+  const freshProofText = await restartedNodeB.getByLabel('Node 등록 증명 JSON').inputValue()
+  const freshProof = JSON.parse(freshProofText) as { node_id: string; enrollment_nonce: string; previous_event_hash: string }
+  expect(freshProof.node_id).toBe(proof.node_id)
+  expect(freshProof.enrollment_nonce).not.toBe((JSON.parse(proofText) as { enrollment_nonce: string }).enrollment_nonce)
+  const currentStatus = await page.request.get('/api/global-identity/status')
+  expect(freshProof.previous_event_hash).toBe((await currentStatus.json() as { identity: { head_hash: string } }).identity.head_hash)
+  await page.getByLabel('등록 증명 JSON 파일').setInputFiles({ name: 'fresh-node-enrollment.json', mimeType: 'application/json', buffer: Buffer.from(freshProofText) })
+  await page.getByLabel('24개 복구 단어').fill(recoveryPhrase)
+  await page.getByRole('button', { name: '복구 키로 Node 위임' }).click()
+  await expect(page.getByText(new RegExp(`${proof.node_id} Node를 신원 이력에 위임했습니다.`, 'u'))).toBeVisible()
+  const redelegatedDownload = page.waitForEvent('download')
+  await page.getByRole('button', { name: '공개 신원 이력 다운로드' }).click()
+  const redelegatedPath = await (await redelegatedDownload).path()
+  if (!redelegatedPath) throw new Error('re-enrolled identity history download is unavailable')
+  await restartedNodeB.getByLabel('서명된 신원 이력 JSON').setInputFiles({ name: 'identity-history.json', mimeType: 'application/json', buffer: await readFile(redelegatedPath) })
+  await restartedNodeB.getByRole('button', { name: '서명된 이력 동기화' }).click()
+  await expect(restartedNodeB.getByText('서명과 Node 위임을 검증한 신원 이력을 가져왔습니다.', { exact: false })).toBeVisible()
+  const reenrolledStatus = await restartedNodeB.request.get(`${restartedNodeBURL}/api/global-identity/status`)
+  expect(reenrolledStatus.ok()).toBe(true)
+  expect((await reenrolledStatus.json() as { identity: { node_ids: string[] } }).identity.node_ids).toContain(proof.node_id)
+  await restartedNodeBContext.close()
 
   await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId: recoveryAuthenticatorId })
   await cdp.detach()

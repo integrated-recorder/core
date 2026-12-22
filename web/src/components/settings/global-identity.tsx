@@ -275,6 +275,7 @@ export function GlobalIdentityPanel() {
   const [recoveryMaterial, setRecoveryMaterial] = useState<RecoveryMaterial | null>(null)
   const [recoveryPhrase, setRecoveryPhrase] = useState('')
   const [recoveryFile, setRecoveryFile] = useState<File | null>(null)
+  const recoveryFileInput = useRef<HTMLInputElement>(null)
   const [enrollmentIdentityID, setEnrollmentIdentityID] = useState('')
   const [enrollmentHead, setEnrollmentHead] = useState('')
   const [enrollmentProof, setEnrollmentProof] = useState<NodeEnrollmentProof | null>(null)
@@ -384,6 +385,7 @@ export function GlobalIdentityPanel() {
     keysRef.current = null
     setRecoveryPhrase('')
     setRecoveryFile(null)
+    if (recoveryFileInput.current) recoveryFileInput.current.value = ''
   }
 
   const refresh = async () => {
@@ -1706,15 +1708,16 @@ export function GlobalIdentityPanel() {
         {session.data?.authenticated ? <div className="flex flex-wrap items-center gap-2"><p className="text-sm">{t('identity.authenticatedAs', { id: session.data.identity_id ?? identity.identity_id })}</p><Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => void logout()}><LogOut className="h-4 w-4" />{t('identity.logout')}</Button></div> : <Button type="button" variant="outline" disabled={!isSecurePasskeyContext() || pending} onClick={() => void authenticatePasskey()}><Fingerprint className="h-4 w-4" />{t('identity.authenticate')}</Button>}
         <div className="space-y-3 rounded-md border border-border p-3">
           <p className="text-sm font-medium">{t('identity.recoveryTitle')}</p><p className="text-xs text-muted-foreground">{t('identity.recoveryHelp')}</p>
-          <label className="block space-y-1.5 text-sm">{t('identity.recoveryPhrase')}<textarea className="min-h-24 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" value={recoveryPhrase} onChange={event => { setRecoveryPhrase(event.target.value); setRecoveryFile(null) }} autoComplete="off" spellCheck={false} /></label>
-          <label className="block space-y-1.5 text-sm">{t('identity.recoveryFile')}<Input type="file" accept=".irrc,application/octet-stream" onChange={event => { setRecoveryFile(event.target.files?.[0] ?? null); if (event.target.files?.[0]) setRecoveryPhrase('') }} /></label>
+          <label className="block space-y-1.5 text-sm">{t('identity.recoveryPhrase')}<textarea className="min-h-24 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" value={recoveryPhrase} onChange={event => { setRecoveryPhrase(event.target.value); setRecoveryFile(null); if (recoveryFileInput.current) recoveryFileInput.current.value = '' }} autoComplete="off" spellCheck={false} /></label>
+          <label className="block space-y-1.5 text-sm">{t('identity.recoveryFile')}<Input ref={recoveryFileInput} type="file" accept=".irrc,application/octet-stream" onChange={event => { setRecoveryFile(event.target.files?.[0] ?? null); if (event.target.files?.[0]) setRecoveryPhrase('') }} /></label>
           {!identity.frozen && <div className="space-y-2 rounded-md bg-muted/40 p-3">
             <p className="text-xs text-muted-foreground">{locale === 'ko-KR'
               ? '기존 이력의 현재 머리값을 복구 키로 서명해 Witness 시작점으로 내보냅니다. 이 서명은 정확히 내보낸 머리값을 고정하지만, Witness 도입 전에 더 최신인 미게시 이력이 없었다는 사실까지 증명하지는 않습니다. 복구 키는 브라우저에서만 사용되며 전송되지 않습니다.'
               : 'Export the exact currently available history head as a recovery-root-signed Witness anchor. This binds that head but cannot prove no later unpublished history existed before Witness adoption. The recovery key is used only in this browser and is never transmitted.'}</p>
             <Button type="button" size="sm" variant="outline" disabled={pending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void exportLegacyWitnessTransition()}>{locale === 'ko-KR' ? '복구 서명 Witness 전환 파일 내보내기' : 'Export recovery-signed Witness transition'}</Button>
           </div>}
-          <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" disabled={identity.frozen || !isSecurePasskeyContext() || pending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void addPasskey()}><UserPlus className="h-4 w-4" />{t('identity.addPasskey')}</Button>{identity.credential_ids.map(id => <Button type="button" key={id} variant="ghost" size="sm" disabled={identity.frozen || pending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void revokePasskey(id)}>{t('identity.revokePasskey')}</Button>)}</div>
+          <Button type="button" variant="outline" disabled={identity.frozen || !isSecurePasskeyContext() || pending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void addPasskey()}><UserPlus className="h-4 w-4" />{t('identity.addPasskey')}</Button>
+          {identity.credential_ids.map(id => <div key={id} className="flex items-center justify-between gap-2 text-xs"><span className="min-w-0 break-all font-mono">{id}</span><Button type="button" variant="ghost" size="sm" aria-label={`${t('identity.revokePasskey')} ${id}`} disabled={identity.frozen || pending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void revokePasskey(id)}>{t('identity.revokePasskey')}</Button></div>)}
         </div>
         {mayManage && mayReadRecordings && localNodeID && replicaState.isSuccess && (
           <ReplicaLeaseStatus leases={replicaState.data.leases} localNodeID={localNodeID} />

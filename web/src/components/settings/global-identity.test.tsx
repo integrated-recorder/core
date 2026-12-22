@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { webcrypto } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GlobalIdentityPanel } from './global-identity'
-import { deriveRecoveryKeys, recoveryMnemonic, signIdentityGenesis } from '@/identity/recovery'
+import { deriveRecoveryKeys, encodeRecoveryFile, recoveryMnemonic, signIdentityGenesis } from '@/identity/recovery'
 import { capabilityGrantHash, signRekeyReceipt, rekeyEvidenceFormat } from '@/identity/authority'
 import { recipientKeyId } from '@/identity/cryptoarchive'
 
@@ -56,6 +56,49 @@ async function makeForkFixture(keys: Awaited<ReturnType<typeof deriveRecoveryKey
 
 describe('global identity account panel', () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
+  it('identifies the passkey being revoked and clears the selected recovery file after signing', async () => {
+    vi.stubGlobal('crypto', webcrypto as unknown as Crypto)
+    const entropy = new Uint8Array(32).fill(7)
+    const keys = await deriveRecoveryKeys(entropy.slice())
+    const identityID = keys.identityId
+    keys.destroy()
+    const encoded = await encodeRecoveryFile(entropy)
+    const file = new File([encoded], 'recovery.irrc')
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => encoded.slice().buffer })
+    let identity = { identity_id: identityID, sequence: '1', head_hash: `sha256:${'a'.repeat(64)}`, created_at: new Date().toISOString(), credential_count: 2, credential_ids: ['old-key', 'new-key'], node_ids: [], frozen: false, fork_count: 0 }
+    let submitted: { canonical_event: string; signature: string } | undefined
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      let payload: unknown
+      if (path === '/api/global-identity/status') payload = { initialized: true, identity }
+      else if (path === '/api/global-identity/session') payload = { authenticated: false }
+      else if (path === '/api/global-identity/registry') payload = { identities: [] }
+      else if (path === '/api/node-identity/status') payload = { created: false, node: null }
+      else if (path === '/api/owner-authority/subjects') payload = { subjects: [] }
+      else if (path === '/api/global-identity/credentials/old-key/revoke') {
+        submitted = JSON.parse(String(init?.body))
+        identity = { ...identity, sequence: '2', credential_count: 1, credential_ids: ['new-key'] }
+        payload = identity
+      } else throw new Error(`unexpected API request: ${path}`)
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(['user', 'authorization'], { user_id: 'usr_owner', login: 'owner', roles: ['owner'], permissions: ['system.settings.manage'] })
+    render(<QueryClientProvider client={client}><GlobalIdentityPanel /></QueryClientProvider>)
+    const revoke = await screen.findByRole('button', { name: '이 Passkey 폐기 old-key' })
+    expect(screen.getByRole('button', { name: '이 Passkey 폐기 new-key' })).toBeDisabled()
+    const input = screen.getByLabelText('복구 파일') as HTMLInputElement
+    fireEvent.change(input, { target: { files: [file] } })
+    fireEvent.click(revoke)
+    await screen.findByText('복구 서명 이력에 따라 Passkey를 폐기했습니다.')
+    expect(submitted).toBeDefined()
+    const event = JSON.parse(Buffer.from(submitted!.canonical_event, 'base64url').toString('utf8'))
+    expect(event).toMatchObject({ operation: 'credential_revoke', identity_id: identityID, payload: { credential_id: 'old-key' } })
+    expect(input.value).toBe('')
+    expect(screen.getByRole('button', { name: '이 Passkey 폐기 new-key' })).toBeDisabled()
+  })
 
   it('updates the visible global identity session immediately after passkey authentication', async () => {
     Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true })

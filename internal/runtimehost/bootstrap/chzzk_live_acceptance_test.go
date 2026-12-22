@@ -1,0 +1,302 @@
+package bootstrap
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/integrated-recorder/core/internal/domain"
+	"github.com/integrated-recorder/core/internal/runtimehost/httpapi"
+)
+
+// This opt-in acceptance test uses the official Registry and actual public
+// CHZZK services. No test transport or fixture adapter is used.
+func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
+	if os.Getenv("IR_RUN_PUBLIC_CHZZK_ACCEPTANCE") != "1" {
+		t.Skip("public CHZZK acceptance requires explicit opt-in")
+	}
+	module := findRuntimeE2EModuleRoot(t)
+	root := newRuntimeE2ETempDir(t)
+	bin := filepath.Join(root, "bin")
+	bundle := filepath.Join(root, "bundle")
+	data := filepath.Join(root, "data")
+	for _, dir := range []string{bin, bundle, data} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { makeRuntimeE2ETreeWritable(data) })
+	build := func(name, pkg, flags string) string {
+		output := filepath.Join(bin, name)
+		args := []string{"build", "-o", output}
+		if flags != "" {
+			args = append(args, "-ldflags", flags)
+		}
+		args = append(args, pkg)
+		runBuildCommand(t, module, 4*time.Minute, args...)
+		return output
+	}
+	identity := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = module
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal("cannot read Git build identity")
+		}
+		return strings.TrimSpace(string(out))
+	}
+	commit := identity("rev-parse", "HEAD")
+	buildTime := identity("show", "-s", "--format=%cI", "HEAD")
+	if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(commit) {
+		t.Fatal("invalid Git commit")
+	}
+	flags := "-X github.com/integrated-recorder/core/internal/buildinfo.version=0.2.0-dev.g" + commit +
+		" -X github.com/integrated-recorder/core/internal/buildinfo.commit=" + commit +
+		" -X github.com/integrated-recorder/core/internal/buildinfo.buildTime=" + buildTime +
+		" -X github.com/integrated-recorder/core/internal/buildinfo.releaseChannel=prerelease"
+	control := build("control-plane", "./cmd/control-plane", flags)
+	engine := build("recorder-engine", "./cmd/recorder-engine", flags)
+	hls := build("integrated-recorder-adapter-hls", "./cmd/adapters/hls", flags)
+	storage := build("storage.local", "./cmd/storage-local", flags)
+	copyRuntimeArtifact(t, control, filepath.Join(bundle, "control-plane"), 0555)
+	copyRuntimeArtifact(t, engine, filepath.Join(bundle, "recorder-engine"), 0555)
+	hostFlags := flags + " -X github.com/integrated-recorder/core/internal/runtimehost/bootstrap.defaultBundleDir=" + bundle +
+		" -X github.com/integrated-recorder/core/internal/runtimehost/bootstrap.defaultBundledHLSBinary=" + hls
+	host := build("runtime-host", "./cmd/runtime-host", hostFlags)
+	addr := reserveRuntimeAddress(t)
+	cmd := exec.Command(host)
+	cmd.Env = minimalRuntimeE2EEnv([]string{"DATA_DIR=" + data, "ADDR=" + addr, "IR_STORAGE_LOCAL_PLUGIN=" + storage})
+	// Never print host output or HTTP response bodies, which may contain
+	// signed playback URLs or other transient credentials.
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	process := &runtimeHostProcess{command: cmd, done: make(chan struct{})}
+	if err := cmd.Start(); err != nil {
+		t.Fatal("could not start isolated Runtime Host")
+	}
+	go func() { process.err = cmd.Wait(); close(process.done) }()
+	t.Cleanup(func() { stopRuntimeHostProcess(process) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	base := "http://" + addr
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal("cannot create isolated cookie jar")
+	}
+	authTransport := &acceptanceAuthTransport{base: http.DefaultTransport, origin: base}
+	client := &http.Client{Timeout: 30 * time.Second, Jar: jar, Transport: authTransport}
+	// Wait for the Host setup endpoint before using the normal Owner bootstrap.
+	ready := false
+	for until := time.Now().Add(40 * time.Second); time.Now().Before(until); {
+		resp, err := client.Get(base + "/api/setup/status")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		select {
+		case <-process.done:
+			t.Fatal("Runtime Host exited before setup")
+		default:
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("Runtime Host setup endpoint did not become ready")
+	}
+	var auth struct {
+		Authenticated bool   `json:"authenticated"`
+		CSRF          string `json:"csrf_token"`
+	}
+	var password [24]byte
+	rand.Read(password[:])
+	code, err := requestRuntimeJSON(client, base, http.MethodPost, "/api/auth/bootstrap",
+		map[string]string{"login": "acceptance-owner", "password": hex.EncodeToString(password[:])}, &auth)
+	if err != nil || code != http.StatusOK || !auth.Authenticated || auth.CSRF == "" {
+		t.Fatalf("Owner bootstrap failed (HTTP %d)", code)
+	}
+	authTransport.csrf = auth.CSRF
+	for _, path := range []string{"/api/setup/begin", "/api/setup/storage-test", "/api/setup/complete"} {
+		var setup map[string]any
+		code, err = requestRuntimeJSON(client, base, http.MethodPost, path, map[string]any{}, &setup)
+		if err != nil || code != http.StatusOK {
+			t.Fatalf("Owner setup %s failed (HTTP %d)", path, code)
+		}
+		if path == "/api/setup/storage-test" && (setup["capacity_known"] != true || setup["total_bytes"] == nil || setup["used_bytes"] == nil || setup["free_bytes"] == nil) {
+			t.Fatal("setup capacity missing")
+		}
+	}
+	status := waitRuntimeStatus(t, ctx, client, base, func(s httpapi.Status) bool {
+		return s.ActiveControl != nil && s.DefaultEngine != nil
+	}, process)
+	initial := status.DefaultEngine.ID
+	var plugins httpapi.PluginStatus
+	code, err = requestRuntimeJSON(client, base, http.MethodPost, httpapi.PluginsEndpoint+"/refresh", map[string]any{}, &plugins)
+	if err != nil || code != http.StatusOK || plugins.State != "ready" {
+		t.Fatalf("official Registry refresh failed (HTTP %d)", code)
+	}
+	var version string
+	for _, p := range plugins.Plugins {
+		if p.ID == "chzzk" {
+			version = p.AvailableVersion
+		}
+	}
+	if version != "0.1.0" {
+		t.Fatal("official Registry does not offer CHZZK")
+	}
+	code, err = requestRuntimeJSON(client, base, http.MethodPost, httpapi.PluginsEndpoint+"/chzzk/install", map[string]any{}, &plugins)
+	if err != nil || code != http.StatusOK || !pluginStatusHasVersion(plugins, "chzzk", version) {
+		t.Fatalf("official CHZZK install failed (HTTP %d)", code)
+	}
+	status = waitRuntimeStatus(t, ctx, client, base, func(s httpapi.Status) bool {
+		return s.DefaultEngine != nil && s.DefaultEngine.ID != initial
+	}, process)
+	snap := readRuntimeGenerationSnapshot(t, data)
+	if snap.Generations[status.DefaultEngine.ID].AdapterSetID == "" {
+		t.Fatal("activated generation has no adapter set")
+	}
+	var adapters []struct {
+		Descriptor *struct {
+			ID      string `json:"id"`
+			Version string `json:"version"`
+		} `json:"descriptor"`
+		Trust *struct {
+			Provenance string `json:"provenance"`
+			Authority  string `json:"authority"`
+			Publisher  string `json:"publisher"`
+			Reviewed   bool   `json:"reviewed"`
+		} `json:"trust"`
+	}
+	code, err = requestRuntimeJSON(client, base, http.MethodGet, "/api/adapters", nil, &adapters)
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("active adapter projection failed (HTTP %d)", code)
+	}
+	active := false
+	for _, adapter := range adapters {
+		if adapter.Descriptor != nil && adapter.Descriptor.ID == "chzzk" && adapter.Descriptor.Version == version &&
+			adapter.Trust != nil && adapter.Trust.Provenance == "registry" && adapter.Trust.Authority == "official" &&
+			adapter.Trust.Publisher == "first_party" && adapter.Trust.Reviewed {
+			active = true
+		}
+	}
+	if !active {
+		t.Fatal("active CHZZK adapter lacks expected official Registry identity and trust")
+	}
+	t.Log("Official Registry refreshed; CHZZK artifact verified, installed and activated")
+	channel := discoverPublicCHZZKChannel(t, ctx)
+	var recording domain.Recording
+	code, err = requestRuntimeJSON(client, base, http.MethodPost, "/api/recordings", map[string]any{
+		"adapter_id": "chzzk", "input": map[string]string{"channel": channel},
+		"title": "Public CHZZK acceptance", "preview_mode": "disabled",
+	}, &recording)
+	if err != nil || code != http.StatusCreated || recording.ID == "" {
+		t.Fatalf("public CHZZK recording creation failed (HTTP %d)", code)
+	}
+	defer func() {
+		if !t.Failed() {
+			return
+		}
+		var result domain.Recording
+		_, _ = requestRuntimeJSON(client, base, http.MethodPost, "/api/recordings/"+recording.ID+"/stop", map[string]any{}, &result)
+	}()
+	deadline := time.Now().Add(3 * time.Minute)
+	for time.Now().Before(deadline) {
+		detail, code, err := getRuntimeRecordingDetail(client, base, recording.ID)
+		if err == nil && code == http.StatusOK && detail.SegmentCount >= 3 {
+			var stopped domain.Recording
+			code, err = requestRuntimeJSON(client, base, http.MethodPost, "/api/recordings/"+recording.ID+"/stop", map[string]any{}, &stopped)
+			if err != nil || code != http.StatusOK {
+				t.Fatalf("stop failed (HTTP %d)", code)
+			}
+			for until := time.Now().Add(30 * time.Second); time.Now().Before(until); {
+				final, code, err := getRuntimeRecordingDetail(client, base, recording.ID)
+				if err == nil && code == http.StatusOK && final.State == domain.StateStopped && final.SegmentCount >= 3 {
+					t.Logf("Public CHZZK recording finalized with %d archived segments", final.SegmentCount)
+					return
+				}
+				time.Sleep(time.Second)
+			}
+			t.Fatal("recording did not finalize")
+		}
+		time.Sleep(time.Second)
+	}
+	t.Fatal("public CHZZK recording did not archive three segments within deadline")
+}
+
+// acceptanceAuthTransport follows the same Origin and CSRF requirements as
+// the browser client. Credentials and tokens are never written to logs.
+type acceptanceAuthTransport struct {
+	base   http.RoundTripper
+	origin string
+	csrf   string
+}
+
+func (a *acceptanceAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	copy := req.Clone(req.Context())
+	copy.Header = req.Header.Clone()
+	if copy.Method != http.MethodGet && copy.Method != http.MethodHead {
+		copy.Header.Set("Origin", a.origin)
+		if a.csrf != "" {
+			copy.Header.Set("X-CSRF-Token", a.csrf)
+		}
+	}
+	return a.base.RoundTrip(copy)
+}
+
+func discoverPublicCHZZKChannel(t *testing.T, ctx context.Context) string {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.chzzk.naver.com/service/v1/lives?size=20", nil)
+	if err != nil {
+		t.Fatal("cannot construct CHZZK discovery request")
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal("public CHZZK discovery unavailable on runner")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("public CHZZK discovery unavailable (HTTP %d)", resp.StatusCode)
+	}
+	var listing struct {
+		Content struct {
+			Data []struct {
+				Adult     bool   `json:"adult"`
+				ChannelID string `json:"channelId"`
+				Channel   struct {
+					ID string `json:"channelId"`
+				} `json:"channel"`
+			} `json:"data"`
+		} `json:"content"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&listing) != nil {
+		t.Fatal("invalid public CHZZK listing")
+	}
+	valid := regexp.MustCompile("^[0-9a-fA-F]{32}$")
+	for _, item := range listing.Content.Data {
+		if item.Adult {
+			continue
+		}
+		if valid.MatchString(item.ChannelID) {
+			return item.ChannelID
+		}
+		if valid.MatchString(item.Channel.ID) {
+			return item.Channel.ID
+		}
+	}
+	t.Fatal("no public CHZZK live channel available on runner")
+	return ""
+}

@@ -1,0 +1,30 @@
+name: Public CHZZK live acceptance
+
+on:
+  push:
+    branches:
+      - feat/v0.2-m0-foundation
+    paths:
+      - .github/workflows/chzzk-public-live-acceptance.yml
+      - internal/runtimehost/bootstrap/chzzk_live_acceptance_test.go
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  public-chzzk-live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify official Registry installation and public CHZZK recording
+        env:
+          IR_RUN_PUBLIC_CHZZK_ACCEPTANCE: '1'
+        run: go test ./internal/runtimehost/bootstrap -run '^TestOfficialCHZZKPublicLiveAcceptance$' -count=1 -timeout=15m -v

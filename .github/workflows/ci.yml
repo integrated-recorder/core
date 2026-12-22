@@ -143,8 +143,15 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_install.py'
       - name: Upgrade acceptance assertion tests
         run: python3 scripts/test_storage_provider_linux_acceptance.py UpgradeSettingsTests UpgradeCredentialTests DiagnosticStartupClassificationTests
-      - name: Test
-        run: go test -short -timeout=30m ./...
+      - name: Local writer dependency boundaries
+        run: python3 scripts/check_distributed_boundaries.py
+      - name: Test and verify v0.2 Go requirements
+        run: |
+          set -o pipefail
+          python3 -m unittest discover -s scripts -p 'test_check_v02_requirements.py'
+          go test -short -count=1 -json -timeout=30m ./... | python3 scripts/check_v02_requirements.py
+      - name: Bounded protocol fuzzing
+        run: sh scripts/fuzz_distributed.sh
       - name: Discovery and witness process recovery
         run: go test -v -count=1 -timeout=3m -run '^TestDirectoryAndWitnessProcessRecovery$' ./internal/witnessservice
       - name: Vet

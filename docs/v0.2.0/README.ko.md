@@ -1,5 +1,7 @@
 # Integrated Recorder v0.2.0 구현 상태
 
+[요구사항별 판정 기준과 외부 시험 절차](CLOSURE.ko.md) · [제품·통합·자동화·외부 검증 대장](REQUIREMENTS.tsv)
+
 요구사항별 실제 구현 위치, 실행된 검증, 미해결 조건은 [Requirement-to-Evidence Matrix](REQUIREMENT_EVIDENCE.ko.md)에 추적한다. 마일스톤 표의 상태는 해당 acceptance gate가 모두 완료됐다는 뜻이 아니다.
 
 최신 로컬 검증은 Requirement-to-Evidence Matrix의 날짜·대상 SHA별 항목을 기준으로 확인한다. 아래의 날짜가 표시된 개발환경 기록은 그 시점의 스냅샷이며, 이후 Matrix에 추가된 증거를 포함하지 않을 수 있다.

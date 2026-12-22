@@ -1,0 +1,143 @@
+id	requirement	product	integration	automation	external	evidence
+M0.01	신원 서명 벡터	YES	YES	PASS	-	identityprotocol.SignedIdentityEventVector
+M0.02	정규 JSON 모호성 거부	YES	YES	PASS	-	identityprotocol.StrictIdentityEventJSONRejectsAmbiguousOrOutOfProfileInput
+M0.03	기준 원본 바이트 보존	YES	YES	PASS	-	acquire.RC12PersistedArchiveSnapshotAndRestorePreserveCanonicalPayloads
+M0.04	서로 상충하는 유효 신원 동결	YES	YES	PASS	-	identityprotocol.TwoNodeIdentityHarnessFreezesOnValidFork
+M0.05	Discovery 장애 중 로컬 미디어 커밋	YES	YES	PASS	-	server.LocalRecordingCommitsCanonicalMediaDuringDiscoveryOutage
+M0.06	소유권 전환 뒤 이전 writer 거부	YES	YES	PASS	-	runtimehost/recordingowner.TransferFencesOldOwnerAndAcceptsTarget
+M0.07	동일 좌표 중복의 멱등성	YES	YES	PASS	-	archiveindex.DuplicateIdenticalBytesRetainClaimsAndOneTimelineSlot
+M0.08	충돌 시 기존 claim 보존	YES	YES	PASS	-	archiveindex.ConflictingBytesPreserveSelectedClaimAndMarkConflict
+M0.09	복구 완료 미디어를 늦은 gap으로 덮어쓰지 않음	YES	YES	PASS	-	acquire.StaleLiveGapObservationCannotReplaceRepairedMedia
+M0.10	Source Plugin v1 wire 호환	YES	YES	PASS	-	adapterproto.PublicProtocolV1GoldenFrames
+M0.11	Storage Provider v1 wire 호환	YES	YES	PASS	-	storageproto.GoldenStorageProtocolVectors
+M0.12	로컬 writer 의존성 경계	YES	YES	PASS	-	@imports
+M0.13	프로토콜 9개 진입점 변이 fuzz	YES	YES	PASS	-	@fuzz
+M0.14	Go와 JS 신원·광고·복구·스냅샷 교차 벡터	YES	YES	PASS	-	@vectors
+M0.15	위협 모델과 모듈 책임 검토	YES	YES	NA	SEC	@threat
+M1.01	최초 Global Identity 단일 생성과 로컬 계정 분리	YES	YES	PASS	-	globalidentity.GenesisStoreIsSingleWriteAndPreservesExistingLocalAuth
+M1.02	Passkey 등록 origin 제한	YES	YES	PASS	-	server.GlobalIdentityStatusAndPasskeyOptionsAreScopedAndOriginBound
+M1.03	동시 ceremony 한 번만 소비	YES	YES	PASS	-	globalidentity.CeremonyTokenConcurrentConsumptionHasOneWinner
+M1.04	세션 CSRF와 로그아웃	YES	YES	PASS	-	globalidentity.GlobalIdentitySessionCSRFAndLogout
+M1.05	브라우저 복구 키 파생 상호운용	YES	YES	PASS	-	identityprotocol.RecoveryDerivationVectorCrossLanguage
+M1.06	복구 비밀을 등록 요청에서 제외	YES	YES	PASS	-	@identity
+M1.07	Passkey 인증 및 신원 세션 발급	YES	YES	PASS	KEY	@identity
+M1.08	오프라인 키로 분실 credential 교체	YES	YES	PASS	KEY	@identity
+M1.09	특정 기존 credential만 선택 폐기	YES	YES	PASS	-	@identity
+M1.10	폐기된 credential 세션 무효화	YES	YES	PASS	-	globalidentity.CredentialRevocationInvalidatesGlobalIdentitySessions
+M1.11	교체 credential로 재로그인	YES	YES	PASS	KEY	@identity
+M1.12	손상된 신원 저장소 거부	YES	YES	PASS	-	globalidentity.GenesisStoreFailClosedOnCorruptionAndUnsafePermissions
+M2.01	설치별 Node Key 영속성과 등록 서명	YES	YES	PASS	-	nodeidentity.NodeKeyPersistsAndSignsEnrollmentProofWithoutExportingPrivateKey
+M2.02	등록 challenge 동시 재사용 거부	YES	YES	PASS	-	nodeidentity.ConcurrentEnrollmentEventConsumptionHasOneWinnerAcrossStores
+M2.03	QR 표시 및 카메라 수명 관리	YES	YES	PASS	PHONE	@qr
+M2.04	등록 증명 수동 교환	YES	YES	PASS	NODES	@identity
+M2.05	위임 폐기와 이력 동기화	YES	YES	PASS	NODES	@identity
+M2.06	폐기 후 새 증명으로 재등록	YES	YES	PASS	NODES	@reenroll
+M2.07	공개 이력만 교환	YES	YES	PASS	-	globalidentity.HistoryBundleJoinsDelegatedNodeAndSyncsWithoutCredentialExport
+M2.08	이전 head 재적용 거부	YES	YES	PASS	-	globalidentity.HistoryRegistryRejectsRollbackAndRetainsVerifiedHead
+M2.09	두 노드 분기 동결 수렴	YES	YES	PASS	NODES	globalidentity.DivergentImportedHistoriesFreezeBothNodes
+M2.10	복구 루트의 명시적 선택 전파	YES	YES	PASS	NODES	globalidentity.SignedForkResolutionPropagatesToNodesAndHistoryRegistry
+M2.11	상충한 복구 결정의 2차 서명과 증거 보존	YES	YES	PASS	-	globalidentity.RecoveryRootResolvesConflictingForkDecisionsAndRetainsEvidence
+M2.12	정족수 미달 거부	YES	YES	PASS	WIT	identitywitness.HTTPClientAllowsOneWitnessOutageButFailsBelowThreshold
+M2.13	상충 checkpoint 거부	YES	YES	PASS	WIT	identitywitness.HTTPClientConflictVetoesMatchingStaleQuorum
+M2.14	부분 게시 후 재시도	YES	YES	PASS	-	identitywitness.PublicationRetryRequiresFreshQuorumAfterPartialAcceptance
+M2.15	조회 지연을 포함한 만료 검사	YES	YES	PASS	-	authority.FederatedResolverChargesDiscoveryTime
+M2.16	Witness 재기동 후 동결 유지	YES	YES	PASS	WIT	witnessservice.ValidIdentityForkFreezesCheckpointAndSurvivesRestart
+M2.17	기존 이력의 복구 서명과 관리자 승인	YES	YES	PASS	WIT	witnessservice.ApproveLegacyIdentityRequiresExactRecoverySignedHistoryAndPersistsApproval
+M2.18	과거 백업 복원 시 Witness 재합류	YES	YES	PASS	WIT	@witness
+M3.01	독립 Discovery 서비스 재시작	YES	YES	PASS	NET	@witness
+M3.02	서명 광고 만료·재전송 차단	YES	YES	PASS	-	discovery.DirectoryPublishLookupPersistenceReplayAndExpiry
+M3.03	주소 metadata 기밀성과 맥락 결속	YES	YES	PASS	-	discoveryprotocol.AddressEnvelopeRoundTripAndContextBinding
+M3.04	두 Discovery 제공자 광고 수렴	YES	YES	PASS	NET	discovery.FederationPublishesToTwoProvidersAndMergesLatestSignedAdvertisement
+M3.05	암호화 signaling과 위임 검증	YES	YES	PASS	-	signalingprotocol.SignedEncryptedSignalRoundTripAndCurrentDelegation
+M3.06	상호 인증과 새 challenge	YES	YES	PASS	-	peerprotocol.MutualTranscriptBindsCurrentDelegatedNodesAndFreshChallenges
+M3.07	직접 WebRTC 전송	YES	YES	PASS	NET	@direct
+M3.08	TURN 강제 중계	YES	YES	PASS	TURN	@relay
+M3.09	현재 위임된 노드만 자동 연결	YES	YES	PASS	-	control-plane.PeerConnectionReconcilerDialsOnlyDelegatedRemoteNodesAndRotatesBatch
+M3.10	폐기된 피어 세션 종료	YES	YES	PASS	-	control-plane.PeerConnectionReconcilerDisconnectsRevokedAndWrongIdentitySessions
+M3.11	연결 종료 후 재접속	YES	YES	PASS	NET	peerapi.SessionManagerPersistentDisconnectRemovesAndAllowsReconnect
+M3.12	generation 전환 후 피어 재인증	YES	PARTIAL	OPEN	-	@handoff
+M3.13	generation 정지 시 기존 세션 폐기 및 재시작	YES	YES	PASS	-	peerapi.SessionManagerStopsAndRestartsAcrossGenerationHandoff
+M4.01	새 녹화의 독립 Archive ID	YES	YES	PASS	-	domain.NewArchiveIDIsValidAndIndependent
+M4.02	레거시 ID 결정적 매핑	YES	YES	PASS	-	archivesnapshot.LegacyArchiveIdentityUsesMigrationFallback
+M4.03	봉인된 로컬 미디어와 snapshot 결속	YES	YES	PASS	-	acquire.BuildArchiveSnapshotProjectsAndVerifiesStoredCanonicalBytes
+M4.04	불변 catalog 이력 추가	YES	YES	PASS	-	acquire.PersistArchiveSnapshotCreatesAppendOnlyCatalogChain
+M4.05	init-map 의미와 v1 읽기 호환	YES	YES	PASS	-	archivesnapshot.SnapshotV2BindsMediaToInitObjectAndRetainsV1ReadCompatibility
+M4.06	discontinuity 및 byte range 보존	YES	YES	PASS	-	archivesnapshot.SnapshotContentBindsDiscontinuityAndSourceByteRange
+M4.07	claim과 콘텐츠 식별자 분리	YES	YES	PASS	-	archivesnapshot.BuildSnapshotIsContentAddressedAndSeparatesClaimProvenance
+M4.08	두 저장소 전체 이력 및 원본 바이트 동일성	YES	YES	PASS	NODES	archivecatalog.IndependentStoresPreserveCompleteArchiveHistory
+M4.09	순환 snapshot 이력 거부	YES	YES	PASS	-	archivesnapshot.VerifyChainRejectsReusedContentIdentity
+M4.10	인증 피어의 head부터 최초 descriptor까지 이력 순회	YES	YES	PASS	NODES	peerapi.AuthenticatedPeerTransfersCompleteSnapshotHistory
+M5.01	원본 바이트의 객체 단위 암복호화	YES	YES	PASS	-	cryptoarchive.SnapshotDescriptorEncryptsAndRestoresStoredCanonicalBytes
+M5.02	객체 변조와 descriptor 불일치 거부	YES	YES	PASS	-	cryptoarchive.ChunkedObjectRejectsTamperingAndDescriptorMismatch
+M5.03	원본 노드 보호 DEK 재시작	YES	YES	PASS	-	replication.SourceArchiveDEKIsLocallyWrappedImmutableAndRestartable
+M5.04	복구 수신자 envelope 결속	YES	YES	PASS	-	cryptoarchive.EnvelopeWrapOpenAndAuthorityBinding
+M5.05	세션 키와 브라우저 상호운용	YES	YES	PASS	-	cryptoarchive.SessionDEKEnvelopeOpensSharedBrowserProtocolVector
+M5.06	Provider에 암호문 참조만 제공	YES	YES	PASS	-	replication.EncryptRestoreSnapshotPreservesOriginalBytesAndExposesCiphertextOnlyRefs
+M5.07	명시적 평문 복원 동의	YES	YES	PASS	-	server.RestoreRejectsAmbiguousPlaintextConsentBeforeAuthorityLookup
+M5.08	HTTPS 외 일회성 DEK 거부	YES	YES	PASS	-	server.ReplicaRestoreRequiresHTTPSBeforeHandlingOneTimeKey
+M5.09	복원본 불변성과 재시도	YES	YES	PASS	-	replication.RestoreCopyIsIdempotentDurableAndReadOnly
+M5.10	복원 게시 직전 권한 검사	YES	YES	PASS	-	replication.RestoreCopyRechecksAuthorityAndFinalGuardBeforePublication
+M5.11	Tombstone과 평문 게시 직렬화	YES	YES	PASS	-	lease.RestorePublicationSerializesWithConcurrentTombstone
+M5.12	손상 후 미완성 평문 제거	YES	YES	PASS	-	replication.RestoreSnapshotDiscardsPartialPlaintextAfterCiphertextCorruption
+M5.13	재시작 후 복원 임시 상태 회수	YES	YES	PASS	-	replication.RestoreRestartReapsOnlyUnlockedPrivateStages
+M5.14	전체 이력 재키잉 및 중단 재개	YES	YES	PASS	-	replication.RekeyArchiveHistoryKeepsGateInputsIncompleteAndResumesPartialWork
+M5.15	외부 암호문과 복구 키만으로 원본 복원	YES	YES	PASS	NODES	acquire.RC12EncryptedReplicaPreservesCanonicalPlaybackSemantics
+M5.16	로컬 VOD 복원 경로	YES	YES	PASS	-	server.ReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability
+M6.01	OwnerSubject 중복 생성과 fork 동결	YES	YES	PASS	-	authority.AuthorityStoreConcurrentInitialCreationFreezesFork
+M6.02	Archive Claim 선행과 영속화	YES	YES	PASS	-	authority.AuthorityStoreRequiresArchiveClaimBeforeGrantAndPersistsClaim
+M6.03	서로 다른 주체의 중복 Claim 직렬화	YES	YES	PASS	-	authority.AuthorityStoreSerializesArchiveClaimsAcrossSubjectsAndStores
+M6.04	위임 권한 축소	YES	YES	PASS	-	authority.CapabilityChainAllowsOnlyAttenuatedDelegation
+M6.05	기한·범위·행위·깊이 확대 거부	YES	YES	PASS	-	authority.CapabilityChainRejectsScopeTimeActionAndDepthEscalation
+M6.06	폐기 및 재시작 후 재검증	YES	YES	PASS	-	authority.AuthorityStorePersistsGrantRevocationAndRevalidatesOnRestart
+M6.07	상충 권한 이력 동결	YES	YES	PASS	NODES	authority.SynchronizeFederatedAuthorityFreezesValidCompetingSuccessors
+M6.08	OwnerSubject 동기화 지연과 만료	YES	YES	PASS	-	authority.SynchronizeFederatedAuthorityImportsCurrentHistoryAndFailsOnStaleMirror
+M6.09	모든 외부 명령의 개별 Capability 검사	YES	YES	PASS	-	peerprotocol.VerifyAndAuthorizeCommandRechecksCapabilityForEveryRequest
+M6.10	동시 replay 중 단 하나만 소비	YES	YES	PASS	-	peerprotocol.ReplayCacheAllowsExactlyOneConcurrentConsumer
+M6.11	로컬 RBAC와 글로벌 권한 분리	YES	YES	PASS	-	server.ReplicaInboxRouteRequiresRecordingReadPermission
+M6.12	다른 신원 간 재생 및 폐기	YES	YES	PASS	NODES	@cross
+M6.13	소유권 이전 후 이전 권한 무효화	YES	YES	PASS	-	authority.AuthorityStoreTransferPersistsEpochAndInvalidatesOldAuthority
+M6.14	전체 이력 재키잉 수신자 확인	YES	YES	PASS	NODES	@transfer
+M6.15	이전 재키잉 확인 재사용 거부	YES	YES	PASS	-	authority.RepeatedTransferRejectsPreviouslyAcknowledgedRekey
+M7.01	사용자 서명 복제 목표 영속화	YES	YES	PASS	-	authority.OwnerSubjectReplicationPolicyIsOwnerSignedBoundedAndDurable
+M7.02	권한과 용량에 따른 자동 제안	YES	YES	PASS	-	control-plane.ReplicaOfferPlannerHonorsBoundedPassAndProviderGrantScope
+M7.03	제안 중단 후 재시도	YES	YES	PASS	-	control-plane.ReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetryContinues
+M7.04	명시적 Provider 동의 후에만 자동 전송	YES	YES	PASS	-	control-plane.ReplicaTransferReconcilerResumesOnlyExplicitlyAcceptedLiveLeases
+M7.05	동시 예약의 quota 초과 차단	YES	YES	PASS	-	lease.ConcurrentProviderAcceptancesCannotExceedCapacity
+M7.06	재시작 후 미완료 예약 반영	YES	YES	PASS	-	lease.ProviderSpaceIncludesPendingWritesAcrossRestart
+M7.07	용량 고갈 후 재시도	YES	YES	PASS	FS	@quota
+M7.08	체크포인트 재개와 무결성	YES	YES	PASS	-	replication.CiphertextImportResumesFromDurableProviderCheckpoint
+M7.09	읽기 검증·활성화·재시작	YES	YES	PASS	-	lease.ReplicaLeaseTransferReadbackRestartRenewAndExpiry
+M7.10	읽기 검증 중 권한 상실 거부	YES	YES	PASS	-	lease.AuthorizationLostDuringReplicaReadback
+M7.11	승인된 계약 자동 갱신	YES	YES	PASS	-	replicacoordinator.ReplicaRenewalReconcilerBeginsOnlyOwnerApprovedDueRenewals
+M7.12	만료 뒤 전송 중단	YES	YES	PASS	-	lease.TransferRetryAtCommittedExpiryBeforeSweep
+M7.13	손상과 읽기 장애 구분	YES	YES	PASS	-	replication.CiphertextReadUncertaintyIsNotRepairEvidence
+M7.14	손상 교체 전 동의 및 상태 재확인	YES	YES	PASS	-	replication.RepairRechecksConsentAndObservedFileAfterStaging
+M7.15	유예 후 대체 Provider 계획	YES	YES	PASS	-	control-plane.ReplicaOfferPlannerRelocatesReadbackMismatchAfterFailureGrace
+M7.16	대체 Provider 동의 후 실제 재배치	UNKNOWN	UNKNOWN	OPEN	NODES	@relocate
+M7.17	서명된 삭제 결정과 보고 결속	YES	YES	PASS	-	lease.TombstoneForkFreezesAndDeletionReportBindsExactDecision
+M7.18	Tombstone ACK 실패 후 재전달	YES	YES	PASS	-	control-plane.ReplicaTombstoneDeliveryRetriesAfterAckPersistenceFailure
+M7.19	키 세대별 중단된 삭제 재개	YES	YES	PASS	-	replication.TombstoneRetryKeepsBundleIndex
+M7.20	다른 archive 공유 객체 보존	YES	YES	PASS	-	replication.EraseTombstonedArchiveRemovesPrivateReplicaAndPreservesSharedCiphertext
+M7.21	프레임별 크기 제한	YES	YES	PASS	-	peertransport.ChannelFrameBoundsFollowChannelClass
+M7.22	송신 큐 역압력·취소·종료 시 전송 억제	YES	YES	PASS	-	peertransport.SenderBackpressure
+M8.01	브라우저 신원·노드 관리	YES	YES	PASS	-	@identity
+M8.02	다중 노드 목록과 일관된 공급자 선택	YES	YES	PASS	-	@browse
+M8.03	권한 기반 수신함과 동의	YES	YES	PASS	-	@play
+M8.04	브라우저 검증·복호화·원격 재생	YES	YES	PASS	PHONE	@play
+M8.05	수신 기기 VOD seek	YES	YES	PASS	PHONE	@webkit
+M8.06	원격 트랙 선택	YES	YES	PASS	PHONE	@tracks
+M8.07	재생 중 네트워크 중단 후 재연결	YES	YES	PASS	NET	@resume
+M8.08	재생 중 권한 폐기·삭제 후 재시작	YES	YES	PASS	NODES	@play
+M8.09	하나의 연결된 분산 제품 전체 lifecycle	PARTIAL	PARTIAL	OPEN	NODES	@vertical
+M9.01	RC12 계정·세션·archive 보존	YES	YES	PASS	MIG	server.V02IdentityInitializationPreservesRC12LocalAccountsSessionsAndArchive
+M9.02	손상된 인증 DB에서 bootstrap 금지	YES	YES	PASS	-	server.V02IdentityInitializationDoesNotReopenBootstrapForCorruptRC12Auth
+M9.03	로그아웃 세션의 이행 후 재사용 거부	YES	YES	OPEN	-	@logout
+M9.04	설정과 HTTPS 인증서 보존	YES	YES	PASS	MIG	@upgrade
+M9.05	Plugin·Provider pin 보존	YES	YES	PASS	MIG	@upgrade
+M9.06	generation·재시작·활성 전후 복구	YES	YES	PASS	MIG	@upgrade
+M9.07	오프라인 백업 복원	YES	YES	PASS	MIG	@upgrade
+M9.08	UID/GID와 분리 마운트	YES	YES	PASS	FS	@mount
+M9.09	기존 archive의 명시적 OwnerSubject 전환	YES	YES	PASS	MIG	server.V02IdentityInitializationPreservesRC12LocalAccountsSessionsAndArchive
+M9.10	RC12 외부 플러그인 secret·비공개 설정 파일 보존	YES	YES	OPEN	MIG	@secrets
+M9.11	독립 보안 검토	NA	NA	NA	SEC	@review
+M9.12	동일 최종 SHA의 CI 전 게이트	NA	NA	OPEN	-	@ci

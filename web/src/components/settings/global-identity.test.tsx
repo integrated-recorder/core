@@ -919,6 +919,9 @@ describe('global identity account panel', () => {
     let queryClient = makeQueryClient()
     let panel = render(<QueryClientProvider client={queryClient}><GlobalIdentityPanel /></QueryClientProvider>)
 
+    await screen.findByText('복제 아카이브 삭제 결정')
+    expect(screen.queryByLabelText('소유한 아카이브에서 선택')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '삭제 결정 기록 및 전달' })).not.toBeInTheDocument()
     fireEvent.change(await screen.findByLabelText('암호화할 녹화 ID'), { target: { value: 'recording-retry' } })
     fireEvent.click(panelAction('봉인된 스냅샷 확인'))
     await waitFor(() => expect(screen.getByText(`${archiveID} · ${snapshotID} · 객체 3개`)).toBeInTheDocument())

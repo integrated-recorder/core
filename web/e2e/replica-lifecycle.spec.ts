@@ -415,6 +415,36 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
       const body: unknown = await denied.json().catch(() => null)
       expect(Boolean(body && typeof body === 'object' && 'error_code' in body && body.error_code === 'peer_session_not_connected')).toBe(true)
     }
+    // The new controller has no local Recording ID. Its own archive-wide
+    // grant can authorize a decision, never a claim about old providers.
+    const deletion = management.getByRole('group', { name: '아카이브 Capability 발급', exact: true })
+    await management.getByLabel('24개 복구 단어').fill(next.phrase)
+    await deletion.getByLabel('Archive ID', { exact: true }).fill(archiveID)
+    await deletion.getByLabel('대상 Identity 또는 Node ID').fill(next.nodeID)
+    for (const action of ['보기', '복제', '삭제 승인', '복호화 복원', '아카이브 키 회전']) {
+      await deletion.getByRole('checkbox', { name: action, exact: true }).setChecked(action === '복제' || action === '삭제 승인')
+    }
+    const [issued] = await Promise.all([
+      management.waitForResponse(r => new URL(r.url()).pathname === '/api/owner-authority/events' && r.request().method() === 'POST'),
+      deletion.getByRole('button', { name: '아카이브 Capability 발급', exact: true }).click(),
+    ])
+    expect(issued.status()).toBe(200)
+    await management.getByLabel('소유한 아카이브에서 선택').selectOption(archiveID)
+    await expect(management.getByLabel('대상 녹화 ID', { exact: true })).toHaveValue('')
+    management.once('dialog', dialog => dialog.accept())
+    const [decision] = await Promise.all([
+      management.waitForResponse(r => new URL(r.url()).pathname === '/api/replica-tombstones' && r.request().method() === 'POST'),
+      management.getByRole('button', { name: '삭제 결정 기록 및 전달', exact: true }).click(),
+    ])
+    expect(decision.status()).toBe(200)
+    expect(await decision.json()).toMatchObject({
+      archive_id: archiveID, local_decision: 'durable', physical_deletion_performed: false, peers: [],
+    })
+    await expect(management.getByText(/원격 복제본 삭제는 확인되지 않았습니다/u)).toBeVisible()
+    await management.reload()
+    const reopened = await management.request.get(new URL('/api/replica-leases', url).href)
+    expect(reopened.status()).toBe(200)
+    expect((await reopened.json()).tombstones).toContainEqual(expect.objectContaining({ archive_id: archiveID, frozen: false }))
   } finally {
     await recipient.context.close()
   }

@@ -244,6 +244,7 @@ export function GlobalIdentityPanel() {
   const client = useQueryClient()
   const authorization = useQuery(accountAuthorizationQuery)
   const mayManage = authorization.data?.permissions.includes('system.settings.manage') ?? false
+  const mayDeleteRecordings = authorization.data?.permissions.includes('recording.delete') ?? false
   const mayReadRecordings = authorization.data?.permissions.includes('recording.read') ?? false
   const status = useQuery({ ...globalIdentityQuery, enabled: mayManage })
   const forkChoices = useQuery({ ...globalIdentityForkChoicesQuery, enabled: mayManage && Boolean(status.data?.identity?.frozen) })
@@ -1248,10 +1249,10 @@ export function GlobalIdentityPanel() {
   const submitReplicaTombstone = () => run(async () => {
     const subject = selectedTombstoneSubject
     const grant = usableTombstoneGrants.find(item => item.grant_hash === tombstoneGrantHash) ?? usableTombstoneGrants[0]
-    if (!identity || identity.frozen || !ownNodeDelegated || !subject || !grant || !tombstoneArchiveID || window.location.protocol !== 'https:') {
+    if (!mayDeleteRecordings || !identity || identity.frozen || !ownNodeDelegated || !subject || !grant || !tombstoneArchiveID || window.location.protocol !== 'https:') {
       throw new Error(t('identity.tombstonePrerequisites'))
     }
-    if (!window.confirm(t('identity.tombstoneConfirm'))) return
+    if (!window.confirm(`${t('identity.tombstoneConfirm')}\n${tombstoneArchiveID}`)) return
     const result = await replicaTombstonesAPI.submit({
       owner_subject_id: subject.subject.subject_id,
       archive_id: tombstoneArchiveID,
@@ -1609,7 +1610,9 @@ export function GlobalIdentityPanel() {
   const usableIncomingReplicaGrants = selectedIncomingReplicaSubject?.grants.filter(item => !item.revoked && Date.parse(item.expires_at) > Date.now() &&
     item.archive_id === incomingReplicaArchiveID.trim() && (!item.snapshot_id || item.snapshot_id === incomingReplicaSnapshotID.trim()) &&
     item.audience.kind === 'node' && item.audience.id === localNodeID && item.actions.includes('archive.replicate')) ?? []
-  const tombstoneSubjects = controlledSubjects.filter(item => item.archive_ids.includes(tombstoneArchiveID))
+  const deletionSubjects = controlledSubjects.filter(item => !item.frozen)
+  const claimedArchives = [...new Set(deletionSubjects.flatMap(item => item.archive_ids.filter(id => !item.rekey_required_archives?.includes(id))))].sort()
+  const tombstoneSubjects = deletionSubjects.filter(item => item.archive_ids.includes(tombstoneArchiveID) && !item.rekey_required_archives?.includes(tombstoneArchiveID))
   const selectedTombstoneSubject = tombstoneSubjects.find(item => item.subject.subject_id === tombstoneSubjectID) ?? tombstoneSubjects[0]
   const usableTombstoneGrants = selectedTombstoneSubject?.grants.filter(item => !item.revoked && Date.parse(item.expires_at) > Date.now() &&
     item.archive_id === tombstoneArchiveID && !item.snapshot_id && item.audience.kind === 'node' && item.audience.id === localNodeID &&
@@ -1790,14 +1793,30 @@ export function GlobalIdentityPanel() {
         </div>
         <div className="space-y-3 border-t border-border pt-3">
           <div><p className="text-sm font-medium">{t('identity.tombstoneTitle')}</p><p className="text-xs text-muted-foreground">{t('identity.tombstoneHelp')}</p></div>
-          <label className="block space-y-1.5 text-sm">{t('identity.tombstoneRecording')}<Input value={tombstoneRecordingID} onChange={event => { setTombstoneRecordingID(event.target.value); setTombstoneArchiveID(''); setTombstoneResult(null) }} autoComplete="off" spellCheck={false} /></label>
-          <Button type="button" size="sm" variant="outline" disabled={pending || !tombstoneRecordingID.trim()} onClick={() => void resolveTombstoneArchive()}>{t('identity.tombstoneResolve')}</Button>
-          {tombstoneArchiveID && <p className="break-all text-xs font-mono">{tombstoneArchiveID}</p>}
-          {tombstoneSubjects.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.capabilitySubject')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={selectedTombstoneSubject?.subject.subject_id ?? ''} onChange={event => { setTombstoneSubjectID(event.target.value); setTombstoneGrantHash(''); setTombstoneResult(null) }}>{tombstoneSubjects.map(item => <option key={item.subject.subject_id} value={item.subject.subject_id}>{item.subject.subject_id}</option>)}</select></label>}
-          {usableTombstoneGrants.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.tombstoneCapability')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={tombstoneGrantHash || usableTombstoneGrants[0].grant_hash} onChange={event => { setTombstoneGrantHash(event.target.value); setTombstoneResult(null) }}>{usableTombstoneGrants.map(item => <option key={item.grant_hash} value={item.grant_hash}>{item.grant_hash}</option>)}</select></label>}
-          <Button type="button" variant="destructive" disabled={pending || !selectedTombstoneSubject || usableTombstoneGrants.length === 0 || window.location.protocol !== 'https:'} onClick={() => void submitReplicaTombstone()}>{t('identity.tombstoneSubmit')}</Button>
-          {window.location.protocol !== 'https:' && <p className="text-xs text-amber-700 dark:text-amber-400">{t('identity.replicaHTTPSRequired')}</p>}
-          {tombstoneResult && <div role="status" className="space-y-1 rounded bg-muted/40 p-2 text-xs"><p>{t('identity.tombstoneRecorded')}</p><p className="break-all font-mono">{tombstoneResult.archive_id} · epoch {tombstoneResult.deletion_epoch} · {tombstoneResult.tombstone_hash}</p><p>{t('identity.tombstoneNoPhysicalDelete')}</p>{tombstoneResult.peers.map(peer => <p key={peer.node_id} className="break-all">{peer.node_id} · {t(peer.status === 'durable_receipt' ? 'identity.tombstonePeerReceipt' : 'identity.tombstonePeerPending')}</p>)}</div>}
+          {mayDeleteRecordings && <>
+            <label className="block space-y-1.5 text-sm">{t('identity.tombstoneRecording')}<Input value={tombstoneRecordingID} onChange={event => { setTombstoneRecordingID(event.target.value); setTombstoneArchiveID(''); setTombstoneResult(null) }} autoComplete="off" spellCheck={false} /></label>
+            <Button type="button" size="sm" variant="outline" disabled={pending || !tombstoneRecordingID.trim()} onClick={() => void resolveTombstoneArchive()}>{t('identity.tombstoneResolve')}</Button>
+            {claimedArchives.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.tombstoneClaim')}
+              <select className="w-full min-w-0 rounded-md border border-input bg-background px-3 py-2"
+                disabled={pending} value={claimedArchives.includes(tombstoneArchiveID) ? tombstoneArchiveID : ''}
+                onChange={event => {
+                  setTombstoneRecordingID('')
+                  setTombstoneArchiveID(event.target.value)
+                  setTombstoneSubjectID('')
+                  setTombstoneGrantHash('')
+                  setTombstoneResult(null)
+                }}>
+                <option value="">{t('identity.tombstoneSelect')}</option>
+                {claimedArchives.map(id => <option key={id} value={id}>{id}</option>)}
+              </select>
+            </label>}
+            {tombstoneArchiveID && <p className="break-all text-xs font-mono">{tombstoneArchiveID}</p>}
+            {tombstoneSubjects.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.capabilitySubject')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={selectedTombstoneSubject?.subject.subject_id ?? ''} onChange={event => { setTombstoneSubjectID(event.target.value); setTombstoneGrantHash(''); setTombstoneResult(null) }}>{tombstoneSubjects.map(item => <option key={item.subject.subject_id} value={item.subject.subject_id}>{item.subject.subject_id}</option>)}</select></label>}
+            {usableTombstoneGrants.length > 0 && <label className="block space-y-1.5 text-sm">{t('identity.tombstoneCapability')}<select className="w-full rounded-md border border-input bg-background px-3 py-2" value={tombstoneGrantHash || usableTombstoneGrants[0].grant_hash} onChange={event => { setTombstoneGrantHash(event.target.value); setTombstoneResult(null) }}>{usableTombstoneGrants.map(item => <option key={item.grant_hash} value={item.grant_hash}>{item.grant_hash}</option>)}</select></label>}
+            <Button type="button" variant="destructive" disabled={pending || !selectedTombstoneSubject || usableTombstoneGrants.length === 0 || window.location.protocol !== 'https:'} onClick={() => void submitReplicaTombstone()}>{t('identity.tombstoneSubmit')}</Button>
+            {window.location.protocol !== 'https:' && <p className="text-xs text-amber-700 dark:text-amber-400">{t('identity.replicaHTTPSRequired')}</p>}
+            {tombstoneResult && <div role="status" className="space-y-1 rounded bg-muted/40 p-2 text-xs"><p>{t('identity.tombstoneRecorded')}</p><p className="break-all font-mono">{tombstoneResult.archive_id} · epoch {tombstoneResult.deletion_epoch} · {tombstoneResult.tombstone_hash}</p><p>{t('identity.tombstoneNoPhysicalDelete')}</p>{!tombstoneResult.peers.length && <p>{t('identity.tombstoneNoTargets')}</p>}{tombstoneResult.peers.map(peer => <p key={peer.node_id} className="break-all">{peer.node_id} · {t(peer.status === 'durable_receipt' ? 'identity.tombstonePeerReceipt' : 'identity.tombstonePeerPending')}</p>)}</div>}
+          </>}
           {(replicaState.data?.tombstones ?? []).length > 0 && <div className="space-y-2 border-t border-border pt-3" aria-live="polite"><p className="text-sm font-medium">{t('identity.tombstoneHistory')}</p>{replicaState.data?.tombstones.map(tombstone => {
             const acknowledged = new Set(tombstone.acknowledged_nodes)
             const providers = [...new Set((replicaState.data?.leases ?? []).filter(item => item.archive_id === tombstone.archive_id && item.provider_node_id !== localNodeID && identityNodeIDs.includes(item.provider_node_id)).map(item => item.provider_node_id))].sort()

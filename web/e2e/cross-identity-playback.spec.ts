@@ -1,3 +1,4 @@
+import { verifyEncryptedTrackSwitch } from './encrypted-track-switch'
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
@@ -183,7 +184,7 @@ test('same-host process fixture: distinct identities authorize Pion peer playbac
       if (path.includes('/snapshots/') && path.includes('/objects/')) ciphertextResponses.push({ path, status: response.status() })
     })
     await page.getByRole('button', { name: '스냅샷 목록 불러오기' }).click()
-    await expect(page.getByText(/스냅샷 1 · 객체 4개/u)).toBeVisible()
+    await expect(page.getByText(/스냅샷 1 · 객체 8개/u)).toBeVisible()
     const passkeyResponses: Array<{ operation: string; status: number }> = []
     const observePasskeyResponse = (response: import('@playwright/test').Response) => {
       const path = new URL(response.url()).pathname
@@ -243,9 +244,7 @@ test('same-host process fixture: distinct identities authorize Pion peer playbac
     })
     expect(result.duration).toBeGreaterThan(2.5)
     expect(result.currentTime).toBeGreaterThan(2)
-    expect(ciphertextResponses).toHaveLength(4)
-    expect(ciphertextResponses.every(response => response.status === 200)).toBe(true)
-    expect(new Set(ciphertextResponses.map(response => response.path)).size).toBe(4)
+    await verifyEncryptedTrackSwitch(page, ciphertextResponses)
 
     // Revoke on B with a normal signed event, then make A fetch and apply the
     // current agreed authority history. A's production capabilities API must

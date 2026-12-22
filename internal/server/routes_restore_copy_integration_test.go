@@ -69,16 +69,14 @@ func (w *restorePublicationWitness) Lookup(ctx context.Context, kind identitywit
 	return identitywitness.Checkpoint{SubjectKind: kind, SubjectID: subject, Sequence: sequence, HeadHash: head, ExpiresAt: now.Add(time.Minute).Format(time.RFC3339)}, nil, nil
 }
 
-type restoreRouteSource struct {
-	coordinate archiveindex.Coordinate
-	payload    []byte
-}
+type restoreRouteSource map[archiveindex.Coordinate][]byte
 
 func (s restoreRouteSource) OpenCanonical(_ context.Context, coordinate archiveindex.Coordinate) (io.ReadCloser, error) {
-	if coordinate != s.coordinate {
+	payload, ok := s[coordinate]
+	if !ok {
 		return nil, io.EOF
 	}
-	return io.NopCloser(bytes.NewReader(s.payload)), nil
+	return io.NopCloser(bytes.NewReader(payload)), nil
 }
 
 type restoreRouteEncryptAuthorizer struct{}
@@ -104,14 +102,23 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 		t.Fatal(err)
 	}
 	inventory.ArchiveID = archiveID
-	coordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: "main", SourceEpoch: 1, DiscontinuitySequence: 1, Sequence: 1, Kind: archiveindex.ObjectMedia}
-	digest := sha256.Sum256(payload)
-	if _, err := archiveindex.ApplyClaim(&inventory, archiveindex.ClaimInput{
-		Coordinate: coordinate, ClaimID: "restore-route-fixture", Source: archiveindex.ClaimLiveOrigin,
-		AcquiredAt: time.Now().UTC(), PayloadPath: "recordings/source/segment.ts", Size: int64(len(payload)),
-		SHA256: hex.EncodeToString(digest[:]), Verification: archiveindex.VerificationVerified, Duration: 2,
-	}); err != nil {
-		t.Fatal(err)
+	source := restoreRouteSource{}
+	tracks := []string{"main", "second"}
+	for index, track := range tracks {
+		data := payload
+		if index == 1 {
+			data = []byte("second-track")
+		}
+		coordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: track, SourceEpoch: 1, DiscontinuitySequence: 1, Sequence: 1, Kind: archiveindex.ObjectMedia}
+		source[coordinate] = data
+		digest := sha256.Sum256(data)
+		if _, err := archiveindex.ApplyClaim(&inventory, archiveindex.ClaimInput{
+			Coordinate: coordinate, ClaimID: "restore-route-" + track, Source: archiveindex.ClaimLiveOrigin,
+			AcquiredAt: time.Now().UTC(), PayloadPath: "recordings/source/" + track + ".ts", Size: int64(len(data)),
+			SHA256: hex.EncodeToString(digest[:]), Verification: archiveindex.VerificationVerified, Duration: 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	snapshot, err := archivesnapshot.Build(inventory, 1, "")
 	if err != nil {
@@ -133,7 +140,7 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 		if err := cipherStore.PersistSnapshot(snapshot); err != nil {
 			t.Fatalf("persist snapshot descriptor: %v", err)
 		}
-		bundle, err := cipherStore.EncryptSnapshot(ctx, snapshot, restoreRouteSource{coordinate: coordinate, payload: payload}, dek, 1, replication.Authorization{
+		bundle, err := cipherStore.EncryptSnapshot(ctx, snapshot, source, dek, 1, replication.Authorization{
 			SubjectID: "os_AAAAAAAAAAAAAAAAAAAAAA", Actor: actor,
 			Chain: []authority.SignedGrant{{Grant: authority.Grant{SubjectID: "os_AAAAAAAAAAAAAAAAAAAAAA"}}}, Verifier: restoreRouteEncryptAuthorizer{},
 		})
@@ -426,7 +433,7 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 		}
 		reply := httptest.NewRecorder()
 		handler.ServeHTTP(reply, authenticatedIdentityRequest(http.MethodPost, "https://recorder.example.com/api/replica-restores", string(body), login))
-		if erased.CiphertextRemoved != 1 || erased.BundleFilesRemoved != 1 {
+		if erased.CiphertextRemoved != 2 || erased.BundleFilesRemoved != 1 {
 			t.Fatalf("replica cleanup did not complete during staging: objects=%d bundles=%d", erased.CiphertextRemoved, erased.BundleFilesRemoved)
 		}
 		reopened, err := lease.Open(options)
@@ -627,8 +634,29 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 	if list.Code != http.StatusOK || !bytes.Contains(list.Body.Bytes(), []byte(restored.RecordingID)) || bytes.Contains(list.Body.Bytes(), []byte("data_key")) {
 		t.Fatalf("restored copy list status=%d body=%s", list.Code, list.Body.String())
 	}
-	if len(bundle.Objects) != 1 {
+	if len(bundle.Objects) != 2 {
 		t.Fatalf("fixture bundle object count=%d", len(bundle.Objects))
+	}
+	for index, binding := range bundle.Objects {
+		want, ok := source[binding.Coordinate]
+		if !ok || binding.Coordinate.TrackID != tracks[index] {
+			t.Fatal("unexpected snapshot track order")
+		}
+		relative := fmt.Sprintf("playlists/track-%03d.m3u8", index+1)
+		if !strings.Contains(playlist.Body.String(), relative) {
+			t.Fatal("track missing")
+		}
+		recBase := "https://recorder.example.com/api/restored-archives/" + restored.RecordingID + "/play/"
+		pl := httptest.NewRecorder()
+		handler.ServeHTTP(pl, authenticatedIdentityRequest(http.MethodGet, recBase+relative, "", login))
+		if pl.Code != 200 || !strings.Contains(pl.Body.String(), "../objects/"+binding.ObjectID+".payload") || strings.Count(pl.Body.String(), "#EXTINF:") != 1 {
+			t.Fatal("track binding mismatch")
+		}
+		asset := httptest.NewRecorder()
+		handler.ServeHTTP(asset, authenticatedIdentityRequest(http.MethodGet, recBase+"objects/"+binding.ObjectID+".payload", "", login))
+		if asset.Code != 200 || !bytes.Equal(asset.Body.Bytes(), want) {
+			t.Fatal("unexpected restored bytes")
+		}
 	}
 	objectPath := "/api/restored-archives/" + restored.RecordingID + "/play/objects/" + bundle.Objects[0].ObjectID + ".payload"
 	t.Run("local playback rechecks read permission independently of export", func(t *testing.T) {
@@ -688,7 +716,7 @@ func TestReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability(t
 		}
 	}
 	manifest, err := restoreCopies.Get(context.Background(), restored.RecordingID)
-	if err != nil || len(manifest.Objects) != 1 {
+	if err != nil || len(manifest.Objects) != 2 {
 		t.Fatalf("read restored manifest: %v", err)
 	}
 	damaged := bytes.Clone(payload)

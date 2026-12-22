@@ -1,3 +1,4 @@
+import { verifyEncryptedTrackSwitch } from './encrypted-track-switch'
 import { expect, test } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
@@ -315,27 +316,7 @@ test('real Go backend: recoverable identity, independent Node enrollment and rev
   })
   expect(playedAndSought.duration).toBeGreaterThan(2.5)
   expect(playedAndSought.currentTime).toBeGreaterThan(2)
-  expect(ciphertextResponses).toHaveLength(4)
-  expect(ciphertextResponses.every(response => response.status === 200)).toBe(true)
-  expect(new Set(ciphertextResponses.map(response => response.path)).size).toBe(4)
-
-  // The second track has the same clear bytes, but different signed
-  // coordinates. A stale player or clear-byte cache must not satisfy this.
-  const tracks = page.getByRole('combobox', { name: '트랙', exact: true })
-  await expect(tracks).toHaveValue('main')
-  const initialPaths = new Set(ciphertextResponses.map(response => response.path))
-  const source = await video.evaluate(element => element.currentSrc)
-  await tracks.selectOption('second')
-  await expect(tracks).toHaveValue('second')
-  await expect.poll(() => video.evaluate((element, previous) =>
-    element.currentSrc !== previous && !element.error && !element.seeking &&
-    element.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
-    Math.abs(element.currentTime - 2.2) < 0.15, source)).toBe(true)
-  const switched = ciphertextResponses.slice(4)
-  expect(switched.length).toBeGreaterThanOrEqual(2)
-  expect(switched.every(response => response.status === 200 && !initialPaths.has(response.path))).toBe(true)
-  await video.evaluate(element => element.play())
-  await expect.poll(() => video.evaluate(element => element.currentTime)).toBeGreaterThan(2.4)
+  await verifyEncryptedTrackSwitch(page, ciphertextResponses)
 
   await page.goto('/account/security')
   await page.getByLabel('24개 복구 단어').fill(recoveryPhrase)

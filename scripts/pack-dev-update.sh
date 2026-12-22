@@ -76,9 +76,23 @@ def publish_no_replace(source, destination):
     else:
         raise ValueError("atomic no-replace directory publication is unsupported on this host")
     if result != 0:
-        raise ValueError("cannot publish bundle without replacing an existing destination")
+        raise ValueError(f"cannot publish bundle without replacement (errno {ctypes.get_errno()})")
     fd = os.open(destination.parent, os.O_RDONLY)
     try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish_package(package, destination):
+    # Linux needs owner write permission to update ".." across parents.
+    # Keep the staging directory private through rename and expose only
+    # the already complete package via its original directory descriptor.
+    fd = os.open(package, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, 0o700)
+        publish_no_replace(package, destination)
+        os.fchmod(fd, 0o555)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -176,12 +190,7 @@ def main():
                 del key
             for entry in package.iterdir():
                 entry.chmod(0o555 if entry.name.startswith(tuple(role + "-" for role in ROLES)) else 0o444)
-            package.chmod(0o555)
-            try:
-                publish_no_replace(package, destination)
-            finally:
-                if package.exists():
-                    package.chmod(0o700)
+            publish_package(package, destination)
             print("Published development bundle:", destination)
         finally:
             if container:

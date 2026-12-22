@@ -45,6 +45,17 @@ class DevPackTests(unittest.TestCase):
             namespace["publish_no_replace"](source, target)
             self.assertTrue(target.is_dir())
 
+    def test_publish_across_parents_exposes_only_completed_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            inbox = pathlib.Path(root)
+            package = inbox / ".stage" / "package"
+            package.mkdir(parents=True)
+            package.chmod(0o555)
+            target = inbox / ("a" * 40)
+            namespace["publish_package"](package, target)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o555)
+            self.assertFalse(package.exists())
+
     def test_ci_requires_exact_official_success(self):
         import json
         sha = "a" * 40

@@ -122,6 +122,13 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/setup-node@v4
+        if: contains(github.event.head_commit.message, 'Test-Stable-Web:')
+        with:
+          node-version: 22
+      - name: Install browser test dependencies for the stable web transition
+        if: contains(github.event.head_commit.message, 'Test-Stable-Web:')
+        run: npm --prefix web ci
       - name: Verify NFSv4 archive checks and NFSv3 named-volume installer upgrade
         env:
           IR_RUNNER_KIND: ${{ runner.environment }}

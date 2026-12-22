@@ -1576,6 +1576,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def install(args: argparse.Namespace) -> None:
     install_dir = absolute_path(args.install_dir, "installation directory") if args.install_dir else default_install_dir().resolve(strict=False)
+    if (install_dir / "compose.before-stable-0.2.0.yaml").exists():
+        raise InstallError("Stable web transition configured. Preserve the active trust keys and compose.yaml. "
+                           "Use prepare-stable-web.py to resume the transition.")
     metadata_path = install_dir / "deployment.json"
     pending_path = install_dir / "deployment.pending.json"
     current = load_metadata(metadata_path)

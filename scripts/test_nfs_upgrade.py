@@ -65,6 +65,13 @@ class NFSUpgrade(unittest.TestCase):
             selected = subprocess.check_output([
                 "git", "log", "-1", "--format=%(trailers:key=Test-Signed-App,valueonly)"
             ], text=True).strip()
+            trailer = subprocess.check_output([
+                "git", "log", "-1", "--format=%(trailers:key=Test-Stable-Web,valueonly)"
+            ], text=True).strip()
+            self.assertIn(trailer, ("", "0.2.0"))
+            if trailer:
+                candidate = "774db3d050190013d27d1119e7b98a2a023bc313"
+            self.assertFalse(trailer and selected)
             extra = []
             if selected:
                 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -245,6 +252,39 @@ class NFSUpgrade(unittest.TestCase):
                             verify_mount_and_state(restarted)
                             fixtures.check_upgrade_vod(self, port, viewer_cookie)
                         print("NFSv3 signed application pin, activation and restart PASS", flush=True)
+                    if trailer:
+                        stable = "46f5f4b092755bfd9bcc08e7f8b45bb40376c866"
+                        before = fixtures.generation_pins(fixtures.active_generation(restarted)[1])
+                        subprocess.run(["python3", "scripts/prepare-stable-web.py", "--install-dir", str(app)],
+                                       check=True)
+                        install.run(install.compose_command(app / "compose.yaml", "up", "-d", "--no-build",
+                                                            "--pull", "never", "--wait", "--wait-timeout", "180",
+                                                            "archiver"))
+                        restarted = fixtures.compose_container(app)
+                        verify_mount_and_state(restarted)
+                        env = dict(os.environ, IR_TEST_OWNER_COOKIE=owner,
+                                   IR_TEST_ORIGIN=f"http://127.0.0.1:{port}", IR_TEST_STABLE_COMMIT=stable)
+                        subprocess.run(["node", "scripts/test-stable-web-update.mjs"], check=True, env=env)
+                        activated = fixtures.active_generation(restarted)[0]["active_generation_id"]
+                        for attempt in range(2):
+                            if attempt:
+                                fixtures.docker(["restart", restarted])
+                                install.run(install.compose_command(app / "compose.yaml", "up", "-d", "--no-recreate",
+                                                                   "--wait", "--wait-timeout", "180", "archiver"))
+                            status = fixtures.installed_api(port, owner, "/api/runtime/update")
+                            self.assertEqual(status["host"]["commit"], candidate)
+                            for role in ("active_control", "default_engine"):
+                                self.assertEqual(status[role]["id"], activated)
+                            for role in ("application", "active_control", "default_engine"):
+                                self.assertEqual(status[role]["commit"], stable)
+                            self.assertEqual(status["application"]["version"], "0.2.0")
+                            self.assertEqual(fixtures.generation_pins(fixtures.active_generation(restarted)[1])[1:],
+                                             before[1:])
+                            verify_mount_and_state(restarted)
+                            fixtures.assert_storage_pin(self, restarted, before[1])
+                            fixtures.run_upgrade_archive_fixture(self, restarted, "verify", before[1])
+                            fixtures.check_upgrade_vod(self, port, viewer_cookie)
+                        print("NFSv3 stable web update and restart PASS", flush=True)
                     fixtures.check_viewer_relogin(port, viewer, viewer_cookie, accounts["viewer"][0])
                 finally:
                     for path in (app / "compose.yaml", app / "compose.pending.yaml"):

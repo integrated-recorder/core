@@ -132,7 +132,7 @@ func checkUpgradeRecovery(t *testing.T, root string, create bool) {
 		t.Fatalf("recovered bytes changed: %v", err)
 	}
 	id := restoredCopyRecordingID(archiveID, stored.SnapshotID)
-	published, err := copies.loadAndVerify(copies.copyPath(id), id, archiveID, stored.SnapshotID, stored)
+	published, err := copies.loadAndVerify(copies.publishedPath(id), id, archiveID, stored.SnapshotID, stored)
 	if err != nil || !equalRestoreContent(published, manifest) {
 		t.Fatalf("published upgrade copy changed: %v", err)
 	}

@@ -1043,6 +1043,7 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 type dashboardResponse struct {
+	CapacityKnown         bool               `json:"capacity_known"`
 	ActiveRecordingsCount int                `json:"active_recordings_count"`
 	CompletedLast24Hours  int                `json:"completed_last_24h"`
 	InterruptedLast24H    int                `json:"interrupted_last_24h"`
@@ -1079,6 +1080,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	cutoff := now.Add(-24 * time.Hour)
 	result := dashboardResponse{
+		CapacityKnown:   stats.CapacityKnown,
 		RecordingsTotal: len(items), ArchiveBytes: stats.RecordingBytes, ArchiveBytesKnown: false,
 		CanonicalPayloadBytes: stats.CanonicalPayloadBytes, StatisticsStatus: stats.Status, UnavailableFields: unavailable,
 		FilesystemTotalBytes: stats.FilesystemTotalBytes, FilesystemFreeBytes: stats.FilesystemAvailableBytes,

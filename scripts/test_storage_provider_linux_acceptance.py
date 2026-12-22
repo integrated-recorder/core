@@ -2024,6 +2024,15 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     # The Control Plane was started without a Node Key. Create it
                     # through the migrated RC12 session while witnesses are offline.
                     port = int(candidate_metadata["port"])
+                    # The pinned RC12 writer has no capacity operation. The
+                    # new bundled helper must still report its archive mount.
+                    fs = installed_api(port, owner_cookie, "/api/system/storage")
+                    dashboard = installed_api(port, owner_cookie, "/api/dashboard")
+                    self.assertTrue(fs["capacity_known"] and dashboard["capacity_known"])
+                    self.assertGreater(fs["filesystem_total_bytes"], 0)
+                    self.assertEqual(fs["filesystem_total_bytes"], dashboard["filesystem_total_bytes"])
+                    self.assertLessEqual(fs["filesystem_used_bytes"] + fs["filesystem_available_bytes"],
+                                         fs["filesystem_total_bytes"])
                     check_pinned_https(candidate_container, candidate_metadata, owner_cookie, certificate, active_id)
                     self.assertEqual(installed_api(port, owner_cookie, "/api/node-identity/status"),
                                      {"created": False, "node": None})

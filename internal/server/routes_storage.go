@@ -69,6 +69,8 @@ type storageMetricsResponse struct {
 }
 
 type setupStorageTestResponse struct {
+	TotalBytes     *uint64 `json:"total_bytes,omitempty"`
+	UsedBytes      *uint64 `json:"used_bytes,omitempty"`
 	Status         string  `json:"status"`
 	CapacityKnown  bool    `json:"capacity_known"`
 	FreeBytes      *uint64 `json:"free_bytes,omitempty"`
@@ -86,6 +88,8 @@ func (s *Server) setupStorageTest(w http.ResponseWriter, _ *http.Request) {
 	probe := s.storage.RunSetupProbe()
 	response.CapacityKnown = probe.CapacityKnown
 	if probe.CapacityKnown {
+		response.TotalBytes = &probe.TotalBytes
+		response.UsedBytes = &probe.UsedBytes
 		freeBytes := probe.FreeBytes
 		response.FreeBytes = &freeBytes
 	}

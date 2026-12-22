@@ -1,0 +1,20 @@
+import { render, screen } from '@testing-library/react'
+import { describe, expect, it } from 'vitest'
+import { FilesystemCapacity } from './filesystem-capacity'
+
+describe('filesystem capacity', () => {
+  it('shows reported filesystem values and uses reported usage for progress', () => {
+    render(<FilesystemCapacity known total={1024} used={512} available={400} />)
+    expect(screen.getByText('1.00 KB')).toBeInTheDocument()
+    expect(screen.getByText('512 B')).toBeInTheDocument()
+    expect(screen.getByText('400 B')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar')).toHaveAttribute('value', '512')
+  })
+
+  it('does not show zero capacity or progress when unavailable', () => {
+    render(<FilesystemCapacity known={false} total={0} used={0} available={0} />)
+    expect(screen.getByText(/용량 알 수 없음/)).toBeInTheDocument()
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+    expect(screen.queryByText('0 B')).not.toBeInTheDocument()
+  })
+})

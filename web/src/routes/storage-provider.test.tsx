@@ -51,7 +51,7 @@ describe('storage information architecture', () => {
       const url = String(input)
       calls.push({ url, method: 'GET' })
       if (url === '/api/runtime/storage/provider') return new Response(JSON.stringify(status()), { status: 200, headers: { 'content-type': 'application/json' } })
-      if (url === '/api/system/storage') return new Response(JSON.stringify({ recordings_bytes: 0, filesystem_total_bytes: 0, filesystem_used_bytes: 0, filesystem_available_bytes: 0, recording_count: 0, segment_count: 0, init_segment_count: 0, manifest_count: 0 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url === '/api/system/storage') return new Response(JSON.stringify({ recordings_bytes: 0, recordings_bytes_known: false, canonical_payload_bytes: 1024, unavailable_fields: ['recording_archive_bytes'], filesystem_total_bytes: 0, filesystem_used_bytes: 0, filesystem_available_bytes: 0, recording_count: 0, segment_count: 0, init_segment_count: 0, manifest_count: 0 }), { status: 200, headers: { 'content-type': 'application/json' } })
       return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
     })
 
@@ -59,6 +59,9 @@ describe('storage information architecture', () => {
     expect(await screen.findByRole('heading', { name: '저장소' })).toBeInTheDocument()
     expect(await screen.findByText('Local Storage')).toBeInTheDocument()
     expect(screen.getByText('Fixture Storage')).toBeInTheDocument()
+    expect(await screen.findByText('IR 정규 페이로드 크기')).toBeInTheDocument()
+    expect(screen.getByText('1.00 KB')).toBeInTheDocument()
+    expect(screen.queryByText('녹화 보관 데이터')).not.toBeInTheDocument()
     expect(screen.getByRole('link', { name: /저장소 인스턴스/ })).toHaveAttribute('href', '/storage/locations')
     expect(screen.getByRole('link', { name: /플러그인/ })).toHaveAttribute('href', '/plugins')
     expect(screen.queryByLabelText('Endpoint')).not.toBeInTheDocument()

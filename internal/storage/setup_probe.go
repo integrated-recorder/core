@@ -12,6 +12,8 @@ import (
 )
 
 type SetupProbeResult struct {
+	TotalBytes       uint64
+	UsedBytes        uint64
 	FreeBytes        uint64
 	CapacityKnown    bool
 	WritePassed      bool
@@ -87,7 +89,8 @@ func (s *Store) RunSetupProbe() SetupProbeResult {
 		if err := ProbePhysicalObjectStore(context.Background(), backend.objects); err != nil {
 			return SetupProbeResult{}
 		}
-		return SetupProbeResult{WritePassed: true, DurabilityPassed: true}
+		capacity, known := backend.capacity()
+		return SetupProbeResult{WritePassed: true, DurabilityPassed: true, CapacityKnown: known, TotalBytes: capacity.TotalBytes, UsedBytes: capacity.UsedBytes, FreeBytes: capacity.AvailableBytes}
 	case *LocalFilesystemBackend:
 		if backend == nil {
 			return SetupProbeResult{}
@@ -105,14 +108,14 @@ func (b *LocalFilesystemBackend) runSetupProbeResult() SetupProbeResult {
 	b.setupProbeMu.Lock()
 	defer b.setupProbeMu.Unlock()
 	var fs syscall.Statfs_t
-	if err := syscall.Statfs(b.root, &fs); err != nil || fs.Bsize <= 0 {
+	if err := syscall.Statfs(filepath.Join(b.root, "recordings"), &fs); err != nil || fs.Bsize <= 0 {
 		return SetupProbeResult{}
 	}
 	capacity, valid := capacityFromBlocks(uint64(fs.Blocks), uint64(fs.Bfree), uint64(fs.Bavail), uint64(fs.Bsize))
 	if !valid {
 		return SetupProbeResult{}
 	}
-	result := SetupProbeResult{FreeBytes: capacity.AvailableBytes, CapacityKnown: true}
+	result := SetupProbeResult{TotalBytes: capacity.TotalBytes, UsedBytes: capacity.UsedBytes, FreeBytes: capacity.AvailableBytes, CapacityKnown: true}
 	writePassed, durabilityPassed := b.runSetupProbe()
 	result.WritePassed = writePassed
 	result.DurabilityPassed = durabilityPassed

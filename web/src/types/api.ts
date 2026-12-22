@@ -162,12 +162,12 @@ export type AdapterConfig = {
 }
 export type Dashboard = {
   active_recordings_count: number; completed_last_24h: number; interrupted_last_24h: number; recordings_total: number;
-  segments_total: number; gaps_total: number; archive_bytes: number; archive_bytes_known?: boolean; statistics_status?: 'complete' | 'partial'; unavailable_fields?: string[];
-  filesystem_total_bytes: number; filesystem_free_bytes: number; filesystem_used_bytes: number;
+  segments_total: number; gaps_total: number; archive_bytes: number; archive_bytes_known?: boolean; canonical_payload_bytes?: number; statistics_status?: 'complete' | 'partial'; unavailable_fields?: string[];
+  capacity_known?: boolean; filesystem_total_bytes: number; filesystem_free_bytes: number; filesystem_used_bytes: number;
   integrity: Record<string, number>; adapters: Record<string, number>; export_available: boolean; recent_recordings: RecordingSummary[]; active_recordings: RecordingSummary[];
   watches?: { total: number; enabled: number; recording: number; offline: number; backoff: number; attention_required: number }
 }
-export type StorageInfo = { archive_root: string; filesystem_total_bytes: number; filesystem_used_bytes: number; filesystem_available_bytes: number; recordings_bytes: number | null; recordings_bytes_known?: boolean; recording_count: number; segment_count: number; init_segment_count: number; manifest_count: number; statistics_status?: 'complete' | 'partial'; unavailable_fields?: string[] }
+export type StorageInfo = { capacity_known?: boolean; archive_root: string; filesystem_total_bytes: number; filesystem_used_bytes: number; filesystem_available_bytes: number; recordings_bytes: number | null; recordings_bytes_known?: boolean; canonical_payload_bytes?: number; recording_count: number; segment_count: number; init_segment_count: number; manifest_count: number; statistics_status?: 'complete' | 'partial'; unavailable_fields?: string[] }
 export type StoragePool = {
   id: string; display_name: string; kind: string; role: string; health: string;
   capacity_known: boolean;
@@ -424,6 +424,8 @@ export type InstallationStatus = {
 export type SetupStorageTest = {
   status: 'ready' | 'warning' | 'error'
   capacity_known: boolean
+  total_bytes?: number
+  used_bytes?: number
   free_bytes?: number
   write_test: 'passed' | 'failed'
   durability_test: 'passed' | 'failed'

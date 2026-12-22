@@ -253,6 +253,17 @@ describe('first-run setup flow', () => {
     expect(screen.getAllByText('정상').length).toBeGreaterThan(0)
   })
 
+  it('shows reported total, used and available filesystem capacity during setup', async () => {
+    mocks.status.mockResolvedValue(status('setup_in_progress'))
+    mocks.session.mockResolvedValue(session(true))
+    mocks.storageTest.mockResolvedValue({ ...storagePassed, total_bytes: 1024, used_bytes: 512, free_bytes: 400 })
+    renderSetup()
+    fireEvent.click(await screen.findByRole('button', { name: '저장소 검사 실행' }))
+    expect(await screen.findByText('1.00 KB')).toBeInTheDocument()
+    expect(screen.getByText('512 B')).toBeInTheDocument()
+    expect(screen.getByText('400 B')).toBeInTheDocument()
+  })
+
   it('shows unknown provider capacity as a warning and still permits setup completion', async () => {
     mocks.status.mockResolvedValue(status('setup_in_progress'))
     mocks.session.mockResolvedValue(session(true))

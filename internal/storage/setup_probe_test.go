@@ -1,11 +1,15 @@
 package storage
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/integrated-recorder/core/internal/storageproto"
 )
 
 func TestRunSetupProbeRepeatsAndRunsConcurrentlyWithoutResidue(t *testing.T) {
@@ -156,5 +160,80 @@ func TestStorageOpenCleansOnlyStaleSetupProbeDirectories(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(outside, "keep")); err != nil || string(data) != "safe" {
 		t.Fatalf("cleanup touched symlink target: data=%q err=%v", data, err)
+	}
+}
+
+type capacityObjects struct {
+	*memoryPhysicalObjects
+	read func(context.Context) (storageproto.Capacity, error)
+}
+
+func (c capacityObjects) Capacity(ctx context.Context) (storageproto.Capacity, error) {
+	return c.read(ctx)
+}
+
+func TestObjectCapacityProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fs    storageproto.Capacity
+		err   error
+		known bool
+	}{
+		{"reserved", storageproto.Capacity{Blocks: 10, Free: 4, Available: 3, BlockSize: 4096}, nil, true},
+		{"invalid", storageproto.Capacity{Blocks: 10, Free: 4, Available: 5, BlockSize: 4096}, nil, false},
+		{"failed", storageproto.Capacity{Blocks: 10, Free: 4, Available: 3, BlockSize: 4096}, os.ErrPermission, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := capacityObjects{newMemoryPhysicalObjects(), func(context.Context) (storageproto.Capacity, error) { return tc.fs, tc.err }}
+			store, err := NewWithObjectStore(t.TempDir(), objects)
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe := store.RunSetupProbe()
+			stats, err := store.StorageCapacityStats()
+			pool := store.PoolMetrics()
+			if err != nil || !probe.WritePassed || !probe.DurabilityPassed || probe.CapacityKnown != tc.known || stats.CapacityKnown != tc.known || pool.CapacityKnown != tc.known {
+				t.Fatalf("inconsistent capacity %+v %+v", probe, stats)
+			}
+			if tc.known && (probe.TotalBytes != 40960 || probe.UsedBytes != 24576 || probe.FreeBytes != 12288 || pool.Capacity.UsageRatio != 0.6) {
+				t.Fatalf("unexpected counters %+v", probe)
+			}
+		})
+	}
+}
+
+func TestCapacityTimeoutDoesNotBlockArchiveWriter(t *testing.T) {
+	started := make(chan struct{})
+	objects := capacityObjects{newMemoryPhysicalObjects(), func(ctx context.Context) (storageproto.Capacity, error) {
+		close(started)
+		<-ctx.Done()
+		return storageproto.Capacity{}, ctx.Err()
+	}}
+	store, err := NewWithObjectStore(t.TempDir(), objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan StorageStats, 1)
+	go func() { stats, _ := store.StorageCapacityStats(); result <- stats }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("capacity not requested")
+	}
+	if err := store.CreateRecording(stoppedRecording("22222222222222222222222222222222")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-result:
+		t.Fatal("archive write waited for telemetry timeout")
+	default:
+	}
+	select {
+	case stats := <-result:
+		if stats.CapacityKnown {
+			t.Fatal("timeout yielded capacity")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("probe not bounded")
 	}
 }

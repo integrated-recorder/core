@@ -335,3 +335,12 @@ func reflectValueEqual(left, right any) bool {
 	rightJSON, rightErr := json.Marshal(right)
 	return leftErr == nil && rightErr == nil && bytes.Equal(leftJSON, rightJSON)
 }
+
+// Capacity is the optional storage.local read-only telemetry reply. It is
+// separate from v1 object operations and does not change descriptor identity.
+type Capacity struct {
+	Blocks    uint64 `json:"blocks"`
+	Free      uint64 `json:"free"`
+	Available uint64 `json:"available"`
+	BlockSize uint64 `json:"block_size"`
+}

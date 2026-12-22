@@ -2,6 +2,7 @@ package storage
 
 import (
 	"math"
+	"path/filepath"
 	"sort"
 	"sync"
 	"syscall"
@@ -305,7 +306,7 @@ func (s *LocalFilesystemBackend) poolMetricsAt(ingest IngestSnapshot, now time.T
 	result := PoolSnapshot{ID: PoolIDLocalPrimary, DisplayName: "기본 보관 저장소", Kind: "local", Role: "primary", Health: health, Throughput: throughput, Samples: samples}
 	result.EstimatedCeiling = estimateCeiling(samples)
 	var fs syscall.Statfs_t
-	if err := syscall.Statfs(s.root, &fs); err != nil {
+	if err := syscall.Statfs(filepath.Join(s.root, "recordings"), &fs); err != nil {
 		result.Health = "unavailable"
 		result.ErrorsTotal = errorsTotal + 1
 		return result

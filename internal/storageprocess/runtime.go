@@ -4,6 +4,7 @@
 package storageprocess
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -11,12 +12,14 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/integrated-recorder/core/internal/plugintrust"
 	"github.com/integrated-recorder/core/internal/runtimehost/storagecatalog"
 	"github.com/integrated-recorder/core/internal/storage"
 	"github.com/integrated-recorder/core/internal/storageproto"
@@ -254,7 +257,19 @@ func StartSet(ctx context.Context, catalogRoot, setID string) (*Runtime, error) 
 	if artifact.ID != set.Artifact.ID || artifact.Version != set.Artifact.Version || artifact.ProtocolVersion != set.Artifact.ProtocolVersion || artifact.Digest != set.Artifact.Digest {
 		return nil, storageproto.NewDiagnosticError("pinned_provider_identity", "artifact_descriptor_mismatch", storagecatalog.ErrInvalidArtifact, storageproto.ErrProtocol)
 	}
-	return Start(ctx, binary, descriptor, storageproto.Config{Values: set.Config.Values, Secrets: set.Config.Secrets})
+	provider, err := Start(ctx, binary, descriptor, storageproto.Config{Values: set.Config.Values, Secrets: set.Config.Secrets})
+	if err == nil && descriptor.ID == "local" {
+		// Image upgrades retain the old writer pin. Only the bundled read-only
+		// helper may come from the new image, always with the pinned set's root.
+		provider.objects.capacityBinary = binary
+		if desired, e := catalog.DesiredSet("local"); e == nil && desired.Artifact.Digest != artifact.Digest && desired.Attestation != nil && *desired.Attestation == plugintrust.NewBundled() {
+			if path, e := catalog.ArtifactPath(desired.Artifact.Digest); e == nil {
+				provider.objects.capacityBinary = path
+			}
+		}
+		provider.objects.capacityRoot = bytes.Clone(set.Config.Values["root"])
+	}
+	return provider, err
 }
 
 // OpenStore opens the exact provider set pinned by a Runtime Host generation.
@@ -328,8 +343,27 @@ func (r *Runtime) Close() error {
 	return nil
 }
 
+// Capacity runs independently of the writer request gate. Never pass secrets,
+// path arguments or the Host environment to a telemetry subprocess.
+func (s *objectStore) Capacity(ctx context.Context) (storageproto.Capacity, error) {
+	var stats storageproto.Capacity
+	if s.capacityBinary == "" || len(s.capacityRoot) == 0 {
+		return stats, storageproto.ErrUnsupported
+	}
+	cmd := exec.CommandContext(ctx, s.capacityBinary, "--capacity")
+	cmd.Env = []string{}
+	cmd.Stdin = bytes.NewReader(s.capacityRoot)
+	out, err := cmd.Output()
+	if err != nil || len(out) > storageproto.MaxControlFrameBytes || json.Unmarshal(out, &stats) != nil {
+		return stats, storageproto.ErrProtocol
+	}
+	return stats, nil
+}
+
 type objectStore struct {
-	runtime *Runtime
+	capacityBinary string
+	capacityRoot   json.RawMessage
+	runtime        *Runtime
 
 	listLimitMu sync.RWMutex
 	listLimit   int

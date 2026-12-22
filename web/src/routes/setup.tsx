@@ -347,13 +347,13 @@ function StorageTestResult({ result }: { result: SetupStorageTest }) {
   const { t } = useI18n()
   const tone = result.status === 'ready' ? 'green' : result.status === 'warning' ? 'amber' : 'red'
   const label = result.status === 'ready' ? t('setup.storage.passed') : result.status === 'warning' ? t('setup.review.warning') : t('setup.storage.failed')
-  const capacity = result.capacity_known && result.free_bytes !== undefined ? formatBytes(result.free_bytes) : t('setup.storage.capacityUnknown')
+  const capacity = (bytes: number | undefined) => result.capacity_known && bytes !== undefined ? formatBytes(bytes) : t('setup.storage.capacityUnknown')
   const write = result.write_test === 'passed' ? t('setup.storage.passed') : t('setup.storage.failed')
   const durability = result.durability_test === 'passed' ? t('setup.storage.passed') : t('setup.storage.failed')
   return <div className="mt-4 rounded-lg border border-border bg-muted/20 p-3" role="status">
     <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-medium">{t('setup.storage.resultTitle')}</p><Badge tone={tone}>{label}</Badge></div>
     <div className="mt-3 grid gap-2 text-xs sm:grid-cols-3">
-      <p><span className="text-muted-foreground">{t('setup.storage.available')}</span><br /><span className="mt-0.5 inline-block font-medium">{capacity}</span></p>
+      {[[t('settings.filesystemTotal'), result.total_bytes], [t('settings.filesystemUsed'), result.used_bytes], [t('setup.storage.available'), result.free_bytes]].map(([label, bytes]) => <p key={label}><span className="text-muted-foreground">{label}</span><br /><span className="mt-0.5 inline-block font-medium">{capacity(bytes as number | undefined)}</span></p>)}
       <p><span className="text-muted-foreground">{t('setup.storage.writeTest')}</span><br /><span className="mt-0.5 inline-block font-medium">{write}</span></p>
       <p><span className="text-muted-foreground">{t('setup.storage.durabilityTest')}</span><br /><span className="mt-0.5 inline-block font-medium">{durability}</span></p>
     </div>

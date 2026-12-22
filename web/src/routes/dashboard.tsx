@@ -3,7 +3,7 @@ import { ArrowRight, HardDrive, Radio, Video, Waves } from 'lucide-react'
 import { Link } from '@tanstack/react-router'
 import { dashboardAPI, recordingsAPI } from '@/api'
 import { adaptersQuery, dashboardQuery, qk } from '@/api/queries'
-import { formatBytes, formatDate, formatDuration, resourceLabel } from '@/lib/utils'
+import { formatDate, formatDuration, resourceLabel } from '@/lib/utils'
 import { PageHeading } from '@/components/page-heading'
 import { errorMessage } from '@/lib/errors'
 import { StatusBadge } from '@/components/status-badge'
@@ -19,6 +19,8 @@ import type { RecordingSummary } from '@/types/api'
 import { WatchSummary } from '@/components/watch/watch-summary'
 import { useI18n } from '@/i18n/provider'
 import { usePermissions } from '@/hooks/use-permissions'
+import { archiveUsage } from '@/lib/archive-usage'
+import { FilesystemCapacity } from '@/components/storage/filesystem-capacity'
 
 export function DashboardPage() {
   const client = useQueryClient(); const { toast } = useToast()
@@ -29,9 +31,10 @@ export function DashboardPage() {
   if (dash.isLoading) return <LoadingState label={t('dashboard.loading')} />
   if (dash.error || !dash.data) return <ErrorState message={errorMessage(dash.error)} retry={() => void dash.refetch()} />
   const data = dash.data
+  const archive = archiveUsage({ bytes: data.archive_bytes, known: data.archive_bytes_known, canonical: data.canonical_payload_bytes, unavailable: data.unavailable_fields })
   const primaryMetrics = [
     [t('dashboard.metric.active'), data.active_recordings_count, Radio, 'text-emerald-600'], [t('dashboard.metric.total'), data.recordings_total, Waves, 'text-violet-600'],
-    [t('dashboard.metric.archive'), data.archive_bytes_known === false ? '—' : formatBytes(data.archive_bytes), HardDrive, 'text-slate-600'], [t('dashboard.metric.completed24h'), data.completed_last_24h, Video, 'text-primary'],
+    [archive.kind === 'canonical' ? t('settings.canonicalPayload') : t('dashboard.metric.archive'), archive.value, HardDrive, 'text-slate-600'], [t('dashboard.metric.completed24h'), data.completed_last_24h, Video, 'text-primary'],
   ] as const
   const healthMetrics = [
     [t('dashboard.metric.interrupted24h'), data.interrupted_last_24h], [t('dashboard.metric.adapterReady'), `${data.adapters.ready ?? 0} / ${data.adapters.total ?? 0}`],
@@ -50,7 +53,7 @@ export function DashboardPage() {
     </div>
     <div className="mt-4 grid gap-4 xl:grid-cols-[1.2fr_.8fr]">
       <Card className="min-w-0"><CardHeader className="flex-row items-center justify-between"><CardTitle>{t('dashboard.recent.title')}</CardTitle><Link to="/recordings" className="text-xs font-medium text-primary">{t('dashboard.recent.open')} <ArrowRight className="inline h-3 w-3" /></Link></CardHeader><CardContent className="min-w-0 overflow-x-auto"><table className="w-full min-w-[620px] text-left text-sm"><thead><tr className="border-b border-border text-[11px] text-muted-foreground"><th className="pb-2 font-medium">{t('dashboard.table.state')}</th><th className="pb-2 font-medium">{t('dashboard.table.title')}</th><th className="pb-2 font-medium">{t('dashboard.table.source')}</th><th className="pb-2 text-right font-medium">{t('dashboard.table.started')}</th><th className="pb-2 text-right font-medium">{t('dashboard.table.segments')}</th></tr></thead><tbody>{data.recent_recordings.map(recording => <tr key={recording.id} className="border-b border-border/60 last:border-0"><td className="py-3"><StatusBadge state={recording.state} /></td><td className="max-w-[290px] py-3"><RecordingTitle recordingId={recording.id} title={recording.title} preview={recording.preview} adapterId={recording.adapter_id} adapterName={recording.adapter?.name} adapter={adapterByID.get(recording.adapter_id ?? '')} /></td><td className="max-w-48 py-3"><div className="flex min-w-0 items-center gap-2"><AdapterMark adapter={adapterByID.get(recording.adapter_id ?? '')} adapterId={recording.adapter_id} name={recording.adapter?.name} size="xs" /><span className="min-w-0"><span className="block truncate text-xs">{adapterByID.get(recording.adapter_id ?? '')?.descriptor?.name ?? recording.adapter?.name ?? recording.adapter_id ?? '—'}</span><span className="block truncate text-[11px] text-muted-foreground">{resourceLabel(recording.resource)}</span></span></div></td><td className="py-3 text-right text-xs text-muted-foreground">{formatDate(recording.started_at)}</td><td className="py-3 text-right tabular-nums">{recording.segment_count ?? 0}</td></tr>)}</tbody></table>{!data.recent_recordings.length && <EmptyState title={t('dashboard.empty.recordings')} />}</CardContent></Card>
-      <Card><CardHeader><CardTitle>{t('nav.storage')}</CardTitle></CardHeader><CardContent><div className="flex items-baseline justify-between"><span className="text-2xl font-semibold">{storage.data?.recordings_bytes_known === false || (storage.data?.recordings_bytes == null && data.archive_bytes_known === false) ? '—' : formatBytes(storage.data?.recordings_bytes ?? data.archive_bytes)}</span><span className="text-xs text-muted-foreground">{t('dashboard.storage.archive')}</span></div><progress className="storage-progress mt-4" value={data.filesystem_used_bytes} max={data.filesystem_total_bytes || 1} aria-label={t('dashboard.storage.used')} /><div className="mt-3 grid grid-cols-2 gap-3 text-xs"><StorageStat label={t('dashboard.storage.used')} value={formatBytes(data.filesystem_used_bytes)} /><StorageStat label={t('dashboard.storage.available')} value={formatBytes(data.filesystem_free_bytes)} /><StorageStat label={t('dashboard.storage.total')} value={formatBytes(data.filesystem_total_bytes)} /><StorageStat label={t('dashboard.storage.recordings')} value={storage.data?.recording_count ?? data.recordings_total} /></div><Link to="/storage" className="mt-4 inline-block text-xs font-medium text-primary">{t('dashboard.storage.details')} <ArrowRight className="inline h-3 w-3" /></Link></CardContent></Card>
+      <Card><CardHeader><CardTitle>{t('nav.storage')}</CardTitle></CardHeader><CardContent><div className="flex items-baseline justify-between"><span className="text-2xl font-semibold">{archive.value}</span><span className="text-xs text-muted-foreground">{archive.kind === 'canonical' ? t('settings.canonicalPayload') : t('dashboard.storage.archive')}</span></div><div className="mt-4"><FilesystemCapacity known={data.capacity_known} total={data.filesystem_total_bytes} used={data.filesystem_used_bytes} available={data.filesystem_free_bytes} /></div><div className="mt-3 text-xs"><StorageStat label={t('dashboard.storage.recordings')} value={storage.data?.recording_count ?? data.recordings_total} /></div><Link to="/storage" className="mt-4 inline-block text-xs font-medium text-primary">{t('dashboard.storage.details')} <ArrowRight className="inline h-3 w-3" /></Link></CardContent></Card>
     </div>
   </div>
 }

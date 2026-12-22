@@ -125,7 +125,7 @@ func TestSetupStorageTestRequiresAuthAndCSRFAndReturnsBoundedProjection(t *testi
 	if got.Status != "ready" && got.Status != "warning" {
 		t.Fatalf("storage self-test failed: %+v", got)
 	}
-	if got.WriteTest != "passed" || got.DurabilityTest != "passed" || !got.CapacityKnown || got.FreeBytes == nil || *got.FreeBytes == 0 {
+	if got.WriteTest != "passed" || got.DurabilityTest != "passed" || !got.CapacityKnown || got.FreeBytes == nil || *got.FreeBytes == 0 || got.TotalBytes == nil || got.UsedBytes == nil || *got.UsedBytes+*got.FreeBytes > *got.TotalBytes {
 		t.Fatalf("storage self-test did not verify bytes: %+v", got)
 	}
 	if strings.Contains(response.Body.String(), root) || strings.Contains(response.Body.String(), "permission denied") {
@@ -165,7 +165,7 @@ func TestSetupStorageTestReportsUnknownProviderCapacityWithoutFailingProbe(t *te
 	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != "warning" || got.CapacityKnown || got.FreeBytes != nil {
+	if got.Status != "warning" || got.CapacityKnown || got.FreeBytes != nil || got.TotalBytes != nil || got.UsedBytes != nil {
 		t.Fatalf("unknown provider capacity should be a warning with no numeric claim: %+v body=%s", got, response.Body.String())
 	}
 	if got.WriteTest != "passed" || got.DurabilityTest != "passed" {

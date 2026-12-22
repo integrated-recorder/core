@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/integrated-recorder/core/internal/domain"
+	"github.com/integrated-recorder/core/internal/storageproto"
 )
 
 const (
@@ -33,13 +34,17 @@ const deletionMarkerPrefix = "recording-deletions/"
 // PhysicalObjectStore owns only atomic placement of complete byte objects.
 // Every key and every domain document is validated by Core before use.
 type ObjectStoreArchiveBackend struct {
-	root      string
-	stageDir  string
-	objects   PhysicalObjectStore
-	telemetry *telemetry
-	poolID    string
-	poolName  string
-	poolKind  string
+	capacityMu       sync.Mutex
+	capacityInFlight chan struct{}
+	lastCapacity     PoolCapacity
+	capacityAt       time.Time
+	root             string
+	stageDir         string
+	objects          PhysicalObjectStore
+	telemetry        *telemetry
+	poolID           string
+	poolName         string
+	poolKind         string
 
 	issuesMu sync.RWMutex
 	issues   []RecoveryIssue
@@ -1312,6 +1317,54 @@ func (b *ObjectStoreArchiveBackend) delete(ctx context.Context, key string) erro
 	return nil
 }
 
+// The optional probe is shared by management callers and never runs in
+// the writer. A stuck filesystem can occupy at most one probe per backend.
+func (b *ObjectStoreArchiveBackend) capacity() (PoolCapacity, bool) {
+	reader, ok := b.objects.(interface {
+		Capacity(context.Context) (storageproto.Capacity, error)
+	})
+	if !ok {
+		return PoolCapacity{}, false
+	}
+	b.capacityMu.Lock()
+	if b.capacityInFlight == nil && time.Since(b.capacityAt) >= 2*time.Second {
+		b.capacityInFlight = make(chan struct{})
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			fs, err := reader.Capacity(ctx)
+			value, valid := capacityFromBlocks(fs.Blocks, fs.Free, fs.Available, fs.BlockSize)
+			if err != nil || ctx.Err() != nil || !valid || value.TotalBytes == 0 {
+				value = PoolCapacity{}
+			} else {
+				value.UsageRatio = float64(value.UsedBytes) / float64(value.TotalBytes)
+			}
+			b.capacityMu.Lock()
+			b.lastCapacity, b.capacityAt = value, time.Now()
+			close(b.capacityInFlight)
+			b.capacityInFlight = nil
+			b.capacityMu.Unlock()
+		}()
+	}
+	done := b.capacityInFlight
+	b.capacityMu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			return PoolCapacity{}, false
+		}
+	}
+	b.capacityMu.Lock()
+	defer b.capacityMu.Unlock()
+	return b.lastCapacity, b.lastCapacity.TotalBytes != 0
+}
+
+func (b *ObjectStoreArchiveBackend) StorageCapacityStats() (StorageStats, error) {
+	cap, known := b.capacity()
+	return StorageStats{ArchiveRoot: b.root, CapacityKnown: known, FilesystemTotalBytes: cap.TotalBytes, FilesystemUsedBytes: cap.UsedBytes, FilesystemAvailableBytes: cap.AvailableBytes}, nil
+}
+
 func (b *ObjectStoreArchiveBackend) PoolMetrics() PoolSnapshot {
 	return b.poolMetrics(IngestSnapshot{})
 }
@@ -1334,7 +1387,8 @@ func (b *ObjectStoreArchiveBackend) poolMetricsAt(ingest IngestSnapshot, now tim
 	if id == "" {
 		id, name, kind = "remote-primary", "기본 보관 저장소", "remote"
 	}
-	return PoolSnapshot{ID: id, DisplayName: name, Kind: kind, Role: "primary", Health: health, CapacityKnown: false, Throughput: throughput, EstimatedCeiling: estimateCeiling(samples), ErrorsTotal: errorsTotal, Samples: samples}
+	capacity, known := b.capacity()
+	return PoolSnapshot{ID: id, DisplayName: name, Kind: kind, Role: "primary", Health: health, Capacity: capacity, CapacityKnown: known, Throughput: throughput, EstimatedCeiling: estimateCeiling(samples), ErrorsTotal: errorsTotal, Samples: samples}
 }
 
 func (b *ObjectStoreArchiveBackend) ArchiveIndex(recording *domain.Recording) ([]ArchiveEntry, error) {
@@ -1531,7 +1585,7 @@ func (b *ObjectStoreArchiveBackend) VerifyRecordingContext(ctx context.Context, 
 }
 
 func (b *ObjectStoreArchiveBackend) StorageStats() (StorageStats, error) {
-	stats := StorageStats{ArchiveRoot: b.root, CapacityKnown: false}
+	stats, _ := b.StorageCapacityStats()
 	deleted, err := b.deletionIDs()
 	if err != nil {
 		return StorageStats{}, errors.New("recording deletion state is unavailable")

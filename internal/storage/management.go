@@ -412,7 +412,7 @@ func (s *LocalFilesystemBackend) StorageStats() (StorageStats, error) {
 func (s *LocalFilesystemBackend) StorageCapacityStats() (StorageStats, error) {
 	stats := StorageStats{ArchiveRoot: s.root}
 	var fs syscall.Statfs_t
-	if err := syscall.Statfs(s.root, &fs); err != nil {
+	if err := syscall.Statfs(filepath.Join(s.root, "recordings"), &fs); err != nil {
 		return StorageStats{}, errors.New("filesystem statistics unavailable")
 	}
 	blockSize := uint64(fs.Bsize)

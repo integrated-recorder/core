@@ -106,6 +106,7 @@ func runProcessPair(t *testing.T, a, b processNetwork) {
 		CurrentKeys: keys, DiscoveryCA: caPEM, DiscoveryTargets: rightTargets,
 	}
 
+	seen := map[string]bool{}
 	for attempt := 1; attempt <= 2; attempt++ {
 		if attempt == 2 {
 			left = a.start(t, leftDir)
@@ -126,23 +127,49 @@ func runProcessPair(t *testing.T, a, b processNetwork) {
 		}
 		left.configure(t, leftConfig)
 		right.configure(t, rightConfig)
-		left.send(t, peerProcessCommand{Operation: "connect"})
-		right.send(t, peerProcessCommand{Operation: "accept"})
-		leftConnected := left.next(t, "connected", 30*time.Second)
-		rightConnected := right.next(t, "connected", 30*time.Second)
-		if leftConnected.RemoteNodeID != rightInfo.NodeID || rightConnected.RemoteNodeID != leftInfo.NodeID {
-			t.Fatalf("handshake remote identity mismatch: left=%+v right=%+v", leftConnected, rightConnected)
-		}
+		for dial := 1; ; dial++ {
+			left.send(t, peerProcessCommand{Operation: "connect"})
+			right.send(t, peerProcessCommand{Operation: "accept"})
+			leftConnected := left.next(t, "connected", 30*time.Second)
+			rightConnected := right.next(t, "connected", 30*time.Second)
+			if leftConnected.RemoteNodeID != rightInfo.NodeID || rightConnected.RemoteNodeID != leftInfo.NodeID {
+				t.Fatalf("handshake remote identity mismatch: left=%+v right=%+v", leftConnected, rightConnected)
+			}
 
-		payload := fmt.Sprintf("authenticated process data frame attempt=%d", attempt)
-		left.send(t, peerProcessCommand{Operation: "send", Payload: payload})
-		frame := right.next(t, "frame", 10*time.Second)
-		if frame.Payload != payload {
-			t.Fatalf("authenticated bounded channel payload=%q, want %q", frame.Payload, payload)
-		}
-		left.send(t, peerProcessCommand{Operation: "oversize"})
-		if event := left.next(t, "oversize-result", 5*time.Second); !event.Bounded {
-			t.Fatalf("oversized data frame was not rejected by channel bound: %+v", event)
+			session := leftConnected.SessionID
+			if session == "" || session != rightConnected.SessionID || seen[session] {
+				t.Fatal("expected a fresh mutually authenticated session")
+			}
+			seen[session] = true
+			payload := fmt.Sprintf("authenticated process data frame attempt=%d dial=%d", attempt, dial)
+			left.send(t, peerProcessCommand{Operation: "send", Payload: payload})
+			frame := right.next(t, "frame", 10*time.Second)
+			if frame.Payload != payload {
+				t.Fatalf("authenticated bounded channel payload=%q, want %q", frame.Payload, payload)
+			}
+			left.send(t, peerProcessCommand{Operation: "oversize"})
+			if event := left.next(t, "oversize-result", 5*time.Second); !event.Bounded {
+				t.Fatalf("oversized data frame was not rejected by channel bound: %+v", event)
+			}
+
+			right.send(t, peerProcessCommand{Operation: "send", Payload: "ack " + payload})
+			if left.next(t, "frame", 10*time.Second).Payload != "ack "+payload {
+				t.Fatal("reverse frame mismatch")
+			}
+			if attempt != 1 || dial != 1 || (a.networkID != "" && a.turn != nil) {
+				break
+			}
+			if a.networkID != "" {
+				a.partition(t, left, right)
+			} else {
+				// Local process coverage for the redial protocol; no network fault here.
+				for _, p := range []*peerTransportProcess{left, right} {
+					p.send(t, peerProcessCommand{Operation: "close"})
+				}
+				for _, p := range []*peerTransportProcess{left, right} {
+					p.next(t, "closed", 5*time.Second)
+				}
+			}
 		}
 		stopPeerTransportProcess(t, left)
 		stopPeerTransportProcess(t, right)
@@ -171,6 +198,7 @@ type peerProcessCommand struct {
 }
 
 type peerProcessEvent struct {
+	SessionID    string `json:"session_id,omitempty"`
 	Kind         string `json:"kind"`
 	NodeID       string `json:"node_id,omitempty"`
 	PublicKey    string `json:"public_key,omitempty"`
@@ -180,13 +208,14 @@ type peerProcessEvent struct {
 }
 
 type peerTransportProcess struct {
-	cmd    *exec.Cmd
-	stdin  *bufio.Writer
-	events chan peerProcessEvent
-	ready  peerProcessNodeInfo
-	stderr *synchronizedBuffer
-	wait   chan error
-	write  sync.Mutex
+	cidFile string
+	cmd     *exec.Cmd
+	stdin   *bufio.Writer
+	events  chan peerProcessEvent
+	ready   peerProcessNodeInfo
+	stderr  *synchronizedBuffer
+	wait    chan error
+	write   sync.Mutex
 }
 
 type synchronizedBuffer struct {
@@ -231,8 +260,10 @@ func (n processNetwork) start(t *testing.T, nodeDir string) *peerTransportProces
 	t.Helper()
 	const run = "-test.run=^TestPeerTransportSeparateProcessAcceptance$"
 	var cmd *exec.Cmd
+	var cidFile string
 	if n.networkID != "" {
-		cmd = n.containerCommand(t, nodeDir, run)
+		cidFile = filepath.Join(t.TempDir(), "cid")
+		cmd = n.containerCommand(t, nodeDir, run, cidFile)
 	} else {
 		cmd = exec.Command(os.Args[0], run)
 		cmd.Env = append(os.Environ(), "IR_PEER_PROCESS_HELPER=1", "IR_PEER_NODE_DIR="+nodeDir)
@@ -245,7 +276,7 @@ func (n processNetwork) start(t *testing.T, nodeDir string) *peerTransportProces
 	if err != nil {
 		t.Fatal(err)
 	}
-	process := &peerTransportProcess{cmd: cmd, stdin: bufio.NewWriter(stdin), events: make(chan peerProcessEvent, 16), stderr: &synchronizedBuffer{}, wait: make(chan error, 1)}
+	process := &peerTransportProcess{cidFile: cidFile, cmd: cmd, stdin: bufio.NewWriter(stdin), events: make(chan peerProcessEvent, 16), stderr: &synchronizedBuffer{}, wait: make(chan error, 1)}
 	cmd.Stderr = process.stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start peer transport subprocess: %v", err)
@@ -427,6 +458,12 @@ func runPeerTransportProcessHelper(t *testing.T) {
 		ICE: config.ICE,
 	}
 
+	for runPeerSession(t, input, options, config) {
+	}
+}
+
+func runPeerSession(t *testing.T, input *bufio.Scanner, options SignalingOptions, config peerProcessConfig) bool {
+	var err error
 	if !input.Scan() {
 		t.Fatalf("peer subprocess operation was not provided: %v", input.Err())
 	}
@@ -446,7 +483,11 @@ func runPeerTransportProcessHelper(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "peer_stage=establish result=failed")
 		t.Fatalf("establish peer transport: %v", err)
 	}
-	defer peer.Close()
+	defer func() {
+		if peer != nil {
+			_ = peer.Close()
+		}
+	}()
 	if peer.Data.Remote().ID != config.RemoteNodeID {
 		t.Fatal("authenticated peer Node ID does not match configured remote")
 	}
@@ -471,8 +512,8 @@ func runPeerTransportProcessHelper(t *testing.T) {
 	if (localRelay || remoteRelay) != wantRelay || (config.ICE.RelayOnly && !(localRelay && remoteRelay)) {
 		t.Fatalf("unexpected candidate pair types: local=%v remote=%v", pair.Local.Typ, pair.Remote.Typ)
 	}
-	writePeerProcessEvent(peerProcessEvent{Kind: "connected", RemoteNodeID: peer.Data.Remote().ID})
-	go func() {
+	writePeerProcessEvent(peerProcessEvent{Kind: "connected", SessionID: peer.Data.SessionID(), RemoteNodeID: peer.Data.Remote().ID})
+	go func(peer *EstablishedPeer) {
 		for {
 			frame, err := peer.Data.Receive(context.Background())
 			if err != nil {
@@ -480,7 +521,7 @@ func runPeerTransportProcessHelper(t *testing.T) {
 			}
 			writePeerProcessEvent(peerProcessEvent{Kind: "frame", Payload: string(frame)})
 		}
-	}()
+	}(peer)
 
 	for input.Scan() {
 		var command peerProcessCommand
@@ -496,13 +537,30 @@ func runPeerTransportProcessHelper(t *testing.T) {
 		case "oversize":
 			err := peer.Data.Send(context.Background(), bytes.Repeat([]byte("x"), MaxDataFrame+1))
 			writePeerProcessEvent(peerProcessEvent{Kind: "oversize-result", Bounded: errors.Is(err, ErrFrameTooLarge)})
-		case "stop":
+		case "stop", "close", "monitor":
+			if command.Operation == "monitor" {
+				watch, stop := context.WithTimeout(context.Background(), 45*time.Second)
+				defer stop()
+				writePeerProcessEvent(peerProcessEvent{Kind: "watching"})
+				if err := peer.MonitorConnection(watch, 30*time.Second); !errors.Is(err, ErrChannelClosed) {
+					t.Fatalf("persistent partition not detected: %v", err)
+				}
+			}
+
 			if err := peer.Close(); err != nil {
 				fmt.Fprintln(os.Stderr, "peer_stage=close result=failed")
 				t.Fatalf("close peer: %v", err)
 			}
+			if !errors.Is(peer.Data.Send(context.Background(), []byte("stale")), ErrChannelClosed) {
+				t.Fatal("closed session accepted data")
+			}
+			peer = nil
+			if command.Operation != "stop" {
+				writePeerProcessEvent(peerProcessEvent{Kind: "closed"})
+				return true
+			}
 			writePeerProcessEvent(peerProcessEvent{Kind: "stopped"})
-			return
+			return false
 		default:
 			t.Fatalf("unsupported peer subprocess operation %q", command.Operation)
 		}
@@ -510,6 +568,7 @@ func runPeerTransportProcessHelper(t *testing.T) {
 	if err := input.Err(); err != nil {
 		t.Fatalf("read peer subprocess commands: %v", err)
 	}
+	return false
 }
 
 var peerProcessOutputMu sync.Mutex

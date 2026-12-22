@@ -225,4 +225,8 @@ jobs:
           docker --host unix:///var/run/docker.sock build --iidfile "$RUNNER_TEMP/peer-image" "$context"
           image=$(cat "$RUNNER_TEMP/peer-image")
           test -n "$image"
-          IR_PEER_TEST_IMAGE="$image" "$context/peer.test" -test.v -test.run '^TestPeerTransportDockerNetworks$' -test.timeout 3m
+          set -o pipefail
+          IR_PEER_TEST_IMAGE="$image" "$context/peer.test" -test.v -test.run '^TestPeerTransportDockerNetworks$' -test.timeout 3m | tee "$context/results"
+          grep -F 'PASS: TestPeerTransportDockerNetworks/direct-shared-bridge ' "$context/results"
+          grep -F 'PASS: TestPeerTransportDockerNetworks/relay-separate-bridges ' "$context/results"
+          grep -F 'PASS: TestPeerTransportDockerNetworks/automatic-fallback-separate-bridges ' "$context/results"

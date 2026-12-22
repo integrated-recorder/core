@@ -62,6 +62,7 @@ M3.10	폐기된 피어 세션 종료	YES	YES	PASS	-	control-plane.PeerConnection
 M3.11	연결 종료 후 재접속	YES	YES	PASS	NET	peerapi.SessionManagerPersistentDisconnectRemovesAndAllowsReconnect
 M3.12	generation 전환 후 피어 재인증	YES	YES	PASS	-	peerapi.AuthenticatedPeerTransfersCompleteSnapshotHistory
 M3.13	generation 정지 시 기존 세션 폐기 및 재시작	YES	YES	PASS	-	peerapi.SessionManagerStopsAndRestartsAcrossGenerationHandoff
+M3.14	격리 브리지 단절 후 프로세스 유지·이전 채널 폐기·새 세션 양방향 재인증	YES	YES	OPEN	-	@partition
 M4.01	새 녹화의 독립 Archive ID	YES	YES	PASS	-	domain.NewArchiveIDIsValidAndIndependent
 M4.02	레거시 ID 결정적 매핑	YES	YES	PASS	-	archivesnapshot.LegacyArchiveIdentityUsesMigrationFallback
 M4.03	봉인된 로컬 미디어와 snapshot 결속	YES	YES	PASS	-	acquire.BuildArchiveSnapshotProjectsAndVerifiesStoredCanonicalBytes

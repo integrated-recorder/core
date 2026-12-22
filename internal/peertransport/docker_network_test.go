@@ -82,12 +82,12 @@ func isolatedBridge(t *testing.T) processNetwork {
 	return processNetwork{networkID: id, gateway: ip.String()}
 }
 
-func (n processNetwork) containerCommand(t *testing.T, dir, run string) *exec.Cmd {
+func (n processNetwork) containerCommand(t *testing.T, dir, run, cidFile string) *exec.Cmd {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	return runnerDocker("run", "--rm", "-i", "--read-only", "--network", n.networkID,
+	return runnerDocker("run", "--rm", "--cidfile", cidFile, "-i", "--read-only", "--network", n.networkID,
 		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		"--mount", "type=bind,src="+dir+",dst=/state", "-e", "IR_PEER_PROCESS_HELPER=1", "-e", "IR_PEER_NODE_DIR=/state",
 		os.Getenv("IR_PEER_TEST_IMAGE"), run)
@@ -114,4 +114,29 @@ func TestPeerTransportDockerNetworks(t *testing.T) {
 	t.Run("automatic-fallback-separate-bridges", func(t *testing.T) {
 		runProcessPair(t, a.withRelay(t, false), b.withRelay(t, false))
 	})
+}
+
+// Detach only our isolated test endpoint. The original stdin/stdout pipes
+// remain open, so a restarted container cannot satisfy the redial checks.
+func (n processNetwork) partition(t *testing.T, left, right *peerTransportProcess) {
+	t.Helper()
+	raw, err := os.ReadFile(left.cidFile)
+	id := strings.TrimSpace(string(raw))
+	b, e := hex.DecodeString(id)
+	if err != nil || e != nil || len(b) != 32 {
+		t.Fatal("missing isolated container ID")
+	}
+	for _, p := range []*peerTransportProcess{left, right} {
+		p.send(t, peerProcessCommand{Operation: "monitor"})
+		p.next(t, "watching", 5*time.Second)
+	}
+	if err := runnerDocker("network", "disconnect", n.networkID, id).Run(); err != nil {
+		t.Fatalf("detach test endpoint: %v", err)
+	}
+	for _, p := range []*peerTransportProcess{left, right} {
+		p.next(t, "closed", 50*time.Second)
+	}
+	if err := runnerDocker("network", "connect", n.networkID, id).Run(); err != nil {
+		t.Fatalf("reattach test endpoint: %v", err)
+	}
 }

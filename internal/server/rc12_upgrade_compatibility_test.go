@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/integrated-recorder/core/internal/adapterproto"
+	"github.com/integrated-recorder/core/internal/archivesnapshot"
 	"github.com/integrated-recorder/core/internal/authn"
 	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/globalidentity"
@@ -292,7 +294,7 @@ func TestV02IdentityInitializationPreservesRC12LocalAccountsSessionsAndArchive(t
 	// must not silently convert the local Owner or legacy recording into global
 	// archive authority. Ownership requires an explicit recovery-root-signed
 	// OwnerSubject creation and archive claim.
-	_, genesis, signature, handle, credential, challenge, _ := signedTestGenesis(t)
+	rootKey, genesis, signature, handle, credential, challenge, identityID := signedTestGenesis(t)
 	if err := reopenedIdentity.CreateGenesis(genesis, signature, handle, credential, challenge); err != nil {
 		t.Fatalf("create an explicit post-migration Global Identity: %v", err)
 	}
@@ -308,6 +310,43 @@ func TestV02IdentityInitializationPreservesRC12LocalAccountsSessionsAndArchive(t
 	if err := ownerAuthority.Authorize("os_"+strings.Repeat("A", 22), identityResolver, time.Now().UTC(),
 		authority.Principal{Kind: authority.PrincipalIdentity, ID: "untrusted"}, "arc_"+strings.Repeat("A", 22), "", "archive.view"); !errors.Is(err, authority.ErrAuthorityStore) {
 		t.Fatalf("archive authority existed without an explicit signed claim: %v", err)
+	}
+	legacyID, err := archivesnapshot.ArchiveIDForRecording(filepath.Base(archiveDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveBeforeClaim := captureProtectedTree(t, root, archiveDir)
+	now := time.Now().UTC()
+	state, err := identityResolver(identityID, "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject, err := authority.NewPersonOwnerSubject(identityID, "1", now, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create, err := authority.NewAuthorityEvent(subject.ID, "1", "", authority.AuthorityCreateSubject,
+		authority.SubjectCreatePayload{Subject: subject, ArchiveIDs: []string{legacyID}}, state, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := authority.SignAuthorityEvent(create, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownerAuthority.Apply(signed, identityResolver, now); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := authority.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := reopened.Snapshot(subject.ID, identityResolver, time.Now().UTC())
+	if err != nil || claimed.Frozen || !reflect.DeepEqual(claimed.ArchiveIDs, []string{legacyID}) || len(claimed.Grants) != 0 {
+		t.Fatalf("explicit RC12 claim missing or implicit grants created: %v", err)
+	}
+	if !reflect.DeepEqual(archiveBeforeClaim, captureProtectedTree(t, root, archiveDir)) {
+		t.Fatal("explicit global claim rewrote RC12 recording files")
 	}
 }
 

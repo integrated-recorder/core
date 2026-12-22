@@ -165,7 +165,22 @@ func (s *RestoreCopyStore) discardStage(id string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ErrObjectUnavailable
 	}
-	return discardPrivateStage(filepath.Join(s.root, restoreCopiesDir, linkedCopyPrefix+id))
+	linked := filepath.Join(s.root, restoreCopiesDir, linkedCopyPrefix+id)
+	// A negative name lookup alone is insufficient after an ambiguous
+	// LINK reply. Never remove data still referenced by a published inode.
+	if entry, err := os.Lstat(linked); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil || !entry.IsDir() || entry.Mode().Perm() != 0700 {
+		return ErrInvalid
+	}
+	unlinked, err := restoreStageUnpublished(filepath.Join(linked, restoreCopyMetadata))
+	if err != nil {
+		return ErrObjectUnavailable
+	}
+	if !unlinked {
+		return nil
+	}
+	return discardPrivateStage(linked)
 }
 
 func discardPrivateStage(path string) error {
@@ -303,9 +318,17 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 			// Linux NFS rejects RENAME_NOREPLACE. LINK publishes one complete
 			// metadata inode atomically and cannot replace any destination.
 			err = os.Link(filepath.Join(stage, restoreCopyMetadata), final)
-			if err != nil && !errors.Is(err, os.ErrExist) {
-				// RPC completion may be ambiguous. Leave cleanup to locked recovery.
+			if err != nil {
+				// Even EEXIST can be a replay after a lost success response.
+				// Decide retention before unwinding the authority guard. Only
+				// discard immediately on a confirmed, unrelated destination.
 				committed = true
+				if errors.Is(err, os.ErrExist) {
+					existing, lookupErr := os.Lstat(final)
+					if lookupErr == nil && !existing.Mode().IsRegular() {
+						committed = false
+					}
+				}
 			}
 		} else {
 			err = replicationRenameNoReplace(stage, final)
@@ -338,9 +361,6 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 			committed = true
 		}
 		if collided && errors.Is(err, os.ErrExist) {
-			if s.linkPublication && s.publishedPath(recordingID) == stage {
-				committed = true
-			}
 			return verifyExisting()
 		}
 		if errors.Is(err, ErrRestoreTombstoned) || errors.Is(err, ErrUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

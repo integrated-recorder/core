@@ -12,3 +12,4 @@ func replicationFlock(*os.File) error {
 }
 func replicationFunlock(*os.File)          {}
 func replicationLockWouldBlock(error) bool { return false }
+func singleRestoreLink(os.FileInfo) bool   { return false }

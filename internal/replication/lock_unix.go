@@ -15,3 +15,8 @@ func replicationFunlock(file *os.File) { _ = syscall.Flock(int(file.Fd()), sysca
 func replicationLockWouldBlock(err error) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
 }
+
+func singleRestoreLink(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink == 1
+}

@@ -42,7 +42,7 @@ go test -short -count=1 -json -timeout=30m ./... | python3 scripts/check_v02_req
 | @play, @resume, @cross, @transfer, @vertical | Same-host의 Chrome lifecycle, 세션 종료 후 새 연결과 재인가·seek, cross-identity, rekey transfer 실행을 구분 |
 | @webkit | Mobile WebKit replica receiver. 데스크톱 에뮬레이션 |
 | @direct, @relay | Linux Docker Direct and relayed peers. 격리 네트워크 |
-| @nfs-restore | M5.24는 32 MiB 전용 ext4를 NFS로 노출한다. 정상 복원과 서버 ENOSPC 후 미완료 평문 정리·폐기된 권한의 재시도 거부·정상 재시도·바이트 대조를 요구한다. 암호문은 로컬 임시 저장소에 둔다. |
+| @nfs-restore | M5.24는 32 MiB 전용 ext4를 NFS로 노출한다. 정상 복원과 서버 ENOSPC 후 미완료 평문 정리·폐기된 권한의 재시도 거부·정상 재시도·바이트 대조를 요구한다. 암호문은 로컬 임시 저장소에 둔다. M5.25의 LINK 성공 응답 유실과 음성 조회는 같은 NFS에서 이름을 잠시 옮겨 모의한다. 실제 패킷 유실이나 서버 장애 시험은 아니다. |
 | @nfs | M9.13은 해당 SHA의 별도 Linux 러너 작업이 성공할 때만 확정한다. 로컬 NFSv4.2 export와 실제 Linux 클라이언트에서 root 쓰기 거부, UID 10001의 EACCES 및 정상 쓰기, 공급자 재시작 후 합성 archive를 검증한다. 운영 NAS, 다중 클라이언트와 망 단절은 FS로 남는다. |
 | @mount, @quota, @upgrade, @logout, @secrets | Linux Docker RC12 install and v0.2 candidate upgrade의 tmpfs, ENOSPC, 설치·재시도·재시작·복원. 외부 플러그인은 합성 설정 파일이며 실제 외부 서비스 인증은 미포함 |
 | @threat, @review | 위협 모델 및 독립 검토 기록 필요 |
@@ -72,6 +72,6 @@ python3 -B scripts/report_v02_requirements.py CI_RUN_ID DOCKER_RUN_ID > /tmp/ir-
 | NET | 독립 NAT와 Discovery 두 곳. 실제 직접 연결, 한 곳 중단, 양쪽 재시작 및 재인가를 확인 |
 | TURN | 외부 TURN 운영 권한과 단기 자격 증명. 직접 경로 차단 후 양단 selected pair의 relay와 실제 바이트 이동 확인 |
 | WIT | 독립 관리 Witness 세 곳. 정족수 상실·상충·오래된 백업 재기동 시 동결 및 명시적 복구 확인. 2/3은 전역 최신성 증명이 아니다 |
-| FS | 전용 NFS 및 제한된 디스크. UID 10001로 권한 거부·용량 고갈·복구 후 해시와 checkpoint 비교 |
+| FS | 외부 NFS 서버와 독립된 클라이언트, 제한된 디스크. UID 10001로 권한 거부·용량 고갈·서버 또는 망 단절·복구 후 해시와 checkpoint 비교 |
 | MIG | 승인된 실제 RC12 설치의 격리 복제본과 복구 가능한 전체 백업. 이행 전후 사용자·세션·설정·pin·archive 및 오프라인 복구 비교 |
 | SEC | 독립 검토자에게 정확한 SHA와 위협 모델, 키 경계, 실패 시험을 제공하고 지적 사항별 수정·재검증 기록 확보 |

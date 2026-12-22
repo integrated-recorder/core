@@ -632,6 +632,10 @@ func TestRestoreLegacyRetryChecksBindingsEvenWithoutPlaylist(t *testing.T) {
 }
 
 func TestLinkedRestorePublication(t *testing.T) {
+	checkLinkedRestorePublication(t, t.TempDir())
+}
+
+func checkLinkedRestorePublication(t *testing.T, parent string) {
 	ctx := context.Background()
 	replica, err := Open(filepath.Join(t.TempDir(), "replica"))
 	if err != nil {
@@ -649,7 +653,7 @@ func TestLinkedRestorePublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := restoredCopyRecordingID(bundle.ArchiveID, bundle.SnapshotID)
-	root := filepath.Join(t.TempDir(), "copies")
+	root := filepath.Join(parent, "copies")
 	open := func() *RestoreCopyStore {
 		s, err := OpenRestoreCopyStore(root)
 		if err != nil {
@@ -692,6 +696,41 @@ func TestLinkedRestorePublication(t *testing.T) {
 		t.Fatal("orphaned plaintext survived restart")
 	}
 	s.linkPublication = true
+	// Simulate a completed NFS LINK whose reply was lost. A replay sees
+	// EEXIST, then a negative lookup hides the published name. Preserve the
+	// inode through cleanup and restart without exposing the hidden tree.
+	lost := filepath.Join(root, "unobserved-link")
+	auth.PublishIfAllowed = func(_ context.Context, publish func() error) error {
+		if err := os.Link(filepath.Join(hidden, restoreCopyMetadata), final); err != nil {
+			t.Fatal(err)
+		}
+		err := publish()
+		if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected replay collision: %v", err)
+		}
+		if err := os.Rename(final, lost); err != nil {
+			t.Fatal(err)
+		}
+		return err
+	}
+	if _, err := s.Restore(ctx, replica, snapshot, bundle, dek, auth); err == nil {
+		t.Fatal("ambiguous publish acknowledged")
+	}
+	requirePreserved := func() {
+		t.Helper()
+		if _, err := os.Lstat(filepath.Join(hidden, restoreCopyMetadata)); err != nil {
+			t.Fatal("ambiguous LINK removed previously published data")
+		}
+		if _, err := s.Get(ctx, id); !errors.Is(err, ErrSnapshotNotFound) {
+			t.Fatal("unconfirmed entry became visible")
+		}
+	}
+	requirePreserved()
+	s = open()
+	requirePreserved()
+	if err := os.Rename(lost, final); err != nil {
+		t.Fatal(err)
+	}
 	auth.PublishIfAllowed = nil
 	copy, err := s.Restore(ctx, replica, snapshot, bundle, dek, auth)
 	if err != nil {

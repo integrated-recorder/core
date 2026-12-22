@@ -84,5 +84,6 @@ docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL \
 grep -q '^--- PASS: TestRestoreRetryOnFullNFS ' "$root/restore.log"
 grep -q -- '--- PASS: TestRestoreRetryOnFullNFS/healthy ' "$root/restore.log"
 grep -q -- '--- PASS: TestRestoreRetryOnFullNFS/exhausted ' "$root/restore.log"
+grep -q -- '--- PASS: TestRestoreRetryOnFullNFS/ambiguous_link ' "$root/restore.log"
 remaining=$(sudo ls -A "$exported/restore")
 [[ -z $remaining ]]

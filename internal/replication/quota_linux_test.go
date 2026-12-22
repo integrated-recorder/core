@@ -188,6 +188,7 @@ func TestRestoreRetryOnFullNFS(t *testing.T) {
 		}
 	}
 	t.Run("healthy", func(t *testing.T) { checkRestoreCopy(t, dir+"/healthy", nil) })
+	t.Run("ambiguous_link", func(t *testing.T) { checkLinkedRestorePublication(t, dir) })
 	t.Run("exhausted", func(t *testing.T) {
 		checkRestoreCopy(t, dir+"/retry", func() func() {
 			// Force server allocation before the restore. NFS can otherwise report

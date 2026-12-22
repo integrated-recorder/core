@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
@@ -442,6 +443,15 @@ func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetry
 		damaged.FailureAt = now.Add(3 * time.Second).Format(time.RFC3339)
 		replacement := leases.issued[1].Offer.Offer.ProviderNodeID
 		work := &replicaOfferTestLeaseStore{issued: []lease.Lease{damaged}}
+		source := *manager
+		// Force the damaged archive beyond the Engine's one-shot list limit.
+		source.recordings = nil
+		for i := 0; i < recorderengine.DefaultListLimit; i++ {
+			source.recordings = append(source.recordings, &domain.Recording{ID: fmt.Sprintf("%032x", i+1), State: domain.StateRecording})
+		}
+		source.recordings = append(source.recordings, manager.recordings...)
+		reconciler.manager = &source
+		defer func() { reconciler.manager = manager }()
 		prior, priorAuthority, priorClock := reconciler.leases, reconciler.authority, reconciler.clock
 		defer func() { reconciler.leases, reconciler.authority, reconciler.clock = prior, priorAuthority, priorClock }()
 		plan := owner
@@ -449,6 +459,21 @@ func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetry
 		plan.ReplicationPolicy.GracePeriodSeconds = "60"
 		reconciler.authority = replicaOfferTestAuthority{owner: plan}
 		reconciler.leases = work
+		before := source.encryptCalls
+		at := now.Add(63 * time.Second)
+		reconciler.clock = func() time.Time { return at }
+		for _, fault := range []func(string) (string, error){
+			func(string) (string, error) { return "", errors.New("private IPC detail") },
+			func(cursor string) (string, error) { return cursor, nil },
+		} {
+			source.pageFault = fault
+			err := reconciler.Reconcile(t.Context(), at)
+			var diag replicaOfferReconcileError
+			if !errors.As(err, &diag) || diag.DiagnosticStage() != "recording_page" || strings.Contains(err.Error(), "private") || len(work.issued) != 1 || source.encryptCalls != before {
+				t.Fatalf("partial scan did not stop safely: %v", err)
+			}
+		}
+		source.pageFault = nil
 		for _, step := range []struct{ second, count int }{{62, 1}, {63, 2}, {64, 2}} {
 			at := now.Add(time.Duration(step.second) * time.Second)
 			reconciler.clock = func() time.Time { return at }
@@ -457,7 +482,7 @@ func TestReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetry
 			}
 		}
 		got := work.issued[1]
-		if !reflect.DeepEqual(work.issued[0], damaged) || got.Status != lease.StatusOffered ||
+		if source.encryptCalls != before+1 || source.lastRequest.RecordingID != recordingID || !reflect.DeepEqual(work.issued[0], damaged) || got.Status != lease.StatusOffered ||
 			got.Offer.Offer.ProviderNodeID != replacement || got.Offer.Offer.LeaseID == damaged.Offer.Offer.LeaseID ||
 			got.Offer.Offer.SnapshotID != snapshot.SnapshotID || got.Offer.Offer.KeyEpoch != "1" {
 			t.Fatal("lost damage evidence, reused a lease, or exceeded placement authority")
@@ -564,6 +589,8 @@ func (c replicaOfferTestCiphertext) LoadKeyEnvelope(_ archivesnapshot.Snapshot, 
 }
 
 type replicaOfferTestManager struct {
+	pageFault func(after string) (string, error)
+
 	recordings   []*domain.Recording
 	manifest     replication.ReplicaManifest
 	lastRequest  recorderengine.EncryptArchiveSnapshotRequest
@@ -571,9 +598,26 @@ type replicaOfferTestManager struct {
 	afterEncrypt func()
 }
 
-func (m *replicaOfferTestManager) List() []*domain.Recording {
-	return append([]*domain.Recording(nil), m.recordings...)
+func (m *replicaOfferTestManager) ListForManagementPage(ctx context.Context, after string, limit int) ([]*domain.Recording, string, error) {
+	if m.pageFault != nil && after != "" {
+		next, err := m.pageFault(after)
+		return nil, next, err
+	}
+	if limit < 1 || limit > recorderengine.MaximumListPageLimit {
+		return nil, "", errors.New("invalid page limit")
+	}
+	start := 0
+	for start < len(m.recordings) && m.recordings[start].ID <= after {
+		start++
+	}
+	end := min(start+limit, len(m.recordings))
+	next := ""
+	if end < len(m.recordings) {
+		next = m.recordings[end-1].ID
+	}
+	return m.recordings[start:end], next, ctx.Err()
 }
+
 func (m *replicaOfferTestManager) EncryptArchiveSnapshot(_ context.Context, request recorderengine.EncryptArchiveSnapshotRequest) (replication.ReplicaManifest, error) {
 	m.lastRequest = request
 	m.encryptCalls++
@@ -771,4 +815,27 @@ func TestReplicaOfferPlannerPagesConnectedProviders(t *testing.T) {
 	if !reflect.DeepEqual(r.providerPage(peers[:2]), peers[:2]) || !reflect.DeepEqual(r.providerPage(peers), first) {
 		t.Fatal("small peer set did not reset the cursor")
 	}
+}
+
+func TestReplicaOfferLegacyArchiveAcrossEmptyPage(t *testing.T) {
+	id := "00000000000000000000000000000011"
+	archive, err := archivesnapshot.ArchiveIDForRecording(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wanted := map[string]string{archive: ""}
+	manager := &replicaOfferTestManager{recordings: []*domain.Recording{{ID: id, State: domain.StateCompleted, ArchiveSealed: true}}}
+	r := replicaOfferReconciler{manager: emptyFirstPage{manager}}
+	if err := r.findSealedRecordings(t.Context(), wanted); err != nil || wanted[archive] != id {
+		t.Fatalf("legacy archive after concurrently deleted page: %v %v", wanted, err)
+	}
+}
+
+type emptyFirstPage struct{ *replicaOfferTestManager }
+
+func (m emptyFirstPage) ListForManagementPage(ctx context.Context, after string, limit int) ([]*domain.Recording, string, error) {
+	if after == "" {
+		return nil, "00000000000000000000000000000010", nil
+	}
+	return m.replicaOfferTestManager.ListForManagementPage(ctx, after, limit)
 }

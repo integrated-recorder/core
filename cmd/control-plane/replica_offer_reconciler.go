@@ -41,7 +41,7 @@ func (e replicaOfferReconcileError) Error() string { return "replica offer recon
 // child, storage, filesystem, and authority errors.
 func (e replicaOfferReconcileError) DiagnosticStage() string {
 	switch e.stage {
-	case "snapshot_lookup", "offer_refresh", "policy_plan", "snapshot_encryption", "manifest_validation", "lease_id", "offer_build", "offer_sign", "lease_persist":
+	case "recording_page", "snapshot_lookup", "offer_refresh", "policy_plan", "snapshot_encryption", "manifest_validation", "lease_id", "offer_build", "offer_sign", "lease_persist":
 		return e.stage
 	default:
 		return "unknown"
@@ -82,7 +82,7 @@ type replicaOfferCiphertextStore interface {
 }
 
 type replicaOfferManager interface {
-	List() []*domain.Recording
+	ListForManagementPage(context.Context, string, int) ([]*domain.Recording, string, error)
 	EncryptArchiveSnapshot(context.Context, recorderengine.EncryptArchiveSnapshotRequest) (replication.ReplicaManifest, error)
 }
 
@@ -109,6 +109,58 @@ type replicaOfferReconciler struct {
 	clock          func() time.Time
 
 	mu sync.Mutex
+}
+
+func automaticPlacementEnabled(owner authority.AuthoritySnapshot, identityID string) bool {
+	if owner.Frozen || owner.Subject.Controller != (authority.Principal{Kind: authority.PrincipalIdentity, ID: identityID}) || !authority.ValidReplicationPolicy(owner.ReplicationPolicy) {
+		return false
+	}
+	minimum, _ := strconv.ParseUint(owner.ReplicationPolicy.MinimumReplicas, 10, 64)
+	return minimum > 0
+}
+
+// ManagerRouter.List collapses an over-limit library and an IPC error into an
+// empty slice. Traverse bounded ID pages before issuing any offer. This is a
+// lookup hint only: encryption and publication recheck the exact snapshot.
+func (r *replicaOfferReconciler) findSealedRecordings(ctx context.Context, wanted map[string]string) error {
+	remaining := len(wanted)
+	cursor := ""
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rows, next, err := r.manager.ListForManagementPage(ctx, cursor, recorderengine.MaximumListPageLimit)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil || next != "" && next <= cursor {
+			return replicaOfferReconcileError{stage: "recording_page"}
+		}
+		for _, recording := range rows {
+			if recording == nil || recording.ID == "" {
+				return replicaOfferReconcileError{stage: "recording_page"}
+			}
+			if !recording.ArchiveSealed || (recording.State != domain.StateStopped && recording.State != domain.StateCompleted && recording.State != domain.StateInterrupted) {
+				continue
+			}
+			archiveID := recording.ArchiveID
+			if archiveID == "" {
+				archiveID, err = archivesnapshot.ArchiveIDForRecording(recording.ID)
+				if err != nil {
+					continue
+				}
+			}
+			if prior, ok := wanted[archiveID]; ok && prior == "" {
+				wanted[archiveID] = recording.ID
+				remaining--
+			}
+		}
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+	return nil
 }
 
 func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) error {
@@ -159,22 +211,23 @@ func (r *replicaOfferReconciler) Reconcile(ctx context.Context, at time.Time) er
 	if len(providers) == 0 {
 		return nil
 	}
+	// Do not retain summaries of unrelated archives or scan an idle library.
 	recordingsByArchive := make(map[string]string)
-	for _, recording := range r.manager.List() {
-		if recording == nil || !recording.ArchiveSealed ||
-			(recording.State != domain.StateStopped && recording.State != domain.StateCompleted && recording.State != domain.StateInterrupted) {
+	for _, owner := range ownerSnapshots {
+		if !automaticPlacementEnabled(owner, localIdentity.IdentityID) {
 			continue
 		}
-		archiveID := recording.ArchiveID
-		if archiveID == "" {
-			archiveID, err = archivesnapshot.ArchiveIDForRecording(recording.ID)
-			if err != nil {
-				continue
+		for _, archiveID := range owner.ArchiveIDs {
+			if _, pending := owner.RekeyRequiredArchives[archiveID]; !pending && !lease.ArchiveTombstoned(archiveID, tombstones) {
+				recordingsByArchive[archiveID] = ""
 			}
 		}
-		if _, exists := recordingsByArchive[archiveID]; !exists {
-			recordingsByArchive[archiveID] = recording.ID
-		}
+	}
+	if len(recordingsByArchive) == 0 {
+		return nil
+	}
+	if err := r.findSealedRecordings(ctx, recordingsByArchive); err != nil {
+		return err
 	}
 
 	maxPerPass := r.maxPerPass
@@ -195,12 +248,7 @@ owners:
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if owner.Frozen || owner.Subject.Controller != (authority.Principal{Kind: authority.PrincipalIdentity, ID: localIdentity.IdentityID}) ||
-			!authority.ValidReplicationPolicy(owner.ReplicationPolicy) {
-			continue
-		}
-		minimum, _ := strconv.ParseUint(owner.ReplicationPolicy.MinimumReplicas, 10, 64)
-		if minimum == 0 {
+		if !automaticPlacementEnabled(owner, localIdentity.IdentityID) {
 			continue
 		}
 		for _, archiveID := range owner.ArchiveIDs {

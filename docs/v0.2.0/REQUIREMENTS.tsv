@@ -139,6 +139,7 @@ M7.19	키 세대별 중단된 삭제 재개	YES	YES	PASS	-	replication.Tombstone
 M7.20	다른 archive 공유 객체 보존	YES	YES	PASS	-	replication.EraseTombstonedArchiveRemovesPrivateReplicaAndPreservesSharedCiphertext
 M7.21	프레임별 크기 제한	YES	YES	PASS	-	peertransport.ChannelFrameBoundsFollowChannelClass
 M7.22	송신 큐 역압력·취소·종료 시 전송 억제	YES	YES	PASS	-	peertransport.SenderBackpressure
+M7.23	2,000건 초과 시 손상 대체 제안·중간 페이지 오류 차단·재시도 중복 방지	YES	YES	PASS	-	control-plane.ReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetryContinues/damage_relocates_only_after_grace_and_still_requires_provider_consent
 M8.01	브라우저 신원·노드 관리	YES	YES	PASS	-	@identity
 M8.02	다중 노드 목록과 일관된 공급자 선택	YES	YES	PASS	-	@browse
 M8.03	권한 기반 수신함과 동의	YES	YES	PASS	-	@play

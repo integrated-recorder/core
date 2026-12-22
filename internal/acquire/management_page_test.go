@@ -2,6 +2,7 @@ package acquire
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -32,9 +33,16 @@ func TestListForManagementPageTraversesBeyondTenThousandSummaries(t *testing.T) 
 			},
 			ShardedArchive: &domain.ShardedArchiveSummary{MediaCount: uint64(index + 1)},
 		}
+		if index == count-1 {
+			recording.ArchiveID = "arc_aaaaaaaaaaaaaaaaaaaaaa"
+			recording.ArchiveSealed = true
+		}
 		manager.entries[id] = &entry{recording: recording}
 	}
 
+	if _, err := manager.ListForManagement(t.Context(), 2000); !errors.Is(err, ErrListLimit) {
+		t.Fatalf("one-shot management limit: %v", err)
+	}
 	seen := make(map[string]struct{}, count)
 	cursor := ""
 	var target *domain.Recording
@@ -69,7 +77,7 @@ func TestListForManagementPageTraversesBeyondTenThousandSummaries(t *testing.T) 
 	if len(seen) != count {
 		t.Fatalf("traversed %d summaries, want %d", len(seen), count)
 	}
-	if target == nil || target.ID != fmt.Sprintf("%032x", count) {
+	if target == nil || !target.ArchiveSealed || target.ArchiveID != "arc_aaaaaaaaaaaaaaaaaaaaaa" || target.ID != fmt.Sprintf("%032x", count) {
 		t.Fatalf("summary beyond first 10k pages missing: %#v", target)
 	}
 }

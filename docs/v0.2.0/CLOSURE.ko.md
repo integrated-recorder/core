@@ -55,7 +55,7 @@ go test -short -count=1 -json -timeout=30m ./... | python3 scripts/check_v02_req
 
 1. 원본 이행과 권한 경계를 우선 확인한다. M9.03/10은 [52f98ecb의 RC12 Docker 이행](https://github.com/integrated-recorder/core/actions/runs/50995318732/job/157435300893)에서 로그아웃 세션 거부와 비공개 플러그인 파일 보존을 통과했다. M9.09는 RC12 fixture에 서명으로 명시적 등록 후 재개방을 확인하며 기존 계정에 암묵적으로 권한을 주지 않는다.
 2. M3.12와 M4.10은 한 시험에서 세션 슬롯을 중지하고 같은 두 노드의 새 Pion 인증 후 predecessor를 모두 읽는다. 신호 전달은 시험용이며 실제 Runtime Host 프로세스 교체나 미디어 전송을 입증하지 않는다. M5.15는 서명된 envelope와 수신자 키로 RC12 payload를 복원하는 격리 시험이다.
-3. M7.16은 손상·유예 이후 다른 Provider의 독립 동의와 전송·readback을 검증한다. 동일 프로세스의 실제 Pion 연결과 시험용 권한 저장소를 사용한다. 별도의 자동 Coordinator 시험과 구별한다.
+3. M7.16은 손상·유예 이후 다른 Provider의 독립 동의와 전송·readback을 검증한다. 동일 프로세스의 실제 Pion 연결과 시험용 권한 저장소를 사용한다. 별도의 자동 Coordinator 시험과 구별한다. M7.23은 2,001번째 녹화를 대상으로 제안 발행까지 검증한다. 관리 목록 및 계약 저장소는 시험 대역이다. 실제 acquire.Manager의 10,025건 페이지 순회와 봉인·Archive ID 보존은 TestListForManagementPageTraversesBeyondTenThousandSummaries에서, RC12 ID 변환은 TestReplicaOfferLegacyArchiveAcrossEmptyPage에서 확인한다.
 4. M8.09는 같은 녹화의 복제·갱신·재생·복원·재키잉·이전·권한 폐기·새 소유자의 Tombstone 기록까지 연결한다. 새 소유자가 기존 제공 노드의 위임이나 전달 경로를 상속하지 않는다. 다른 신원의 제공 노드에 대한 삭제 확인은 이 경로에서 얻지 못한다. 기존 신원 내 전달·삭제는 별도의 Chrome lifecycle 시험이다.
 5. M9.12는 Git 이력에 자체 SHA를 먼저 기록할 수 없으므로 대장에서는 OPEN으로 유지한다. 아래 명령은 현재 HEAD, push 이벤트, 저장소, 브랜치, workflow, attempt, 필수 job 및 step을 검사해 성공한 실행만 ID별 URL과 함께 TSV로 내보낸다. 수동 검토와 외부 검증은 자동 승격하지 않는다.
 

@@ -17,17 +17,19 @@ import (
 )
 
 type orderedHistoricalTransport struct {
-	manifest      []byte
-	firstStarted  chan struct{}
-	secondStarted chan struct{}
-	releaseFirst  chan struct{}
-	firstOnce     sync.Once
-	secondOnce    sync.Once
-	mu            sync.Mutex
-	active        int
-	maximum       int
-	calls         []string
-	firstCanceled bool
+	manifest       []byte
+	firstStarted   chan struct{}
+	secondStarted  chan struct{}
+	releaseFirst   chan struct{}
+	releaseSecond  chan struct{}
+	secondReturned chan struct{}
+	firstOnce      sync.Once
+	secondOnce     sync.Once
+	mu             sync.Mutex
+	active         int
+	maximum        int
+	calls          []string
+	firstCanceled  bool
 }
 
 func (t *orderedHistoricalTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -47,6 +49,12 @@ func (t *orderedHistoricalTransport) RoundTrip(request *http.Request) (*http.Res
 		t.mu.Lock()
 		t.active--
 		t.mu.Unlock()
+		if path == "/archive/segment-2.ts" && t.secondReturned != nil {
+			select {
+			case t.secondReturned <- struct{}{}:
+			default:
+			}
+		}
 	}()
 
 	switch path {
@@ -67,6 +75,13 @@ func (t *orderedHistoricalTransport) RoundTrip(request *http.Request) (*http.Res
 		case <-t.firstStarted:
 		case <-request.Context().Done():
 			return nil, request.Context().Err()
+		}
+		if t.releaseSecond != nil {
+			select {
+			case <-t.releaseSecond:
+			case <-request.Context().Done():
+				return nil, request.Context().Err()
+			}
 		}
 		return historicalTestResponse(request, []byte("segment-two")), nil
 	case "/archive/segment-3.ts":
@@ -149,6 +164,10 @@ func TestHistoricalWindowFetchesConcurrentlyAndPublishesInManifestOrder(t *testi
 	transport := &orderedHistoricalTransport{
 		manifest: []byte(manifest), firstStarted: make(chan struct{}), secondStarted: make(chan struct{}), releaseFirst: make(chan struct{}),
 	}
+	// Both downloads must still be in flight when observing their workers.
+	transport.releaseSecond = make(chan struct{}, 1)
+	transport.secondReturned = make(chan struct{}, 1)
+	defer close(transport.releaseSecond)
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(transport.releaseFirst) })
 	manager, e, owner := newManifestWindowTestManager(t, transport, "cccccccccccccccccccccccccccccccc")
@@ -172,10 +191,13 @@ func TestHistoricalWindowFetchesConcurrentlyAndPublishesInManifestOrder(t *testi
 	if activeActors != initialHistoricalFetchConcurrency {
 		t.Fatalf("historical actor ownership count=%d while fetch window is active, want %d", activeActors, initialHistoricalFetchConcurrency)
 	}
+	transport.releaseSecond <- struct{}{}
 	select {
+	case <-transport.secondReturned:
 	case err := <-passDone:
 		t.Fatalf("recovery completed while first fetch remained blocked: %v", err)
-	case <-time.After(25 * time.Millisecond):
+	case <-time.After(5 * time.Second):
+		t.Fatal("second historical fetch did not return")
 	}
 	transport.mu.Lock()
 	activeWhileBlocked, maximumWhileBlocked := transport.active, transport.maximum

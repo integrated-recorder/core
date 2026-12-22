@@ -154,6 +154,33 @@ func TestRestoreRetryOnFullNFS(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	// Separate filesystem capability diagnostics from product assertions.
+	// Record only operation names and numeric errnos, never test paths or data.
+	probe := func(name string, err error) {
+		t.Helper()
+		var errno syscall.Errno
+		if err == nil {
+			t.Logf("%s ok", name)
+			return
+		}
+		if errors.As(err, &errno) {
+			t.Logf("%s errno=%d", name, errno)
+			return
+		}
+		t.Logf("%s failed", name)
+	}
+	if err := os.Mkdir(dir+"/stage", 0700); err != nil {
+		t.Fatal(err)
+	}
+	probe("sync_directory", syncDirectory(dir))
+	probe("rename_noreplace", replicationRenameNoReplace(dir+"/stage", dir+"/destination"))
+	f, err := os.OpenFile(dir+"/probe", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe("writer_lock", replicationFlock(f))
+	_ = f.Close()
+	probe("exclusive_link", os.Link(dir+"/probe", dir+"/published"))
 	// The recording mount parent must already exist on every installation.
 	for _, parent := range []string{dir + "/healthy", dir + "/retry"} {
 		if err := os.Mkdir(parent, 0700); err != nil {

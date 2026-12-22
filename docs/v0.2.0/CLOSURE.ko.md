@@ -36,7 +36,8 @@ go test -short -count=1 -json -timeout=30m ./... | python3 scripts/check_v02_req
 | 표기 | 실행 증거와 한계 |
 |---|---|
 | @imports, @fuzz, @witness | Fast Go checks의 의존성 검사, 9개 대상별 3초 변이, DirectoryAndWitnessProcessRecovery. 유한 fuzz와 로컬 프로세스 시험 |
-| @vectors, @qr, @browse, @tracks | Frontend checks 벡터 및 Vitest node-enrollment-qr, remote-archive-browser. 트랙 선택과 재인가 위치는 모의 플레이어 시험 |
+| @vectors, @qr, @browse | Frontend checks 벡터 및 Vitest node-enrollment-qr, remote-archive-browser. 트랙 선택과 재인가 위치는 모의 플레이어 시험 |
+| @tracks | Chrome Passkey recovery and node revocation의 제품 UI에서 두 번째 트랙으로 전환하고 새 암호문 요청·복호화·탐색 위치·재생 진행을 확인한다. 같은 원본 fMP4를 다른 좌표로 암호화한 프로세스 내 피어이며 실기기 시험은 별도다. |
 | @identity, @reenroll | Same-host의 Chrome Passkey recovery and node revocation. 가상 인증기와 폐기 후 재등록 |
 | @play, @resume, @cross, @transfer, @vertical | Same-host의 Chrome lifecycle, 세션 종료 후 새 연결과 재인가·seek, cross-identity, rekey transfer 실행을 구분 |
 | @webkit | Mobile WebKit replica receiver. 데스크톱 에뮬레이션 |

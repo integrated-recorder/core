@@ -271,7 +271,7 @@ test('real Go backend: recoverable identity, independent Node enrollment and rev
     if (path.includes('/snapshots/') && path.includes('/objects/')) ciphertextResponses.push({ path, status: response.status() })
   })
   await page.getByRole('button', { name: '스냅샷 목록 불러오기' }).click()
-  await expect(page.getByText(/스냅샷 1 · 객체 4개/u)).toBeVisible()
+  await expect(page.getByText(/스냅샷 1 · 객체 8개/u)).toBeVisible()
   await expect(page.getByText(remoteHead.snapshot.snapshot_id, { exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Passkey로 재생 키 받기' }).click()
   await expect(page.getByText('Passkey로 받은 임시 키를 브라우저에서 확인했습니다. 재생 버튼을 누르세요.', { exact: true })).toBeVisible()
@@ -318,6 +318,24 @@ test('real Go backend: recoverable identity, independent Node enrollment and rev
   expect(ciphertextResponses).toHaveLength(4)
   expect(ciphertextResponses.every(response => response.status === 200)).toBe(true)
   expect(new Set(ciphertextResponses.map(response => response.path)).size).toBe(4)
+
+  // The second track has the same clear bytes, but different signed
+  // coordinates. A stale player or clear-byte cache must not satisfy this.
+  const tracks = page.getByRole('combobox', { name: '트랙', exact: true })
+  await expect(tracks).toHaveValue('main')
+  const initialPaths = new Set(ciphertextResponses.map(response => response.path))
+  const source = await video.evaluate(element => element.currentSrc)
+  await tracks.selectOption('second')
+  await expect(tracks).toHaveValue('second')
+  await expect.poll(() => video.evaluate((element, previous) =>
+    element.currentSrc !== previous && !element.error && !element.seeking &&
+    element.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+    Math.abs(element.currentTime - 2.2) < 0.15, source)).toBe(true)
+  const switched = ciphertextResponses.slice(4)
+  expect(switched.length).toBeGreaterThanOrEqual(2)
+  expect(switched.every(response => response.status === 200 && !initialPaths.has(response.path))).toBe(true)
+  await video.evaluate(element => element.play())
+  await expect.poll(() => video.evaluate(element => element.currentTime)).toBeGreaterThan(2.4)
 
   await page.goto('/account/security')
   await page.getByLabel('24개 복구 단어').fill(recoveryPhrase)

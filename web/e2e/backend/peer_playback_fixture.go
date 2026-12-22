@@ -218,28 +218,31 @@ func buildE2EPlaybackArchive(archiveID string, rawDEK []byte) (e2ePlaybackArchiv
 		{name: "segment01.m4s", kind: archiveindex.ObjectMedia, sequence: 2, duration: 1},
 		{name: "segment02.m4s", kind: archiveindex.ObjectMedia, sequence: 3, duration: 1},
 	}
-	payloads := make(map[archiveindex.Coordinate][]byte, len(fixtures))
-	for _, fixture := range fixtures {
-		payload, readErr := os.ReadFile(filepath.Join(fixtureDir, fixture.name))
-		if readErr != nil || len(payload) == 0 {
-			return e2ePlaybackArchive{}, errors.New("E2E encrypted playback fixture is unavailable")
+	payloads := make(map[archiveindex.Coordinate][]byte, 2*len(fixtures))
+	// Two independently bound tracks reuse the same clear fMP4 bytes.
+	for _, track := range []string{"main", "second"} {
+		for _, fixture := range fixtures {
+			payload, readErr := os.ReadFile(filepath.Join(fixtureDir, fixture.name))
+			if readErr != nil || len(payload) == 0 {
+				return e2ePlaybackArchive{}, errors.New("E2E encrypted playback fixture is unavailable")
+			}
+			digest := sha256.Sum256(payload)
+			coordinate := archiveindex.Coordinate{
+				SessionID: session.ID, TrackID: track, SourceEpoch: 1,
+				DiscontinuitySequence: 1, Sequence: fixture.sequence, Kind: fixture.kind,
+			}
+			_, applyErr := archiveindex.ApplyClaim(&inventory, archiveindex.ClaimInput{
+				Coordinate: coordinate, ClaimID: "e2e-" + track + "-" + fixture.name, Source: archiveindex.ClaimLiveOrigin,
+				AcquiredAt: time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC), PayloadPath: "e2e-fixture/" + fixture.name,
+				Size: int64(len(payload)), SHA256: hex.EncodeToString(digest[:]),
+				Verification: archiveindex.VerificationVerified, Duration: fixture.duration,
+				InitIdentity: "e2e-source-init-map",
+			})
+			if applyErr != nil {
+				return e2ePlaybackArchive{}, applyErr
+			}
+			payloads[coordinate] = payload
 		}
-		digest := sha256.Sum256(payload)
-		coordinate := archiveindex.Coordinate{
-			SessionID: session.ID, TrackID: "main", SourceEpoch: 1,
-			DiscontinuitySequence: 1, Sequence: fixture.sequence, Kind: fixture.kind,
-		}
-		_, applyErr := archiveindex.ApplyClaim(&inventory, archiveindex.ClaimInput{
-			Coordinate: coordinate, ClaimID: "e2e-" + fixture.name, Source: archiveindex.ClaimLiveOrigin,
-			AcquiredAt: time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC), PayloadPath: "e2e-fixture/" + fixture.name,
-			Size: int64(len(payload)), SHA256: hex.EncodeToString(digest[:]),
-			Verification: archiveindex.VerificationVerified, Duration: fixture.duration,
-			InitIdentity: "e2e-source-init-map",
-		})
-		if applyErr != nil {
-			return e2ePlaybackArchive{}, applyErr
-		}
-		payloads[coordinate] = payload
 	}
 	if err := archiveindex.CloseCapture(&inventory); err != nil {
 		return e2ePlaybackArchive{}, err

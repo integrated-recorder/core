@@ -127,18 +127,20 @@ export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], ma
     throw new TypeError('remote replica manifest does not exactly match present snapshot objects')
   }
 
-  const tracks = [...new Set(snapshotObjects.filter(object => object.coordinate.kind !== 'init' && object.state === 'present')
-    .map(object => object.coordinate.track_id))].sort()
+  // Snapshot media ordinals are archive-wide. Validate before projecting
+  // into track playlists, preserving canonical order and source coordinates.
   const mediaByTrack = new Map<string, typeof snapshotObjects>()
-  for (const track of tracks) {
-    const media = snapshotObjects.filter(object => object.coordinate.track_id === track && object.coordinate.kind !== 'init'
-      && object.state === 'present' && object.timeline_ordinal > 0)
-      .sort((left, right) => left.timeline_ordinal - right.timeline_ordinal)
-    if (media.some((object, index) => object.timeline_ordinal !== index + 1)) {
-      throw new TypeError('remote archive timeline is not contiguous')
-    }
+  let ordinal = 0
+  for (const object of snapshotObjects) {
+    if (object.coordinate.kind === 'init') continue
+    ordinal += 1
+    if (object.timeline_ordinal !== ordinal) throw new TypeError('remote archive timeline is not contiguous')
+    const track = object.coordinate.track_id
+    const media = mediaByTrack.get(track) ?? []
+    media.push(object)
     mediaByTrack.set(track, media)
   }
+  const tracks = [...mediaByTrack.keys()].sort()
 
   return {
     tracks,

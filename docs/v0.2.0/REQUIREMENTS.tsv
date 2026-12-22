@@ -94,6 +94,7 @@ M5.19	평문 게시 전에 Capability 폐기 반영	YES	YES	PASS	-	server.Replic
 M5.20	평문 게시 전에 소유권 이전 반영	YES	YES	PASS	-	server.ReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability/subject_transfer_after_plaintext_staging
 M5.21	로컬 복원본은 export와 분리된 read 권한 재검사	YES	YES	PASS	-	server.ReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability/local_playback_rechecks_read_permission_independently_of_export
 M5.22	게시 시 Witness 최신성 상실 후 평문 잔존 금지	YES	YES	PASS	-	server.ReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability
+M5.23	전체 순번을 보존하는 다중 트랙 복원 VOD 재생목록	YES	YES	PASS	-	replication.RestoredPlaybackUsesArchiveWideOrdinalsAcrossTracks
 M6.01	OwnerSubject 중복 생성과 fork 동결	YES	YES	PASS	-	authority.AuthorityStoreConcurrentInitialCreationFreezesFork
 M6.02	Archive Claim 선행과 영속화	YES	YES	PASS	-	authority.AuthorityStoreRequiresArchiveClaimBeforeGrantAndPersistsClaim
 M6.03	서로 다른 주체의 중복 Claim 직렬화	YES	YES	PASS	-	authority.AuthorityStoreSerializesArchiveClaimsAcrossSubjectsAndStores

@@ -104,6 +104,23 @@ describe('encrypted peer HLS playback', () => {
     expect(playlist).toContain('#EXT-X-ENDLIST')
   })
 
+  it('projects archive-wide ordinals into separate playlists without accepting a gap or reset', () => {
+    const { snapshot, manifest } = fixture()
+    const second = snapshot.content.objects[2]
+    second.coordinate.track_id = 'second'
+    second.init_identity = ''
+    manifest.objects[2].coordinate.track_id = 'second'
+    const plan = createPeerPlaybackPlan(snapshot, manifest)
+    expect(plan.tracks).toEqual(['main', 'second'])
+    expect(plan.playlist('main')).not.toContain(media2ID)
+    expect(plan.playlist('second')).toContain(media2ID)
+    expect(plan.playlist('second')).not.toContain(media1ID)
+    for (const invalid of [0, 1, 3]) {
+      second.timeline_ordinal = invalid
+      expect(() => createPeerPlaybackPlan(snapshot, manifest)).toThrow('timeline')
+    }
+  })
+
   it('preserves the initial source sequence and emits a single marker for each timeline boundary', () => {
     const { snapshot, manifest } = fixture()
     snapshot.content.objects[1].discontinuity = true

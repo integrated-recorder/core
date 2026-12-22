@@ -63,6 +63,9 @@ func buildRestoredPlaylists(snapshot archivesnapshot.Snapshot, objects []Restore
 
 	initPaths := make(map[string]restoredInitObject)
 	mediaByTrack := make(map[string][]archivesnapshot.Object)
+	// archiveindex numbers media across the entire inventory, in canonical
+	// track order. Init objects consume no timeline ordinal.
+	var ordinal uint64
 	for _, object := range snapshot.Content.Objects {
 		if object.State != archiveindex.CoveragePresent {
 			return "", nil, nil, ErrPlaybackIncomplete
@@ -87,6 +90,10 @@ func buildRestoredPlaylists(snapshot archivesnapshot.Snapshot, objects []Restore
 			}
 			initPaths[key] = candidate
 		} else {
+			ordinal++
+			if object.TimelineOrdinal != ordinal {
+				return "", nil, nil, ErrPlaybackIncomplete
+			}
 			mediaByTrack[object.Coordinate.TrackID] = append(mediaByTrack[object.Coordinate.TrackID], object)
 		}
 	}
@@ -103,7 +110,6 @@ func buildRestoredPlaylists(snapshot archivesnapshot.Snapshot, objects []Restore
 	playlists := make([]RestoredPlaylist, 0, len(tracks))
 	for index, track := range tracks {
 		media := mediaByTrack[track]
-		sort.Slice(media, func(i, j int) bool { return media[i].TimelineOrdinal < media[j].TimelineOrdinal })
 		name := fmt.Sprintf("track-%03d.m3u8", index+1)
 		playlist, err := buildRestoredMediaPlaylist(track, media, byCoordinate, initPaths)
 		if err != nil {
@@ -128,8 +134,8 @@ func buildRestoredMediaPlaylist(track string, media []archivesnapshot.Object, by
 		return nil, ErrPlaybackIncomplete
 	}
 	maxDuration := 0.0
-	for index, object := range media {
-		if object.Coordinate.TrackID != track || object.Coordinate.Kind != archiveindex.ObjectMedia || object.TimelineOrdinal != uint64(index+1) || object.State != archiveindex.CoveragePresent {
+	for _, object := range media {
+		if object.Coordinate.TrackID != track || object.Coordinate.Kind != archiveindex.ObjectMedia || object.State != archiveindex.CoveragePresent {
 			return nil, ErrPlaybackIncomplete
 		}
 		if object.Duration > maxDuration {

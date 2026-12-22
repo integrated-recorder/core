@@ -36,8 +36,8 @@ REQUIRED_STEPS = {
 }
 SOURCES = {
     FAST: "imports fuzz witness",
-    FRONT: "vectors qr browse tracks",
-    BROWSER: "identity reenroll play resume transfer cross vertical",
+    FRONT: "vectors qr browse",
+    BROWSER: "identity reenroll tracks play resume transfer cross vertical",
     MOBILE: "webkit",
     MIGRATION: "upgrade logout mount quota secrets",
     PEERS: "direct relay",

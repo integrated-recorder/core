@@ -2557,3 +2557,45 @@ func TestCompletedTransferCleanupIsLeaseScoped(t *testing.T) {
 		t.Fatal("neighbor checkpoint changed")
 	}
 }
+
+func TestRestoredPlaybackUsesArchiveWideOrdinalsAcrossTracks(t *testing.T) {
+	session, err := archiveindex.NewSessionIdentity("recording-tracks", "hls", nil, "tracks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := archiveindex.NewInventory("recording-tracks", session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var objects []RestoredObject
+	for _, track := range []string{"second", "main"} {
+		c := archiveindex.Coordinate{SessionID: session.ID, TrackID: track, SourceEpoch: 1, Sequence: 1, Kind: archiveindex.ObjectMedia}
+		digest := sha256.Sum256([]byte(track))
+		hash := hex.EncodeToString(digest[:])
+		if _, err := archiveindex.ApplyClaim(&inventory, archiveindex.ClaimInput{
+			Coordinate: c, ClaimID: track, Source: archiveindex.ClaimLiveOrigin, AcquiredAt: time.Unix(1700000000, 0).UTC(), PayloadPath: "private/" + track + ".ts",
+			Size: int64(len(track)), SHA256: hash, Verification: archiveindex.VerificationVerified, Duration: 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		objects = append(objects, RestoredObject{Coordinate: c, Path: "objects/ob_" + base64.RawURLEncoding.EncodeToString(digest[:]) + ".payload", Size: int64(len(track)), SHA256: "sha256:" + hash})
+	}
+	snapshot, err := archivesnapshot.Build(inventory, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Content.Objects) != 2 || snapshot.Content.Objects[1].TimelineOrdinal != 2 {
+		t.Fatal("expected archive-wide ordinal 2")
+	}
+	_, tracks, files, err := buildRestoredPlaylists(snapshot, objects)
+	if err != nil || len(tracks) != 2 {
+		t.Fatalf("two-track playback failed: %v tracks=%d", err, len(tracks))
+	}
+	for _, track := range tracks {
+		for _, obj := range objects {
+			if strings.Contains(string(files[track.Path]), obj.Path) != (track.TrackID == obj.Coordinate.TrackID) {
+				t.Fatalf("wrong object in %s playlist", track.TrackID)
+			}
+		}
+	}
+}

@@ -1,7 +1,10 @@
 """Disposable GitHub Linux NFSv3 named-volume installer upgrade acceptance."""
 
 import base64
+import http.cookies
 import json
+import subprocess
+import urllib.request
 import os
 from pathlib import Path
 import ssl
@@ -57,12 +60,32 @@ class NFSUpgrade(unittest.TestCase):
             pins_file.write_text(json.dumps(network), encoding="utf-8")
             secret.write_text(os.urandom(32).hex(), encoding="utf-8")
             secret.chmod(0o400)
+            # A trailer opts this disposable runner into packaging a second,
+            # previously CI-verified application commit. Never use release keys.
+            selected = subprocess.check_output([
+                "git", "log", "-1", "--format=%(trailers:key=Test-Signed-App,valueonly)"
+            ], text=True).strip()
+            extra = []
+            if selected:
+                from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+                from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, PublicFormat, NoEncryption
+                self.assertRegex(selected, r"^[0-9a-f]{40}$")
+                self.assertNotEqual(selected, candidate)
+                inbox, key_file, trust = root / "inbox", root / "private.b64", root / "trust.json"
+                inbox.mkdir(mode=0o755)
+                key = Ed25519PrivateKey.generate()
+                pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                seed = key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+                key_file.touch(mode=0o600)
+                key_file.write_bytes(base64.b64encode(seed + pub))
+                trust.write_text(json.dumps([{"key_id": "dev-ci", "public_key_base64": base64.b64encode(pub).decode()}]))
+                extra = ["--dev-update-dir", str(inbox), "--dev-trust-file", str(trust)]
             baseline_args = install.cli_parser().parse_args([
                 "--install-dir", str(app), "--recordings-dir", str(archive), "--dev-commit", BASELINE,
             ])
             upgrade_args = install.cli_parser().parse_args([
                 "--install-dir", str(app), "--upgrade", "--dev-commit", candidate,
-                "--identity-network-config", str(pins_file),
+                *extra, "--identity-network-config", str(pins_file),
                 "--peer-turn-urls", "turn:relay.invalid:3478?transport=udp",
                 "--peer-turn-secret-file", str(secret),
             ])
@@ -157,11 +180,11 @@ class NFSUpgrade(unittest.TestCase):
                         fixtures.check_upgrade_vod(self, port, viewer_cookie)
                         fs = fixtures.installed_api(port, owner, "/api/system/storage")
                         dashboard = fixtures.installed_api(port, owner, "/api/dashboard")
-                        for record in (fs, dashboard):
+                        for record, available in ((fs, "filesystem_available_bytes"), (dashboard, "filesystem_free_bytes")):
                             self.assertTrue(record["capacity_known"])
                             self.assertEqual(record["filesystem_total_bytes"], df[0])
                             self.assertLessEqual(abs(record["filesystem_used_bytes"] - df[1]), 4 << 20)
-                            self.assertLessEqual(abs(record["filesystem_available_bytes"] - df[2]), 4 << 20)
+                            self.assertLessEqual(abs(record[available] - df[2]), 4 << 20)
                         self.assertEqual(updated["identity_network"], network)
                         self.assertEqual(updated["peer_ice"]["turn_secret_file"], str(secret.resolve()))
                         mounts = json.loads(fixtures.docker(["inspect", "--format", "{{json .Mounts}}", current]).stdout)
@@ -185,13 +208,51 @@ class NFSUpgrade(unittest.TestCase):
                     restarted = fixtures.compose_container(app)
                     verify_candidate(restarted)
                     fixtures.run_upgrade_recovery_fixture(self, restarted, "verify")
-                    fixtures.check_viewer_relogin(port, viewer, viewer_cookie, accounts["viewer"][0])
                     print("NFSv3 named-volume installer upgrade and restart PASS", flush=True)
+                    if selected:
+                        subprocess.run(["git", "fetch", "--no-tags", "--depth=1", install.REPOSITORY_URL, selected], check=True)
+                        subprocess.run(["scripts/pack-dev-update.sh", "--sha", selected, "--key-id", "dev-ci",
+                                        "--key-file", str(key_file), "--inbox", str(inbox)], check=True)
+                        key_file.unlink()
+                        origin = f"http://127.0.0.1:{port}"
+                        path = "/api/runtime/update"
+                        before = fixtures.generation_pins(fixtures.active_generation(restarted)[1])
+                        for op in ("check", "stage", "activate"):
+                            req = urllib.request.Request(origin + path + "/" + op, data=b"{}", headers={
+                                "Cookie": owner, "Origin": origin, "Content-Type": "application/json",
+                                "X-CSRF-Token": http.cookies.SimpleCookie(owner)["ir_csrf"].value,
+                                "X-IR-Development-Commit": selected,
+                            })
+                            with urllib.request.urlopen(req, timeout=90) as response:
+                                status = json.load(response)
+                            self.assertTrue(status["development_updates"])
+                            self.assertEqual(status["verification_state"], "verified")
+                            role = {"check": "available_release", "stage": "staged_release", "activate": "application"}[op]
+                            self.assertEqual(status[role]["commit"], selected)
+                        for attempt in range(2):
+                            if attempt:
+                                fixtures.docker(["restart", restarted])
+                                install.run(install.compose_command(app / "compose.yaml", "up", "-d", "--no-recreate",
+                                                                   "--wait", "--wait-timeout", "180", "archiver"))
+                            status = fixtures.installed_api(port, owner, path)
+                            self.assertEqual(status["host"]["commit"], candidate)
+                            for role in ("application", "active_control", "default_engine"):
+                                self.assertEqual(status[role]["commit"], selected)
+                            self.assertEqual(fixtures.generation_pins(fixtures.active_generation(restarted)[1]), before)
+                            verify_mount_and_state(restarted)
+                            fixtures.check_upgrade_vod(self, port, viewer_cookie)
+                        print("NFSv3 signed application pin, activation and restart PASS", flush=True)
+                    fixtures.check_viewer_relogin(port, viewer, viewer_cookie, accounts["viewer"][0])
                 finally:
                     for path in (app / "compose.yaml", app / "compose.pending.yaml"):
                         if path.exists():
                             fixtures.docker(["compose", "--project-name", project, "--file", str(path), "down"], check=False)
                     fixtures.docker(["volume", "rm", state_volume], check=False)
+                    # Only the disposable pre-NFS bind is owned by container UID 10001.
+                    if archive.exists():
+                        fixtures.docker(["run", "--rm", "--network", "none", "--user", "0:0",
+                                         "--mount", f"type=bind,src={archive},dst=/original",
+                                         "alpine:3.21", "chown", "-R", f"{os.getuid()}:{os.getgid()}", "/original"])
 
 
 if __name__ == "__main__":

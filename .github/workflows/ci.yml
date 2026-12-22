@@ -143,7 +143,9 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Installer unit tests
-        run: python3 -m unittest discover -s scripts -p 'test_install.py'
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_install.py'
+          python3 scripts/test_pack_dev_update.py
       - name: Upgrade acceptance assertion tests
         run: python3 scripts/test_storage_provider_linux_acceptance.py UpgradeSettingsTests UpgradeCredentialTests DiagnosticStartupClassificationTests
       - name: Local writer dependency boundaries

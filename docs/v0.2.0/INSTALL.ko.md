@@ -62,3 +62,55 @@ cd ..
 ```
 
 반복 실행은 `./scripts/install.sh --install-dir "$HOME/ir-v02"`로 고정 버전을 유지한다. 중단 시 같은 명령과 같은 SHA로 재시도한다. 활성화 이후 pending 상태에서 이전 이미지를 강제로 시작하거나 메타데이터를 삭제하지 않는다. 개발판은 후속 개발 커밋으로만 명시적으로 업그레이드한다. RC12 복귀는 격리된 별도 환경에서 이전 전체 백업으로만 시험한다.
+
+## 기존 개발 설치와 NFS named volume
+
+설치기의 기존 프로젝트와 `deployment.json`을 사용한다. 녹화를 종료하고 설정·아카이브를 함께 백업한 후 원래 archiver 컨테이너를 남겨 둔다. 최초 전환에서는 설치기가 그 컨테이너의 /data 볼륨과 /data/recordings의 실제 마운트를 검사한다. Docker named volume은 기존 이름으로 external·nocopy 설정을 기록한다. Docker가 관리하는 기존 NFS 옵션을 유지하며 UID/GID 10001 쓰기 검사는 해당 볼륨 안에서만 수행한다. 수동 override로 볼륨을 바꿨던 경우에도 설치기 실행 후에는 생성된 compose.yaml을 사용한다. 마운트 확인 실패 시 새 볼륨으로 대체하지 않는다.
+
+fe54ae6d의 번들 storage.local에는 용량 조회 실행 코드가 없다. 최초 한 번은 위의 `--upgrade --dev-commit "$SHA"` 명령으로 이미지를 교체한다. 아래 두 옵션도 함께 지정하면 이후 앱 업데이트를 웹에서 선택할 수 있다. 설치 경로는 처음 사용한 경로와 같아야 한다. 이미 서명된 앱이 활성화된 경우 이미지 교체만으로 해당 앱을 덮어쓰지 않는다.
+
+### 개발용 서명 번들로 웹 업데이트 활성화
+
+선택 사항이다. 공식 릴리스 키와 분리한 운영자 전용 Ed25519 키를 사용한다. 서명용 개발 PC에서 Python cryptography로 한 번만 생성한다. 기존 키를 덮어쓰지 않는다.
+
+```sh
+umask 077
+python3 - <<'PY'
+from pathlib import Path
+from base64 import b64encode
+import json
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, PublicFormat, NoEncryption
+folder = Path.home() / ".ir-dev-signer"
+folder.mkdir(mode=0o700)
+key = Ed25519PrivateKey.generate()
+pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+seed = key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+(folder / "private.b64").write_bytes(b64encode(seed + pub))
+(folder / "trust.json").write_text(json.dumps([{"key_id":"dev-local","public_key_base64":b64encode(pub).decode()}]))
+PY
+```
+
+Recorder에 **trust.json만** 안전하게 복사하고 원본 공개키와 대조한다. 개인키는 개발 PC에만 보관한다. 아래 예시는 기존 설치 경로가 ~/ir-v02인 경우다. inbox는 다른 파일이 없는 전용 디렉터리로 마련한다. 컨테이너에는 읽기 전용으로 연결된다.
+
+```sh
+mkdir -m 755 "$HOME/ir-dev-inbox"
+./scripts/install.sh --install-dir "$HOME/ir-v02" --upgrade --dev-commit "$SHA" \
+  --dev-update-dir "$HOME/ir-dev-inbox" --dev-trust-file "$HOME/trust.json"
+```
+
+이후 Control Plane·Recorder Engine 변경을 반영할 때는 신뢰하는 개발 PC의 Core 체크아웃에서 다음을 실행한다. Go, Git, Python 3.9+, Docker와 대상 아키텍처 빌드 지원이 필요하다. 공개 개발 브랜치의 정확한 push CI 성공 이력을 확인한 뒤 해당 소스로 빌드하며, 운영자의 개발 키로 기존 release-pack 매니페스트를 서명한다. GitHub 공식 배포 서명이 아니다.
+
+```sh
+git fetch origin feat/v0.2-m0-foundation
+printf '대상 커밋 전체 SHA: '; read -r TARGET
+git merge-base --is-ancestor "$SHA" "$TARGET" && git merge-base --is-ancestor "$TARGET" FETCH_HEAD || exit 1
+mkdir -p "$HOME/ir-signed"
+chmod 755 "$HOME/ir-signed"
+./scripts/pack-dev-update.sh --sha "$TARGET" --arch amd64 \
+  --inbox "$HOME/ir-signed" --key-file "$HOME/.ir-dev-signer/private.b64" --key-id dev-local
+```
+
+arm64 서버는 `--arch arm64`를 사용한다. 완성된 `$HOME/ir-signed/$TARGET` 디렉터리 전체를 Recorder의 `$HOME/ir-dev-inbox/$TARGET`으로 전달한다. 서명 환경과 분리된 서버에서 새 임시 디렉터리에 복사한 후 동일 파일시스템에서 이름을 바꾼다. UID 10001이 읽을 수 있게 하고 기존 번들을 덮어쓰지 않는다.
+
+시스템 → 업데이트에서 전체 SHA를 입력하고 **업데이트 확인 → 다운로드 및 검증 → 활성화**를 실행한다. 이 모드의 앱 원본은 로컬 서명 번들로 한정된다. UI에 개인키를 입력하거나 Docker 소켓을 컨테이너에 연결할 필요가 없다. 재시작 시에도 설치한 앱의 검증에 사용한 공개키가 필요하다. Runtime Host·번들 Provider가 바뀌면 이미지 업데이트가 별도로 필요하다. CHZZK는 플러그인 화면에서 공식 Registry를 통해 별도 설치한다.

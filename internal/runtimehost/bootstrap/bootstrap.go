@@ -452,6 +452,12 @@ func Run(ctx context.Context, config Config) error {
 	if err != nil {
 		return err
 	}
+	// A development inbox changes application binaries only. On cold restart
+	// reuse the verified generation's inherited pins, just as for an image
+	// restart. The bundled local provider can differ from the pinned writer.
+	if config.DevelopmentUpdates && selected.manifest != nil {
+		selected.preserveActivePins = true
+	}
 	// Production imports are explicitly classified below. In particular, the
 	// catalog does not scan /adapters or any mutable source directory by default.
 	adapterCatalog, err := adaptercatalog.Open(filepath.Join(config.DataDir, "runtime", "adapters"), nil)

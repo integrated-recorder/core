@@ -229,6 +229,7 @@ class NFSUpgrade(unittest.TestCase):
                             self.assertEqual(status["verification_state"], "verified")
                             role = {"check": "available_release", "stage": "staged_release", "activate": "application"}[op]
                             self.assertEqual(status[role]["commit"], selected)
+                        activated = status["default_engine"]["id"]
                         for attempt in range(2):
                             if attempt:
                                 fixtures.docker(["restart", restarted])
@@ -236,6 +237,8 @@ class NFSUpgrade(unittest.TestCase):
                                                                    "--wait", "--wait-timeout", "180", "archiver"))
                             status = fixtures.installed_api(port, owner, path)
                             self.assertEqual(status["host"]["commit"], candidate)
+                            self.assertEqual(status["default_engine"]["id"], activated)
+                            self.assertEqual(status["active_control"]["id"], activated)
                             for role in ("application", "active_control", "default_engine"):
                                 self.assertEqual(status[role]["commit"], selected)
                             self.assertEqual(fixtures.generation_pins(fixtures.active_generation(restarted)[1]), before)

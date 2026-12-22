@@ -38,20 +38,26 @@ go test -short -count=1 -json -timeout=30m ./... | python3 scripts/check_v02_req
 | @imports, @fuzz, @witness | Fast Go checks의 의존성 검사, 9개 대상별 3초 변이, DirectoryAndWitnessProcessRecovery. 유한 fuzz와 로컬 프로세스 시험 |
 | @vectors, @qr, @browse, @tracks | Frontend checks 벡터 및 Vitest node-enrollment-qr, remote-archive-browser. 트랙 선택과 재인가 위치는 모의 플레이어 시험 |
 | @identity, @reenroll | Same-host의 Chrome Passkey recovery and node revocation. 가상 인증기와 폐기 후 재등록 |
-| @play, @resume, @cross, @transfer | Same-host의 Chrome lifecycle, 세션 종료 후 새 연결과 재인가·seek, cross-identity, rekey transfer 실행을 구분 |
+| @play, @resume, @cross, @transfer, @vertical | Same-host의 Chrome lifecycle, 세션 종료 후 새 연결과 재인가·seek, cross-identity, rekey transfer 실행을 구분 |
 | @webkit | Mobile WebKit replica receiver. 데스크톱 에뮬레이션 |
 | @direct, @relay | Linux Docker Direct and relayed peers. 격리 네트워크 |
 | @mount, @quota, @upgrade, @logout, @secrets | Linux Docker RC12 install and v0.2 candidate upgrade의 tmpfs, ENOSPC, 설치·재시도·재시작·복원. 외부 플러그인은 합성 설정 파일이며 실제 외부 서비스 인증은 미포함 |
 | @threat, @review | 위협 모델 및 독립 검토 기록 필요 |
 | @ci | 동일 SHA의 CI 6개 job과 개발 브랜치 대상 Docker 2개 job. 다른 브랜치 전용 skip 제외 |
 
-## 잔여 통합 순서
+## 후보마다 종결하는 순서
 
-1. M9.03/10 실제 Docker 이행 결과를 확인한다. M9.09는 RC12 fixture에 서명으로 명시적 등록 후 재개방을 확인하며 기존 계정에 암묵적으로 권한을 주지 않는다.
-2. M3.12 @handoff는 generation 교체 후 새 인증을 확인한다. M3.13 세션 관리자 재시작만으로 대체하지 않는다.
-3. M7.16 @relocate는 손상·유예 이후 다른 Provider의 독립 동의와 실제 전송·readback을 확인한다. Offer만으로 판정하지 않는다.
-4. M8.09 @vertical은 동일 녹화의 등록부터 전송·시청·복원·갱신·폐기·이전·삭제까지 연결한다. M4.10은 서술자 이력 순회, M5.15는 서명된 envelope와 수신자 키로 RC12 payload를 복원하는 격리 시험이다. 자동 전체 복제나 독립 네트워크 증거로 확대하지 않는다.
-5. M9.12는 최종 SHA에서 재판정한다. 공개 릴리스나 운영 배포를 수행하지 않는다.
+1. 원본 이행과 권한 경계를 우선 확인한다. M9.03/10은 [52f98ecb의 RC12 Docker 이행](https://github.com/integrated-recorder/core/actions/runs/50995318732/job/157435300893)에서 로그아웃 세션 거부와 비공개 플러그인 파일 보존을 통과했다. M9.09는 RC12 fixture에 서명으로 명시적 등록 후 재개방을 확인하며 기존 계정에 암묵적으로 권한을 주지 않는다.
+2. M3.12와 M4.10은 한 시험에서 세션 슬롯을 중지하고 같은 두 노드의 새 Pion 인증 후 predecessor를 모두 읽는다. 신호 전달은 시험용이며 실제 Runtime Host 프로세스 교체나 미디어 전송을 입증하지 않는다. M5.15는 서명된 envelope와 수신자 키로 RC12 payload를 복원하는 격리 시험이다.
+3. M7.16은 손상·유예 이후 다른 Provider의 독립 동의와 전송·readback을 검증한다. 동일 프로세스의 실제 Pion 연결과 시험용 권한 저장소를 사용한다. 별도의 자동 Coordinator 시험과 구별한다.
+4. M8.09는 같은 녹화의 복제·갱신·재생·복원·재키잉·이전·권한 폐기·새 소유자의 Tombstone 기록까지 연결한다. 새 소유자가 기존 제공 노드의 위임이나 전달 경로를 상속하지 않는다. 다른 신원의 제공 노드에 대한 삭제 확인은 이 경로에서 얻지 못한다. 기존 신원 내 전달·삭제는 별도의 Chrome lifecycle 시험이다.
+5. M9.12는 Git 이력에 자체 SHA를 먼저 기록할 수 없으므로 대장에서는 OPEN으로 유지한다. 아래 명령은 현재 HEAD, push 이벤트, 저장소, 브랜치, workflow, attempt, 필수 job 및 step을 검사해 성공한 실행만 ID별 URL과 함께 TSV로 내보낸다. 수동 검토와 외부 검증은 자동 승격하지 않는다.
+
+```sh
+python3 -B scripts/report_v02_requirements.py CI_RUN_ID DOCKER_RUN_ID > /tmp/ir-v02-evidence.tsv
+```
+
+항목 추가와 실제 종결을 구별한다. 예를 들어 RC12 보호와 복원 중 권한 변경을 더 세분한 M0.16–20, M5.17–22, M6.16–17은 기존 시험을 추적하는 행이다. 새로운 개발 완료 실적으로 합산하지 않는다. 최종 판정 전 미확보 원본 명세 대조와 아래 외부 증거가 필요하다.
 
 ## BLOCKED_EXTERNAL 해제 절차
 

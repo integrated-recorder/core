@@ -154,6 +154,12 @@ func TestRestoreRetryOnFullNFS(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	// The recording mount parent must already exist on every installation.
+	for _, parent := range []string{dir + "/healthy", dir + "/retry"} {
+		if err := os.Mkdir(parent, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Run("healthy", func(t *testing.T) { checkRestoreCopy(t, dir+"/healthy", nil) })
 	t.Run("exhausted", func(t *testing.T) {
 		checkRestoreCopy(t, dir+"/retry", func() func() {

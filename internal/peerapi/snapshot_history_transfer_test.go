@@ -21,7 +21,17 @@ import (
 	"github.com/integrated-recorder/core/internal/identityprotocol"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerprotocol"
+	"github.com/integrated-recorder/core/internal/peertransport"
 )
+
+// The in-process transport supplies the known signaling identity. The
+// actual Node signature, session transcript and WebRTC channels come from Pion.
+type historySession struct {
+	*peertransport.AuthenticatedDataChannel
+	identityID string
+}
+
+func (s historySession) RemoteIdentityID() string { return s.identityID }
 
 func TestAuthenticatedPeerTransfersCompleteSnapshotHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -130,32 +140,65 @@ func TestAuthenticatedPeerTransfersCompleteSnapshotHistory(t *testing.T) {
 	}
 	service := Service{Catalog: source, Authorizer: authorizer, IdentityID: ownerID, NodeID: ownerInfo.NodeID, Resolve: resolve,
 		Replay: nodeidentity.PeerCommandReplayConsumer{NodeStore: ownerNode}, Signer: ownerNode, Now: func() time.Time { return time.Now().UTC() }}
-	serveCtx, stop := context.WithCancel(ctx)
-	result := make(chan error, 1)
-	go func() {
-		err := service.Serve(serveCtx, ownerSession)
-		t.Logf("service stopped: %v", err)
-		result <- err
-	}()
-	defer func() {
-		stop()
-		select {
-		case <-result:
-		case <-time.After(time.Second):
-			t.Error("peer service did not stop")
+	slot, err := NewSessionManagerSlot(func(context.Context) (*SessionManager, error) {
+		return NewSessionManager(&managerTestTransport{dialed: historySession{ownerSession, requesterID}}, &service)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slot.Close()
+	connect := func() {
+		t.Helper()
+		if err := slot.Start(ctx); err != nil {
+			t.Fatal(err)
 		}
-	}()
-	client, err := NewScopedClient(requesterSession, MaxPeerResponseBytes, RequestScope{
+		if len(slot.List()) != 0 {
+			t.Fatal("session retained across generation boundary")
+		}
+		if err := slot.Connect(ctx, requesterID, requesterInfo.NodeID); err != nil {
+			t.Fatal(err)
+		}
+		sessions := slot.List()
+		if len(sessions) != 1 || sessions[0].SessionID != requesterSession.SessionID() {
+			t.Fatal("unexpected session after handshake")
+		}
+	}
+	connect()
+	scope := RequestScope{
 		IdentityID: requesterID, IdentityHead: requesterHead, NodeID: requesterInfo.NodeID,
 		TargetIdentityID: ownerID, TargetNodeID: ownerInfo.NodeID, OwnerSubjectID: subjectID,
 		ArchiveID: inventory.ArchiveID, Action: "archive.view", GrantChain: []authority.SignedGrant{grant}, Resolve: resolve, Signer: requesterNode,
-	})
+	}
+	client, err := NewScopedClient(requesterSession, MaxPeerResponseBytes, scope)
 	if err != nil {
 		t.Fatal(err)
 	}
 	head, err := client.HeadSnapshot(ctx)
 	if err != nil || head.SnapshotID != previous {
 		t.Fatalf("head=%q err=%v", head.SnapshotID, err)
+	}
+	// The generation releases its manager after reading the head. Only a
+	// fresh signed handshake for the same two nodes may read predecessors.
+	previousSession := requesterSession.SessionID()
+	if err := slot.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if slot.Available() {
+		t.Fatal("stopped generation available")
+	}
+	if _, err := client.HeadSnapshot(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("retired connection not closed promptly: %v", err)
+	}
+	requesterSession, ownerSession = authenticatedPionPair(t, ctx, requesterNode, ownerNode, requesterID, requesterHead, ownerID, ownerHead, resolve)
+	defer requesterSession.Close()
+	defer ownerSession.Close()
+	if requesterSession.SessionID() == previousSession {
+		t.Fatal("handshake reused previous session")
+	}
+	connect()
+	client, err = NewScopedClient(requesterSession, MaxPeerResponseBytes, scope)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var reverse []archivesnapshot.Snapshot
 	for snapshot := head; ; {

@@ -1815,7 +1815,10 @@ func relocateDamagedCopy(t *testing.T, ctx context.Context, source Service, node
 	if err := source.Authorizer.Authorize(ctx, original.OwnerSubjectID, archive, id, "archive.replicate", actor, []authority.SignedGrant{alternateGrant}, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "0", CapacityLimitBytes: "0", RelocateAfterGrace: true}
+	if provider == original.ProviderNodeID || provider == source.NodeID {
+		t.Fatal("replacement must be a distinct provider")
+	}
+	policy := authority.ReplicationPolicy{MinimumReplicas: "1", GracePeriodSeconds: "2", CapacityLimitBytes: "0", RelocateAfterGrace: true}
 	plan := func() []string {
 		current, tombs, err := src.Snapshot(ctx)
 		if err != nil {
@@ -1826,6 +1829,27 @@ func relocateDamagedCopy(t *testing.T, ctx context.Context, source Service, node
 			t.Fatal(err)
 		}
 		return choices
+	}
+	failedAt, err := time.Parse(time.RFC3339, failed.FailureAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, tombs, err := src.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeGrace, err := lease.PlanReplicaOffers(policy, original.OwnerSubjectID, archive, id, source.NodeID, 1, current, tombs, []string{original.ProviderNodeID, provider}, failedAt.Add(time.Second), 2, uint64(len(ciphertext)))
+	if err != nil || len(beforeGrace) != 0 {
+		t.Fatalf("replacement allowed before grace: %v %v", beforeGrace, err)
+	}
+	// Wait for the actual grace period so the source and provider clocks
+	// remain consistent with signed offer and grant validity.
+	timer := time.NewTimer(time.Until(failedAt.Add(2 * time.Second)))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 	choices := plan()
 	if len(choices) != 1 || choices[0] != provider {

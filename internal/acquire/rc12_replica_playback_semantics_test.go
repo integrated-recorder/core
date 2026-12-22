@@ -2,6 +2,9 @@ package acquire
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -13,6 +16,7 @@ import (
 	"github.com/integrated-recorder/core/internal/archivesnapshot"
 	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
+	"github.com/integrated-recorder/core/internal/identityprotocol"
 	"github.com/integrated-recorder/core/internal/replication"
 	"github.com/integrated-recorder/core/internal/storage"
 )
@@ -88,7 +92,8 @@ func TestRC12EncryptedReplicaPreservesCanonicalPlaybackSemantics(t *testing.T) {
 	principal := authority.Principal{Kind: authority.PrincipalNode, ID: "nd_aaaaaaaaaaaaaaaaaaaaaa"}
 	auth := replication.Authorization{SubjectID: "os_bbbbbbbbbbbbbbbbbbbbbb", Actor: principal,
 		Chain: []authority.SignedGrant{{}}, Verifier: archiveRoundTripAuthorizer{}}
-	replicaStore, err := replication.Open(filepath.Join(t.TempDir(), "encrypted-replica"))
+	replicaPath := filepath.Join(t.TempDir(), "encrypted-replica")
+	replicaStore, err := replication.Open(replicaPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,12 +102,59 @@ func TestRC12EncryptedReplicaPreservesCanonicalPlaybackSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dek.Destroy()
-	bundle, err := replicaStore.EncryptSnapshot(ctx, snapshot, source, dek, 1, auth)
+	_, err = replicaStore.EncryptSnapshot(ctx, snapshot, source, dek, 1, auth)
 	if err != nil {
 		t.Fatalf("encrypt canonical snapshot: %v", err)
 	}
+	// The replica has ciphertext and a signed public envelope. Reopen it
+	// without any source node key or in-memory plaintext DEK. Only the
+	// simulated offline client below can open the envelope.
+	pub, signer, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerID, err := identityprotocol.KeyID(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipient, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := cryptoarchive.WrapDEK(dek, snapshot.Content.ArchiveID, 1, recipient.PublicKey().Bytes(), signerID, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := cryptoarchive.MarshalKeyEnvelope(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek.Destroy()
+	clear(signer)
+	replicaStore, err = replication.Open(replicaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := replicaStore.LoadBundle(snapshot, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := cryptoarchive.ParseKeyEnvelope(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := recipient.Bytes()
+	recovered, err := cryptoarchive.OpenDEK(parsed, cryptoarchive.EnvelopeExpectation{
+		ArchiveID: snapshot.Content.ArchiveID, KeyEpoch: 1, SignerKeyID: signerID, SignerPublicKey: pub,
+		RecipientKeyID: cryptoarchive.RecipientKeyID(recipient.PublicKey().Bytes()), RecipientPrivate: secret,
+	})
+	clear(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Destroy()
 	restoredRoot := filepath.Join(t.TempDir(), "restored")
-	playback, err := replicaStore.RestoreSnapshot(ctx, snapshot, bundle, dek, restoredRoot, auth)
+	playback, err := replicaStore.RestoreSnapshot(ctx, snapshot, bundle, recovered, restoredRoot, auth)
 	if err != nil {
 		t.Fatalf("restore encrypted snapshot: %v", err)
 	}

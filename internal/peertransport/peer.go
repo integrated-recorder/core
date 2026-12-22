@@ -278,7 +278,11 @@ func SetBoundedMessageHandler(channel *webrtc.DataChannel, maxBytes int, handler
 // Sender enforces a per-channel frame limit and bounds the buffered outbound
 // queue with Pion's bufferedAmount low-water notification.
 type Sender struct {
-	channel   *webrtc.DataChannel
+	channel interface {
+		ReadyState() webrtc.DataChannelState
+		BufferedAmount() uint64
+		Send([]byte) error
+	}
 	max       int
 	low       chan struct{}
 	closed    chan struct{}

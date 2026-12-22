@@ -143,6 +143,14 @@ func NewWithAudit(auth *authn.Service, authDisabled, forceSecureCookies bool, co
 	}, nil
 }
 
+type developmentCommitKey struct{}
+
+// DevelopmentCommit is selected only on authenticated update operations.
+func DevelopmentCommit(ctx context.Context) string {
+	sha, _ := ctx.Value(developmentCommitKey{}).(string)
+	return sha
+}
+
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if operation, id, ok := routeStorageInstanceOperation(r.Method, r.URL.Path); ok {
 		h.serveStorageInstanceOperation(w, r, operation, id)
@@ -203,6 +211,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if values := r.Header.Values("X-IR-Development-Commit"); len(values) > 0 {
+		if len(values) != 1 || len(values[0]) != 40 || strings.Trim(values[0], "0123456789abcdef") != "" || (operation != operationCheck && operation != operationStage && operation != operationActivate) {
+			writeControllerError(w, NewControllerError("invalid_request"))
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), developmentCommitKey{}, values[0]))
+	}
 	var status Status
 	var err error
 	switch operation {

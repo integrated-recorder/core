@@ -240,6 +240,42 @@ describe('runtime update settings UI', () => {
     await waitFor(() => expect(runtimeUpdateAPI.rollback).toHaveBeenCalledTimes(1))
   })
 
+  it('requires the exact verified development commit for each update action', async () => {
+    const sha = 'a'.repeat(40)
+    const other = 'b'.repeat(40)
+    const release = { ...updateStatus.available_release!, commit: sha }
+    const selected: RuntimeUpdateStatus = { ...structuredClone(updateStatus), development_updates: true, available_release: release, verification_state: 'verified' }
+    vi.mocked(runtimeUpdateAPI.status).mockResolvedValue(selected)
+    vi.mocked(runtimeUpdateAPI.check).mockResolvedValue(selected)
+    vi.mocked(runtimeUpdateAPI.stage).mockResolvedValue({ ...selected, staged_release: release })
+    renderSettings('updates')
+    const input = await screen.findByLabelText('개발 커밋 SHA')
+    const check = screen.getByRole('button', { name: '업데이트 확인' })
+    const stage = screen.getByRole('button', { name: '다운로드 및 검증' })
+    const activate = screen.getByRole('button', { name: '활성화' })
+    expect(check).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '이전 버전으로 롤백' })).not.toBeInTheDocument()
+    fireEvent.change(input, { target: { value: 'A'.repeat(40) } })
+    expect(check).toBeDisabled()
+    fireEvent.change(input, { target: { value: other } })
+    expect(check).toBeEnabled()
+    expect(stage).toBeDisabled()
+    fireEvent.change(input, { target: { value: sha } })
+    expect(screen.getByText(sha)).toBeInTheDocument()
+    fireEvent.click(check)
+    await waitFor(() => expect(runtimeUpdateAPI.check).toHaveBeenCalledWith(sha))
+    await waitFor(() => expect(stage).toBeEnabled())
+    fireEvent.click(stage)
+    await waitFor(() => expect(runtimeUpdateAPI.stage).toHaveBeenCalledWith(sha))
+    await waitFor(() => expect(activate).toBeEnabled())
+    fireEvent.change(input, { target: { value: other } })
+    expect(activate).toBeDisabled()
+    fireEvent.change(input, { target: { value: sha } })
+    fireEvent.click(activate)
+    await waitFor(() => expect(runtimeUpdateAPI.activate).toHaveBeenCalledWith(sha))
+    expect(runtimeUpdateAPI.rollback).not.toHaveBeenCalled()
+  })
+
   it('shows an informational status when a successful check finds no newer release', async () => {
     vi.mocked(runtimeUpdateAPI.check).mockResolvedValue({
       ...structuredClone(updateStatus), available_release: undefined, updates_available: false,

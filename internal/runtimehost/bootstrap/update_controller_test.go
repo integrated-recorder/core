@@ -2068,3 +2068,83 @@ func controllerErrorCode(err error) string {
 	}
 	return ""
 }
+
+func TestDevelopmentInboxSelection(t *testing.T) {
+	f := newControllerFixture(t, false)
+	c := f.controller
+	h, err := httpapi.New(nil, true, false, c, http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(op, sha string, success bool) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, httpapi.Endpoint+"/"+op, nil)
+		if sha != "" {
+			req.Header.Set("X-IR-Development-Commit", sha)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if (rec.Code/100 == 2) != success {
+			t.Fatalf("%s got %d: %.250s", op, rec.Code, rec.Body.String())
+		}
+	}
+	m := f.manifest
+	call("check", m.Commit, false)
+	c.config.ReleaseBundleDir = t.TempDir()
+	c.config.DevelopmentUpdates = true
+	c.hostBuild.Version = "0.2.0-dev.g" + c.hostBuild.Commit
+	dir := filepath.Join(c.config.ReleaseBundleDir, m.Commit)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sign := func() {
+		data, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write("release.json", data)
+		write("release.json.sig", []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(f.privateKey, data))))
+	}
+	for name, b := range f.source.payloads {
+		write(name, b)
+	}
+	sign()
+	call("check", "", false)
+	call("check", "../bad", false)
+	call("check", m.Commit, false) // signed stable package
+	sha := m.Commit
+	other := strings.Repeat("d", 40)
+	m.Channel = "prerelease"
+	m.Commit = other
+	m.ReleaseVersion = "0.2.0-dev.g" + other
+	sign()
+	call("check", sha, false)
+	m.Commit = sha
+	m.ReleaseVersion = "0.2.0-dev.g" + sha
+	sign()
+	write("release.json.sig", []byte("bad-signature"))
+	call("check", sha, false)
+	sign()
+	call("check", sha, true)
+	call("stage", other, false)
+	write("control.bin", []byte("corrupt"))
+	call("stage", sha, false)
+	write("control.bin", f.source.payloads["control.bin"])
+	call("check", sha, true)
+	call("stage", sha, true)
+	call("activate", other, false)
+	if f.registry.Snapshot().ActiveGenerationID != f.initialID {
+		t.Fatal("wrong generation activated")
+	}
+	call("activate", sha, true)
+	status := c.status()
+	if !status.DevelopmentUpdates || status.Application.Commit != sha || status.DefaultEngine.Commit != sha {
+		t.Fatal("wrong active build")
+	}
+}

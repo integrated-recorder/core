@@ -199,6 +199,7 @@ export type RuntimeBuildIdentity = { version: string; commit: string; build_time
 export type RuntimeGenerationSummary = { id: string; version: string; commit: string; installed_at: string; state: string; active_recordings: number }
 export type RuntimeReleaseSummary = { version: string; commit: string; build_time: string; release_channel: string; notes_summary?: string }
 export type RuntimeUpdateStatus = {
+  development_updates?: boolean
   host: RuntimeBuildIdentity
   application: RuntimeBuildIdentity
   active_control?: RuntimeGenerationSummary

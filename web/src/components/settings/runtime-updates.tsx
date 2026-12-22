@@ -36,10 +36,14 @@ export function RuntimeUpdates() {
   const { t } = useI18n()
   const client = useQueryClient()
   const [checkUpToDate, setCheckUpToDate] = useState(false)
+  const [commit, setCommit] = useState('')
   const status = useQuery({ ...runtimeUpdateQuery, enabled: true })
   const action = useMutation({
-    mutationFn: (operation: RuntimeUpdateAction) => runtimeUpdateAPI[operation](),
-    onSuccess: (result, operation) => {
+    mutationFn: ({ operation, sha }: { operation: RuntimeUpdateAction; sha?: string }) => {
+      if (operation === 'rollback') return runtimeUpdateAPI.rollback()
+      return sha ? runtimeUpdateAPI[operation](sha) : runtimeUpdateAPI[operation]()
+    },
+    onSuccess: (result, { operation }) => {
       client.setQueryData(qk.runtimeUpdate, result)
       setCheckUpToDate(operation === 'check' && !result.updates_available)
     },
@@ -49,10 +53,16 @@ export function RuntimeUpdates() {
   const unavailable = unavailableReason ? t(unavailableKeys[unavailableReason] ?? 'runtime.unavailable.unknown') : undefined
   const developmentBuild = value?.application.version === 'dev'
   const canUpdate = Boolean(value && !unavailable && !developmentBuild)
+  const developmentMode = value?.development_updates === true
+  const validCommit = /^[0-9a-f]{40}$/.test(commit)
+  const canSelect = canUpdate && (!developmentMode || validCommit)
+  const verified = value?.verification_state === 'verified'
+  const canStage = canSelect && Boolean(value?.available_release) && (!developmentMode || (verified && value?.available_release?.commit === commit))
+  const canActivate = canSelect && Boolean(value?.staged_release) && verified && (!developmentMode || value?.staged_release?.commit === commit)
   const pending = action.isPending
   const perform = (operation: RuntimeUpdateAction) => {
     setCheckUpToDate(false)
-    action.mutate(operation)
+    action.mutate({ operation, sha: developmentMode && operation !== 'rollback' ? commit : undefined })
   }
 
   return <div role="tabpanel" id="settings-panel-updates" aria-labelledby="settings-tab-updates" tabIndex={0} className="space-y-4">
@@ -61,8 +71,8 @@ export function RuntimeUpdates() {
       <CardContent>
         {status.isLoading ? <LoadingState /> : status.error || !value ? <ErrorState message={status.error ? errorMessage(status.error) : t('runtime.statusUnavailable')} retry={() => void status.refetch()} /> : <div className="space-y-5">
           <div className="grid gap-4 lg:grid-cols-3">
-            <ReleaseCard title={t('runtime.availableVersion')} release={value.available_release} empty={value.verification_state === 'verified' ? t('runtime.noAvailableRelease') : t('runtime.noReleaseChecked')} />
-            <ReleaseCard title={t('runtime.stagedVersion')} release={value.staged_release} empty={t('runtime.noCandidate')} />
+            <ReleaseCard title={t('runtime.availableVersion')} release={value.available_release} showCommit={developmentMode} empty={value.verification_state === 'verified' ? t('runtime.noAvailableRelease') : t('runtime.noReleaseChecked')} />
+            <ReleaseCard title={t('runtime.stagedVersion')} release={value.staged_release} showCommit={developmentMode} empty={t('runtime.noCandidate')} />
             <ReleaseCard title={t('runtime.rollbackVersion')} release={value.previous_release} empty={t('runtime.noPrevious')} />
           </div>
 
@@ -77,11 +87,12 @@ export function RuntimeUpdates() {
           {action.error && <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs leading-5 text-destructive">{errorMessage(action.error)}</p>}
           {checkUpToDate && <p role="status" className="text-xs text-muted-foreground">{t('runtime.checkUpToDate')}</p>}
 
+          {developmentMode && <div className="space-y-1 text-sm"><label htmlFor="development-commit" className="font-medium">{t('runtime.developmentCommit')}</label><input id="development-commit" className="block h-9 w-full rounded-md border border-input bg-background px-3 font-mono text-sm" value={commit} onChange={event => { setCommit(event.target.value); setCheckUpToDate(false) }} disabled={pending} spellCheck={false} autoComplete="off" aria-describedby="development-commit-help" /><span id="development-commit-help" className="block text-xs text-muted-foreground">{t('runtime.developmentCommitHelp')}</span></div>}
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={() => perform('check')} disabled={!canUpdate || pending}><Search className="h-3.5 w-3.5" />{t('runtime.check')}</Button>
-            <Button variant="outline" size="sm" onClick={() => perform('stage')} disabled={!canUpdate || !value.available_release || pending}><Download className="h-3.5 w-3.5" />{t('runtime.stage')}</Button>
-            <Button size="sm" onClick={() => perform('activate')} disabled={!canUpdate || !value.staged_release || value.verification_state !== 'verified' || pending}><Check className="h-3.5 w-3.5" />{t('runtime.activate')}</Button>
-            <Button variant="outline" size="sm" onClick={() => perform('rollback')} disabled={!canUpdate || !value.previous_release || pending}><RotateCcw className="h-3.5 w-3.5" />{t('runtime.rollback')}</Button>
+            <Button variant="outline" size="sm" onClick={() => perform('check')} disabled={!canSelect || pending}><Search className="h-3.5 w-3.5" />{t('runtime.check')}</Button>
+            <Button variant="outline" size="sm" onClick={() => perform('stage')} disabled={!canStage || pending}><Download className="h-3.5 w-3.5" />{t('runtime.stage')}</Button>
+            <Button size="sm" onClick={() => perform('activate')} disabled={!canActivate || pending}><Check className="h-3.5 w-3.5" />{t('runtime.activate')}</Button>
+            {!developmentMode && <Button variant="outline" size="sm" onClick={() => perform('rollback')} disabled={!canUpdate || !value.previous_release || pending}><RotateCcw className="h-3.5 w-3.5" />{t('runtime.rollback')}</Button>}
           </div>
           {pending && <p role="status" className="text-xs text-muted-foreground">{t('runtime.pending')}</p>}
           <p className="text-xs leading-5 text-muted-foreground">{t('runtime.continuity')}</p>
@@ -137,9 +148,9 @@ function IdentityCard({ title, identity }: { title: string; identity: RuntimeUpd
   return <div className="min-w-0 rounded-md border border-border p-3"><p className="text-xs text-muted-foreground">{title}</p><p className="mt-1 truncate text-base font-semibold" title={identity.version}>{identity.version}</p><p className="mt-1 break-all font-mono text-[11px] text-muted-foreground">{identity.commit}</p><p className="mt-1 text-xs text-muted-foreground">{t('runtime.channelProtocol', { channel: t(channelKeys[identity.release_channel] ?? 'runtime.channel.other'), version: identity.runtime_protocol_version })}</p></div>
 }
 
-function ReleaseCard({ title, release, empty }: { title: string; release?: RuntimeReleaseSummary; empty: string }) {
+function ReleaseCard({ title, release, empty, showCommit }: { title: string; release?: RuntimeReleaseSummary; empty: string; showCommit?: boolean }) {
 	const { t } = useI18n()
-	return <div className="min-w-0 border-t border-border pt-3"><p className="text-xs text-muted-foreground">{title}</p>{release ? <><p className="mt-1 truncate text-sm font-semibold" title={release.version}>{release.version}</p>{release.notes_summary && <p className="mt-2 line-clamp-3 whitespace-normal text-xs leading-5 text-foreground">{release.notes_summary}</p>}<details className="mt-2"><summary className="cursor-pointer text-[11px] text-muted-foreground">{t('runtime.buildDetails')}</summary><p className="mt-2 break-all font-mono text-[11px] text-muted-foreground">{release.commit}</p><p className="mt-1 text-xs text-muted-foreground">{t('runtime.channelBuild', { channel: t(channelKeys[release.release_channel] ?? 'runtime.channel.other'), time: release.build_time })}</p></details></> : <p className="mt-1 text-xs text-muted-foreground">{empty}</p>}</div>
+	return <div className="min-w-0 border-t border-border pt-3"><p className="text-xs text-muted-foreground">{title}</p>{release ? <><p className="mt-1 truncate text-sm font-semibold" title={release.version}>{release.version}</p>{showCommit && <p className="mt-1 break-all font-mono text-[11px] text-muted-foreground">{release.commit}</p>}{release.notes_summary && <p className="mt-2 line-clamp-3 whitespace-normal text-xs leading-5 text-foreground">{release.notes_summary}</p>}<details className="mt-2"><summary className="cursor-pointer text-[11px] text-muted-foreground">{t('runtime.buildDetails')}</summary>{!showCommit && <p className="mt-2 break-all font-mono text-[11px] text-muted-foreground">{release.commit}</p>}<p className="mt-1 text-xs text-muted-foreground">{t('runtime.channelBuild', { channel: t(channelKeys[release.release_channel] ?? 'runtime.channel.other'), time: release.build_time })}</p></details></> : <p className="mt-1 text-xs text-muted-foreground">{empty}</p>}</div>
 }
 
 function GenerationList({ active, draining, activeControl, defaultEngine }: {

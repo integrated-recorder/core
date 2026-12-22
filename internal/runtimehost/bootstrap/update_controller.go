@@ -336,6 +336,11 @@ func (c *updateController) Stage(ctx context.Context) (httpapi.Status, error) {
 		return httpapi.Status{}, httpapi.NewControllerError("operation_conflict")
 	}
 	manifest, src := c.cachedAvailable()
+	if c.config.DevelopmentUpdates || httpapi.DevelopmentCommit(ctx) != "" {
+		if manifest == nil || src == nil || !c.matchesSelection(ctx, manifest.Commit, manifest.ReleaseVersion, manifest.Channel) {
+			return httpapi.Status{}, httpapi.NewControllerError("operation_conflict")
+		}
+	}
 	if manifest == nil || src == nil {
 		fetched, fetchedSource, err := c.fetchCandidate(ctx)
 		if err != nil {
@@ -434,6 +439,9 @@ func (c *updateController) Activate(ctx context.Context) (httpapi.Status, error)
 	installed, err := c.inspectGeneration(candidate)
 	if err != nil {
 		return httpapi.Status{}, c.mapInstallError(err, "verification_failed")
+	}
+	if !c.matchesSelection(ctx, candidate.Commit, candidate.Version, installed.Manifest.Channel) {
+		return httpapi.Status{}, httpapi.NewControllerError("operation_conflict")
 	}
 	if !c.archiveCompatibleWithRuntime(installed.Manifest) {
 		return httpapi.Status{}, c.fail("release_incompatible")
@@ -1940,11 +1948,34 @@ func (c *updateController) EngineAttachments() []engineAttachment {
 	return result
 }
 
+// Bind every operation to the user's exact selection, even when two admins
+// share the controller's last verified candidate.
+func (c *updateController) matchesSelection(ctx context.Context, commit, version, channel string) bool {
+	sha := httpapi.DevelopmentCommit(ctx)
+	if !c.config.DevelopmentUpdates {
+		return sha == ""
+	}
+	return sha != "" && sha == commit && version == "0.2.0-dev.g"+sha && channel == "prerelease"
+}
+
 func (c *updateController) fetchCandidate(ctx context.Context) (release.Manifest, install.Source, error) {
 	if err := ctx.Err(); err != nil {
 		return release.Manifest{}, nil, httpapi.NewControllerError("update_check_failed")
 	}
-	src, err := c.sourceFactory()
+	var src install.Source
+	var err error
+	sha := httpapi.DevelopmentCommit(ctx)
+	if c.config.DevelopmentUpdates {
+		if sha == "" || !strings.HasPrefix(c.hostBuild.Version, "0.2.0-dev.g") {
+			return release.Manifest{}, nil, httpapi.NewControllerError("invalid_request")
+		}
+		src = install.LocalDirectorySource{Directory: filepath.Join(c.config.ReleaseBundleDir, sha)}
+	} else {
+		if sha != "" {
+			return release.Manifest{}, nil, httpapi.NewControllerError("invalid_request")
+		}
+		src, err = c.sourceFactory()
+	}
 	if err != nil || src == nil {
 		return release.Manifest{}, nil, c.fail("update_check_failed")
 	}
@@ -1957,6 +1988,9 @@ func (c *updateController) fetchCandidate(ctx context.Context) (release.Manifest
 	manifest, err := release.DecodeAndVerifyManifest(manifestBytes, signature, c.trustedKeys)
 	if err != nil {
 		return release.Manifest{}, nil, c.mapManifestError(err)
+	}
+	if !c.matchesSelection(ctx, manifest.Commit, manifest.ReleaseVersion, manifest.Channel) {
+		return release.Manifest{}, nil, c.fail("verification_failed")
 	}
 	if err := release.CheckCompatibility(manifest, c.compatibility); err != nil {
 		return release.Manifest{}, nil, c.mapManifestError(err)
@@ -2361,7 +2395,7 @@ func (c *updateController) status() httpapi.Status {
 		}
 	}
 	status := httpapi.Status{
-		Host: toAPIIdentity(hostBuild), Application: toAPIIdentity(appBuild),
+		DevelopmentUpdates: c.config.DevelopmentUpdates, Host: toAPIIdentity(hostBuild), Application: toAPIIdentity(appBuild),
 		ActiveGenerations: []httpapi.GenerationSummary{}, DrainingGenerations: []httpapi.GenerationSummary{},
 		VerificationState: verification, LastFailureCode: lastFailure,
 		HandoverDiagnostic:      handoverDiagnostic,

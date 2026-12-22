@@ -246,11 +246,14 @@ export const accountAPI = {
   updateRole: (id: string, body: { name: string; permissions: PermissionID[] }) => api<AccountRole>(`/api/roles/${encodeURIComponent(id)}`, { method: 'PUT', body }),
   deleteRole: (id: string) => api<void>(`/api/roles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 }
+function updateHeaders(commit?: string): Record<string, string> | undefined {
+  return commit ? { 'X-IR-Development-Commit': commit } : undefined
+}
 export const runtimeUpdateAPI = {
   status: () => api<RuntimeUpdateStatus>('/api/runtime/update'),
-  check: () => api<RuntimeUpdateStatus>('/api/runtime/update/check', { method: 'POST', body: {} }),
-  stage: () => api<RuntimeUpdateStatus>('/api/runtime/update/stage', { method: 'POST', body: {} }),
-  activate: () => api<RuntimeUpdateStatus>('/api/runtime/update/activate', { method: 'POST', body: {} }),
+  check: (commit?: string) => api<RuntimeUpdateStatus>('/api/runtime/update/check', { method: 'POST', body: {}, headers: updateHeaders(commit) }),
+  stage: (commit?: string) => api<RuntimeUpdateStatus>('/api/runtime/update/stage', { method: 'POST', body: {}, headers: updateHeaders(commit) }),
+  activate: (commit?: string) => api<RuntimeUpdateStatus>('/api/runtime/update/activate', { method: 'POST', body: {}, headers: updateHeaders(commit) }),
   rollback: () => api<RuntimeUpdateStatus>('/api/runtime/update/rollback', { method: 'POST', body: {} }),
 }
 export const runtimeHTTPSAPI = {

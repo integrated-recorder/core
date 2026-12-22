@@ -83,6 +83,7 @@ type ReleaseSummary struct {
 // Status is the only update state returned to browser clients. Keep this DTO
 // bounded and composed only of allowlisted values and constrained identities.
 type Status struct {
+	DevelopmentUpdates      bool                `json:"development_updates,omitempty"`
 	Host                    BuildIdentity       `json:"host"`
 	Application             BuildIdentity       `json:"application"`
 	ActiveControl           *GenerationSummary  `json:"active_control,omitempty"`

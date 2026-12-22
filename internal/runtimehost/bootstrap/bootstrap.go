@@ -121,9 +121,10 @@ type Config struct {
 	// ReleaseBundleDir optionally selects a local signed package as the update
 	// source. This supports offline administration and deterministic host tests;
 	// it is still verified against TrustedReleaseKeys before installation.
-	ReleaseBundleDir string
-	ControlReadyWait time.Duration
-	ShutdownTimeout  time.Duration
+	ReleaseBundleDir   string
+	DevelopmentUpdates bool
+	ControlReadyWait   time.Duration
+	ShutdownTimeout    time.Duration
 }
 
 func DefaultConfig() Config {
@@ -182,6 +183,7 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	}
 	c.AuthDisabled = getenv("AUTH_DISABLED") == "1"
 	c.ForceSecureCookies = getenv("COOKIE_SECURE") == "1"
+	c.DevelopmentUpdates = getenv("IR_DEVELOPMENT_UPDATES") == "1"
 	c.ReleaseBundleDir = strings.TrimSpace(getenv("IR_RELEASE_BUNDLE_DIR"))
 	fromVersion := strings.TrimSpace(getenv("IR_IMAGE_BUNDLE_UPGRADE_FROM_VERSION"))
 	fromCommit := strings.ToLower(strings.TrimSpace(getenv("IR_IMAGE_BUNDLE_UPGRADE_FROM_COMMIT")))
@@ -251,6 +253,9 @@ func (c Config) Validate() error {
 	}
 	if err := validateOperatorAdapterDirs(c.AdapterDirs, c.BundledHLSBinary); err != nil {
 		return err
+	}
+	if c.DevelopmentUpdates && (c.ReleaseBundleDir == "" || len(c.TrustedReleaseKeys) == 0) {
+		return errors.New("development updates require a signed bundle directory and trusted key")
 	}
 	if c.ReleaseBundleDir != "" && (!filepath.IsAbs(c.ReleaseBundleDir) || filepath.Clean(c.ReleaseBundleDir) != c.ReleaseBundleDir || strings.ContainsRune(c.ReleaseBundleDir, 0)) {
 		return errors.New("IR_RELEASE_BUNDLE_DIR must be an absolute clean path")

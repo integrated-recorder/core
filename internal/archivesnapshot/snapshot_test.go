@@ -441,3 +441,31 @@ func (source mapPayloadSource) OpenCanonical(context.Context, archiveindex.Coord
 }
 
 func stringsOf(value byte, count int) string { return string(bytes.Repeat([]byte{value}, count)) }
+
+func TestVerifyChainRejectsReusedContentIdentity(t *testing.T) {
+	inventory := snapshotInventory(t)
+	addSnapshotClaim(t, &inventory, 1, "origin", archiveindex.ClaimLiveOrigin, "first")
+	first, err := Build(inventory, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addSnapshotClaim(t, &inventory, 2, "origin-two", archiveindex.ClaimLiveOrigin, "second")
+	second, err := Build(inventory, 2, first.SnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A valid individual envelope cannot reuse an immutable catalog key.
+	third := first
+	third.Sequence = 3
+	third.PreviousSnapshotID = second.SnapshotID
+	if err := Verify(third); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyChain([]Snapshot{first, second, third}); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("reused snapshot identity accepted: %v", err)
+	}
+	third.PreviousSnapshotID = third.SnapshotID
+	if err := Verify(third); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("self-linked snapshot accepted: %v", err)
+	}
+}

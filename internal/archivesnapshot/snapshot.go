@@ -253,6 +253,9 @@ func Verify(snapshot Snapshot) error {
 	if contentHash != snapshot.ContentHash || snapshotID(contentHash) != snapshot.SnapshotID {
 		return ErrInvalidSnapshot
 	}
+	if snapshot.PreviousSnapshotID == snapshot.SnapshotID {
+		return ErrInvalidSnapshot
+	}
 	provenanceBytes, err := canonicalJSON(snapshot.Provenance)
 	if err != nil || len(provenanceBytes) > maxSnapshotBytes || hashWithDomain(provenanceDomain, provenanceBytes) != snapshot.ProvenanceHash {
 		return ErrInvalidSnapshot
@@ -267,10 +270,17 @@ func VerifyChain(snapshots []Snapshot) error {
 	if len(snapshots) == 0 {
 		return ErrInvalidSnapshot
 	}
+	seen := make(map[string]struct{}, len(snapshots))
 	for i, snapshot := range snapshots {
 		if err := Verify(snapshot); err != nil || snapshot.Sequence != uint64(i+1) {
 			return ErrInvalidSnapshot
 		}
+		// Snapshot IDs name immutable files in the catalog. Reusing an older
+		// content ID with a different envelope cannot be represented there.
+		if _, exists := seen[snapshot.SnapshotID]; exists {
+			return ErrInvalidSnapshot
+		}
+		seen[snapshot.SnapshotID] = struct{}{}
 		if i == 0 {
 			if snapshot.PreviousSnapshotID != "" {
 				return ErrInvalidSnapshot

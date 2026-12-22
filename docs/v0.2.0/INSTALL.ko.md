@@ -125,6 +125,13 @@ arm64 서버는 `--arch arm64`를 사용한다. 완성된 `$HOME/ir-signed/$TARG
 python3 scripts/prepare-stable-web.py --install-dir "$HOME/ir-v02"
 ```
 
+이전 이미지에서 상속한 저장소 실행 버전과 현재 이미지가 선택한 버전이 달라 `inherited provider pins`로 중단될 수 있다. 이 경우에만 먼저 이 수정이 포함된 CI 통과 커밋을 체크아웃하고 기존 설치기에서 개발 Host를 갱신한다. 설치 경로를 다시 확인한다. 이전 개발 버전에서 서명된 앱을 사용한다면 해당 앱 검증 키도 유지해야 한다.
+
+```sh
+./scripts/install.sh --install-dir "$HOME/ir-v02" --upgrade --dev-commit "$(git rev-parse HEAD)"
+python3 scripts/prepare-stable-web.py --install-dir "$HOME/ir-v02"
+```
+
 도구는 공식 0.2.0 배포에서 사전 검증한 SHA256SUMS에 고정하여 해당 아키텍처 파일을 내려받는다. 검증키 원본 32바이트의 SHA-256은 `82c4baee0671aa3abd361cbdbc57165e5df3ca5fc2af2482bfb7f581ad48aca9`이다. 기존 키도 계속 신뢰할 수 있는 경우에만 진행한다. 기존 compose.yaml은 compose.before-stable-0.2.0.yaml로 보관한다. 도구는 컨테이너를 직접 변경하지 않는다.
 
 1. 출력된 Compose 명령으로 기존 이미지의 archiver만 재생성한다. 마운트·바인딩·계정을 확인한다.

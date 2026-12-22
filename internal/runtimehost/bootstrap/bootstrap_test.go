@@ -883,6 +883,17 @@ func TestSignedActiveReleaseIsPreservedAcrossImageUpgrade(t *testing.T) {
 	if selected.generationID != activeID || selected.needsStage || selected.preserveActivePins || selected.manifest == nil || selected.appBuild.Version != manifest.ReleaseVersion || selected.appBuild.Commit != manifest.Commit {
 		t.Fatalf("explicitly installed signed release was displaced by image bundle: %+v", selected)
 	}
+
+	// The same verified stable application on a development Host must retain
+	// the inherited pins even when development inbox selection is disabled.
+	bundleBuild.Version = "0.2.0-dev.g" + bundleBuild.Commit
+	selected, err = selectRuntimeRelease(state, bundleBuild, t.TempDir(), runtimeRoot, map[string]ed25519.PublicKey{"test-key": public}, buildinfo.Info{})
+	if err != nil || selected.generationID != activeID || !selected.preserveActivePins || selected.manifest == nil || selected.appBuild.Commit != manifest.Commit {
+		t.Fatalf("stable application lost its pins on development Host restart: %+v, %v", selected, err)
+	}
+	if _, err := selectRuntimeRelease(state, bundleBuild, t.TempDir(), runtimeRoot, nil, buildinfo.Info{}); err == nil {
+		t.Fatal("development Host accepted a stable generation without its trust root")
+	}
 }
 
 func TestPrepareStartupGenerationCreatesAdapterOnlyTupleWithoutMutatingOldGeneration(t *testing.T) {

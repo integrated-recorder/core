@@ -54,7 +54,18 @@ func selectRuntimeRelease(snapshot generation.Snapshot, bundleBuild buildinfo.In
 			return runtimeRelease{}, fmt.Errorf("active installed release failed verification: %w", err)
 		}
 		if installedPresent {
-			return selectInstalledRuntimeRelease(active, runtimeRoot, trustedKeys)
+			selected, err := selectInstalledRuntimeRelease(active, runtimeRoot, trustedKeys)
+			if err != nil {
+				return runtimeRelease{}, err
+			}
+			// A development image may have inherited an older provider from an
+			// earlier image upgrade. Switching its verified application to stable
+			// changes the update source, not the active generation's pins.
+			if bundleBuild.Version == "0.2.0-dev.g"+bundleBuild.Commit &&
+				(selected.manifest.Channel == "stable" || selected.appBuild.Version == "0.2.0-dev.g"+selected.appBuild.Commit) {
+				selected.preserveActivePins = true
+			}
+			return selected, nil
 		}
 		if active.Version == bundleBuild.Version && strings.EqualFold(active.Commit, bundleBuild.Commit) {
 			// If the installer is retrying a transition that already persisted the

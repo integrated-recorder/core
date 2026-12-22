@@ -59,6 +59,20 @@ class StableWebTest(unittest.TestCase):
                 with self.assertRaises(install.InstallError):
                     prepare(root, "amd64", api)
 
+    def test_web_transition_fences_old_hosts_with_inherited_pins(self):
+        state = {"active_generation_id": "a", "generations": {"a": {
+            "state": "active", "storage_instance_id": "local", "storage_provider_set_id": "prior"}}}
+        providers = {"storage_instances": {"local": {"desired_set_id": "next"}}}
+        check = bridge["check_restart_pins"]
+        with self.assertRaisesRegex(install.InstallError, "inherited provider"):
+            check({}, state, providers)
+        check({"com.integrated-recorder.stable-web-pins": "1"}, state, providers)
+        providers["storage_instances"]["local"]["desired_set_id"] = "prior"
+        check({}, state, providers)
+        state["staged_generation_id"] = "pending"
+        with self.assertRaises(install.InstallError):
+            check({}, state, providers)
+
     def test_installer_cannot_erase_transition_trust(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "compose.before-stable-0.2.0.yaml").touch()

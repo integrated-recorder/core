@@ -39,7 +39,8 @@ COPY --from=build /out/plugins/storage.local /usr/local/lib/integrated-recorder/
 RUN chmod 0555 /usr/local/bin/runtime-host /opt/integrated-recorder/initial/control-plane /opt/integrated-recorder/initial/recorder-engine /usr/local/lib/integrated-recorder/plugins/storage.local && chown -R root:root /opt/integrated-recorder /usr/local/lib/integrated-recorder /adapters
 USER 10001:10001
 ENV ADDR=:8080 DATA_DIR=/data ADAPTER_DIR=/external-adapters
-LABEL org.opencontainers.image.source="https://github.com/integrated-recorder/core" \
+LABEL com.integrated-recorder.stable-web-pins="1" \
+	org.opencontainers.image.source="https://github.com/integrated-recorder/core" \
 	org.opencontainers.image.version="${VERSION}" \
 	org.opencontainers.image.revision="${COMMIT}" \
 	org.opencontainers.image.created="${BUILD_TIME}" \

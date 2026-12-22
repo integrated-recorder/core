@@ -98,6 +98,18 @@ def configure(original, meta, bundle, key):
     return original.replace(prior + "\n", replacement + "\n").replace(anchor, anchor + mount)
 
 
+def check_restart_pins(labels, state, providers):
+    active = state["generations"][state["active_generation_id"]]
+    require(active["state"] == "active" and not state.get("staged_generation_id")
+            and not state.get("activation_previous_generation_id"),
+            "An application transition is in progress.")
+    instance = providers["storage_instances"][active["storage_instance_id"]]
+    if instance["desired_set_id"] != active["storage_provider_set_id"]:
+        require(labels.get("com.integrated-recorder.stable-web-pins") == "1",
+                "This Host would switch inherited provider pins on restart. "
+                "Upgrade the development Host with the documented installer command first.")
+
+
 def prepare(root):
     meta = install.load_metadata(root / "deployment.json")
     require(meta and meta["repository"] == install.REPOSITORY
@@ -129,6 +141,9 @@ def prepare(root):
                                (install.CONTAINER_HTTPS_PORT, meta["https_port"])):
         require(ports.get(f"{internal}/tcp") == [{"HostIp": meta["bind"], "HostPort": str(external)}],
                 "Live network binding differs from deployment metadata.")
+    def runtime_state(name):
+        return json.loads(install.run(["docker", "exec", cid[0], "cat", "/data/runtime/" + name]).stdout)
+    check_restart_pins(labels, runtime_state("state/generations.json"), runtime_state("storage-providers/state.json"))
     current = compose.read_text()
     original = backup.read_text() if backup.exists() else current
     bundle, key = prepare_bundle(root, meta["architecture"], install.GitHub())

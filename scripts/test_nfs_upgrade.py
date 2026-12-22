@@ -69,8 +69,6 @@ class NFSUpgrade(unittest.TestCase):
                 "git", "log", "-1", "--format=%(trailers:key=Test-Stable-Web,valueonly)"
             ], text=True).strip()
             self.assertIn(trailer, ("", "0.2.0"))
-            if trailer:
-                candidate = "774db3d050190013d27d1119e7b98a2a023bc313"
             self.assertFalse(trailer and selected)
             extra = []
             if selected:
@@ -255,8 +253,13 @@ class NFSUpgrade(unittest.TestCase):
                     if trailer:
                         stable = "46f5f4b092755bfd9bcc08e7f8b45bb40376c866"
                         before = fixtures.generation_pins(fixtures.active_generation(restarted)[1])
-                        subprocess.run(["python3", "scripts/prepare-stable-web.py", "--install-dir", str(app)],
-                                       check=True)
+                        catalog = fixtures.assert_storage_pin(self, restarted, before[1])
+                        desired = catalog["storage_instances"][before[2]]["desired_set_id"]
+                        self.assertNotEqual(desired, before[1], "must exercise an inherited storage pin")
+                        print("Before stable update: desired provider differs from the active pin", flush=True)
+                        for _ in range(2):
+                            subprocess.run(["python3", "scripts/prepare-stable-web.py", "--install-dir", str(app)],
+                                           check=True)
                         install.run(install.compose_command(app / "compose.yaml", "up", "-d", "--no-build",
                                                             "--pull", "never", "--wait", "--wait-timeout", "180",
                                                             "archiver"))

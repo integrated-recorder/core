@@ -326,6 +326,81 @@ def login_upgrade_viewer(port: int, viewer: dict) -> str:
         return session_cookies(response.headers.get_all("Set-Cookie") or [])
 
 
+def assert_signed_out_session(port: int, cookie: str) -> None:
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/auth/session", headers={"Cookie": cookie},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        session = json.loads(response.read())
+    if (session.get("auth_enabled") is not True or session.get("authenticated") is not False
+            or session.get("needs_bootstrap") is not False):
+        raise AssertionError("signed-out RC12 session was restored or setup state changed")
+
+
+def legacy_plugin_scope_filename() -> str:
+    # Go's RC12 Scope JSON encoding for a plugin-level scope.
+    return hashlib.sha256(b'{"plugin_id":"chzzk.source"}').hexdigest() + ".json"
+
+
+def seed_legacy_plugin_settings(container: str) -> tuple[str, str]:
+    """Seed the RC12 file-store format for a previously configured plugin.
+
+    The bundled HLS plugin has no secret fields. This synthetic chzzk.source
+    scope matches the RC12 compatibility fixture and represents an installed
+    or previously installed external source. No credential leaves stdin.
+    """
+    values = (json.dumps({"quality": "source"}, separators=(",", ":")) + "\n",
+              json.dumps({"credential": uuid.uuid4().hex}, separators=(",", ":")) + "\n")
+    command = (
+        'umask 077; mkdir -p /data/plugin-config /data/plugin-secrets; '
+        'chmod 700 /data/plugin-config /data/plugin-secrets; '
+        'IFS= read -r config; IFS= read -r secret; '
+        'printf "%s\\n" "$config" > "/data/plugin-config/$1"; '
+        'printf "%s\\n" "$secret" > "/data/plugin-secrets/$1"'
+    )
+    result = subprocess.run(
+        ["docker", "exec", "-i", "--user", f"{install.CONTAINER_UID}:{install.CONTAINER_GID}",
+         container, "sh", "-ec", command, "fixture", legacy_plugin_scope_filename()],
+        input="".join(values), text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode:
+        raise AssertionError("could not seed isolated RC12 plugin settings")
+    return tuple(hashlib.sha256(value.encode()).hexdigest() for value in values)
+
+
+def assert_legacy_plugin_settings(container: str, fingerprints: tuple[str, str]) -> None:
+    # Compare private bytes inside the container and check permissions without
+    # reading or printing the secret. Hashes belong only to synthetic fixtures.
+    command = (
+        'for dir in /data/plugin-config /data/plugin-secrets; do '
+        'test "$(stat -c %u:%g:%a "$dir")" = 10001:10001:700; '
+        'test "$(stat -c %u:%g:%a "$dir/$1")" = 10001:10001:600; done; '
+        'test "$(sha256sum "/data/plugin-config/$1" | cut -d " " -f 1)" = "$2"; '
+        'test "$(sha256sum "/data/plugin-secrets/$1" | cut -d " " -f 1)" = "$3"'
+    )
+    result = docker(["exec", "--user", f"{install.CONTAINER_UID}:{install.CONTAINER_GID}",
+                     container, "sh", "-ec", command, "fixture", legacy_plugin_scope_filename(),
+                     *fingerprints], check=False)
+    if result.returncode:
+        raise AssertionError("RC12 private plugin settings or permissions changed")
+
+
+def sign_out_upgrade_viewer(port: int, viewer: dict) -> str:
+    # Keep a separate live Viewer session for the migration checks.
+    cookie = login_upgrade_viewer(port, viewer)
+    origin = f"http://127.0.0.1:{port}"
+    request = urllib.request.Request(
+        origin + "/api/auth/logout", method="POST",
+        headers={"Cookie": cookie, "Origin": origin,
+                 "X-CSRF-Token": http.cookies.SimpleCookie(cookie)["ir_csrf"].value},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        if response.status != 204:
+            raise AssertionError("RC12 logout did not complete")
+    assert_signed_out_session(port, cookie)
+    return cookie
+
+
 def check_viewer_relogin(port: int, viewer: dict, original_cookie: str, expected_id: str) -> None:
     # Existing sessions can survive even if the password verifier is lost.
     fresh = login_upgrade_viewer(port, viewer)
@@ -454,6 +529,52 @@ class UpgradeCredentialTests(unittest.TestCase):
             cookies.return_value = ["ir_session=old", "ir_csrf=second"]
             with self.assertRaisesRegex(AssertionError, "reused"):
                 check_viewer_relogin(8080, viewer, original, "viewer-id")
+
+    def test_signed_out_session_must_remain_unauthenticated_without_bootstrap(self):
+        cookie = "ir_session=old; ir_csrf=nonce"
+        with mock.patch.object(urllib.request, "urlopen") as send:
+            response = send.return_value.__enter__.return_value
+            response.read.return_value = json.dumps({
+                "auth_enabled": True, "authenticated": False, "needs_bootstrap": False,
+            }).encode()
+            assert_signed_out_session(8080, cookie)
+            self.assertEqual(send.call_args.args[0].get_header("Cookie"), cookie)
+            for invalid in (
+                {"auth_enabled": True, "authenticated": True, "needs_bootstrap": False},
+                {"auth_enabled": True, "authenticated": False, "needs_bootstrap": True},
+                {"auth_enabled": False, "authenticated": False, "needs_bootstrap": False},
+            ):
+                response.read.return_value = json.dumps(invalid).encode()
+                with self.assertRaisesRegex(AssertionError, "signed-out"):
+                    assert_signed_out_session(8080, cookie)
+
+    def test_signout_revokes_only_the_new_viewer_session(self):
+        cookie = "ir_session=new; ir_csrf=nonce"
+        with mock.patch(__name__ + ".login_upgrade_viewer", return_value=cookie), \
+             mock.patch(__name__ + ".assert_signed_out_session") as verify, \
+             mock.patch.object(urllib.request, "urlopen") as send:
+            send.return_value.__enter__.return_value.status = 204
+            self.assertEqual(sign_out_upgrade_viewer(8080, {"login": "viewer"}), cookie)
+            request = send.call_args.args[0]
+            self.assertEqual(request.get_method(), "POST")
+            self.assertEqual(request.get_header("X-csrf-token"), "nonce")
+            self.assertEqual(request.get_header("Cookie"), cookie)
+            verify.assert_called_once_with(8080, cookie)
+
+    def test_legacy_plugin_fixture_keeps_secret_out_of_command_arguments(self):
+        with mock.patch.object(subprocess, "run") as run:
+            run.return_value.returncode = 0
+            fingerprints = seed_legacy_plugin_settings("fixture-container")
+            args = run.call_args.args[0]
+            data = run.call_args.kwargs["input"]
+            values = data.splitlines(keepends=True)
+            self.assertEqual(fingerprints, tuple(hashlib.sha256(v.encode()).hexdigest() for v in values))
+            self.assertNotIn(json.loads(values[1])["credential"], " ".join(args))
+            self.assertEqual(args[-1], legacy_plugin_scope_filename())
+        with mock.patch(__name__ + ".docker") as run:
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(AssertionError, "private plugin settings"):
+                assert_legacy_plugin_settings("fixture-container", fingerprints)
 
 
 def prepare_installed_accounts(port: int, owner: str, viewer: dict) -> tuple[str, dict]:
@@ -1520,7 +1641,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 'key=/data/security/node-key-v1.json; test -f "$key" && test ! -L "$key" && '
                 'test "$(stat -c %u:%g:%a "$key")" = 10001:10001:600'])
 
-    def assert_offline_restore(self, original, metadata, generation_id, pins, accounts, owner, viewer, node, certificate):
+    def assert_offline_restore(self, original, metadata, generation_id, pins, accounts, owner, viewer, node, certificate, signed_out, plugin_settings):
         """Restore a stopped disposable fixture into independent state and media storage."""
         source_project = install.COMPOSE_PROJECT
         self.assertRegex(source_project, r"^ir-rc12-v020-[0-9a-f]{12}$")
@@ -1598,6 +1719,8 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 self.assertEqual(status["registry"]["active_generation_id"], generation_id)
                 self.assertEqual(generation_pins(status["generation"]), pins)
                 self.assertEqual(installed_accounts(int(restored["port"]), owner, viewer), accounts)
+                assert_signed_out_session(int(restored["port"]), signed_out)
+                assert_legacy_plugin_settings(container, plugin_settings)
                 check_pinned_https(container, restored, owner, certificate, generation_id)
                 self.check_node_key(container, restored["port"], owner, node)
                 self.check_provider_quota(restored["port"], owner, "1048576", "1048576")
@@ -1747,6 +1870,11 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     owner_cookie = bootstrap_and_capture_session(int(baseline_metadata["port"]))
                     viewer = {"login": "migration-viewer", "password": uuid.uuid4().hex}
                     viewer_cookie, accounts = prepare_installed_accounts(int(baseline_metadata["port"]), owner_cookie, viewer)
+                    signed_out = sign_out_upgrade_viewer(int(baseline_metadata["port"]), viewer)
+                    plugin_settings = seed_legacy_plugin_settings(baseline_container)
+                    assert_legacy_plugin_settings(baseline_container, plugin_settings)
+                    if signed_out.split(";", 1)[0] == viewer_cookie.split(";", 1)[0]:
+                        self.fail("RC12 reused the active Viewer session")
                     installed_api(int(baseline_metadata["port"]), owner_cookie, "/api/runtime/https", "PUT",
                                   {"hosts": ["127.0.0.1"], "redirect_http": False})
                     # Anonymous first contact only on the runner's isolated loopback port.
@@ -1798,6 +1926,8 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertEqual(pending["release"]["commit"], candidate_commit)
                     self.assertEqual(install.load_metadata(install_dir / "deployment.json"), baseline_metadata)
                     pending_container = compose_container(install_dir)
+                    assert_signed_out_session(int(baseline_metadata["port"]), signed_out)
+                    assert_legacy_plugin_settings(pending_container, plugin_settings)
                     activated = assert_running_identity(self, pending_container, tag, candidate_commit)
                     self.assertIsNotNone(first_activation)
                     first_id = first_activation["active_generation_id"]
@@ -1846,6 +1976,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     activated_id = activated["registry"]["active_generation_id"]
                     self.assertNotEqual(activated_id, baseline_generation_id)
                     self.assertEqual(installed_accounts(int(baseline_metadata["port"]), owner_cookie, viewer_cookie), accounts)
+                    assert_signed_out_session(int(baseline_metadata["port"]), signed_out)
                     check_integrity_setting(
                         installed_api(int(baseline_metadata["port"]), owner_cookie, "/api/settings"), pending=False,
                     )
@@ -1865,6 +1996,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.assertEqual(candidate_metadata["release"]["version"], version)
                     self.assertEqual(candidate_metadata["release"]["commit"], candidate_commit)
                     candidate_container = compose_container(install_dir)
+                    assert_legacy_plugin_settings(candidate_container, plugin_settings)
                     migrated = assert_running_identity(self, candidate_container, tag, candidate_commit)
                     check_network(candidate_container, candidate_metadata)
                     self.assertEqual(migrated["registry"]["active_generation_id"], activated_id)
@@ -1886,6 +2018,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         bind=candidate_metadata["bind"],
                     )["version"], version)
                     self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
+                    assert_signed_out_session(int(candidate_metadata["port"]), signed_out)
                     docker([
                         "exec", "--user", f"{install.CONTAINER_UID}:{install.CONTAINER_GID}", candidate_container,
                         "/bin/sh", "-ec",
@@ -1925,6 +2058,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         "--wait", "--wait-timeout", "180", "archiver",
                     ))
                     restarted = compose_container(install_dir)
+                    assert_legacy_plugin_settings(restarted, plugin_settings)
                     final = assert_running_identity(self, restarted, tag, candidate_commit)
                     check_network(restarted, install.load_metadata(install_dir / "deployment.json"))
                     self.assertEqual(final["registry"]["active_generation_id"], active_id)
@@ -1937,13 +2071,14 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     run_upgrade_recovery_fixture(self, restarted, "verify")
                     check_upgrade_vod(self, int(candidate_metadata["port"]), viewer_cookie)
                     self.assertEqual(installed_accounts(int(candidate_metadata["port"]), owner_cookie, viewer_cookie), accounts)
+                    assert_signed_out_session(int(candidate_metadata["port"]), signed_out)
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
                     check_pinned_https(restarted, candidate_metadata, owner_cookie, certificate, active_id)
                     check_viewer_relogin(port, viewer, viewer_cookie, accounts["viewer"][0])
                     self.check_node_key(restarted, port, owner_cookie, node)
                     self.check_provider_quota(port, owner_cookie, "1048576", "1048576")
                     self.assert_offline_restore(install_dir, candidate_metadata, active_id, migrated_pins,
-                                                accounts, owner_cookie, viewer_cookie, node, certificate)
+                                                accounts, owner_cookie, viewer_cookie, node, certificate, signed_out, plugin_settings)
                     print(
                         "RC12 -> v0.2 candidate Docker acceptance PASS: "
                         f"RC12={RC12_COMMIT}; candidate={candidate_commit}; active_generation={active_id}; "

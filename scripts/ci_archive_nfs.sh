@@ -40,9 +40,14 @@ cleanup() {
   if mountpoint -q "$client"; then sudo umount "$client"; fi
   sudo exportfs -u "127.0.0.1:$exported"
   sudo systemctl stop nfs-server
+  sudo umount "$exported"
 }
 sudo install -d -m 0755 "$exported" "$client"
-sudo install -d -m 0755 -o 10001 -g 10001 "$exported/archive"
+# Keep ENOSPC confined to the temporary export, even on test failure.
+truncate -s 32M "$root/nfs.ext4"
+mkfs.ext4 -q -b 4096 -m 0 "$root/nfs.ext4"
+sudo mount -o loop,nodev,nosuid,noexec "$root/nfs.ext4" "$exported"
+sudo install -d -m 0755 -o 10001 -g 10001 "$exported/archive" "$exported/restore"
 sudo install -d -m 0555 -o 10001 -g 10001 "$exported/denied"
 sudo systemctl start nfs-server
 sudo exportfs -i -o rw,sync,root_squash,no_subtree_check,fsid=0 "127.0.0.1:$exported"
@@ -66,3 +71,18 @@ IR_RUN_ARCHIVE_MOUNT=1 IR_NFS_SCRATCH="$client/archive" IR_NFS_DENIED="$client/d
   python3 scripts/test_storage_provider_linux_acceptance.py ArchiveMountAcceptance -v
 [[ $(stat -c '%u:%g:%a' "$exported/archive") == 10001:10001:755 ]]
 [[ $(stat -c '%u:%g:%a' "$exported/denied") == 10001:10001:555 ]]
+
+fixture="$root/restore-fixture"
+mkdir "$fixture"
+CGO_ENABLED=0 go test -c -o "$fixture/replication.test" ./internal/replication
+printf '%s\n' 'FROM scratch' 'COPY replication.test /replication.test' > "$fixture/Dockerfile"
+image=$(docker build --quiet "$fixture")
+docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL \
+  --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777 \
+  --mount "type=bind,src=$client/restore,dst=/quota" -e IR_TEST_PRIVATE_NFS=1 \
+  "$image" /replication.test -test.v -test.run '^TestRestoreRetryOnFullNFS$' -test.timeout 2m | tee "$root/restore.log"
+grep -q '^--- PASS: TestRestoreRetryOnFullNFS ' "$root/restore.log"
+grep -q -- '--- PASS: TestRestoreRetryOnFullNFS/healthy ' "$root/restore.log"
+grep -q -- '--- PASS: TestRestoreRetryOnFullNFS/exhausted ' "$root/restore.log"
+remaining=$(sudo ls -A "$exported/restore")
+[[ -z $remaining ]]

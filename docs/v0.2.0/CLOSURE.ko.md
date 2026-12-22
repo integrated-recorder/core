@@ -42,6 +42,7 @@ go test -short -count=1 -json -timeout=30m ./... | python3 scripts/check_v02_req
 | @play, @resume, @cross, @transfer, @vertical | Same-host의 Chrome lifecycle, 세션 종료 후 새 연결과 재인가·seek, cross-identity, rekey transfer 실행을 구분 |
 | @webkit | Mobile WebKit replica receiver. 데스크톱 에뮬레이션 |
 | @direct, @relay | Linux Docker Direct and relayed peers. 격리 네트워크 |
+| @nfs-restore | M5.24는 32 MiB 전용 ext4를 NFS로 노출한다. 정상 복원과 서버 ENOSPC 후 미완료 평문 정리·폐기된 권한의 재시도 거부·정상 재시도·바이트 대조를 요구한다. 암호문은 로컬 임시 저장소에 둔다. |
 | @nfs | M9.13은 해당 SHA의 별도 Linux 러너 작업이 성공할 때만 확정한다. 로컬 NFSv4.2 export와 실제 Linux 클라이언트에서 root 쓰기 거부, UID 10001의 EACCES 및 정상 쓰기, 공급자 재시작 후 합성 archive를 검증한다. 운영 NAS, 다중 클라이언트와 망 단절은 FS로 남는다. |
 | @mount, @quota, @upgrade, @logout, @secrets | Linux Docker RC12 install and v0.2 candidate upgrade의 tmpfs, ENOSPC, 설치·재시도·재시작·복원. 외부 플러그인은 합성 설정 파일이며 실제 외부 서비스 인증은 미포함 |
 | @threat, @review | 위협 모델 및 독립 검토 기록 필요 |

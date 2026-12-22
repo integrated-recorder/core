@@ -128,3 +128,60 @@ func TestRestoreRetryOnFullTmpfs(t *testing.T) {
 		})
 	}
 }
+
+// Only the restored copy belongs on the recording mount. Leave the encrypted
+// replica and key material on the private filesystem, as in Control Plane.
+func TestRestoreRetryOnFullNFS(t *testing.T) {
+	if os.Getenv("IR_TEST_PRIVATE_NFS") != "1" {
+		t.Skip("requires disposable loopback NFS backed by a 32 MiB filesystem")
+	}
+	const root = "/quota"
+	var fs syscall.Statfs_t
+	if os.Geteuid() != 10001 || os.Getegid() != 10001 || syscall.Statfs(root, &fs) != nil ||
+		fs.Type != 0x6969 || fs.Bsize <= 0 || fs.Bsize > 32<<20 || fs.Blocks == 0 || fs.Blocks > (32<<20)/uint64(fs.Bsize) {
+		t.Fatal("expected isolated NFS mount of at most 32 MiB and UID/GID 10001")
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 0 {
+		t.Fatal("expected empty dedicated restore directory")
+	}
+	dir, err := os.MkdirTemp(root, "restore-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("healthy", func(t *testing.T) { checkRestoreCopy(t, dir+"/healthy", nil) })
+	t.Run("exhausted", func(t *testing.T) {
+		checkRestoreCopy(t, dir+"/retry", func() func() {
+			// Force server allocation before the restore. NFS can otherwise report
+			// successful buffered writes and surface ENOSPC only on sync or close.
+			filler, err := os.OpenFile(dir+"/pressure", os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_SYNC, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = filler.Close() })
+			block := bytes.Repeat([]byte{1}, 4096) // one backing ext4 block
+			for written := 0; written <= 32<<20; written += len(block) {
+				_, err = filler.Write(block)
+				if err != nil {
+					break
+				}
+			}
+			if !errors.Is(err, syscall.ENOSPC) {
+				t.Fatalf("expected NFS ENOSPC, got %v", err)
+			}
+			return func() {
+				if err := filler.Truncate(0); err != nil {
+					t.Fatal(err)
+				}
+				if err := filler.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	})
+}

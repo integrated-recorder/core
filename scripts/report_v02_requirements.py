@@ -42,7 +42,7 @@ SOURCES = {
     BROWSER: "identity reenroll tracks play resume transfer cross vertical",
     MOBILE: "webkit",
     MIGRATION: "upgrade logout mount quota secrets",
-    NFS: "nfs",
+    NFS: "nfs nfs-restore",
     PEERS: "direct relay",
 }
 JOB = {"@" + label: job for job, labels in SOURCES.items() for label in labels.split()}
@@ -97,7 +97,7 @@ def main(ci_id, docker_id):
                 result, url = "MANUAL", ""
             elif row["product"] != "YES" or row["integration"] != "YES":
                 result, url = "OPEN", ""
-            elif ref == "@nfs":
+            elif ref in {"@nfs", "@nfs-restore"}:
                 result, url = "VERIFIED", links[NFS]
             elif row["automation"] != "PASS":
                 result, url = "OPEN", ""

@@ -134,8 +134,8 @@ class NFSUpgrade(unittest.TestCase):
                     fixtures.run_upgrade_archive_fixture(self, container, "create", pins[1])
                     fixtures.check_upgrade_vod(self, port, viewer_cookie)
                     fixtures.docker(["exec", "--user", "10001:10001", container, "sh", "-ec",
-                                     "printf state-preserved >/data/nfs-state-marker; "
-                                     "printf archive-preserved >/data/recordings/nfs-archive-marker"])
+                                     "printf state-preserved >/data/rc12-v020-state-marker; "
+                                     "printf archive-preserved >/data/recordings/rc12-v020-archive-marker"])
 
                     def verify_mount_and_state(current):
                         mounts = json.loads(fixtures.docker(["inspect", "--format", "{{json .Mounts}}", current]).stdout)
@@ -145,8 +145,8 @@ class NFSUpgrade(unittest.TestCase):
                         self.assertEqual(by_target["/data"]["Name"], state_volume)
                         fixtures.docker(["exec", "--user", "10001:10001", current, "sh", "-ec",
                                          'test "$(id -u):$(id -g)" = 10001:10001; '
-                                         'test "$(cat /data/nfs-state-marker)" = state-preserved; '
-                                         'test "$(cat /data/recordings/nfs-archive-marker)" = archive-preserved; '
+                                         'test "$(cat /data/rc12-v020-state-marker)" = state-preserved; '
+                                         'test "$(cat /data/recordings/rc12-v020-archive-marker)" = archive-preserved; '
                                          'grep " /data/recordings " /proc/self/mountinfo | grep " - nfs " | grep "vers=3"'])
                         self.assertEqual(fixtures.installed_accounts(port, owner, viewer_cookie), accounts)
                         fixtures.assert_signed_out_session(port, signed_out)

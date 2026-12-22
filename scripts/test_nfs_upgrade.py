@@ -1,0 +1,198 @@
+"""Disposable GitHub Linux NFSv3 named-volume installer upgrade acceptance."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import ssl
+import tempfile
+import unittest
+import uuid
+from unittest import mock
+
+import install
+import test_storage_provider_linux_acceptance as fixtures
+
+
+BASELINE = "fe54ae6d25c1c1b117930a0cc86965cb75a8d3ee"
+
+
+@unittest.skipUnless(os.environ.get("IR_NFS_UPGRADE_VOLUME"), "requires the isolated NFS CI fixture")
+class NFSUpgrade(unittest.TestCase):
+    def test_upgrade(self):
+        # This test accepts only the volume created by ci_archive_nfs.sh.
+        self.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
+        self.assertEqual(os.environ.get("IR_RUNNER_KIND"), "github-hosted")
+        self.assertEqual(os.environ.get("RUNNER_OS"), "Linux")
+        self.assertEqual(os.environ.get("GITHUB_REPOSITORY"), "integrated-recorder/core")
+        self.assertEqual(os.environ.get("GITHUB_REF"), "refs/heads/feat/v0.2-m0-foundation")
+        volume = os.environ["IR_NFS_UPGRADE_VOLUME"]
+        self.assertRegex(volume, r"^ir-archive-nfs\.[A-Za-z0-9]+-v3$")
+        candidate = os.environ["GITHUB_SHA"]
+        self.assertRegex(candidate, r"^[0-9a-f]{40}$")
+        self.assertNotEqual(candidate, BASELINE)
+        df = list(map(int, os.environ["IR_NFS_UPGRADE_DF"].split()))
+        self.assertEqual(len(df), 3)
+        inspection = json.loads(fixtures.docker(["volume", "inspect", volume]).stdout)[0]
+        self.assertEqual(inspection["Driver"], "local")
+        self.assertEqual(inspection["Options"]["type"], "nfs")
+        self.assertIn("vers=3", inspection["Options"]["o"].split(","))
+        self.assertTrue(inspection["Options"]["device"].startswith(":/tmp/ir-archive-nfs."))
+
+        project = "ir-nfs-upgrade-" + uuid.uuid4().hex[:12]
+        state_volume = project + "-state"
+        with tempfile.TemporaryDirectory(prefix="ir-nfs-upgrade-", ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            app, archive = root / "app", root / "original-archive"
+            network = {
+                "discovery": ["https://d1.invalid", "https://d2.invalid"],
+                "threshold": 2,
+                "witnesses": [
+                    {"url": f"https://w{i}.invalid",
+                     "public_key": base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")}
+                    for i in range(3)
+                ],
+            }
+            pins_file, secret = root / "pins.json", root / "turn-secret"
+            pins_file.write_text(json.dumps(network), encoding="utf-8")
+            secret.write_text(os.urandom(32).hex(), encoding="utf-8")
+            secret.chmod(0o400)
+            baseline_args = install.cli_parser().parse_args([
+                "--install-dir", str(app), "--recordings-dir", str(archive), "--dev-commit", BASELINE,
+            ])
+            upgrade_args = install.cli_parser().parse_args([
+                "--install-dir", str(app), "--upgrade", "--dev-commit", candidate,
+                "--identity-network-config", str(pins_file),
+                "--peer-turn-urls", "turn:relay.invalid:3478?transport=udp",
+                "--peer-turn-secret-file", str(secret),
+            ])
+            with mock.patch.object(install, "COMPOSE_PROJECT", project), mock.patch.object(
+                install, "STATE_VOLUME", state_volume
+            ):
+                try:
+                    install.install(baseline_args)
+                    meta = install.load_metadata(app / "deployment.json")
+                    self.assertEqual(meta["release"]["commit"], BASELINE)
+                    container = fixtures.compose_container(app)
+                    tag = "v0.2.0-dev.g" + BASELINE
+                    baseline = fixtures.assert_running_identity(self, container, tag, BASELINE)
+                    pins = fixtures.generation_pins(baseline["generation"])
+                    self.assertTrue(all(pins))
+                    # Simulate an existing deployment whose operator replaced the
+                    # archive bind with a Docker named NFS volume. Preserve the
+                    # original deployment metadata before creating any fixtures.
+                    install.run(install.compose_command(app / "compose.yaml", "stop", "archiver"))
+                    compose = app / "compose.yaml"
+                    text = compose.read_text()
+                    bind = ("      - type: bind\n"
+                            f"        source: {install.quote_yaml(str(archive))}\n"
+                            "        target: /data/recordings\n"
+                            "        bind:\n          create_host_path: false\n")
+                    self.assertEqual(text.count(bind), 1)
+                    text = text.replace(bind, "      - type: volume\n        source: archive-fixture\n"
+                                        "        target: /data/recordings\n        volume:\n          nocopy: true\n")
+                    text += f"  archive-fixture:\n    external: true\n    name: {volume}\n"
+                    compose.write_text(text)
+                    install.run(install.compose_command(compose, "up", "-d", "--no-build", "--wait",
+                                                        "--wait-timeout", "180", "archiver"))
+                    container = fixtures.compose_container(app)
+                    image = fixtures.docker(["inspect", "--format", "{{.Image}}", container]).stdout.strip()
+                    fixtures.docker(["run", "--rm", "--network", "none", "--user", "0:0",
+                                     "--entrypoint", "/bin/chown", "--mount",
+                                     f"type=bind,src={secret},dst=/fixture", image, "10001:10001", "/fixture"])
+                    port = int(meta["port"])
+                    owner = fixtures.bootstrap_and_capture_session(port)
+                    viewer = {"login": "nfs-viewer", "password": uuid.uuid4().hex}
+                    viewer_cookie, accounts = fixtures.prepare_installed_accounts(port, owner, viewer)
+                    signed_out = fixtures.sign_out_upgrade_viewer(port, viewer)
+                    fixtures.installed_api(port, owner, "/api/runtime/https", "PUT",
+                                           {"hosts": ["127.0.0.1"], "redirect_http": False})
+                    cert = ssl.get_server_certificate(("127.0.0.1", int(meta["https_port"])), timeout=10)
+                    fixtures.run_upgrade_archive_fixture(self, container, "create", pins[1])
+                    fixtures.check_upgrade_vod(self, port, viewer_cookie)
+                    fixtures.docker(["exec", "--user", "10001:10001", container, "sh", "-ec",
+                                     "printf state-preserved >/data/nfs-state-marker; "
+                                     "printf archive-preserved >/data/recordings/nfs-archive-marker"])
+
+                    def verify_mount_and_state(current):
+                        mounts = json.loads(fixtures.docker(["inspect", "--format", "{{json .Mounts}}", current]).stdout)
+                        by_target = {m["Destination"]: m for m in mounts}
+                        self.assertEqual(by_target["/data/recordings"]["Type"], "volume")
+                        self.assertEqual(by_target["/data/recordings"]["Name"], volume)
+                        self.assertEqual(by_target["/data"]["Name"], state_volume)
+                        fixtures.docker(["exec", "--user", "10001:10001", current, "sh", "-ec",
+                                         'test "$(id -u):$(id -g)" = 10001:10001; '
+                                         'test "$(cat /data/nfs-state-marker)" = state-preserved; '
+                                         'test "$(cat /data/recordings/nfs-archive-marker)" = archive-preserved; '
+                                         'grep " /data/recordings " /proc/self/mountinfo | grep " - nfs " | grep "vers=3"'])
+                        self.assertEqual(fixtures.installed_accounts(port, owner, viewer_cookie), accounts)
+                        fixtures.assert_signed_out_session(port, signed_out)
+
+                    verify_mount_and_state(container)
+                    # Fail only final verification after Compose has started the
+                    # new image, then resume the durable pending deployment.
+                    with mock.patch.object(install, "wait_for_runtime",
+                                           side_effect=install.InstallError("NFS upgrade verification fault")):
+                        with self.assertRaisesRegex(install.InstallError, "NFS upgrade verification fault"):
+                            install.install(upgrade_args)
+                    pending = install.read_pending(app / "deployment.pending.json")
+                    self.assertTrue(pending["compose_started"])
+                    self.assertEqual(pending["release"]["commit"], candidate)
+                    self.assertEqual(install.load_metadata(app / "deployment.json")["release"]["commit"], BASELINE)
+                    # Resume the exact pending image without selecting a release.
+                    install.install(upgrade_args)
+                    updated = install.load_metadata(app / "deployment.json")
+                    self.assertEqual(updated["release"]["commit"], candidate)
+                    self.assertEqual(updated["recordings_volume"], volume)
+                    self.assertIsNone(install.read_pending(app / "deployment.pending.json"))
+                    current = fixtures.compose_container(app)
+                    tag = "v0.2.0-dev.g" + candidate
+                    result = fixtures.assert_running_identity(self, current, tag, candidate)
+                    self.assertEqual(fixtures.generation_pins(result["generation"])[1:], pins[1:])
+
+                    def verify_candidate(current):
+                        verify_mount_and_state(current)
+                        fixtures.assert_storage_pin(self, current, pins[1])
+                        fixtures.run_upgrade_archive_fixture(self, current, "verify", pins[1])
+                        fixtures.check_upgrade_vod(self, port, viewer_cookie)
+                        fs = fixtures.installed_api(port, owner, "/api/system/storage")
+                        dashboard = fixtures.installed_api(port, owner, "/api/dashboard")
+                        for record in (fs, dashboard):
+                            self.assertTrue(record["capacity_known"])
+                            self.assertEqual(record["filesystem_total_bytes"], df[0])
+                            self.assertLessEqual(abs(record["filesystem_used_bytes"] - df[1]), 4 << 20)
+                            self.assertLessEqual(abs(record["filesystem_available_bytes"] - df[2]), 4 << 20)
+                        self.assertEqual(updated["identity_network"], network)
+                        self.assertEqual(updated["peer_ice"]["turn_secret_file"], str(secret.resolve()))
+                        mounts = json.loads(fixtures.docker(["inspect", "--format", "{{json .Mounts}}", current]).stdout)
+                        turn = [m for m in mounts if m["Destination"] == install.CONTAINER_TURN_SECRET_FILE]
+                        self.assertEqual(len(turn), 1)
+                        self.assertFalse(turn[0]["RW"])
+                        fixtures.docker(["exec", current, "/opt/integrated-recorder/initial/control-plane", "--check-peer-turn"])
+                        for key, expected in (
+                            ("IR_DISCOVERY_PROVIDERS", ",".join(network["discovery"])),
+                            ("IR_IDENTITY_WITNESS_CONFIG", {k: network[k] for k in ("threshold", "witnesses")}),
+                        ):
+                            value = fixtures.docker(["exec", current, "printenv", key]).stdout.strip()
+                            self.assertEqual(json.loads(value) if isinstance(expected, dict) else value, expected)
+                        active_id = fixtures.active_generation(current)[0]["active_generation_id"]
+                        fixtures.check_pinned_https(current, updated, owner, cert, active_id)
+
+                    verify_candidate(current)
+                    fixtures.run_upgrade_recovery_fixture(self, current, "create")
+                    install.run(install.compose_command(app / "compose.yaml", "up", "-d", "--no-build",
+                                                        "--force-recreate", "--wait", "--wait-timeout", "180", "archiver"))
+                    restarted = fixtures.compose_container(app)
+                    verify_candidate(restarted)
+                    fixtures.run_upgrade_recovery_fixture(self, restarted, "verify")
+                    fixtures.check_viewer_relogin(port, viewer, viewer_cookie, accounts["viewer"][0])
+                    print("NFSv3 named-volume installer upgrade and restart PASS", flush=True)
+                finally:
+                    for path in (app / "compose.yaml", app / "compose.pending.yaml"):
+                        if path.exists():
+                            fixtures.docker(["compose", "--project-name", project, "--file", str(path), "down"], check=False)
+                    fixtures.docker(["volume", "rm", state_volume], check=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

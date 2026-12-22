@@ -482,10 +482,115 @@ def quote_yaml(value: str) -> str:
     return json.dumps(value.replace("$", "$$"), ensure_ascii=False)
 
 
+def archive_mount(target: str, path: str, volume: str | None) -> str:
+    if volume:
+        return f"""      - type: volume
+        source: recordings
+        target: {target}
+        volume:
+          nocopy: true"""
+    return f"""      - type: bind
+        source: {quote_yaml(path)}
+        target: {target}
+        bind:
+          create_host_path: false"""
+
+
+def external_archive(volume: str | None) -> str:
+    if not volume:
+        return ""
+    return f"""  recordings:
+    external: true
+    name: {quote_yaml(volume)}
+"""
+
+
+def existing_archive_volume(current, pending) -> str | None:
+    """Adopt an existing Compose override only from the matching installer project."""
+    if not current:
+        return None
+    saved = (pending or {}).get("recordings_volume") or current.get("recordings_volume")
+    ids = run(["docker", "ps", "-aq", "--no-trunc", "--filter",
+               f"label=com.docker.compose.project={COMPOSE_PROJECT}", "--filter",
+               "label=com.docker.compose.service=archiver", "--filter",
+               "label=com.docker.compose.oneoff=False"]).stdout.split()
+    if len(ids) > 1:
+        raise InstallError("Ambiguous archiver containers; existing mounts left untouched.")
+    if ids:
+        raw = run(["docker", "inspect", "--format", "{{json .Mounts}}", ids[0]]).stdout
+        mounts = {item["Destination"]: item for item in json.loads(raw)}
+        archive = mounts.get("/data/recordings", {})
+        if mounts.get("/data", {}).get("Name") != STATE_VOLUME or not archive.get("RW"):
+            raise InstallError("Unexpected application state or archive mount; refusing replacement.")
+        if archive.get("Type") == "bind":
+            if saved or archive.get("Source") != current["recordings_dir"]:
+                raise InstallError("Live archive bind differs from deployment metadata.")
+            return None
+        name = archive.get("Name")
+        if archive.get("Type") != "volume" or not name or (saved and name != saved):
+            raise InstallError("Cannot identify the pinned archive volume.")
+        saved = name
+    elif not saved:
+        raise InstallError("No archiver container to confirm the previous archive mount. Start the original Compose project first.")
+    if not isinstance(saved, str) or saved == STATE_VOLUME or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+", saved):
+        raise InstallError("Invalid archive volume identity.")
+    if run(["docker", "volume", "inspect", "--format={{.Name}}", saved]).stdout.strip() != saved:
+        raise InstallError("The original archive volume must exist.")
+    return saved
+
+
+def dev_update_settings(args, prior, development):
+    previous = (prior or {}).get("dev_updates")
+    if bool(args.dev_update_dir) != bool(args.dev_trust_file):
+        raise InstallError("Supply both --dev-update-dir and --dev-trust-file.")
+    if not previous and not args.dev_update_dir:
+        return None
+    if not development:
+        raise InstallError("Development update trust is restricted to development installations.")
+    if args.dev_update_dir:
+        directory = absolute_path(args.dev_update_dir, "development update inbox")
+        try:
+            raw = absolute_path(args.dev_trust_file, "public trust file").read_bytes()
+            if len(raw) > 8192:
+                raise ValueError
+            keys = json.loads(raw)
+            if not isinstance(keys, list) or len(keys) != 1:
+                raise ValueError
+            key = keys[0]
+            if (not isinstance(key, dict) or set(key) != {"key_id", "public_key_base64"}
+                    or not re.fullmatch(r"dev-[A-Za-z0-9][A-Za-z0-9_.-]{0,59}", key["key_id"])
+                    or len(base64.b64decode(key["public_key_base64"], validate=True)) != 32):
+                raise ValueError
+        except (OSError, ValueError, TypeError):
+            raise InstallError("Expected one dedicated Ed25519 public trust key.") from None
+        config = {"directory": str(directory), "keys": keys}
+        if previous and previous != config:
+            raise InstallError("Existing development trust or inbox cannot be replaced during upgrade.")
+        previous = config
+    if not Path(previous["directory"]).is_dir():
+        raise InstallError("The development update inbox must already exist.")
+    return previous
+
+
 def render_compose(config: dict[str, Any]) -> str:
     release = config["release"]
     source_dir = quote_yaml(str(config["source_dir"]))
-    recordings_dir = quote_yaml(str(config["recordings_dir"]))
+    volume = config.get("recordings_volume")
+    dev = config.get("dev_updates")
+    trust = quote_yaml(json.dumps(dev["keys"]) if dev else "")
+    dev_env = ""
+    dev_mount = ""
+    if dev:
+        dev_env = """
+      IR_DEVELOPMENT_UPDATES: "1"
+      IR_RELEASE_BUNDLE_DIR: /run/ir-dev-updates"""
+        dev_mount = f"""
+      - type: bind
+        source: {quote_yaml(dev["directory"])}
+        target: /run/ir-dev-updates
+        read_only: true
+        bind:
+          create_host_path: false"""
     version = quote_yaml(release["version"])
     commit = quote_yaml(release["commit"])
     build_time = quote_yaml(release["build_time"])
@@ -576,7 +681,7 @@ services:
       ADAPTER_DIR: /external-adapters
       IR_ALLOW_OPERATOR_PLUGINS: "0"
       IR_PLUGIN_REGISTRY_URL: https://integrated-recorder.github.io/plugin-registry/catalog-v3.json
-      IR_RELEASE_TRUSTED_KEYS_JSON: ""
+      IR_RELEASE_TRUSTED_KEYS_JSON: {trust}{dev_env}
 {transition_env.rstrip()}
 {identity_env}
 {peer_ice_env.rstrip()}
@@ -584,11 +689,7 @@ services:
       - type: volume
         source: application-state
         target: /data
-      - type: bind
-        source: {recordings_dir}
-        target: /data/recordings
-        bind:
-          create_host_path: false
+{archive_mount("/data/recordings", str(config["recordings_dir"]), volume)}{dev_mount}
 {peer_secret_mount.rstrip()}
     labels:
       org.opencontainers.image.source: https://github.com/{REPOSITORY}
@@ -606,7 +707,7 @@ services:
 volumes:
   application-state:
     name: {STATE_VOLUME}
-'''
+{external_archive(volume)}'''
 
 def validate_setup_status(status: dict[str, Any], release: dict[str, Any]) -> None:
     if status.get("auth_disabled") is not False:
@@ -1079,22 +1180,19 @@ def ensure_archive_dir(path: Path) -> bool:
         raise InstallError(f"Cannot create recording directory ({exc.strerror or 'permission denied'}): {path}") from None
 
 
-def render_permission_probe(image: str, path: Path, uid: int, gid: int) -> str:
+def render_permission_probe(image: str, path: Path, uid: int, gid: int, volume: str | None = None) -> str:
     return f'''services:
   probe:
     image: {quote_yaml(image)}
     user: "{uid}:{gid}"
     network_mode: none
     volumes:
-      - type: bind
-        source: {quote_yaml(str(path))}
-        target: /recordings
-        bind:
-          create_host_path: false
-'''
+{archive_mount("/recordings", str(path), volume)}
+{"volumes:" if volume else ""}
+{external_archive(volume)}'''
 
 
-def probe_archive_permissions(image: str, path: Path, created: bool) -> None:
+def probe_archive_permissions(image: str, path: Path, created: bool, volume: str | None = None) -> None:
     probe = (
         "set -eu; p=/recordings/.ir-install-probe-" + os.urandom(12).hex() + "; q=$p.renamed; "
         "trap 'rm -f \"$p\" \"$q\"' EXIT HUP INT TERM; "
@@ -1106,7 +1204,7 @@ def probe_archive_permissions(image: str, path: Path, created: bool) -> None:
         compose_file = Path(temp_dir) / "compose.yaml"
 
         def run_probe(uid: int, gid: int, command: str) -> subprocess.CompletedProcess[str]:
-            atomic_write(compose_file, render_permission_probe(image, path, uid, gid).encode("utf-8"), 0o600)
+            atomic_write(compose_file, render_permission_probe(image, path, uid, gid, volume).encode("utf-8"), 0o600)
             return run(
                 ["docker", "compose", "--project-name", project, "--file", str(compose_file),
                  "run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", "probe", "-ec", command],
@@ -1118,12 +1216,14 @@ def probe_archive_permissions(image: str, path: Path, created: bool) -> None:
             return
         # Ownership changes are limited to a directory this invocation made.
         # Existing directories, including empty ones, retain their metadata.
-        if created:
+        if created and not volume:
             chown = run_probe(0, 0, f"chown {CONTAINER_UID}:{CONTAINER_GID} /recordings")
             if chown.returncode == 0:
                 checked = run_probe(CONTAINER_UID, CONTAINER_GID, probe)
                 if checked.returncode == 0:
                     return
+    if volume:
+        raise InstallError("Archive volume access failed. Check NFS permissions for UID/GID 10001.")
     raise InstallError(permission_failure_message(path))
 
 
@@ -1422,6 +1522,8 @@ def cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Install a published release or explicitly pinned development build in local Docker Compose."
     )
+    parser.add_argument("--dev-update-dir", help="dedicated read-only signed application inbox")
+    parser.add_argument("--dev-trust-file", help="dedicated development Ed25519 public trust JSON")
     parser.add_argument("--recordings-dir", help="absolute host directory for canonical recording archives")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--dev-commit", metavar="SHA", help="explicit unsigned v0.2 development build from the official development branch (full SHA)")
@@ -1556,7 +1658,11 @@ def install(args: argparse.Namespace) -> None:
         selected_bind,
     )
 
-    archive_created = ensure_archive_dir(archive)
+    volume = existing_archive_volume(current, pending)
+    dev_updates = dev_update_settings(args, prior_deployment, development)
+    if pending and dev_updates != pending.get("dev_updates"):
+        raise InstallError("Resume the pending deployment before enabling development updates.")
+    archive_created = False if volume else ensure_archive_dir(archive)
     if development:
         source_dir, local_build_time = development_source(install_dir, commit)
         if current and current["release"].get("development_branch"):
@@ -1624,6 +1730,10 @@ def install(args: argparse.Namespace) -> None:
         candidate["compose_started"] = True
     if bundle_upgrade_from is not None:
         candidate["bundle_upgrade_from"] = bundle_upgrade_from
+    if volume:
+        candidate["recordings_volume"] = volume
+    if dev_updates:
+        candidate["dev_updates"] = dev_updates
     old_compose = install_dir / "compose.yaml"
     candidate_compose = install_dir / "compose.pending.yaml"
     write_compose(candidate_compose, candidate)
@@ -1633,12 +1743,21 @@ def install(args: argparse.Namespace) -> None:
     verify_image_labels(image, release_data)
     verify_image_binaries(image, release_data)
     verify_peer_ice_secret_access(candidate_compose, candidate)
-    probe_archive_permissions(image, archive, archive_created)
+    if volume:
+        probe_archive_permissions(image, archive, False, volume)
+        # An old operator override can be absent from the base compose file.
+        # Even a pre-activation rollback must retain the live NFS mount.
+        if current and not current.get("recordings_volume"):
+            current["recordings_volume"] = volume
+            write_compose(old_compose, current)
+            write_metadata(metadata_path, current)
+    else:
+        probe_archive_permissions(image, archive, archive_created)
 
     try:
         candidate["compose_started"] = True
         write_metadata(pending_path, candidate)
-        run(compose_command(candidate_compose, "up", "-d", "--no-build", "--wait", "--wait-timeout", "180", "--remove-orphans", "archiver"), capture=False)
+        run(compose_command(candidate_compose, "up", "-d", "--no-build", "--wait", "--wait-timeout", "180", "archiver"), capture=False)
         setup_status = wait_for_runtime(selected_port, release_data, bind=selected_bind,
                                         compose_file=candidate_compose, https_port=selected_https_port)
     except InstallError:
@@ -1697,7 +1816,7 @@ def print_install_result(install_dir: Path, metadata: dict[str, Any]) -> None:
     print(f"Source commit: {release['commit']}")
     print(f"Docker image: {metadata['image']}")
     print(f"Application state: Docker volume {metadata['state_volume']} mounted at /data")
-    print(f"Recording archives: {metadata['recordings_dir']} mounted at /data/recordings")
+    print(f"Recording archives: {metadata.get('recordings_volume') or metadata['recordings_dir']} mounted at /data/recordings")
     print(f"Container identity: {metadata['container_uid']}:{metadata['container_gid']}")
     print(f"Network exposure: {bind_description}")
     print(f"First-run browser URL: {url.rstrip('/')}/setup")

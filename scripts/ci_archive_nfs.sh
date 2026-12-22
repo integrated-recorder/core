@@ -101,6 +101,13 @@ docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL \
 grep -q '^--- PASS: TestStorageLocalSeparateArchiveRestart ' "$root/nfs3.log"
 [[ -z $(sudo ls -A "$exported/archive") ]]
 
+# Exercise the real installer on this same NFSv3 named volume.
+CGO_ENABLED=0 go test -c -o "$mount_fixture/replication.test" ./internal/replication
+IR_NFS_UPGRADE_VOLUME="$volume" IR_NFS_UPGRADE_DF="$df_bytes" \
+  IR_DOCKER_ARCHIVE_FIXTURE_BINARY="$mount_fixture/fixture" \
+  IR_DOCKER_RECOVERY_FIXTURE_BINARY="$mount_fixture/replication.test" \
+  python3 scripts/test_nfs_upgrade.py -v
+
 fixture="$root/restore-fixture"
 mkdir "$fixture"
 CGO_ENABLED=0 go test -c -o "$fixture/replication.test" ./internal/replication

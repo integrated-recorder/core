@@ -110,10 +110,10 @@ jobs:
         run: python3 scripts/test_storage_provider_linux_acceptance.py CandidateImageBundleUpgradeDockerTests.test_rc9_image_bundle_migrates_to_candidate_and_resumes_after_verification_retry -v
 
   archive-nfs:
-    name: NFSv4 archive on an isolated runner
+    name: NFS archive and named-volume upgrade on an isolated runner
     if: github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.2-m0-foundation'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -122,7 +122,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Verify root squash, UID 10001 denial and storage.local restart on NFSv4
+      - name: Verify NFSv4 archive checks and NFSv3 named-volume installer upgrade
         env:
           IR_RUNNER_KIND: ${{ runner.environment }}
         run: bash scripts/ci_archive_nfs.sh

@@ -334,6 +334,7 @@ class ReleaseSelectionTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, "", "")
 
                 with mock.patch.object(install, "docker_preflight", return_value="amd64"), \
+                     mock.patch.object(install, "existing_archive_volume", return_value=None), \
                      mock.patch.object(install, "verify_existing_state_volume"), \
                      mock.patch.object(install, "prepare_source", return_value=(source, BUILD_TIME_GIT)) as prepare, \
                      mock.patch.object(install, "verify_image_labels"), \
@@ -690,6 +691,7 @@ class DevelopmentInstallerTests(unittest.TestCase):
             with mock.patch.object(install, "docker_preflight", return_value="amd64"), \
                  mock.patch.object(install, "network_settings", return_value=("127.0.0.1", 8443)), \
                  mock.patch.object(install, "bind_port_available", return_value=True), \
+                 mock.patch.object(install, "existing_archive_volume", return_value=None), \
                  mock.patch.object(install, "verify_existing_state_volume"), \
                  mock.patch.object(install, "docker_existing_installation", return_value=None), \
                  mock.patch.object(install, "development_source", return_value=(path, BUILD_TIME_GIT)), \
@@ -721,6 +723,47 @@ class DevelopmentInstallerTests(unittest.TestCase):
 
 
 class ComposeAndInstallSafetyTests(unittest.TestCase):
+    def test_preserve_named_archive_and_reject_volume_switch(self):
+        config = deployment_config()
+        mounts = [{"Destination": "/data", "Name": install.STATE_VOLUME},
+                  {"Destination": "/data/recordings", "Type": "volume", "Name": "live-nfs", "RW": True}]
+        def discover():
+            with mock.patch.object(install, "run", side_effect=[
+                mock.Mock(stdout=value) for value in ("abc", json.dumps(mounts), "live-nfs")]):
+                return install.existing_archive_volume(config, None)
+        self.assertEqual(discover(), "live-nfs")
+        config["recordings_volume"] = "live-nfs"
+        for rendered in (install.render_compose(config),
+                         install.render_permission_probe("image", Path("/ignored"), 10001, 10001, "live-nfs")):
+            self.assertIn("nocopy: true", rendered)
+            self.assertIn("external: true", rendered)
+            self.assertIn('name: "live-nfs"', rendered)
+            self.assertNotIn(config["recordings_dir"], rendered)
+        for change in ({"Name": "replacement"}, {"Type": "bind"}, {"RW": False}):
+            mounts[1].update(change)
+            with self.assertRaises(install.InstallError):
+                discover()
+
+    def test_development_inbox_is_opt_in_and_read_only(self):
+        config = deployment_config()
+        self.assertNotIn("IR_DEVELOPMENT_UPDATES", install.render_compose(config))
+        with tempfile.TemporaryDirectory() as root:
+            public = Path(root) / "public.json"
+            args = install.cli_parser().parse_args(["--dev-update-dir", root, "--dev-trust-file", str(public)])
+            key = {"key_id": "dev-test", "public_key_base64": base64.b64encode(os.urandom(32)).decode()}
+            public.write_text(json.dumps([key]))
+            config["dev_updates"] = install.dev_update_settings(args, None, True)
+            rendered = install.render_compose(config)
+            self.assertIn("target: /run/ir-dev-updates\n        read_only: true", rendered)
+            self.assertIn(key["public_key_base64"], rendered)
+            with self.assertRaises(install.InstallError):
+                install.dev_update_settings(args, None, False)
+            key["private_key"] = "forbidden"
+            public.write_text(json.dumps([key]))
+            with self.assertRaises(install.InstallError):
+                install.dev_update_settings(args, config, True)
+
+
     def test_compose_uses_exact_build_identity_and_separated_persistent_mounts(self):
         config = deployment_config()
         compose = install.render_compose(config)

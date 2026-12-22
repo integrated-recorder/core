@@ -237,6 +237,9 @@ func TestManagerRouterGenerationRoutingAndDetachAfterInventoryDrains(t *testing.
 	if engineA.count.count(recorderengine.OperationAcquisitionFlowSnapshot) != 1 || engineB.count.count(recorderengine.OperationAcquisitionFlowSnapshot) != 0 {
 		t.Fatalf("acquisition flow did not route to the owner: A=%d B=%d", engineA.count.count(recorderengine.OperationAcquisitionFlowSnapshot), engineB.count.count(recorderengine.OperationAcquisitionFlowSnapshot))
 	}
+	if rev, err := router.WaitAcquisitionFlow(context.Background(), recordingAID, 0); err != nil || rev == 0 || engineA.count.count(recorderengine.OperationWaitAcquisitionFlow) != 1 || engineB.count.count(recorderengine.OperationWaitAcquisitionFlow) != 0 {
+		t.Fatalf("wait did not route to owner: revision=%d err=%v", rev, err)
+	}
 	if err := router.SetActive("engine-b"); err != nil {
 		t.Fatal(err)
 	}

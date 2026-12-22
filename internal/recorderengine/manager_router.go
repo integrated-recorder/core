@@ -33,6 +33,8 @@ type GenerationInventory = InventoryResult
 type ManagerRouter struct {
 	mu                        sync.RWMutex
 	mutation                  sync.RWMutex
+	flowRouteMu               sync.Mutex
+	flowRoutes                map[string]string
 	managementCacheMu         sync.Mutex
 	managementCacheGeneration string
 	active                    string
@@ -384,6 +386,58 @@ func (r *ManagerRouter) LivePlaybackSnapshot(ctx context.Context, id string) (ac
 	return acquire.LivePlaybackView{RecordingID: id, State: recording.State}, nil
 }
 
+// WaitAcquisitionFlow resolves the owner while holding the generation lock,
+// then releases it before the long poll so generation transitions can proceed.
+func (r *ManagerRouter) WaitAcquisitionFlow(ctx context.Context, id string, after uint64) (uint64, error) {
+	r.mutation.RLock()
+	clients, _ := r.clientsAndActive()
+	inventories := make([]GenerationInventory, 0, len(clients))
+	for _, attached := range clients {
+		inventory, err := attached.client.Inventory(ctx)
+		if err != nil {
+			r.mutation.RUnlock()
+			return 0, fmt.Errorf("engine inventory is required to identify the recording owner: %w", err)
+		}
+		if inventory.GenerationID != attached.generationID {
+			r.mutation.RUnlock()
+			return 0, errors.New("engine inventory generation identity mismatch")
+		}
+		inventories = append(inventories, inventory)
+	}
+	owners, err := ownerMap(inventories)
+	if err != nil {
+		r.mutation.RUnlock()
+		return 0, err
+	}
+	ownerID := owners[id]
+	r.mutation.RUnlock()
+	if ownerID != "" {
+		owner := findAttached(clients, ownerID)
+		if owner == nil {
+			return 0, ErrGenerationNotAttached
+		}
+		return owner.client.WaitAcquisitionFlow(ctx, id, after)
+	}
+	r.flowRouteMu.Lock()
+	generation := r.flowRoutes[id]
+	r.flowRouteMu.Unlock()
+	attached := findAttached(clients, generation)
+	if attached == nil {
+		// Resolve an archive through the same bounded fallback as a snapshot.
+		if _, err := r.AcquisitionFlowSnapshot(ctx, id, 0, 0); err != nil {
+			return 0, err
+		}
+		r.flowRouteMu.Lock()
+		generation = r.flowRoutes[id]
+		r.flowRouteMu.Unlock()
+		attached = findAttached(clients, generation)
+		if attached == nil {
+			return 0, ErrGenerationNotAttached
+		}
+	}
+	return attached.client.WaitAcquisitionFlow(ctx, id, after)
+}
+
 // AcquisitionFlowSnapshot routes the ephemeral actor projection to the Engine
 // that currently owns the recording. Terminal archives are read from the
 // active generation, with a bounded fallback for archives visible only to a
@@ -419,7 +473,11 @@ func (r *ManagerRouter) AcquisitionFlowSnapshot(ctx context.Context, id string, 
 		return acquire.AcquisitionFlowSnapshot{}, ErrGenerationNotAttached
 	}
 	view, err := active.client.AcquisitionFlowSnapshot(ctx, id, start, limit)
-	if err == nil || !errors.Is(err, storage.ErrNotFound) {
+	if err == nil {
+		r.rememberFlowRoute(id, activeID)
+		return view, nil
+	}
+	if !errors.Is(err, storage.ErrNotFound) {
 		return view, err
 	}
 	for _, attached := range clients {
@@ -427,11 +485,24 @@ func (r *ManagerRouter) AcquisitionFlowSnapshot(ctx context.Context, id string, 
 			continue
 		}
 		view, err = attached.client.AcquisitionFlowSnapshot(ctx, id, start, limit)
-		if err == nil || !errors.Is(err, storage.ErrNotFound) {
+		if err == nil {
+			r.rememberFlowRoute(id, attached.generationID)
+			return view, nil
+		}
+		if !errors.Is(err, storage.ErrNotFound) {
 			return view, err
 		}
 	}
 	return acquire.AcquisitionFlowSnapshot{}, storage.ErrNotFound
+}
+
+func (r *ManagerRouter) rememberFlowRoute(id, generation string) {
+	r.flowRouteMu.Lock()
+	defer r.flowRouteMu.Unlock()
+	if r.flowRoutes == nil || len(r.flowRoutes) >= 1024 {
+		r.flowRoutes = make(map[string]string)
+	}
+	r.flowRoutes[id] = generation
 }
 
 func (r *ManagerRouter) List() []*domain.Recording {

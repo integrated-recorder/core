@@ -35,6 +35,7 @@ const (
 	OperationLifecycleSnapshot             = "lifecycle_snapshot"
 	OperationLivePlaybackSnapshot          = "live_playback_snapshot"
 	OperationAcquisitionFlowSnapshot       = "acquisition_flow_snapshot"
+	OperationWaitAcquisitionFlow           = "wait_acquisition_flow"
 	OperationList                          = "list"
 	OperationListPage                      = "list_page"
 	OperationStop                          = "stop"
@@ -70,6 +71,18 @@ type StartResolvedRequest struct {
 
 type RecordingIDRequest struct {
 	RecordingID string `json:"recording_id"`
+}
+
+const acquisitionFlowWaitTimeout = 15 * time.Second
+
+type AcquisitionFlowWaitRequest struct {
+	RecordingID string `json:"recording_id"`
+	After       uint64 `json:"after"`
+}
+
+type AcquisitionFlowWaitResult struct {
+	Revision uint64 `json:"revision"`
+	Changed  bool   `json:"changed"`
 }
 
 type AcquisitionFlowRequest struct {
@@ -463,6 +476,24 @@ func (e *Engine) Handle(ctx context.Context, operation string, payload json.RawM
 			return nil, publicError("read_failed", "live playback snapshot could not be read")
 		}
 		return result, nil
+	case OperationWaitAcquisitionFlow:
+		var request AcquisitionFlowWaitRequest
+		if err := decodePayload(payload, &request); err != nil || request.RecordingID == "" {
+			return nil, publicError("invalid_request", "acquisition flow wait request is invalid")
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, acquisitionFlowWaitTimeout)
+		defer cancel()
+		revision, err := e.manager.WaitAcquisitionFlow(waitCtx, request.RecordingID, request.After)
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return AcquisitionFlowWaitResult{Revision: request.After}, nil
+		}
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return nil, publicError("not_found", "recording was not found")
+			}
+			return nil, publicError("read_failed", "recording acquisition state could not be read")
+		}
+		return AcquisitionFlowWaitResult{Revision: revision, Changed: revision != request.After}, nil
 	case OperationAcquisitionFlowSnapshot:
 		var request AcquisitionFlowRequest
 		if err := decodePayload(payload, &request); err != nil || request.RecordingID == "" || request.Limit < 0 || request.Limit > acquire.MaxAcquisitionFlowLimit {

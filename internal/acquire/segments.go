@@ -215,37 +215,39 @@ type epochMarker struct {
 // segmentScheduler belongs to one recording worker. Discovery is serialized by
 // its caller; only bounded fetch execution and retry timing are concurrent.
 type segmentScheduler struct {
-	manager *Manager
-	e       *entry
-	ctx     context.Context
-	cancel  context.CancelFunc
+	manager     *Manager
+	e           *entry
+	recordingID string
+	ctx         context.Context
+	cancel      context.CancelFunc
 
-	mu                       sync.Mutex
-	commitMu                 sync.Mutex
-	changed                  chan struct{}
-	tasks                    map[segmentTaskKey]*segmentTask
-	ready                    []*segmentTask
-	workers                  int
-	busy                     int
-	closed                   bool
-	liveAdmissionClosed      bool
-	handoverCutoff           bool
-	fatal                    error
-	pendingSnapshots         int
-	pendingMetadata          int
-	liveWorkerSlots          map[int]struct{}
-	nextWorkerActorID        uint64
-	latestManifestWindow     *liveManifestWindow
-	ending                   bool
-	endingGeneration         uint64
-	latestManifestGeneration uint64
-	manifestGenerationSet    bool
-	directMode               bool
-	wg                       sync.WaitGroup
-	init                     map[string]*initFlight
-	next                     uint64
-	epochMarkers             map[uint64]epochMarker
-	manifestWake             chan struct{}
+	mu                        sync.Mutex
+	commitMu                  sync.Mutex
+	changed                   chan struct{}
+	tasks                     map[segmentTaskKey]*segmentTask
+	ready                     []*segmentTask
+	workers                   int
+	busy                      int
+	closed                    bool
+	liveAdmissionClosed       bool
+	handoverCutoff            bool
+	fatal                     error
+	pendingSnapshots          int
+	pendingMetadata           int
+	liveWorkerSlots           map[int]struct{}
+	nextWorkerActorID         uint64
+	latestManifestWindow      *liveManifestWindow
+	historicalManifestWindows map[string]*liveManifestWindow
+	ending                    bool
+	endingGeneration          uint64
+	latestManifestGeneration  uint64
+	manifestGenerationSet     bool
+	directMode                bool
+	wg                        sync.WaitGroup
+	init                      map[string]*initFlight
+	next                      uint64
+	epochMarkers              map[uint64]epochMarker
+	manifestWake              chan struct{}
 	// drainWaitHook is an observation seam for deterministic drain tests.
 	drainWaitHook func()
 }
@@ -265,6 +267,7 @@ func newSegmentScheduler(parent context.Context, manager *Manager, e *entry) (*s
 	// so normal discovery observes one existing task instead of allocating a
 	// second ordinal or fetching the same source object again.
 	e.mu.Lock()
+	s.recordingID = e.recording.ID
 	if candidate := e.handoverCandidate; candidate != nil {
 		fingerprint, fingerprintErr := handoverRootFingerprint(e.recording)
 		if fingerprintErr != nil || fingerprint != candidate.rootFingerprint || candidate.ordinal != s.next || candidate.mediaPayload == nil {
@@ -318,6 +321,9 @@ func newSegmentScheduler(parent context.Context, manager *Manager, e *entry) (*s
 }
 
 func (s *segmentScheduler) signalLocked() {
+	if s.recordingID != "" {
+		notifyAcquisitionFlow(s.recordingID)
+	}
 	close(s.changed)
 	s.changed = make(chan struct{})
 }
@@ -925,6 +931,9 @@ func (s *segmentScheduler) observeAtGeneration(epoch uint64, playlist hls.MediaP
 		s.signalLocked()
 	}
 	s.mu.Unlock()
+	if window != nil && s.recordingID != "" {
+		notifyAcquisitionFlow(s.recordingID)
+	}
 	for _, task := range expired {
 		reason := "media left the live window after retries"
 		if ending {
@@ -1136,6 +1145,7 @@ func (s *segmentScheduler) workerWithID(burst bool, workerID string, workerSlot 
 		// retry timer may keep the task pending, but it does not own a worker
 		// ring until a worker picks it up again.
 		task.workerID = ""
+		clearAcquisitionProgress(s.recordingID, task.actorID)
 		task.actorID = ""
 		var attemptFailure *FetchError
 		if errors.As(err, &attemptFailure) {
@@ -1595,6 +1605,7 @@ func (s *segmentScheduler) acquire(task *segmentTask) error {
 		source.Init = &initCopy
 	}
 	epoch, ordinal := task.key.epoch, task.ordinal
+	actorID := task.actorID
 	refreshCycles := task.refreshCycles
 	var err error
 	preloaded := task.preloaded
@@ -1617,10 +1628,10 @@ func (s *segmentScheduler) acquire(task *segmentTask) error {
 	if source.Init != nil {
 		var err error
 		if stagedInit != nil {
-			initID, initDependency, err = s.acquireInitWithPayload(source, epoch, media, generation, stagedInit)
+			initID, initDependency, err = s.acquireInitUsingContext(withAcquisitionAttempt(s.ctx, actorID), source, epoch, media, generation, stagedInit)
 			stagedInit = nil // acquireInitWithPayload consumes/releases the payload
 		} else {
-			initID, initDependency, err = s.acquireInit(source, epoch, media, generation)
+			initID, initDependency, err = s.acquireInitUsingContext(withAcquisitionAttempt(s.ctx, actorID), source, epoch, media, generation, nil)
 		}
 		if err != nil {
 			if errors.Is(err, storage.ErrIngestClosed) {
@@ -1642,7 +1653,7 @@ func (s *segmentScheduler) acquire(task *segmentTask) error {
 		payload = stagedMedia
 		stagedMedia = nil // Submit owns it after successful admission below
 	} else {
-		segment, payload, err = s.manager.acquireMediaBuffered(s.ctx, s.e, source, epoch, ordinal, initID, media, generation)
+		segment, payload, err = s.manager.acquireMediaBuffered(withAcquisitionAttempt(s.ctx, actorID), s.e, source, epoch, ordinal, initID, media, generation)
 		if err != nil {
 			if errors.Is(err, errStaleMediaGeneration) {
 				return s.awaitCurrentGeneration(task)
@@ -1891,6 +1902,10 @@ func (s *segmentScheduler) acquireInitWithPayload(segment hls.MediaSegment, epoc
 }
 
 func (s *segmentScheduler) acquireInitUsingPayload(segment hls.MediaSegment, epoch uint64, media adapterproto.MediaSource, generation uint64, stagedPayload *storage.IngestPayload) (string, *initFlight, error) {
+	return s.acquireInitUsingContext(s.ctx, segment, epoch, media, generation, stagedPayload)
+}
+
+func (s *segmentScheduler) acquireInitUsingContext(ctx context.Context, segment hls.MediaSegment, epoch uint64, media adapterproto.MediaSource, generation uint64, stagedPayload *storage.IngestPayload) (string, *initFlight, error) {
 	source := *segment.Init
 	key := initIdentity(source, epoch, segment.DiscontinuitySequence)
 	var err error
@@ -1954,7 +1969,7 @@ func (s *segmentScheduler) acquireInitUsingPayload(segment hls.MediaSegment, epo
 
 	payload := stagedPayload
 	if payload == nil {
-		payload, err = s.manager.downloadObjectBufferedOnceAtGenerationScope(s.ctx, source.URI, source.ByteRange, recording.ID, media, s.e, generation, adapterproto.RequestScopeInit)
+		payload, err = s.manager.downloadObjectBufferedOnceAtGenerationScope(ctx, source.URI, source.ByteRange, recording.ID, media, s.e, generation, adapterproto.RequestScopeInit)
 		if err != nil {
 			s.resolveInitQueueError(key, flight, err)
 			return "", nil, err

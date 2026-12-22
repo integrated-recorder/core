@@ -106,14 +106,17 @@ export type AcquisitionFlowSegment = {
   observed: boolean; inferred?: boolean; recovered?: boolean; retrying?: boolean
 }
 export type AcquisitionFlowActor = {
+  received_bytes?: number; total_bytes?: number; attempt_id?: string;
   actor_id: string; node_id: string; node_label: string; worker_id: string; acquisition_class: 'live' | 'historical' | string;
   track_id: string; source_epoch: number; discontinuity_sequence: number; sequence: number;
   presentation_ordinal?: number; state: 'fetching' | 'retry_wait' | 'refreshing'; attempt?: number
 }
+export type AcquisitionFlowWindow = { track_id: string; source_epoch: number; discontinuity_sequence: number; first_sequence: number; last_sequence: number; first_ordinal?: number; last_ordinal?: number; segment_count: number; observed_at: string } & { id?: string; kind?: string; label?: string }
 export type AcquisitionFlowSnapshot = {
   recording_id: string; capture_state: RecordingState; live: boolean; archive_revision: number; timeline_revision: number;
   first_ordinal: number; total_ordinals: number; start_ordinal: number; has_older: boolean;
-  window?: { track_id: string; source_epoch: number; discontinuity_sequence: number; first_sequence: number; last_sequence: number; first_ordinal?: number; last_ordinal?: number; segment_count: number; observed_at: string };
+  window?: AcquisitionFlowWindow; windows?: AcquisitionFlowWindow[]; flow_epoch?: string; flow_revision?: number; state_revision?: number;
+  counts?: { present: number; pending: number; unresolved: number; fetching: number }
   segments: AcquisitionFlowSegment[]; actors: AcquisitionFlowActor[]
 }
 export type RecordingLifecycle = {

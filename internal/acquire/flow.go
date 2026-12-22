@@ -19,10 +19,19 @@ const (
 
 var ErrAcquisitionFlowLimit = errors.New("acquisition flow page limit is invalid")
 
-// AcquisitionFlowSnapshot is a compact, read-only projection for the
-// Recording Detail visualization. It contains source coordinates and current
-// acquisition actors only; URLs, payloads, and transport errors are excluded.
+// AcquisitionFlowCounts summarizes the recording independently of the visible page.
+type AcquisitionFlowCounts struct {
+	Present    uint64 `json:"present"`
+	Pending    uint64 `json:"pending"`
+	Unresolved uint64 `json:"unresolved"`
+	Fetching   uint64 `json:"fetching"`
+}
 type AcquisitionFlowSnapshot struct {
+	FlowEpoch        string                   `json:"flow_epoch,omitempty"`
+	FlowRevision     uint64                   `json:"flow_revision,omitempty"`
+	StateRevision    uint64                   `json:"state_revision,omitempty"`
+	Counts           AcquisitionFlowCounts    `json:"counts"`
+	Windows          []AcquisitionFlowWindow  `json:"windows,omitempty"`
 	RecordingID      string                   `json:"recording_id"`
 	CaptureState     domain.RecordingState    `json:"capture_state"`
 	Live             bool                     `json:"live"`
@@ -38,6 +47,9 @@ type AcquisitionFlowSnapshot struct {
 }
 
 type AcquisitionFlowWindow struct {
+	ID                    string    `json:"id,omitempty"`
+	Kind                  string    `json:"kind,omitempty"`
+	Label                 string    `json:"label,omitempty"`
 	TrackID               string    `json:"track_id"`
 	SourceEpoch           uint64    `json:"source_epoch"`
 	DiscontinuitySequence uint64    `json:"discontinuity_sequence"`
@@ -65,6 +77,9 @@ type AcquisitionFlowSegment struct {
 }
 
 type AcquisitionFlowActor struct {
+	ReceivedBytes         int64  `json:"received_bytes"`
+	TotalBytes            int64  `json:"total_bytes,omitempty"`
+	AttemptID             string `json:"attempt_id,omitempty"`
 	ActorID               string `json:"actor_id"`
 	NodeID                string `json:"node_id"`
 	NodeLabel             string `json:"node_label"`
@@ -95,7 +110,7 @@ type acquisitionFlowTask struct {
 // AcquisitionFlowSnapshot returns a bounded presentation page and the current
 // ephemeral actors for one recording. A zero start selects the most recent
 // known page; otherwise start is an absolute presentation ordinal.
-func (m *Manager) AcquisitionFlowSnapshot(ctx context.Context, id string, start uint64, limit int) (AcquisitionFlowSnapshot, error) {
+func (m *Manager) projectAcquisitionFlow(ctx context.Context, id string, start uint64, limit int) (AcquisitionFlowSnapshot, error) {
 	if m == nil || id == "" {
 		return AcquisitionFlowSnapshot{}, storage.ErrNotFound
 	}
@@ -122,19 +137,23 @@ func (m *Manager) AcquisitionFlowSnapshot(ctx context.Context, id string, start 
 	}
 
 	var window *liveManifestWindow
+	historicalWindows := make(map[string]*liveManifestWindow)
 	var tasks []acquisitionFlowTask
 	if scheduler != nil {
 		scheduler.mu.Lock()
 		if !scheduler.closed {
 			window = cloneLiveManifestWindow(scheduler.latestManifestWindow)
+			for key, w := range scheduler.historicalManifestWindows {
+				historicalWindows[key] = w // immutable after publication
+			}
 			for key, task := range scheduler.tasks {
 				state := acquisitionFlowTaskState(task.state)
 				if state == "" {
 					continue
 				}
-				attempt := task.attempt + 1
-				if attempt < 1 {
-					attempt = 1
+				attempt := task.attempt
+				if state == "fetching" {
+					attempt++
 				}
 				tasks = append(tasks, acquisitionFlowTask{key: key, actorID: task.actorID, workerID: task.workerID, state: state, attempt: attempt})
 			}
@@ -318,9 +337,10 @@ func (m *Manager) AcquisitionFlowSnapshot(ctx context.Context, id string, start 
 		}
 		segment := segments[ordinal]
 		if task.attempt > 0 || task.actorID != "" {
-			segment.Attempt = task.attempt + 1
+			segment.Attempt = task.attempt
+			segments[ordinal] = segment
 		}
-		if task.state == "retry_wait" || task.state == "refreshing" {
+		if segment.State != "present" && (task.state == "retry_wait" || task.state == "refreshing") {
 			segment.Retrying = true
 			segments[ordinal] = segment
 		}
@@ -377,6 +397,8 @@ func (m *Manager) AcquisitionFlowSnapshot(ctx context.Context, id string, start 
 		}
 		return view.Actors[i].WorkerID < view.Actors[j].WorkerID
 	})
+	projectFlowWindows(&view, track, window, historicalWindows, coordinateOrdinals)
+	view.Counts = flowCounts(track, &view, segments)
 	return view, nil
 }
 
@@ -605,9 +627,9 @@ func acquisitionFlowTaskState(state segmentTaskState) string {
 	}
 }
 
-func (m *Manager) beginHistoricalActor(e *entry, candidate historicalRecoveryWork) func() {
+func (m *Manager) beginHistoricalActor(e *entry, candidate historicalRecoveryWork) (func(), string) {
 	if e == nil {
-		return func() {}
+		return func() {}, ""
 	}
 	key := segmentTaskKey{epoch: candidate.coordinate.SourceEpoch, discontinuitySequence: candidate.coordinate.DiscontinuitySequence, sequence: candidate.coordinate.Sequence}
 	e.mu.Lock()
@@ -629,12 +651,85 @@ func (m *Manager) beginHistoricalActor(e *entry, candidate historicalRecoveryWor
 	workerID := fmt.Sprintf("H%d", workerSlot)
 	actorID := fmt.Sprintf("local:historical:%s:%d", workerID, e.nextHistoricalWorkerID)
 	e.historicalWorkers[key] = historicalAcquisitionActor{actorID: actorID, workerID: workerID}
+	id := ""
+	if e.recording != nil {
+		id = e.recording.ID
+	}
 	e.mu.Unlock()
+	notifyAcquisitionFlow(id)
 	return func() {
 		e.mu.Lock()
 		if current, ok := e.historicalWorkers[key]; ok && current.actorID == actorID {
 			delete(e.historicalWorkers, key)
 		}
 		e.mu.Unlock()
+		clearAcquisitionProgress(id, actorID)
+		notifyAcquisitionFlow(id)
+	}, actorID
+}
+
+// Count unique coordinates, not attempts. Published media is counted via the
+// bounded root summary; GapCount is a historical high-water mark, not current
+// missing media. Only settled slots outside the pending set can be missing.
+func flowCounts(track *domain.Track, view *AcquisitionFlowSnapshot, segments map[uint64]AcquisitionFlowSegment) AcquisitionFlowCounts {
+	counts := AcquisitionFlowCounts{Present: max(track.MediaCount, uint64(len(track.Segments)))}
+	pending := make(map[uint64]bool)
+	for _, item := range track.PendingSegments {
+		if item.LivePresentationOrdinal != 0 {
+			pending[item.LivePresentationOrdinal] = true
+		}
 	}
+	var missing, visible uint64
+	for ordinal, segment := range segments {
+		switch segment.State {
+		case "pending":
+			pending[ordinal] = true
+		case "present":
+			delete(pending, ordinal)
+			visible++
+		case "unresolved":
+			delete(pending, ordinal)
+			missing++
+		}
+	}
+	counts.Present = max(counts.Present, visible)
+	fetching := make(map[uint64]bool)
+	for _, actor := range view.Actors {
+		if actor.State != "fetching" || actor.PresentationOrdinal == 0 || segments[actor.PresentationOrdinal].State == "present" {
+			continue
+		}
+		fetching[actor.PresentationOrdinal] = true
+	}
+	counts.Fetching = uint64(len(fetching))
+	for ordinal := range pending {
+		if !fetching[ordinal] {
+			counts.Pending++
+		}
+	}
+	// NextOrdinal can include reservations and jumps. Only the published
+	// high-water is usable for settled positions outside the visible page.
+	if track.LiveSlotHighWater >= view.FirstOrdinal && view.FirstOrdinal != 0 {
+		slots := track.LiveSlotHighWater - view.FirstOrdinal + 1
+		accounted := counts.Present
+		for ordinal := range pending {
+			if ordinal >= view.FirstOrdinal && ordinal <= track.LiveSlotHighWater {
+				accounted++
+			}
+		}
+		for ordinal := range fetching {
+			if !pending[ordinal] && ordinal >= view.FirstOrdinal && ordinal <= track.LiveSlotHighWater {
+				accounted++
+			}
+		}
+		if slots > accounted {
+			counts.Unresolved = slots - accounted
+		}
+	}
+	for ordinal := range fetching {
+		if segments[ordinal].State == "unresolved" && missing > 0 {
+			missing--
+		}
+	}
+	counts.Unresolved = max(counts.Unresolved, missing)
+	return counts
 }

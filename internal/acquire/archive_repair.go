@@ -239,6 +239,7 @@ func (m *Manager) repairDeclaredHistoryCore(ctx context.Context, owner Ownership
 		return ErrHistoricalUnavailable
 	}
 	if len(playlist.Segments) == 0 {
+		m.publishHistoricalManifestWindows(e, id, nil, nil, nil)
 		if progress != nil {
 			progress.needsRecheck = historicalDeclarationNeedsRecheck(media.HistoricalAvailability, playlist.Segments)
 		}
@@ -273,6 +274,18 @@ func (m *Manager) repairDeclaredHistoryCore(ctx context.Context, owner Ownership
 			return err
 		}
 	}
+	// Publish only source coordinates actually selected from this fetched manifest.
+	// Sharded recovery has already resolved authoritative source epochs.
+	windowEpochs := shardedEpochs
+	if !isShardedRecording(root) {
+		windowEpochs = make([]uint64, len(playlist.Segments))
+		for i, source := range playlist.Segments {
+			if selected[i] {
+				windowEpochs[i] = historicalSourceEpoch(root, source)
+			}
+		}
+	}
+	m.publishHistoricalManifestWindows(e, id, playlist.Segments, selected, windowEpochs)
 	candidates := make([]historicalRecoveryWork, 0, min(len(playlist.Segments), maxHistoricalRecoveryWorkPerPass))
 	work := 0
 	plannedInit := make(map[string]struct{})

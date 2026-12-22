@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/integrated-recorder/core/internal/acquire"
 	"github.com/integrated-recorder/core/internal/domain"
 	"github.com/integrated-recorder/core/internal/runtimehost/httpapi"
 )
@@ -211,6 +213,9 @@ func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
 		var result domain.Recording
 		_, _ = requestRuntimeJSON(client, base, http.MethodPost, "/api/recordings/"+recording.ID+"/stop", map[string]any{}, &result)
 	}()
+	// Subscribe through the public Runtime Host proxy while capture is active.
+	// Require a newly archived segment after the initial SSE snapshot.
+	verifyPublicCHZZKSegmentStream(t, ctx, client, base, recording.ID)
 	deadline := time.Now().Add(3 * time.Minute)
 	for time.Now().Before(deadline) {
 		detail, code, err := getRuntimeRecordingDetail(client, base, recording.ID)
@@ -233,6 +238,82 @@ func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
 		time.Sleep(time.Second)
 	}
 	t.Fatal("public CHZZK recording did not archive three segments within deadline")
+}
+
+// The Control Plane rotates streams after 20 seconds. Reconnect through the
+// Host when it closes and require two events on the same connection.
+// Never print event bodies, request errors, or playback URLs.
+func verifyPublicCHZZKSegmentStream(t *testing.T, parent context.Context, client *http.Client, base, id string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(parent, 150*time.Second)
+	defer cancel()
+	streamClient := *client
+	streamClient.Timeout = 35 * time.Second
+	for ctx.Err() == nil {
+		var baseline, baselineRevision uint64
+		initialized := false
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/recordings/"+id+"/acquisition-flow?stream=1", nil)
+		if err != nil {
+			t.Fatal("cannot create acquisition stream request")
+		}
+		req.Header.Set("Accept", "text/event-stream")
+		resp, err := streamClient.Do(req)
+		if err != nil {
+			t.Fatal("acquisition stream connection failed")
+		}
+		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+			_ = resp.Body.Close()
+			t.Fatalf("acquisition stream unavailable (HTTP %d)", resp.StatusCode)
+		}
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 4096), 4<<20)
+		received := false
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var view acquire.AcquisitionFlowSnapshot
+			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &view) != nil ||
+				view.RecordingID != id || view.FlowRevision == 0 || view.StateRevision == 0 ||
+				view.Actors == nil || (!initialized && (view.Segments == nil || view.FlowEpoch == "")) {
+				_ = resp.Body.Close()
+				t.Fatal("invalid acquisition stream event")
+			}
+			received = true
+			if view.Segments == nil {
+				continue
+			} // Progress-only delta.
+			var highest uint64
+			for _, segment := range view.Segments {
+				if segment.TrackID != "main" || segment.PresentationOrdinal == 0 {
+					_ = resp.Body.Close()
+					t.Fatal("invalid acquisition stream segment coordinate")
+				}
+				if segment.PresentationOrdinal > highest {
+					highest = segment.PresentationOrdinal
+				}
+				if initialized && view.FlowRevision > baselineRevision && segment.PresentationOrdinal > baseline &&
+					segment.State == "present" && segment.Observed {
+					_ = resp.Body.Close()
+					t.Log("Runtime Host SSE delivered a newly archived public CHZZK segment")
+					return
+				}
+			}
+			if !initialized {
+				baseline, baselineRevision, initialized = highest, view.FlowRevision, true
+			}
+		}
+		_ = resp.Body.Close()
+		if !received || scanner.Err() != nil {
+			t.Fatal("acquisition stream closed without a valid event")
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	t.Fatal("no new archived public CHZZK segment arrived through the acquisition stream")
 }
 
 // acceptanceAuthTransport follows the same Origin and CSRF requirements as

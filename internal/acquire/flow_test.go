@@ -163,6 +163,9 @@ func TestAcquisitionFlowBoundsPagesAndDoesNotInventManifestFuture(t *testing.T) 
 	if len(snapshot.Segments) != 0 {
 		t.Fatalf("a long archive should return only its latest bounded page, got %d cells", len(snapshot.Segments))
 	}
+	if snapshot.Counts.Unresolved != 0 {
+		t.Fatal("unpublished ordinals counted as missing")
+	}
 	if snapshot.TotalOrdinals != 20_000 || snapshot.StartOrdinal != 19_905 {
 		t.Fatalf("bounded page coordinates are incorrect: start=%d total=%d", snapshot.StartOrdinal, snapshot.TotalOrdinals)
 	}
@@ -260,5 +263,46 @@ func TestShardedAcquisitionFlowProjectsGapThenHistoricalRecovery(t *testing.T) {
 	}
 	if view.TotalOrdinals != 4 {
 		t.Fatalf("projection invented a coordinate beyond the observed archive/window: total=%d", view.TotalOrdinals)
+	}
+}
+
+func TestFlowSubscriptionSeparatesProgressAndTransitions(t *testing.T) {
+	m := &Manager{}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	id := t.Name()
+	rev, err := m.WaitAcquisitionFlow(ctx, id, 0)
+	if err != nil || rev == 0 {
+		t.Fatal(rev, err)
+	}
+	notifyAcquisitionProgress(id)
+	progress, err := m.WaitAcquisitionFlow(ctx, id, rev)
+	if err != nil || progress <= rev {
+		t.Fatal(progress, err)
+	}
+	signal := watchedFlow(id)
+	signal.mu.Lock()
+	state := signal.state
+	signal.mu.Unlock()
+	if state != rev {
+		t.Fatal("progress invalidated media projection")
+	}
+	notifyAcquisitionFlow(id)
+	updated, err := m.WaitAcquisitionFlow(ctx, id, progress)
+	if err != nil || updated <= progress {
+		t.Fatal(updated, err)
+	}
+	cancel()
+	if _, err = m.WaitAcquisitionFlow(ctx, id, updated); err != context.Canceled {
+		t.Fatalf("idle waiter did not cancel: %v", err)
+	}
+}
+
+func TestFlowCountsKeepPublishedMediaAndExcludeWorkersFromPending(t *testing.T) {
+	track := &domain.Track{MediaCount: 1000, PendingSegments: []domain.PendingSequence{{LivePresentationOrdinal: 1002}, {LivePresentationOrdinal: 1003}}}
+	view := &AcquisitionFlowSnapshot{FirstOrdinal: 1, TotalOrdinals: 1003, Actors: []AcquisitionFlowActor{{PresentationOrdinal: 1002, State: "fetching"}, {PresentationOrdinal: 1000, State: "fetching"}}}
+	got := flowCounts(track, view, map[uint64]AcquisitionFlowSegment{1000: {State: "present"}, 1001: {State: "unresolved"}, 1002: {State: "pending"}})
+	if got != (AcquisitionFlowCounts{Present: 1000, Pending: 1, Unresolved: 1, Fetching: 1}) {
+		t.Fatal(got)
 	}
 }

@@ -906,7 +906,9 @@ func (m *Manager) downloadObjectBufferedOnceAtGenerationScope(ctx context.Contex
 	if byteRange != nil {
 		reservationHint = expectedSize
 	}
-	payload, readErr := m.ingest.ReadPayload(ctx, recordingID, response.Body, maxPayloadBytes, expectedSize, reservationHint)
+	reader, finishProgress := trackAcquisitionBody(ctx, recordingID, response.Body, reservationHint)
+	defer finishProgress()
+	payload, readErr := m.ingest.ReadPayload(ctx, recordingID, reader, maxPayloadBytes, expectedSize, reservationHint)
 	_ = response.Body.Close()
 	if readErr != nil {
 		if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
@@ -983,7 +985,9 @@ func (m *Manager) downloadHistoricalToSpool(ctx context.Context, source hls.Medi
 	if expectedSize < 0 && response.ContentLength >= 0 {
 		expectedSize = response.ContentLength
 	}
-	err = spool.write(response.Body, m.ingest.Options().MaxPayloadBytes, expectedSize)
+	reader, finishProgress := trackAcquisitionBody(ctx, recordingID(e), response.Body, expectedSize)
+	defer finishProgress()
+	err = spool.write(reader, m.ingest.Options().MaxPayloadBytes, expectedSize)
 	if err != nil {
 		if errors.Is(err, errHistoricalScratch) {
 			return errHistoricalScratch

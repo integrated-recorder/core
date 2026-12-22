@@ -48,6 +48,7 @@ import (
 )
 
 type Server struct {
+	acquisitionStreams          acquisitionStreamHub
 	manager                     recordingManager
 	storage                     *storage.Store
 	archiveCatalog              *archivecatalog.Store
@@ -1098,6 +1099,14 @@ func (s *Server) acquisitionFlow(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "acquisition flow limit is invalid")
 			return
 		}
+	}
+	if r.URL.Query().Get("stream") == "1" {
+		if start != 0 {
+			writeError(w, http.StatusBadRequest, "acquisition stream requires the current head")
+			return
+		}
+		s.acquisitionStreams.serve(w, r, manager, limit)
+		return
 	}
 	view, err := manager.AcquisitionFlowSnapshot(r.Context(), r.PathValue("id"), start, limit)
 	if err != nil {

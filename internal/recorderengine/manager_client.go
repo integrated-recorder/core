@@ -382,6 +382,28 @@ func (m *ManagerClient) LivePlaybackSnapshot(ctx context.Context, id string) (ac
 	return view, nil
 }
 
+// WaitAcquisitionFlow waits for a change without repeatedly reading the projection.
+func (m *ManagerClient) WaitAcquisitionFlow(ctx context.Context, id string, after uint64) (uint64, error) {
+	var result AcquisitionFlowWaitResult
+	err := m.client.CallWithTimeout(ctx, acquisitionFlowWaitTimeout+5*time.Second, OperationWaitAcquisitionFlow, AcquisitionFlowWaitRequest{RecordingID: id, After: after}, &result)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return 0, context.DeadlineExceeded
+		}
+		return 0, normalizeEngineError(err)
+	}
+	if !result.Changed {
+		return result.Revision, context.DeadlineExceeded
+	}
+	if result.Revision == 0 {
+		return 0, errors.New("recorder engine acquisition flow revision is invalid")
+	}
+	return result.Revision, nil
+}
+
 // AcquisitionFlowSnapshot reads a bounded, sanitized view for the Recording
 // Detail segment visualization. The IPC contract contains only coordinates,
 // status, and ephemeral actor identities.

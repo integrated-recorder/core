@@ -2872,6 +2872,7 @@ func (m *Manager) updateWithinAuthorizedCommit(e *entry, fn func(*domain.Recordi
 	e.mu.Lock()
 	e.recording = next
 	e.mu.Unlock()
+	notifyAcquisitionFlow(next.ID)
 	return nil
 }
 
@@ -2886,6 +2887,7 @@ func (m *Manager) run(ctx context.Context, e *entry, media adapterproto.MediaSou
 		}
 		e.mu.Unlock()
 		if terminal {
+			notifyAcquisitionFlow(id)
 			m.signalAutomaticArchiveRecovery(id)
 		}
 	}()

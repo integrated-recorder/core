@@ -17,6 +17,7 @@ import (
 	"github.com/integrated-recorder/core/internal/identityprotocol"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
+	"github.com/integrated-recorder/core/internal/peercoordinator"
 	"github.com/integrated-recorder/core/internal/peerprotocol"
 	"github.com/integrated-recorder/core/internal/peertransport"
 )
@@ -216,12 +217,12 @@ func TestAuthorizePeerSessionAllowsCrossIdentityOnlyWithCurrentCapability(t *tes
 		sessions:   []peerapi.SessionInfo{{IdentityID: identityB, NodeID: nodeB}},
 		connectErr: map[string]error{},
 	}
-	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityA, HeadHash: stateA.HeadHash, NodeIDs: []string{nodeA}}, found: true},
-		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: nodeA}},
-		peers:    peers,
-		resolve:  resolve,
-		owners:   store,
+	reconciler := &peercoordinator.Reconciler{
+		Identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityA, HeadHash: stateA.HeadHash, NodeIDs: []string{nodeA}}, found: true},
+		Node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: nodeA}},
+		Peers:    peers,
+		Resolve:  resolve,
+		Owners:   store,
 	}
 	if err := reconciler.Reconcile(t.Context()); err != nil {
 		t.Fatalf("reconcile authorized cross-identity session: %v", err)

@@ -35,6 +35,7 @@ import (
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/management"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
+	"github.com/integrated-recorder/core/internal/peercoordinator"
 	"github.com/integrated-recorder/core/internal/pluginconfig"
 	"github.com/integrated-recorder/core/internal/preview"
 	"github.com/integrated-recorder/core/internal/recorderengine"
@@ -799,14 +800,41 @@ func runIdentityPeerProcess() error {
 		}
 		defer peerSessions.Close()
 		if lifecycle && os.Getenv("IR_E2E_REKEY_TRANSFER") == "1" {
+			cursor, err := peercoordinator.OpenCursorStore(filepath.Join(dataDir, "peer-connection"))
+			if err != nil {
+				return err
+			}
+			connections := &peercoordinator.Reconciler{
+				Identity: identity, Node: node, Peers: peerSessions, Resolve: resolveRenewal,
+				Owners: ownerAuthority, CursorStore: cursor,
+			}
 			pass := replicacoordinator.NewRenewalPass(replicacoordinator.RenewalConfig{Leases: replicaLeases, Identity: identity, Resolve: resolveRenewal, Owners: ownerAuthority, Node: node, Peers: peerSessions, Catalog: replicaCatalog, Ciphertexts: replicaCiphertexts})
 			maintenanceCtx, stop := context.WithCancel(context.Background())
+			// Run the Control Plane pass with a shorter fixture interval. Each side
+			// must independently acquire its witnessed head and elect a single dialer.
+			connectionsDone := make(chan struct{})
+			go func() {
+				defer close(connectionsDone)
+				ticker := time.NewTicker(3 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-maintenanceCtx.Done():
+						return
+					case <-ticker.C:
+						if connections.Reconcile(maintenanceCtx) != nil && maintenanceCtx.Err() == nil {
+							log.Print("peer reconciliation unavailable")
+						}
+					}
+				}
+			}()
+
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
 				lease.RunMaintenanceLoop(maintenanceCtx, replicaLeases, 2*time.Second, pass, nil)
 			}()
-			defer func() { stop(); <-done }()
+			defer func() { stop(); <-done; <-connectionsDone }()
 		}
 
 	}

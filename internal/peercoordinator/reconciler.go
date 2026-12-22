@@ -1,4 +1,4 @@
-package main
+package peercoordinator
 
 import (
 	"context"
@@ -14,10 +14,10 @@ import (
 )
 
 const (
-	peerConnectionReconcileInterval = 30 * time.Second
-	peerConnectionDialTimeout       = 20 * time.Second
-	peerConnectionWorkers           = 4
-	peerConnectionBatch             = 4
+	ReconcileInterval         = 30 * time.Second
+	peerConnectionDialTimeout = 20 * time.Second
+	peerConnectionWorkers     = 4
+	BatchSize                 = 4
 )
 
 type identitySnapshotReader interface {
@@ -34,36 +34,36 @@ type peerConnectionManager interface {
 	Disconnect(string) error
 }
 
-// peerConnectionReconciler maintains signaling sessions only with the Node
+// Reconciler maintains signaling sessions only with the Node
 // Keys present in the current, unfrozen Global Identity history. A session
 // grants no archive authority; each peer command still checks its current
 // OwnerSubject capability. Reconciliation is bounded so a large identity or
 // an offline peer cannot block Control lifecycle work indefinitely.
-type peerConnectionReconciler struct {
-	identity    identitySnapshotReader
-	node        nodeInfoReader
-	peers       peerConnectionManager
-	resolve     authority.AuthorityIdentityResolver
-	owners      *authority.Store
-	cursorStore peerConnectionCursorStore
-	disableDial bool
+type Reconciler struct {
+	Identity    identitySnapshotReader
+	Node        nodeInfoReader
+	Peers       peerConnectionManager
+	Resolve     authority.AuthorityIdentityResolver
+	Owners      *authority.Store
+	CursorStore peerConnectionCursorStore
+	DisableDial bool
 
 	mu     sync.Mutex
 	cursor int // in-memory fallback for unit fixtures without a durable cursor store
 }
 
-func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
-	if r == nil || ctx == nil || r.identity == nil || r.node == nil || r.peers == nil {
+func (r *Reconciler) Reconcile(ctx context.Context) error {
+	if r == nil || ctx == nil || r.Identity == nil || r.Node == nil || r.Peers == nil {
 		return errors.New("peer connection reconciliation is unavailable")
 	}
-	snapshot, initialized, err := r.identity.Snapshot()
+	snapshot, initialized, err := r.Identity.Snapshot()
 	if err != nil {
 		return errors.Join(errors.New("global identity state is unavailable"), r.disconnectAll())
 	}
 	if !initialized || snapshot.Frozen || snapshot.IdentityID == "" {
 		return r.disconnectAll()
 	}
-	local, nodeErr := r.node.Info()
+	local, nodeErr := r.Node.Info()
 	if nodeErr != nil {
 		return errors.Join(errors.New("local Node identity is unavailable"), r.disconnectAll())
 	}
@@ -78,16 +78,16 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 		// An undelegated local key must not initiate or retain peer sessions.
 		return r.disconnectAll()
 	}
-	sessions := r.peers.List()
-	if len(sessions) == 0 && (len(desired) == 0 || r.disableDial) {
+	sessions := r.Peers.List()
+	if len(sessions) == 0 && (len(desired) == 0 || r.DisableDial) {
 		return nil
 	}
 	// Request the current head, never a historical proof. The local delegation
 	// list is usable only while the witness quorum confirms that exact head.
-	if r.resolve == nil {
+	if r.Resolve == nil {
 		return errors.Join(authority.ErrStaleIdentity, r.disconnectAll())
 	}
-	state, err := r.resolve(snapshot.IdentityID, "", time.Now().UTC())
+	state, err := r.Resolve(snapshot.IdentityID, "", time.Now().UTC())
 	if err != nil || state.HeadHash != snapshot.HeadHash || !peerapi.IdentityHeadFresh(state, snapshot.IdentityID, time.Now().UTC()) {
 		return errors.Join(authority.ErrStaleIdentity, r.disconnectAll())
 	}
@@ -114,18 +114,18 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 			connected[session.NodeID] = struct{}{}
 			continue
 		}
-		if session.IdentityID != snapshot.IdentityID && r.resolve != nil && r.owners != nil &&
-			peerapi.AuthorizeSession(snapshot.IdentityID, local.NodeID, session.IdentityID, session.NodeID, r.resolve, r.owners, time.Now().UTC()) == nil {
+		if session.IdentityID != snapshot.IdentityID && r.Resolve != nil && r.Owners != nil &&
+			peerapi.AuthorizeSession(snapshot.IdentityID, local.NodeID, session.IdentityID, session.NodeID, r.Resolve, r.Owners, time.Now().UTC()) == nil {
 			// Cross-identity sessions are always explicit. Preserve an established
 			// session only while the current signed OwnerSubject capability still
 			// authorizes this pair; the session does not authorize any command.
 			continue
 		}
-		if err := r.peers.Disconnect(session.NodeID); err != nil && !errors.Is(err, peerapi.ErrPeerNotConnected) {
+		if err := r.Peers.Disconnect(session.NodeID); err != nil && !errors.Is(err, peerapi.ErrPeerNotConnected) {
 			addError(err)
 		}
 	}
-	if len(desired) == 0 || r.disableDial {
+	if len(desired) == 0 || r.DisableDial {
 		return joinedErrors()
 	}
 
@@ -144,14 +144,14 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 	if len(targets) == 0 {
 		return joinedErrors()
 	}
-	if r.cursorStore != nil {
+	if r.CursorStore != nil {
 		desiredSetHash := peerConnectionDesiredSetHash(local.NodeID, desired)
-		lastPlanned, err := r.cursorStore.LastPlanned(snapshot.IdentityID, desiredSetHash)
+		lastPlanned, err := r.CursorStore.LastPlanned(snapshot.IdentityID, desiredSetHash)
 		if err != nil {
 			return errors.New("peer connection scheduler state is unavailable")
 		}
 		start := peerConnectionCursorStart(targets, lastPlanned)
-		end := start + peerConnectionBatch
+		end := start + BatchSize
 		if end > len(targets) {
 			end = len(targets)
 		}
@@ -160,15 +160,15 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 		// attempt, including a short tail. Otherwise the cursor can stall on
 		// that tail forever. The cursor is scheduling metadata only; every
 		// Connect still performs its normal authorization.
-		if err := r.cursorStore.SaveLastPlanned(snapshot.IdentityID, desiredSetHash, planned[len(planned)-1]); err != nil {
+		if err := r.CursorStore.SaveLastPlanned(snapshot.IdentityID, desiredSetHash, planned[len(planned)-1]); err != nil {
 			return errors.New("peer connection scheduler state could not be persisted")
 		}
 		targets = planned
 	} else {
 		start := r.nextCursor(len(targets))
-		if len(targets) > peerConnectionBatch {
+		if len(targets) > BatchSize {
 			rotated := append(append([]string(nil), targets[start:]...), targets[:start]...)
-			targets = rotated[:peerConnectionBatch]
+			targets = rotated[:BatchSize]
 		} else if start > 0 {
 			targets = append(append([]string(nil), targets[start:]...), targets[:start]...)
 		}
@@ -191,7 +191,7 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 				defer wait.Done()
 				dialCtx, cancel := context.WithTimeout(ctx, peerConnectionDialTimeout)
 				defer cancel()
-				if err := r.peers.Connect(dialCtx, snapshot.IdentityID, nodeID); err != nil && !errors.Is(err, peerapi.ErrPeerAlreadyConnected) {
+				if err := r.Peers.Connect(dialCtx, snapshot.IdentityID, nodeID); err != nil && !errors.Is(err, peerapi.ErrPeerAlreadyConnected) {
 					addError(err)
 				}
 			}()
@@ -202,17 +202,17 @@ func (r *peerConnectionReconciler) Reconcile(ctx context.Context) error {
 	return joinedErrors()
 }
 
-func (r *peerConnectionReconciler) disconnectAll() error {
+func (r *Reconciler) disconnectAll() error {
 	var joined error
-	for _, session := range r.peers.List() {
-		if err := r.peers.Disconnect(session.NodeID); err != nil && !errors.Is(err, peerapi.ErrPeerNotConnected) {
+	for _, session := range r.Peers.List() {
+		if err := r.Peers.Disconnect(session.NodeID); err != nil && !errors.Is(err, peerapi.ErrPeerNotConnected) {
 			joined = errors.Join(joined, err)
 		}
 	}
 	return joined
 }
 
-func (r *peerConnectionReconciler) nextCursor(targetCount int) int {
+func (r *Reconciler) nextCursor(targetCount int) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if targetCount <= 0 {
@@ -220,7 +220,7 @@ func (r *peerConnectionReconciler) nextCursor(targetCount int) int {
 		return 0
 	}
 	start := r.cursor % targetCount
-	r.cursor = (start + peerConnectionBatch) % targetCount
+	r.cursor = (start + BatchSize) % targetCount
 	return start
 }
 

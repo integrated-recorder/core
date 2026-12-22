@@ -90,7 +90,10 @@ jobs:
         env:
           IR_E2E_BROWSER_CHANNEL: chrome
           IR_E2E_REKEY_TRANSFER: '1'
-        run: npm run test:e2e:replica-lifecycle
+        run: |
+          set -o pipefail
+          npm run test:e2e:replica-lifecycle | tee "$RUNNER_TEMP/replica-transfer.log"
+          grep -F 'replica lifecycle: automatic peer redial verified' "$RUNNER_TEMP/replica-transfer.log"
       - name: Chrome Passkey recovery and node revocation
         working-directory: web
         run: npm run test:e2e:identity

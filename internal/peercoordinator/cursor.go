@@ -1,4 +1,4 @@
-package main
+package peercoordinator
 
 import (
 	"bytes"
@@ -45,7 +45,7 @@ type durablePeerConnectionCursorStore struct {
 	root string
 }
 
-func openPeerConnectionCursorStore(root string) (*durablePeerConnectionCursorStore, error) {
+func OpenCursorStore(root string) (*durablePeerConnectionCursorStore, error) {
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
 		return nil, errors.New("peer connection cursor directory is invalid")
 	}

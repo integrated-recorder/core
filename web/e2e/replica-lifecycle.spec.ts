@@ -236,22 +236,26 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
     const before = await syncSubject(destination)
     expect(before.subject.controller.id).toBe(source.identityID)
     expect(before.grants.length).toBeGreaterThan(0)
-    await destination.getByLabel('상대 Global Identity ID').fill(source.identityID)
-    await destination.getByLabel('상대 Node ID').fill(source.nodeID)
-    const [connection] = await Promise.all([
-      destination.waitForResponse(r => new URL(r.url()).pathname === '/api/peer-sessions' && r.request().method() === 'POST'),
-      destination.getByRole('button', { name: '다른 신원에 연결' }).click(),
-    ])
-    // An incoming authenticated attach may win a simultaneous outbound connect.
-    expect([204, 409]).toContain(connection.status())
+    async function connectRecipient() {
+      await destination.getByLabel('상대 Global Identity ID').fill(source.identityID)
+      await destination.getByLabel('상대 Node ID').fill(source.nodeID)
+      const [connection] = await Promise.all([
+        destination.waitForResponse(r => new URL(r.url()).pathname === '/api/peer-sessions' && r.request().method() === 'POST'),
+        destination.getByRole('button', { name: '다른 신원에 연결' }).click(),
+      ])
+      // An incoming authenticated attach may win a simultaneous outbound connect.
+      expect([204, 409]).toContain(connection.status())
+      return connection.status()
+    }
+    const connectionStatus = await connectRecipient()
     async function connected(page: Page, remote: { identityID: string; nodeID: string }) {
       const response = await page.request.get(new URL('/api/peer-sessions', page.url()).href)
-      if (!response.ok()) return false
+      expect(response.status()).toBe(200)
       const state = await response.json() as { sessions: Array<{ identity_id: string; node_id: string }> }
       return state.sessions.some(s => s.identity_id === remote.identityID && s.node_id === remote.nodeID)
     }
     await expect.poll(() => Promise.all([connected(destination, source), connected(sourcePage, next)])).toEqual([true, true])
-    if (connection.status() === 409) await destination.reload()
+    if (connectionStatus === 409) await destination.reload()
     const preparation = sourcePage.getByRole('region', { name: '소유권 이전 전 아카이브 재키잉' })
     await preparation.getByLabel('재키잉할 녹화 ID').fill(recordingID)
     await preparation.getByRole('button', { name: '봉인 Archive 조회' }).click()
@@ -315,6 +319,9 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
     expect(former.head_hash).toBe(verified.head_hash)
     expect(former.subject.controller.id).toBe(next.identityID)
     expect(former.grants).toEqual([])
+    // Observe both inventories while the old capability is no longer valid
+    // and before any replacement grants could mask a retained session.
+    await expect.poll(() => Promise.all([connected(destination, source), connected(sourcePage, next)])).toEqual([false, false])
 
     // Transfer alone never confers a session. The new owner explicitly
     // authorizes the supplier for replication and its own Node for viewing.
@@ -335,11 +342,7 @@ async function verifyTransfer(browser: Browser, sourcePage: Page, source: Awaite
     }
     const updated = await syncSubject(sourcePage)
     expect(updated.grants).toHaveLength(2)
-    if (!await connected(destination, source)) {
-      await destination.getByLabel('상대 Global Identity ID').fill(source.identityID)
-      await destination.getByLabel('상대 Node ID').fill(source.nodeID)
-      await destination.getByRole('button', { name: '다른 신원에 연결' }).click()
-    }
+    expect(await connectRecipient()).toBe(204)
     await expect.poll(() => Promise.all([connected(destination, source), connected(sourcePage, next)])).toEqual([true, true])
     const { verification } = JSON.parse(prepared.buffer.toString('utf8')) as {
       verification: { new_key_epoch: string; head_snapshot_id: string }
@@ -519,7 +522,7 @@ test(transferScenario ? 'real capture → replication → renewal → encrypted 
       const sessions = await page.request.get(new URL('/api/peer-sessions', url).href)
       expect(sessions.ok(), `Node ${label} peer manager readiness: ${sessions.status()}`).toBe(true)
     }
-    await connectSameIdentityPeer(c.page, source.identityID, source.nodeID)
+    if (!transferScenario) await connectSameIdentityPeer(c.page, source.identityID, source.nodeID)
     const expectedRoute = process.env.IR_E2E_RELAY_ONLY === '1' ? 'relay' : 'direct'
     type ObservedSessions = { sessions: Array<{ identity_id: string; node_id: string; ice_route?: string }> }
     const expectConnected = () => expect.poll(async () => {
@@ -533,7 +536,23 @@ test(transferScenario ? 'real capture → replication → renewal → encrypted 
         targetState.sessions.some(item => item.identity_id === source.identityID && item.node_id === source.nodeID && item.ice_route === expectedRoute)
     }, { timeout: 20_000 }).toBe(true)
 
+    const disconnectSource = async () => {
+      const closed = await b.page.evaluate(async nodeID => {
+        const auth = await fetch('/api/auth/session').then(r => r.json()) as { csrf_token: string }
+        return (await fetch('/api/peer-sessions/' + encodeURIComponent(nodeID), {
+          method: 'DELETE', headers: { 'X-CSRF-Token': auth.csrf_token },
+        })).status
+      }, cNode.node.node_id)
+      expect(closed).toBe(204)
+    }
     await expectConnected()
+    if (transferScenario) {
+      // DELETE removes the source session before returning. Never POST a
+      // connection here. Both processes must converge again on their own.
+      await disconnectSource()
+      await expectConnected()
+      console.info('replica lifecycle: automatic peer redial verified')
+    }
     console.info('replica lifecycle: reciprocal ICE verified')
     await b.page.goto(`${nodeBURL}/account/security`)
     await b.page.getByLabel('24개 복구 단어').fill(source.phrase)
@@ -788,13 +807,7 @@ test(transferScenario ? 'real capture → replication → renewal → encrypted 
     if (!transferScenario) {
       // Close the actual WebRTC session from the source. The receiver must
       // observe transport loss independently, before a new handshake.
-      const closed = await b.page.evaluate(async nodeID => {
-        const auth = await fetch('/api/auth/session').then(r => r.json()) as { csrf_token: string }
-        return (await fetch('/api/peer-sessions/' + encodeURIComponent(nodeID), {
-          method: 'DELETE', headers: { 'X-CSRF-Token': auth.csrf_token },
-        })).status
-      }, cNode.node.node_id)
-      expect(closed).toBe(204)
+      await disconnectSource()
       await expect(c.page.getByText('Recorder 연결이 끊겨', { exact: false })).toBeVisible({ timeout: 20_000 })
       await expect(video).toBeHidden()
       await connectSameIdentityPeer(c.page, source.identityID, source.nodeID)

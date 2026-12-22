@@ -14,7 +14,7 @@
 | M0 | MODULE_BOUNDARIES, THREAT_MODEL, ADR-0001, RC12_BASELINE | identityprotocol, acquire, storage, recordingowner |
 | M1 | PROTOCOL_IDENTITY_V1 | globalidentity, server, web의 global-identity 설정 |
 | M2 | NODE_ENROLLMENT_V1, PROTOCOL_WITNESS_V1, PROTOCOL_IDENTITY_V1 | nodeidentity, globalidentity, identitywitness, witnessservice |
-| M3 | PROTOCOL_DISCOVERY_V1, PROTOCOL_PEER_API_V1 | discovery, signalingprotocol, peertransport, peerapi, control-plane |
+| M3 | PROTOCOL_DISCOVERY_V1, PROTOCOL_PEER_API_V1 | discovery, signalingprotocol, peertransport, peerapi, peercoordinator, control-plane |
 | M4 | PROTOCOL_ARCHIVE_SNAPSHOT_V1/V2 | archiveindex, archivesnapshot, archivecatalog, peerapi |
 | M5 | ADR-0002, PROTOCOL_ARCHIVE_SNAPSHOT_V2 | cryptoarchive, replication, server, web의 remote-archive-browser |
 | M6 | PROTOCOL_AUTHORITY_V1, PROTOCOL_PEER_COMMAND_V1 | authority, peerapi, server |
@@ -42,6 +42,8 @@ go test -short -count=1 -json -timeout=30m ./... | python3 scripts/check_v02_req
 | @play, @resume, @cross, @transfer, @vertical | Same-host의 Chrome lifecycle, 세션 종료 후 새 연결과 재인가·seek, cross-identity, rekey transfer 실행을 구분 |
 | @webkit | Mobile WebKit replica receiver. 데스크톱 에뮬레이션 |
 | @direct, @relay | Linux Docker Direct and relayed peers. 격리 네트워크 |
+| @transfer | M6.18은 소유권 이전 뒤 양쪽 권한 목록이 비었을 때 각 세션 조회가 HTTP 200을 반환하고 상대가 사라졌는지 확인한다. 새 위임 뒤 명시적 연결 응답 204와 양쪽의 새 연결을 확인한다. 이미 공개한 평문의 회수는 보장하지 않는다. |
+| @redial | M3.15는 Chrome 소유권 이전 시험의 두 백엔드에서 제품 Reconciler와 영속 커서를 사용한다. 수동 연결 요청 없이 양쪽 ICE 연결을 확인하고 한쪽 세션을 DELETE한 다음 다시 양쪽 연결을 확인한 후 복제한다. 시험 주기는 3초이며 제품은 30초다. 실제 망 단절은 M3.14와 구분한다. |
 | @partition | M3.14는 직접 연결된 두 컨테이너 중 하나의 브리지를 분리한다. 양측 MonitorConnection 종료·채널 폐기와 이전 채널 송신 거부 후 재연결한다. 같은 프로세스의 명시적 재발신으로 새 세션 ID와 양방향 전송을 확인한다. 자동 재발신, WAN 및 실제 TURN 단절은 별도 검증이다. |
 | @nfs-restore | M5.24는 32 MiB 전용 ext4를 NFS로 노출한다. 정상 복원과 서버 ENOSPC 후 미완료 평문 정리·폐기된 권한의 재시도 거부·정상 재시도·바이트 대조를 요구한다. 암호문은 로컬 임시 저장소에 둔다. M5.25의 LINK 성공 응답 유실과 음성 조회는 같은 NFS에서 이름을 잠시 옮겨 모의한다. 실제 패킷 유실이나 서버 장애 시험은 아니다. |
 | @nfs | M9.13은 해당 SHA의 별도 Linux 러너 작업이 성공할 때만 확정한다. 로컬 NFSv4.2 export와 실제 Linux 클라이언트에서 root 쓰기 거부, UID 10001의 EACCES 및 정상 쓰기, 공급자 재시작 후 합성 archive를 검증한다. 운영 NAS, 다중 클라이언트와 망 단절은 FS로 남는다. |

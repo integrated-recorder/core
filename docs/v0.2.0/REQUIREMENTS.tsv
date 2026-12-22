@@ -63,6 +63,7 @@ M3.11	연결 종료 후 재접속	YES	YES	PASS	NET	peerapi.SessionManagerPersist
 M3.12	generation 전환 후 피어 재인증	YES	YES	PASS	-	peerapi.AuthenticatedPeerTransfersCompleteSnapshotHistory
 M3.13	generation 정지 시 기존 세션 폐기 및 재시작	YES	YES	PASS	-	peerapi.SessionManagerStopsAndRestartsAcrossGenerationHandoff
 M3.14	격리 브리지 단절 후 프로세스 유지·이전 채널 폐기·새 세션 양방향 재인증	YES	YES	OPEN	-	@partition
+M3.15	동일 호스트 두 프로세스에서 위임 후 자동 연결·세션 종료 후 자동 재접속과 복제	YES	YES	OPEN	-	@redial
 M4.01	새 녹화의 독립 Archive ID	YES	YES	PASS	-	domain.NewArchiveIDIsValidAndIndependent
 M4.02	레거시 ID 결정적 매핑	YES	YES	PASS	-	archivesnapshot.LegacyArchiveIdentityUsesMigrationFallback
 M4.03	봉인된 로컬 미디어와 snapshot 결속	YES	YES	PASS	-	acquire.BuildArchiveSnapshotProjectsAndVerifiesStoredCanonicalBytes
@@ -115,6 +116,7 @@ M6.14	전체 이력 재키잉 수신자 확인	YES	YES	PASS	NODES	@transfer
 M6.15	이전 재키잉 확인 재사용 거부	YES	YES	PASS	-	authority.RepeatedTransferRejectsPreviouslyAcknowledgedRekey
 M6.16	재시작 후 기존 이력만으로 최신성 인정 금지	YES	YES	PASS	-	authority.FederatedResolverDoesNotTreatDurableImportAsFreshAfterRestart
 M6.17	독립 Witness 부재 시 권한 거부	YES	YES	PASS	-	authority.FederatedResolverFailsClosedWithoutIndependentWitness
+M6.18	동일 호스트 신원 간 이전 후 양측 세션 소멸·새 권한 발급 후 명시적 재접속	YES	YES	PASS	-	@transfer
 M7.01	사용자 서명 복제 목표 영속화	YES	YES	PASS	-	authority.OwnerSubjectReplicationPolicyIsOwnerSignedBoundedAndDurable
 M7.02	권한과 용량에 따른 자동 제안	YES	YES	PASS	-	control-plane.ReplicaOfferPlannerHonorsBoundedPassAndProviderGrantScope
 M7.03	제안 중단 후 재시도	YES	YES	PASS	-	control-plane.ReplicaOfferReconcilerCancellationAfterPersistedOfferIsReportedAndRetryContinues

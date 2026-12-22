@@ -38,6 +38,7 @@ import (
 	"github.com/integrated-recorder/core/internal/management"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
+	"github.com/integrated-recorder/core/internal/peercoordinator"
 	"github.com/integrated-recorder/core/internal/pluginconfig"
 	"github.com/integrated-recorder/core/internal/plugintrust"
 	"github.com/integrated-recorder/core/internal/preview"
@@ -800,7 +801,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 	if peerSessions != nil && globalIdentityStore != nil && globalIdentityRegistry != nil &&
 		identityFederation != nil && identityWitnessClient != nil && ownerAuthorityStore != nil && archiveCatalogStore != nil &&
 		nodeIdentityStore != nil && replicaLeaseStore != nil && replicaCiphertexts != nil {
-		cursorStore, cursorErr := openPeerConnectionCursorStore(filepath.Join(config.dataDir, "peer-connection"))
+		cursorStore, cursorErr := peercoordinator.OpenCursorStore(filepath.Join(config.dataDir, "peer-connection"))
 		if cursorErr != nil {
 			// Invalid or unavailable scheduler state disables automatic peer
 			// dialing only. Existing peer commands retain their normal authority
@@ -811,9 +812,9 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 			globalIdentityStore,
 			authority.NewFederatedIdentityResolver(globalIdentityRegistry, identityFederation, identityWitnessClient),
 		)
-		peerReconciler := &peerConnectionReconciler{
-			identity: globalIdentityStore, node: nodeIdentityStore, peers: peerSessions,
-			resolve: identityResolver, owners: ownerAuthorityStore, cursorStore: cursorStore, disableDial: cursorErr != nil,
+		peerReconciler := &peercoordinator.Reconciler{
+			Identity: globalIdentityStore, Node: nodeIdentityStore, Peers: peerSessions,
+			Resolve: identityResolver, Owners: ownerAuthorityStore, CursorStore: cursorStore, DisableDial: cursorErr != nil,
 		}
 		peerConnectionPass = peerReconciler.Reconcile
 	}
@@ -1202,7 +1203,7 @@ func (a *controlApplication) startPeerConnectionLoop(parent context.Context) err
 			lastFailed = false
 		}
 		run()
-		ticker := time.NewTicker(peerConnectionReconcileInterval)
+		ticker := time.NewTicker(peercoordinator.ReconcileInterval)
 		defer ticker.Stop()
 		for {
 			select {

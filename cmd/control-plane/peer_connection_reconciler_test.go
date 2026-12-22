@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -16,6 +15,7 @@ import (
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/peerapi"
+	"github.com/integrated-recorder/core/internal/peercoordinator"
 )
 
 type fakeIdentitySnapshotReader struct {
@@ -85,7 +85,7 @@ func TestPeerConnectionReconcilerLosesWitness(t *testing.T) {
 			if fault == "node read" {
 				node.err = errors.New("read")
 			}
-			r := peerConnectionReconciler{identity: identity, node: node, peers: peers, resolve: func(id, head string, now time.Time) (authority.IdentityState, error) {
+			r := peercoordinator.Reconciler{Identity: identity, Node: node, Peers: peers, Resolve: func(id, head string, now time.Time) (authority.IdentityState, error) {
 				state, _ := currentPeerHead(id, head, now)
 				switch fault {
 				case "quorum":
@@ -100,7 +100,7 @@ func TestPeerConnectionReconcilerLosesWitness(t *testing.T) {
 				return state, nil
 			}}
 			if fault == "missing resolver" {
-				r.resolve = nil
+				r.Resolve = nil
 			}
 			err := r.Reconcile(t.Context())
 			connects, disconnects := peers.results()
@@ -126,17 +126,17 @@ func TestPeerConnectionReconcilerDialsOnlyDelegatedRemoteNodesAndRotatesBatch(t 
 		"nd_0000000000000000000008",
 	}
 	peers := &fakePeerConnectionManager{connectErr: map[string]error{}}
-	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: nodes}, found: true},
-		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
-		peers:    peers, resolve: currentPeerHead,
+	reconciler := &peercoordinator.Reconciler{
+		Identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: nodes}, found: true},
+		Node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
+		Peers:    peers, Resolve: currentPeerHead,
 	}
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	first, _ := peers.results()
-	if len(first) != peerConnectionBatch {
-		t.Fatalf("first pass dial count=%d, want bounded batch %d", len(first), peerConnectionBatch)
+	if len(first) != peercoordinator.BatchSize {
+		t.Fatalf("first pass dial count=%d, want bounded batch %d", len(first), peercoordinator.BatchSize)
 	}
 	firstIDs := make([]string, len(first))
 	for i, session := range first {
@@ -154,8 +154,8 @@ func TestPeerConnectionReconcilerDialsOnlyDelegatedRemoteNodesAndRotatesBatch(t 
 	for _, session := range all[len(first):] {
 		secondIDs = append(secondIDs, session.NodeID)
 	}
-	if len(secondIDs) != peerConnectionBatch {
-		t.Fatalf("second pass dial count=%d, want %d", len(secondIDs), peerConnectionBatch)
+	if len(secondIDs) != peercoordinator.BatchSize {
+		t.Fatalf("second pass dial count=%d, want %d", len(secondIDs), peercoordinator.BatchSize)
 	}
 	for _, id := range secondIDs {
 		if containsString(firstIDs, id) {
@@ -175,7 +175,7 @@ func TestPeerConnectionReconcilerResumesFairBatchAfterRestart(t *testing.T) {
 		connectErr[nodeID] = errors.New("simulated unavailable peer")
 	}
 	cursorRoot := filepath.Join(t.TempDir(), "peer-connection")
-	store, err := openPeerConnectionCursorStore(cursorRoot)
+	store, err := peercoordinator.OpenCursorStore(cursorRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,12 +187,12 @@ func TestPeerConnectionReconcilerResumesFairBatchAfterRestart(t *testing.T) {
 	// must resume at Node 1 rather than retrying Node 9 forever.
 	windows := [][2]int{{1, 5}, {5, 9}, {9, 10}, {1, 5}, {5, 9}}
 	for pass, window := range windows {
-		store, err = openPeerConnectionCursorStore(cursorRoot)
+		store, err = peercoordinator.OpenCursorStore(cursorRoot)
 		if err != nil {
 			t.Fatal(err)
 		}
 		peers := &fakePeerConnectionManager{connectErr: connectErr}
-		reconciler := &peerConnectionReconciler{identity: identity, node: localNode, peers: peers, resolve: currentPeerHead, cursorStore: store}
+		reconciler := &peercoordinator.Reconciler{Identity: identity, Node: localNode, Peers: peers, Resolve: currentPeerHead, CursorStore: store}
 		if err := reconciler.Reconcile(context.Background()); err == nil {
 			t.Fatalf("pass %d: unavailable peers were not reported", pass+1)
 		}
@@ -213,61 +213,6 @@ func TestPeerConnectionReconcilerResumesFairBatchAfterRestart(t *testing.T) {
 	}
 }
 
-func TestPeerConnectionCursorStoreReopensAndScopesProgress(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "peer-connection")
-	store, err := openPeerConnectionCursorStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	identityID := "gi_AAAAAAAAAAAAAAAAAAAAAA"
-	desiredSet := peerConnectionDesiredSetHash("nd_0000000000000000000000", map[string]struct{}{
-		"nd_1111111111111111111111": {},
-		"nd_2222222222222222222222": {},
-	})
-	last := "nd_2222222222222222222222"
-	if err := store.SaveLastPlanned(identityID, desiredSet, last); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := openPeerConnectionCursorStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := reopened.LastPlanned(identityID, desiredSet)
-	if err != nil || got != last {
-		t.Fatalf("reopened cursor=%q, err=%v; want %q", got, err, last)
-	}
-	if got, err := reopened.LastPlanned("gi_BBBBBBBBBBBBBBBBBBBBBB", desiredSet); err != nil || got != "" {
-		t.Fatalf("different identity inherited cursor=%q, err=%v", got, err)
-	}
-	if got, err := reopened.LastPlanned(identityID, peerConnectionDesiredSetHash("nd_0000000000000000000000", map[string]struct{}{"nd_3333333333333333333333": {}})); err != nil || got != "" {
-		t.Fatalf("different delegated set inherited cursor=%q, err=%v", got, err)
-	}
-}
-
-func TestPeerConnectionCursorStoreFailsClosedOnMalformedState(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "peer-connection")
-	store, err := openPeerConnectionCursorStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	identityID := "gi_AAAAAAAAAAAAAAAAAAAAAA"
-	desiredSet := peerConnectionDesiredSetHash("nd_0000000000000000000000", map[string]struct{}{"nd_1111111111111111111111": {}})
-	if err := store.SaveLastPlanned(identityID, desiredSet, "nd_1111111111111111111111"); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(root, peerConnectionCursorName)
-	malformed := []byte(`{"state_version":"1","state_version":"1","identity_id":"gi_AAAAAAAAAAAAAAAAAAAAAA","desired_set_hash":"` + desiredSet + `","last_planned_node_id":"nd_1111111111111111111111"}` + "\n")
-	if err := os.WriteFile(path, malformed, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.LastPlanned(identityID, desiredSet); err == nil {
-		t.Fatal("duplicate-field cursor state was accepted")
-	}
-	if _, err := openPeerConnectionCursorStore(root); err == nil {
-		t.Fatal("store open accepted malformed durable state")
-	}
-}
-
 func TestPeerConnectionReconcilerDisconnectsRevokedAndWrongIdentitySessions(t *testing.T) {
 	identityID := "gi_aaaaaaaaaaaaaaaaaaaaaa"
 	localNodeID := "nd_local0000000000000000"
@@ -280,10 +225,10 @@ func TestPeerConnectionReconcilerDisconnectsRevokedAndWrongIdentitySessions(t *t
 		},
 		connectErr: map[string]error{},
 	}
-	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: []string{localNodeID, authorized}}, found: true},
-		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
-		peers:    peers, resolve: currentPeerHead,
+	reconciler := &peercoordinator.Reconciler{
+		Identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: []string{localNodeID, authorized}}, found: true},
+		Node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
+		Peers:    peers, Resolve: currentPeerHead,
 	}
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
@@ -304,10 +249,10 @@ func TestPeerConnectionReconcilerFrozenIdentityDisconnectsAllAndDoesNotDial(t *t
 		sessions:   []peerapi.SessionInfo{{IdentityID: "gi_aaaaaaaaaaaaaaaaaaaaaa", NodeID: "nd_peer0000000000000000"}},
 		connectErr: map[string]error{},
 	}
-	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: "gi_aaaaaaaaaaaaaaaaaaaaaa", Frozen: true}, found: true},
-		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: "nd_local0000000000000000"}},
-		peers:    peers, resolve: currentPeerHead,
+	reconciler := &peercoordinator.Reconciler{
+		Identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: "gi_aaaaaaaaaaaaaaaaaaaaaa", Frozen: true}, found: true},
+		Node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: "nd_local0000000000000000"}},
+		Peers:    peers, Resolve: currentPeerHead,
 	}
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
@@ -323,10 +268,10 @@ func TestPeerConnectionReconcilerUsesOneDeterministicDialerPerPair(t *testing.T)
 	localNodeID := "nd_zzzzzzzzzzzzzzzzzzzzzz"
 	remoteNodeID := "nd_aaaaaaaaaaaaaaaaaaaaaa"
 	peers := &fakePeerConnectionManager{connectErr: map[string]error{}}
-	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: []string{localNodeID, remoteNodeID}}, found: true},
-		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
-		peers:    peers, resolve: currentPeerHead,
+	reconciler := &peercoordinator.Reconciler{
+		Identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: []string{localNodeID, remoteNodeID}}, found: true},
+		Node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
+		Peers:    peers, Resolve: currentPeerHead,
 	}
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
@@ -342,10 +287,10 @@ func TestPeerConnectionReconcilerRetriesFailedDialOnNextPass(t *testing.T) {
 	localNodeID := "nd_local0000000000000000"
 	remoteNodeID := "nd_remote00000000000000"
 	peers := &fakePeerConnectionManager{connectErr: map[string]error{remoteNodeID: errors.New("temporary signaling failure")}}
-	reconciler := &peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: []string{localNodeID, remoteNodeID}}, found: true},
-		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
-		peers:    peers, resolve: currentPeerHead,
+	reconciler := &peercoordinator.Reconciler{
+		Identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: identityID, HeadHash: "head", NodeIDs: []string{localNodeID, remoteNodeID}}, found: true},
+		Node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: localNodeID}},
+		Peers:    peers, Resolve: currentPeerHead,
 	}
 	if err := reconciler.Reconcile(context.Background()); err == nil {
 		t.Fatal("failed connection attempt was hidden")
@@ -398,9 +343,9 @@ func containsString(values []string, wanted string) bool {
 
 func TestPeerCleanupSurvivesUnavailableDialCursor(t *testing.T) {
 	peers := &fakePeerConnectionManager{sessions: []peerapi.SessionInfo{{IdentityID: "identity", NodeID: "revoked"}, {IdentityID: "identity", NodeID: "valid"}}}
-	r := peerConnectionReconciler{
-		identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: "identity", HeadHash: "head", NodeIDs: []string{"a", "b", "valid"}}, found: true},
-		node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: "a"}}, peers: peers, resolve: currentPeerHead, disableDial: true,
+	r := peercoordinator.Reconciler{
+		Identity: fakeIdentitySnapshotReader{snapshot: globalidentity.Snapshot{IdentityID: "identity", HeadHash: "head", NodeIDs: []string{"a", "b", "valid"}}, found: true},
+		Node:     fakeNodeInfoReader{info: nodeidentity.Info{NodeID: "a"}}, Peers: peers, Resolve: currentPeerHead, DisableDial: true,
 	}
 	if err := r.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)

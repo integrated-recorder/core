@@ -39,7 +39,7 @@ REQUIRED_STEPS = {
 SOURCES = {
     FAST: "imports fuzz witness",
     FRONT: "vectors qr browse",
-    BROWSER: "identity reenroll tracks play resume transfer cross vertical",
+    BROWSER: "identity reenroll tracks play resume transfer cross vertical redial",
     MOBILE: "webkit",
     MIGRATION: "upgrade logout mount quota secrets",
     NFS: "nfs nfs-restore",
@@ -97,7 +97,7 @@ def main(ci_id, docker_id):
                 result, url = "MANUAL", ""
             elif row["product"] != "YES" or row["integration"] != "YES":
                 result, url = "OPEN", ""
-            elif ref in {"@nfs", "@nfs-restore", "@partition"}:
+            elif ref in {"@nfs", "@nfs-restore", "@partition", "@redial"}:
                 result, url = "VERIFIED", links[JOB[ref]]
             elif row["automation"] != "PASS":
                 result, url = "OPEN", ""

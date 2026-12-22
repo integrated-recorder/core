@@ -327,8 +327,11 @@ func runProductionAdapterLifecycleScenario(t *testing.T, artifacts runtimeAdapte
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	atomicInstallAdapter(t, artifacts.adapterDir, "integrated-recorder-adapter-"+runtimeE2EAdapterID, originalAdapter)
 	dataRoot := newRuntimeE2ETempDir(t)
+	// A failure after hot-add must not make that adapter part of the
+	// following iteration's initial generation. Share only immutable binaries.
+	artifacts.adapterDir = filepath.Join(dataRoot, "adapters")
+	atomicInstallAdapter(t, artifacts.adapterDir, "integrated-recorder-adapter-"+runtimeE2EAdapterID, originalAdapter)
 	dataDir := filepath.Join(dataRoot, "data")
 	markerDir := filepath.Join(dataRoot, "failpoints")
 	for _, directory := range []string{dataDir, markerDir} {
@@ -439,8 +442,18 @@ func runProductionAdapterLifecycleScenario(t *testing.T, artifacts runtimeAdapte
 	}
 	fixture.advance(streamS, 4)
 	waitRecordingSequenceCount(t, client, baseURL, recordingS.ID, 4, 20*time.Second)
+	advanced := time.Now()
 	fixture.advance(streamR, 4)
-	waitRecordingSequenceCount(t, client, baseURL, recordingR.ID, 10, 20*time.Second)
+	if err := waitRuntimeRecordingSequenceCount(client, baseURL, recordingR.ID, 10, 20*time.Second); err != nil {
+		// Keep credentials and source URLs out of the diagnostic.
+		requests := fixture.segmentRequestsFor(streamR)
+		for seq := uint64(7); seq <= 10; seq++ {
+			for _, request := range requests[seq] {
+				t.Logf("sequence=%d requested_after=%s success=%t", seq, request.At.Sub(advanced), request.Succeeded)
+			}
+		}
+		t.Fatal(err)
+	}
 
 	// A malformed candidate is rejected through the product Host API and cannot
 	// change the active tuple or the adapter list.

@@ -106,7 +106,7 @@ func checkRestoreCopy(t *testing.T, parent string, exhaust func() func()) {
 	if err != nil || loaded.ArchiveID != copy.ArchiveID || loaded.SnapshotID != copy.SnapshotID {
 		t.Fatalf("restart get: copy=%+v err=%v", loaded, err)
 	}
-	metadata, err := os.ReadFile(filepath.Join(copies.copyPath(copy.RecordingID), restoreCopyMetadata))
+	metadata, err := os.ReadFile(filepath.Join(copies.publishedPath(copy.RecordingID), restoreCopyMetadata))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +116,11 @@ func checkRestoreCopy(t *testing.T, parent string, exhaust func() func()) {
 }
 
 func TestRestoreCopyRetryRequiresDurableParent(t *testing.T) {
+	t.Run("directory", func(t *testing.T) { checkDurableRetry(t, false) })
+	t.Run("linked", func(t *testing.T) { checkDurableRetry(t, true) })
+}
+
+func checkDurableRetry(t *testing.T, linked bool) {
 	ctx := context.Background()
 	replica, err := Open(filepath.Join(t.TempDir(), "replica"))
 	if err != nil {
@@ -137,6 +142,7 @@ func TestRestoreCopyRetryRequiresDurableParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	copies.linkPublication = linked
 	inGuard := false
 	auth.PublishIfAllowed = func(_ context.Context, publish func() error) error {
 		inGuard = true
@@ -173,6 +179,11 @@ func TestRestoreCopyRetryRequiresDurableParent(t *testing.T) {
 }
 
 func TestRestoreCopyRechecksAuthorityAndFinalGuardBeforePublication(t *testing.T) {
+	t.Run("directory", func(t *testing.T) { checkPublicationGuard(t, false) })
+	t.Run("linked", func(t *testing.T) { checkPublicationGuard(t, true) })
+}
+
+func checkPublicationGuard(t *testing.T, linked bool) {
 	for _, test := range []struct {
 		name            string
 		deny            bool
@@ -203,6 +214,7 @@ func TestRestoreCopyRechecksAuthorityAndFinalGuardBeforePublication(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
+			copies.linkPublication = linked
 			authorizer := &testAuthorizer{denyOn: 3}
 			auth := testAuthorization(authorizer)
 			if !test.deny {
@@ -616,5 +628,103 @@ func TestRestoreLegacyRetryChecksBindingsEvenWithoutPlaylist(t *testing.T) {
 	}
 	if _, err := copies.Restore(ctx, replica, snapshot, bundle, dek, auth); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("changed coordinate: %v", err)
+	}
+}
+
+func TestLinkedRestorePublication(t *testing.T) {
+	ctx := context.Background()
+	replica, err := Open(filepath.Join(t.TempDir(), "replica"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, coord, payload := snapshotFixture(t)
+	dek, err := cryptoarchive.NewDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dek.Destroy()
+	auth := testAuthorization(&testAuthorizer{})
+	bundle, err := replica.EncryptSnapshot(ctx, snapshot, &mapSource{coordinate: coord, payload: payload}, dek, 1, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := restoredCopyRecordingID(bundle.ArchiveID, bundle.SnapshotID)
+	root := filepath.Join(t.TempDir(), "copies")
+	open := func() *RestoreCopyStore {
+		s, err := OpenRestoreCopyStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	s.linkPublication = true
+	hidden := filepath.Join(root, restoreCopiesDir, linkedCopyPrefix+id)
+	final := s.copyPath(id)
+	var guarded bool
+	auth.PublishIfAllowed = func(_ context.Context, publish func() error) error {
+		if _, err := s.Get(ctx, id); !errors.Is(err, ErrSnapshotNotFound) {
+			t.Fatal("staged copy visible")
+		}
+		if err := os.Mkdir(final, 0700); err != nil {
+			t.Fatal(err)
+		}
+		guarded = true
+		return publish()
+	}
+	if _, err := s.Restore(ctx, replica, snapshot, bundle, dek, auth); err == nil || !guarded {
+		t.Fatal("concurrent empty destination not protected")
+	}
+	if entries, err := os.ReadDir(final); err != nil || len(entries) != 0 {
+		t.Fatal("existing destination changed")
+	}
+	if err := os.Remove(final); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(hidden, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hidden, "partial"), payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	if _, err := os.Lstat(hidden); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("orphaned plaintext survived restart")
+	}
+	s.linkPublication = true
+	auth.PublishIfAllowed = nil
+	copy, err := s.Restore(ctx, replica, snapshot, bundle, dek, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	body, err := s.ReadPlaylist(ctx, id, copy.PlaybackPlaylist)
+	if err != nil || len(body) == 0 {
+		t.Fatalf("restart: %v", err)
+	}
+	stream, _, err := s.OpenObject(ctx, id, bundle.Objects[0].ObjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(stream)
+	stream.Close()
+	if err != nil || !bytes.Equal(payload, got) {
+		t.Fatal("payload changed")
+	}
+	b, err := os.ReadFile(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(final); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(final, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(ctx, id); err == nil {
+		t.Fatal("detached marker accepted")
+	}
+	if _, err := s.Restore(ctx, replica, snapshot, bundle, dek, auth); err == nil {
+		t.Fatal("invalid marker replaced")
 	}
 }

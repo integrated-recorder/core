@@ -1892,6 +1892,12 @@ func restorePayloadFailure(err error) error {
 // The destination must not exist. Any size, hash, coordinate, key, or tag
 // failure discards staging and leaves no partial plaintext tree.
 func (s *Store) RestoreSnapshot(ctx context.Context, snapshot archivesnapshot.Snapshot, bundle Bundle, dek *cryptoarchive.DEK, destination string, auth Authorization) (RestoreManifest, error) {
+	return s.restoreSnapshot(ctx, snapshot, bundle, dek, destination, auth, false)
+}
+
+// privateStage is only for a new content directory below a still-invisible
+// RestoreCopyStore stage. Its outer publication guard owns visibility.
+func (s *Store) restoreSnapshot(ctx context.Context, snapshot archivesnapshot.Snapshot, bundle Bundle, dek *cryptoarchive.DEK, destination string, auth Authorization, privateStage bool) (RestoreManifest, error) {
 	if s == nil || ctx == nil || dek == nil || destination == "" || !filepath.IsAbs(destination) || filepath.Clean(destination) != destination || archivesnapshot.Verify(snapshot) != nil || validateBundle(snapshot, bundle) != nil {
 		return RestoreManifest{}, ErrInvalid
 	}
@@ -1908,7 +1914,12 @@ func (s *Store) RestoreSnapshot(ctx context.Context, snapshot archivesnapshot.Sn
 	if err != nil || !parentInfo.IsDir() || parentInfo.Mode()&os.ModeSymlink != 0 {
 		return RestoreManifest{}, ErrObjectUnavailable
 	}
-	stage, err := os.MkdirTemp(parent, ".ir-restore-")
+	stage := destination
+	if privateStage {
+		err = os.Mkdir(stage, 0700)
+	} else {
+		stage, err = os.MkdirTemp(parent, ".ir-restore-")
+	}
 	if err != nil {
 		return RestoreManifest{}, ErrObjectUnavailable
 	}
@@ -2000,6 +2011,11 @@ func (s *Store) RestoreSnapshot(ctx context.Context, snapshot archivesnapshot.Sn
 	}
 	if err := syncDirectory(stage); err != nil {
 		return RestoreManifest{}, ErrObjectUnavailable
+	}
+	if privateStage {
+		// The caller syncs the enclosing stage after writing copy metadata.
+		committed = true
+		return manifest, nil
 	}
 	if err := replicationRenameNoReplace(stage, destination); err != nil {
 		if errors.Is(err, os.ErrExist) {

@@ -22,6 +22,7 @@ import (
 
 const (
 	restoreCopiesDir       = "copies"
+	linkedCopyPrefix       = ".linked-restore-v1-"
 	restoreStagePrefix     = ".pending-restore-v1-"
 	restoreCopyLocksDir    = ".copy-locks"
 	restoreCopyMetadata    = "copy.json"
@@ -60,8 +61,9 @@ type restoreCopyFile struct {
 // dedicated private directory. It intentionally has no mutation or deletion
 // API for already-published copies.
 type RestoreCopyStore struct {
-	root       string
-	syncParent func(string) error
+	root            string
+	syncParent      func(string) error
+	linkPublication bool
 }
 
 // OpenRestoreCopyStore opens or creates a dedicated private copy root.
@@ -80,7 +82,11 @@ func OpenRestoreCopyStore(root string) (*RestoreCopyStore, error) {
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0700 {
 		return nil, ErrInvalid
 	}
-	store := &RestoreCopyStore{root: root, syncParent: syncDirectory}
+	linked, err := restoreNeedsLink(root)
+	if err != nil {
+		return nil, ErrObjectUnavailable
+	}
+	store := &RestoreCopyStore{root: root, syncParent: syncDirectory, linkPublication: linked}
 	if err := ensurePrivateDirectories(root, filepath.Join(root, restoreCopiesDir)); err != nil {
 		return nil, err
 	}
@@ -98,6 +104,9 @@ func OpenRestoreCopyStore(root string) (*RestoreCopyStore, error) {
 func (s *RestoreCopyStore) reapInterruptedCopies() error {
 	return s.walkNames(context.Background(), func(name string) error {
 		id, ok := strings.CutPrefix(name, restoreStagePrefix)
+		if !ok {
+			id, ok = strings.CutPrefix(name, linkedCopyPrefix)
+		}
 		if !ok || !validRestoreRecordingID(id) {
 			return nil
 		}
@@ -146,7 +155,20 @@ func (s *RestoreCopyStore) walkNames(ctx context.Context, visit func(string) err
 
 // Caller holds the per-recording writer lock.
 func (s *RestoreCopyStore) discardStage(id string) error {
-	path := filepath.Join(s.root, restoreCopiesDir, restoreStagePrefix+id)
+	if err := discardPrivateStage(filepath.Join(s.root, restoreCopiesDir, restoreStagePrefix+id)); err != nil {
+		return err
+	}
+	// A linked tree is permanent once a recording entry exists. Never
+	// delete it on an ambiguous lookup, including a failed NFS RPC.
+	if _, err := os.Lstat(s.copyPath(id)); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ErrObjectUnavailable
+	}
+	return discardPrivateStage(filepath.Join(s.root, restoreCopiesDir, linkedCopyPrefix+id))
+}
+
+func discardPrivateStage(path string) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -182,7 +204,7 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 		if err := authorize(ctx, auth, snapshot, "archive.restore"); err != nil {
 			return RestoreCopy{}, err
 		}
-		existing, err := s.loadAndVerify(final, recordingID, bundle.ArchiveID, bundle.SnapshotID, snapshot)
+		existing, err := s.loadAndVerify(s.publishedPath(recordingID), recordingID, bundle.ArchiveID, bundle.SnapshotID, snapshot)
 		if err != nil {
 			return RestoreCopy{}, err
 		}
@@ -213,7 +235,11 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 	if err := s.discardStage(recordingID); err != nil {
 		return RestoreCopy{}, err
 	}
-	stage := filepath.Join(s.root, restoreCopiesDir, restoreStagePrefix+recordingID)
+	prefix := restoreStagePrefix
+	if s.linkPublication {
+		prefix = linkedCopyPrefix
+	}
+	stage := filepath.Join(s.root, restoreCopiesDir, prefix+recordingID)
 	if err := os.Mkdir(stage, 0700); err != nil {
 		return RestoreCopy{}, ErrObjectUnavailable
 	}
@@ -228,7 +254,7 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 		}
 	}()
 	contentPath := filepath.Join(stage, "content")
-	content, err := encrypted.RestoreSnapshot(ctx, snapshot, bundle, dek, contentPath, auth)
+	content, err := encrypted.restoreSnapshot(ctx, snapshot, bundle, dek, contentPath, auth, s.linkPublication)
 	if err != nil {
 		return RestoreCopy{}, err
 	}
@@ -255,7 +281,7 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 	if err := writeAtomic(filepath.Join(stage, restoreCopyMetadata), encoded); err != nil {
 		return RestoreCopy{}, err
 	}
-	if err := syncDirectory(stage); err != nil {
+	if err := syncDirectory(stage); err != nil || (s.linkPublication && syncDirectory(filepath.Dir(stage)) != nil) {
 		return RestoreCopy{}, ErrObjectUnavailable
 	}
 	if err := ctx.Err(); err != nil {
@@ -265,20 +291,32 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 	// directory. When the product supplies a publication guard, it performs the
 	// final authority check while holding the authority mutation lock and the
 	// tombstone store lock across the atomic visibility operation.
-	renamed, collided := false, false
+	published, collided := false, false
 	publish := func() error {
 		// Both durable guards may have blocked after staging. Honor cancellation
-		// up to the visibility boundary, then always finish syncing a successful rename.
+		// up to the visibility boundary, then always finish syncing a successful publication.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := replicationRenameNoReplace(stage, final); err != nil {
+		var err error
+		if s.linkPublication {
+			// Linux NFS rejects RENAME_NOREPLACE. LINK publishes one complete
+			// metadata inode atomically and cannot replace any destination.
+			err = os.Link(filepath.Join(stage, restoreCopyMetadata), final)
+			if err != nil && !errors.Is(err, os.ErrExist) {
+				// RPC completion may be ambiguous. Leave cleanup to locked recovery.
+				committed = true
+			}
+		} else {
+			err = replicationRenameNoReplace(stage, final)
+		}
+		if err != nil {
 			collided = errors.Is(err, os.ErrExist)
 			return err
 		}
-		renamed = true
+		published = true
 		// Include the containing-directory durability barrier in the same
-		// tombstone transaction as the visibility rename.
+		// tombstone transaction as the visibility operation.
 		if err := s.syncParent(filepath.Join(s.root, restoreCopiesDir)); err != nil {
 			return ErrObjectUnavailable
 		}
@@ -294,12 +332,15 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 		publishErr = publish()
 	}
 	if err := publishErr; err != nil {
-		if renamed {
+		if published {
 			// The atomic visibility point already happened. Preserve the copy for
 			// a verified retry even if the durability barrier reported failure.
 			committed = true
 		}
 		if collided && errors.Is(err, os.ErrExist) {
+			if s.linkPublication && s.publishedPath(recordingID) == stage {
+				committed = true
+			}
 			return verifyExisting()
 		}
 		if errors.Is(err, ErrRestoreTombstoned) || errors.Is(err, ErrUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -386,7 +427,7 @@ func (s *RestoreCopyStore) Get(ctx context.Context, recordingID string) (Restore
 	if err := ctx.Err(); err != nil {
 		return RestoreCopy{}, err
 	}
-	return s.load(s.copyPath(recordingID), recordingID, "", "", false)
+	return s.load(s.publishedPath(recordingID), recordingID, "", "", false)
 }
 
 // ReadPlaylist returns only a playlist explicitly listed in the immutable
@@ -403,13 +444,13 @@ func (s *RestoreCopyStore) ReadPlaylist(ctx context.Context, recordingID, relati
 	if !allowed || !safeRestoreRelativePath(relativePath) {
 		return nil, ErrInvalid
 	}
-	disk, err := readRestoreCopyMetadata(filepath.Join(s.copyPath(recordingID), restoreCopyMetadata))
+	disk, err := readRestoreCopyMetadata(filepath.Join(s.publishedPath(recordingID), restoreCopyMetadata))
 	if err != nil {
 		return nil, err
 	}
 	for _, playlist := range disk.PlaylistFiles {
 		if playlist.Path == relativePath {
-			return s.readVerifiedFile(filepath.Join(s.copyPath(recordingID), "content", filepath.FromSlash(relativePath)), playlist.Size, playlist.SHA256)
+			return s.readVerifiedFile(filepath.Join(s.publishedPath(recordingID), "content", filepath.FromSlash(relativePath)), playlist.Size, playlist.SHA256)
 		}
 	}
 	return nil, ErrInvalid
@@ -433,7 +474,7 @@ func (s *RestoreCopyStore) OpenObject(ctx context.Context, recordingID, objectID
 		if !safeRestoreRelativePath(object.Path) {
 			return nil, RestoredObject{}, ErrInvalid
 		}
-		file, err := s.openVerifiedFile(filepath.Join(s.copyPath(recordingID), "content", filepath.FromSlash(object.Path)), object.Size, object.SHA256)
+		file, err := s.openVerifiedFile(filepath.Join(s.publishedPath(recordingID), "content", filepath.FromSlash(object.Path)), object.Size, object.SHA256)
 		if err != nil {
 			return nil, RestoredObject{}, err
 		}
@@ -444,6 +485,25 @@ func (s *RestoreCopyStore) OpenObject(ctx context.Context, recordingID, objectID
 
 func (s *RestoreCopyStore) copyPath(recordingID string) string {
 	return filepath.Join(s.root, restoreCopiesDir, recordingID)
+}
+
+// A bare hidden tree is never readable. For NFS the visible name must
+// be the exact hard link to its private copy.json. Legacy directory copies
+// remain readable regardless of the current filesystem.
+func (s *RestoreCopyStore) publishedPath(id string) string {
+	final := s.copyPath(id)
+	info, err := os.Lstat(final)
+	if err == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0600 {
+		dir := filepath.Join(s.root, restoreCopiesDir, linkedCopyPrefix+id)
+		if d, e := os.Lstat(dir); e == nil && d.IsDir() && d.Mode().Perm() == 0700 {
+			meta, e := os.Lstat(filepath.Join(dir, restoreCopyMetadata))
+			if e == nil && meta.Mode().IsRegular() && os.SameFile(info, meta) {
+				return dir
+			}
+		}
+	}
+	// load requires a directory, so an invalid link fails closed.
+	return final
 }
 
 func (s *RestoreCopyStore) loadAndVerify(path, recordingID, archiveID, snapshotID string, snapshot archivesnapshot.Snapshot) (RestoreCopy, error) {

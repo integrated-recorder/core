@@ -96,6 +96,7 @@ M5.21	로컬 복원본은 export와 분리된 read 권한 재검사	YES	YES	PASS
 M5.22	게시 시 Witness 최신성 상실 후 평문 잔존 금지	YES	YES	PASS	-	server.ReplicaRestoreHTTPCreatesReadOnlyByteExactCopyBehindCurrentCapability
 M5.23	전체 순번을 보존하는 다중 트랙 복원 VOD 재생목록	YES	YES	PASS	-	replication.RestoredPlaybackUsesArchiveWideOrdinalsAcrossTracks
 M5.24	NFS 복원 공간 소진 시 미게시·권한 재검사·공간 확보 후 원본 복원	YES	YES	OPEN	-	@nfs-restore
+M5.25	NFS 게시 링크 원자성·경로 충돌·재시작·분리된 메타데이터 거부	YES	YES	PASS	-	replication.LinkedRestorePublication
 M6.01	OwnerSubject 중복 생성과 fork 동결	YES	YES	PASS	-	authority.AuthorityStoreConcurrentInitialCreationFreezesFork
 M6.02	Archive Claim 선행과 영속화	YES	YES	PASS	-	authority.AuthorityStoreRequiresArchiveClaimBeforeGrantAndPersistsClaim
 M6.03	서로 다른 주체의 중복 Claim 직렬화	YES	YES	PASS	-	authority.AuthorityStoreSerializesArchiveClaimsAcrossSubjectsAndStores

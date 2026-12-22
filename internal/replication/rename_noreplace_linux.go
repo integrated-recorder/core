@@ -15,3 +15,11 @@ func replicationRenameNoReplace(oldPath, newPath string) error {
 	}
 	return err
 }
+
+func restoreNeedsLink(root string) (bool, error) {
+	var fs unix.Statfs_t
+	if err := unix.Statfs(root, &fs); err != nil {
+		return false, err
+	}
+	return fs.Type == unix.NFS_SUPER_MAGIC, nil
+}

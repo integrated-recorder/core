@@ -648,6 +648,78 @@ class ReleaseSelectionTests(unittest.TestCase):
                     install.prepare_source(install_dir, {"tag": "v1.2.3"}, "0" * 40, mock.Mock())
 
 
+class DevelopmentInstallerTests(unittest.TestCase):
+    def test_explicit_dev_pin_is_not_a_version_or_branch(self):
+        for invalid in ("", "HEAD", COMMIT[:12], "v0.1.0-rc.12", "x" * 40):
+            with self.assertRaises(install.InstallError):
+                install.development_pin(invalid)
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            install.cli_parser().parse_args(["--dev-commit", COMMIT, "--version", "v0.1.0-rc.12"])
+
+    def test_exact_development_branch_checkout_and_cache(self):
+        with tempfile.TemporaryDirectory() as root:
+            repo = Path(root) / "origin"
+            subprocess.run(["git", "init", "-q", "-b", install.DEV_BRANCH, str(repo)], check=True)
+            def git(*args):
+                return install.git_output(repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", *args)
+            git("commit", "--allow-empty", "-m", "baseline")
+            base = git("rev-parse", "HEAD")
+            git("commit", "--allow-empty", "-m", "later")
+            git("checkout", "-b", "unrelated", base)
+            git("commit", "--allow-empty", "-m", "not on candidate branch")
+            other = git("rev-parse", "HEAD")
+            with mock.patch.object(install, "DEV_BASE", base), mock.patch.object(install, "REPOSITORY_URL", str(repo)):
+                with self.assertRaisesRegex(install.InstallError, "official v0.2 branch"):
+                    install.development_source(Path(root), other)
+                checkout, stamp = install.development_source(Path(root), base)
+                self.assertEqual(stamp, git("show", "-s", "--format=%cI", base))
+                self.assertEqual(install.git_output(checkout, "rev-parse", "HEAD"), base)
+                self.assertEqual(install.development_source(Path(root), base), (checkout, stamp))
+                (checkout / "Dockerfile").write_text("FROM scratch")
+                with self.assertRaisesRegex(install.InstallError, "changed"):
+                    install.development_source(Path(root), base)
+
+    def test_fresh_dev_retry_and_pin_are_separate_from_published_releases(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            target = path / "deployment"
+            common = ["--install-dir", str(target), "--recordings-dir", str(path / "archive")]
+            parse = install.cli_parser().parse_args
+            dev = parse(common + ["--dev-commit", COMMIT])
+            status = {"state": "uninitialized", "auth_disabled": False, "administrator_configured": False}
+            with mock.patch.object(install, "docker_preflight", return_value="amd64"), \
+                 mock.patch.object(install, "network_settings", return_value=("127.0.0.1", 8443)), \
+                 mock.patch.object(install, "bind_port_available", return_value=True), \
+                 mock.patch.object(install, "verify_existing_state_volume"), \
+                 mock.patch.object(install, "docker_existing_installation", return_value=None), \
+                 mock.patch.object(install, "development_source", return_value=(path, BUILD_TIME_GIT)), \
+                 mock.patch.object(install, "prepare_release", side_effect=AssertionError("published path")), \
+                 mock.patch.object(install, "prepare_source", side_effect=AssertionError("tag fetch")), \
+                 mock.patch.object(install, "run"), mock.patch.object(install, "probe_archive_permissions"), \
+                 mock.patch.object(install, "verify_image_labels") as labels, \
+                 mock.patch.object(install, "verify_image_binaries") as binaries, \
+                 mock.patch.object(install, "wait_for_runtime", side_effect=[install.InstallError("fault"), status, status]):
+                with self.assertRaisesRegex(install.InstallError, "fault"):
+                    install.install(dev)
+                pending = install.read_pending(target / "deployment.pending.json")
+                self.assertFalse(pending["release"]["manifest_identity_checked"])
+                self.assertEqual(pending["release"]["version"], "0.2.0-dev.g" + COMMIT)
+                with self.assertRaisesRegex(install.InstallError, "pending"):
+                    install.install(parse(common + ["--upgrade", "--dev-commit", "b" * 40]))
+                for _ in range(2):
+                    install.install(parse(common))
+                    current = install.load_metadata(target / "deployment.json")
+                    self.assertEqual(current["release"], pending["release"])
+                self.assertEqual(labels.call_count, 3)
+                self.assertEqual(binaries.call_count, 3)
+                with self.assertRaisesRegex(install.InstallError, "downgrade"):
+                    install.install(parse(common + ["--upgrade", "--version", "v0.1.0-rc.12"]))
+                current["release"]["commit"] = "b" * 40
+                install.write_metadata(target / "deployment.json", current)
+                with self.assertRaises(install.InstallError):
+                    install.load_metadata(target / "deployment.json")
+
+
 class ComposeAndInstallSafetyTests(unittest.TestCase):
     def test_compose_uses_exact_build_identity_and_separated_persistent_mounts(self):
         config = deployment_config()

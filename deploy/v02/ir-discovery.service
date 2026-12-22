@@ -1,0 +1,22 @@
+[Unit]
+Description=Integrated Recorder Discovery
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ir-discovery
+Group=ir-discovery
+EnvironmentFile=/etc/ir-discovery/service.env
+ExecStart=/usr/local/libexec/ir-discovery-directory
+StateDirectory=ir-discovery
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

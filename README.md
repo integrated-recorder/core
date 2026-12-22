@@ -7,6 +7,8 @@ Integrated Recorder Core는 라이브 스트림의 원본 미디어 세그먼트
 > [!NOTE]
 > 현재 공개 버전은 `v0.1.0-rc.12` prerelease입니다. 설치 스크립트는 공개 stable release가 있으면 stable을 선택하고, 없을 때만 가장 최신 prerelease를 선택합니다.
 
+[v0.2 개발 후보와 Discovery·Witness·TURN 시험 설치](docs/v0.2.0/INSTALL.ko.md)는 별도 SHA를 명시해야 합니다.
+
 ## 빠른 설치
 
 Linux `amd64`/`arm64`, macOS의 Docker Desktop Linux engine, 또는 Docker 통합이 설정된 WSL2에서 설치할 수 있습니다. Docker Engine과 Compose v2.20 이상, Git, Python 3.9 이상이 필요합니다. Docker engine은 현재 host의 로컬 engine이어야 하며, recording 경로도 그 engine에서 볼 수 있어야 합니다.

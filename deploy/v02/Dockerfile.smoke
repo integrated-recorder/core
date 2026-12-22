@@ -1,0 +1,6 @@
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends coturn python3 openssl curl util-linux
+WORKDIR /test
+COPY ir-discovery-directory ir-identity-witness /usr/local/libexec/
+COPY *.env.example *.service configure-turn.py smoke.sh turn-check ./
+CMD ["bash", "smoke.sh"]

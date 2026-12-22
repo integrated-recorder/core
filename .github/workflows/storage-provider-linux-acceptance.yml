@@ -147,6 +147,16 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Check deployment templates and Recorder credentials against local coturn
+        run: |
+          export CGO_ENABLED=0
+          ctx=$(mktemp -d "$RUNNER_TEMP/services.XXXXXXXX")
+          cp deploy/v02/{*.env.example,*.service,configure-turn.py,smoke.sh,Dockerfile.smoke} "$ctx/"
+          go build -o "$ctx/ir-discovery-directory" ./cmd/discovery-directory
+          go build -o "$ctx/ir-identity-witness" ./cmd/identity-witness
+          go build -o "$ctx/turn-check" ./deploy/v02
+          docker build --iidfile "$ctx/image.id" -f "$ctx/Dockerfile.smoke" "$ctx"
+          docker run --rm --network none "$(cat "$ctx/image.id")"
       - name: Compile Linux archive fixture test binary
         env:
           CGO_ENABLED: '0'
@@ -175,6 +185,22 @@ jobs:
           IR_INSTALL_GITHUB_API_TOKEN: ${{ github.token }}
           IR_DOCKER_ARCHIVE_FIXTURE_BINARY: ${{ runner.temp }}/storageprocess-upgrade-fixture.test
         run: python3 scripts/test_storage_provider_linux_acceptance.py RC12ToV020CandidateDockerTests.test_rc12_install_migrates_to_v020_candidate_and_restarts_idempotently -v
+      - name: Install and reopen the exact development SHA on the disposable runner
+        run: |
+          root=$(mktemp -d "$RUNNER_TEMP/ir-fresh.XXXXXXXX")
+          ./scripts/install.sh --dev-commit "$GITHUB_SHA" --install-dir "$root/app" --recordings-dir "$root/archive"
+          ./scripts/install.sh --install-dir "$root/app"
+          python3 - "$root/app/deployment.json" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1]) as f:
+              state = json.load(f)
+          pin = state["release"]
+          assert pin["commit"] == os.environ["GITHUB_SHA"]
+          assert pin["version"] == "0.2.0-dev.g" + pin["commit"]
+          assert not pin["manifest_identity_checked"] and state["owner_setup_required"]
+          assert state["setup_state"] == "uninitialized"
+          PY
+          docker compose --project-name integrated-recorder -f "$root/app/compose.yaml" stop archiver
 
   diagnostic-image:
     name: Diagnostic image and safe failure stages

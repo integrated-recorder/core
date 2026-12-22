@@ -7,6 +7,8 @@ Integrated Recorder Core is the runtime that preserves original live-stream medi
 > [!NOTE]
 > The current public version is the `v0.1.0-rc.12` prerelease. The installer selects a published stable release when one exists, and otherwise selects the newest published prerelease.
 
+[v0.2 development builds and Discovery, Witness and TURN setup (Korean)](docs/v0.2.0/INSTALL.ko.md) require an explicit development SHA.
+
 ## Quick install
 
 Supported targets are Linux `amd64`/`arm64`, Docker Desktop's local Linux engine on macOS, and WSL2 with Docker integration enabled. Install Docker Engine with Compose v2.20 or newer, Git, and Python 3.9 or newer. The Docker engine must be local to the host and able to access the recording directory.

@@ -30,6 +30,9 @@ from typing import Any, Callable, Iterable
 REPOSITORY = "integrated-recorder/core"
 REPOSITORY_URL = "https://github.com/integrated-recorder/core.git"
 REPOSITORY_SOURCE = "https://github.com/integrated-recorder/core"
+DEV_BRANCH = "feat/v0.2-m0-foundation"
+DEV_BASE = "bcb21fdecc3570d0f984df17729fb0d05f279ac2"
+DEV_PREFIX = "v0.2.0-dev.g"
 API_ROOT = "https://api.github.com/repos/integrated-recorder/core"
 COMPOSE_PROJECT = "integrated-recorder"
 STATE_VOLUME = "integrated-recorder_application-state"
@@ -865,6 +868,41 @@ def git_output(source: Path, *args: str) -> str:
     return run(["git", "-C", str(source), *args]).stdout.strip()
 
 
+def development_pin(commit: str) -> str:
+    if not COMMIT_SHA.fullmatch(commit):
+        raise InstallError("--dev-commit requires a full lowercase 40-digit Git SHA.")
+    # Local deployment identifier only. Never resolve this as a published tag.
+    return DEV_PREFIX + commit
+
+
+def development_source(install_dir: Path, commit: str) -> tuple[Path, str]:
+    """Fetch only official branch history and detach at the explicitly chosen SHA."""
+    development_pin(commit)
+    target = install_dir / ("dev-" + commit)
+    with tempfile.TemporaryDirectory(dir=install_dir) as tmp:
+        cached = target.exists()
+        source = target if cached else Path(tmp) / "checkout"
+        if not cached:
+            run(["git", "clone", "--no-checkout", "--filter=blob:none", "--single-branch",
+                 "--no-tags", "--branch", DEV_BRANCH, REPOSITORY_URL, str(source)])
+        if (source.is_symlink() or not (source / ".git").is_dir()
+                or git_output(source, "remote", "get-url", "origin") != REPOSITORY_URL):
+            raise InstallError("Unexpected development checkout origin.")
+        for base, tip in ((DEV_BASE, commit), (commit, f"refs/remotes/origin/{DEV_BRANCH}")):
+            if run(["git", "-C", str(source), "merge-base", "--is-ancestor", base, tip], check=False).returncode:
+                raise InstallError("Development SHA must be on the official v0.2 branch at or after its acceptance baseline.")
+        if not cached:
+            git_output(source, "checkout", "--detach", commit)
+        if (git_output(source, "rev-parse", "HEAD") != commit
+                or git_output(source, "status", "--porcelain", "--ignored", "--untracked-files=all")):
+            raise InstallError("Development checkout changed; refusing to build.")
+        timestamp = git_output(source, "show", "-s", "--format=%cI", commit)
+        parse_timestamp(timestamp)
+        if not cached:
+            os.replace(source, target)
+    return target, timestamp
+
+
 def prepare_source(install_dir: Path, release: dict[str, Any], commit: str, api: GitHub) -> tuple[Path, str]:
     source_dir = install_dir / "source" / commit
     if source_dir.exists():
@@ -964,6 +1002,14 @@ def load_metadata(path: Path) -> dict[str, Any] | None:
         validate_release_tag(release["tag"])
         if release["version"] != release["tag"][1:] or not COMMIT_SHA.fullmatch(release["commit"]):
             raise ValueError
+        if release["tag"].startswith(DEV_PREFIX) or "development_branch" in release:
+            if (release.get("development_branch") != DEV_BRANCH
+                    or release["tag"] != development_pin(release["commit"])
+                    or release.get("source") != REPOSITORY_SOURCE
+                    or release["channel"] != "prerelease"
+                    or release.get("manifest_identity_checked") is not False
+                    or release.get("manifest_signature_independently_verified") is not False):
+                raise ValueError
         if release["channel"] not in ("stable", "prerelease"):
             raise ValueError
     except (KeyError, TypeError, ValueError):
@@ -1374,10 +1420,12 @@ def validate_existing_recording_path(metadata: dict[str, Any], requested: Path |
 
 def cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build and run the official Integrated Recorder release as an isolated local Docker Compose project."
+        description="Install a published release or explicitly pinned development build in local Docker Compose."
     )
     parser.add_argument("--recordings-dir", help="absolute host directory for canonical recording archives")
-    parser.add_argument("--version", help="pin a published official release tag, for example v0.1.0-rc.8")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--dev-commit", metavar="SHA", help="explicit unsigned v0.2 development build from the official development branch (full SHA)")
+    selection.add_argument("--version", help="pin a published official release tag, for example v0.1.0-rc.8")
     parser.add_argument("--port", type=int, help="application host port (default: 8080 if free, otherwise an available port)")
     parser.add_argument("--bind", help="explicit host interface IPv4/IPv6 address (default: 127.0.0.1)")
     parser.add_argument("--https-port", type=int, help="host port mapped to Runtime Host HTTPS (default: 8443 if free)")
@@ -1430,10 +1478,21 @@ def install(args: argparse.Namespace) -> None:
     if pending and selected_network != pending.get("identity_network", {}):
         raise InstallError("Finish the pending installation before changing identity trust settings.")
 
+    dev_commit = args.dev_commit
+    requested_pin = development_pin(dev_commit) if dev_commit is not None else args.version
+    if args.version and args.version.startswith(DEV_PREFIX):
+        raise InstallError("Use --dev-commit for development builds.")
+    if pending and requested_pin and pending["release"]["tag"] != requested_pin and (
+        dev_commit or pending["release"].get("development_branch")
+    ):
+        raise InstallError("Resume the pending deployment before switching builds.")
+    if current and current["release"].get("development_branch") and not pending and args.upgrade and not dev_commit:
+        raise InstallError("A development upgrade requires --dev-commit. Do not downgrade its state to RC12.")
+
     policy, stored_release = pinned_release_decision(
         current.get("release") if current else None,
         pending.get("release") if pending else None,
-        args.version,
+        requested_pin,
         bool(args.upgrade),
     )
     architecture = docker_preflight()
@@ -1446,8 +1505,7 @@ def install(args: argparse.Namespace) -> None:
             raise InstallError(f"An existing Runtime Host Docker installation was detected ({existing}); no volume or container was changed.")
 
     api = GitHub()
-    selected_release: dict[str, Any] | None = None
-    manifest: dict[str, Any] | None = None
+    development = False
     if policy in ("preserve-current", "resume-pending") and stored_release:
         release_identity = dict(stored_release)
         if release_identity.get("architecture_manifest") != architecture:
@@ -1462,8 +1520,18 @@ def install(args: argparse.Namespace) -> None:
         build_time = release_identity["build_time"]
         channel = release_identity["channel"]
         version = release_identity["version"]
+        if release_identity.get("development_branch"):
+            development = True
         release_identity.setdefault("manifest_identity_checked", True)
         release_identity.setdefault("manifest_signature_independently_verified", False)
+    elif dev_commit:
+        commit = dev_commit
+        tag = development_pin(commit)
+        version = tag[1:]
+        channel = "prerelease"
+        development = True
+        build_time = None
+        release_identity = {"manifest_identity_checked": False}
     else:
         selected_release, commit, build_time, release_identity = prepare_release(api, architecture, args.version)
         tag = selected_release["tag_name"]
@@ -1489,9 +1557,16 @@ def install(args: argparse.Namespace) -> None:
     )
 
     archive_created = ensure_archive_dir(archive)
-    source_dir, local_build_time = prepare_source(install_dir, {"tag": tag}, commit, api)
-    if parse_timestamp(local_build_time) != parse_timestamp(build_time):
-        raise InstallError("The fetched tag's Git committer time differs from official commit metadata.")
+    if development:
+        source_dir, local_build_time = development_source(install_dir, commit)
+        if current and current["release"].get("development_branch"):
+            old = current["release"]["commit"]
+            if old != commit and run(["git", "-C", str(source_dir), "merge-base", "--is-ancestor", old, commit], check=False).returncode:
+                raise InstallError("Development updates must move forward on the same branch.")
+    else:
+        source_dir, local_build_time = prepare_source(install_dir, {"tag": tag}, commit, api)
+    if (not development or stored_release) and parse_timestamp(local_build_time) != parse_timestamp(build_time):
+        raise InstallError("Git committer time differs from pinned commit metadata.")
     # Use Git's exact %cI representation, matching the official release job.
     build_time = local_build_time
     release_identity["build_time"] = build_time
@@ -1507,6 +1582,9 @@ def install(args: argparse.Namespace) -> None:
         "manifest_identity_checked": bool(release_identity.get("manifest_identity_checked")),
         "manifest_signature_independently_verified": False,
     }
+    if development:
+        release_data["development_branch"] = DEV_BRANCH
+        print(f"Development build {commit}: not a published or signed release.", file=sys.stderr)
     bundle_upgrade_from = None
     if policy in ("resume-pending", "select-upgrade"):
         if pending and isinstance(pending.get("bundle_upgrade_from"), dict):
@@ -1612,7 +1690,10 @@ def print_install_result(install_dir: Path, metadata: dict[str, Any]) -> None:
     https_url = f"https://{display_host}:{metadata.get('https_port', CONTAINER_HTTPS_PORT)}/"
     bind_description = f"{bind}:{metadata['port']} (HTTP), {bind}:{metadata.get('https_port', CONTAINER_HTTPS_PORT)} (HTTPS; enable in Web UI)"
     print("Integrated Recorder is running.")
-    print(f"Release: {release['tag']} ({release['channel']})")
+    if release.get("development_branch"):
+        print(f"Development build: {release['version']} (unsigned, not published)")
+    else:
+        print(f"Release: {release['tag']} ({release['channel']})")
     print(f"Source commit: {release['commit']}")
     print(f"Docker image: {metadata['image']}")
     print(f"Application state: Docker volume {metadata['state_volume']} mounted at /data")

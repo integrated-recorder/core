@@ -1773,19 +1773,10 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
         candidate_commit = subprocess.run(
             ["git", "rev-parse", "HEAD"], check=True, text=True, stdout=subprocess.PIPE,
         ).stdout.strip()
-        candidate_time = subprocess.run(
-            ["git", "show", "-s", "--format=%cI", candidate_commit], check=True, text=True,
-            stdout=subprocess.PIPE,
-        ).stdout.strip()
         if not re.fullmatch(r"[0-9a-f]{40}", candidate_commit) or candidate_commit == RC12_COMMIT:
             self.fail("candidate image must have a distinct, exact source commit")
-        version = "0.2.0-dev." + candidate_commit[:12]
-        tag = "v" + version
-        selected = {"tag_name": tag, "prerelease": True, "draft": False}
-        identity = {
-            "channel": "prerelease", "manifest_identity_checked": False,
-            "manifest_signature_independently_verified": False,
-        }
+        tag = "v0.2.0-dev.g" + candidate_commit
+        version = tag[1:]
         project = "ir-rc12-v020-" + uuid.uuid4().hex[:12]
         volume = project + "-state"
         with tempfile.TemporaryDirectory(prefix="ir rc12 v020 acceptance ", ignore_cleanup_errors=True) as temp:
@@ -1799,7 +1790,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 "--version", RC12_TAG,
             ])
             args_candidate = install.cli_parser().parse_args([
-                "--install-dir", str(install_dir), "--upgrade", "--version", tag,
+                "--install-dir", str(install_dir), "--upgrade", "--dev-commit", candidate_commit,
             ])
 
             # No reachable external authority is required for local operation.
@@ -1840,15 +1831,6 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                 ):
                     value = docker(["exec", container_id, "printenv", key]).stdout.strip()
                     self.assertEqual(json.loads(value) if isinstance(expected, dict) else value, expected)
-
-            def install_candidate():
-                with mock.patch.object(
-                    install, "prepare_release",
-                    return_value=(selected, candidate_commit, candidate_time, identity),
-                ), mock.patch.object(
-                    install, "prepare_source", return_value=(Path.cwd().resolve(), candidate_time),
-                ):
-                    install.install(args_candidate)
 
             with mock.patch.object(install, "COMPOSE_PROJECT", project), mock.patch.object(install, "STATE_VOLUME", volume):
                 try:
@@ -1928,7 +1910,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                         side_effect=install.InstallError("RC12 migration verification fault"),
                     ), mock.patch.object(install, "run", side_effect=observe_replacement):
                         with self.assertRaisesRegex(install.InstallError, "RC12 migration verification fault"):
-                            install_candidate()
+                            install.install(args_candidate)
                     pending = install.read_pending(install_dir / "deployment.pending.json")
                     self.assertIsNotNone(pending)
                     self.assertTrue(pending["compose_started"])
@@ -1994,14 +1976,14 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
 
                     # An unversioned retry must resume the exact active candidate,
                     # even if a newer release is now available.
-                    with mock.patch.object(args_candidate, "version", None), mock.patch.object(
+                    with mock.patch.object(args_candidate, "dev_commit", None), mock.patch.object(
                         install, "prepare_release", side_effect=AssertionError("retry re-selected the release"),
-                    ), mock.patch.object(
-                        install, "prepare_source", return_value=(Path.cwd().resolve(), candidate_time),
                     ):
                         install.install(args_candidate)
                     candidate_metadata = install.load_metadata(install_dir / "deployment.json")
                     self.assertIsNone(install.read_pending(install_dir / "deployment.pending.json"))
+                    self.assertFalse(candidate_metadata["release"]["manifest_identity_checked"])
+                    self.assertEqual(candidate_metadata["release"]["development_branch"], install.DEV_BRANCH)
                     self.assertEqual(candidate_metadata["release"]["version"], version)
                     self.assertEqual(candidate_metadata["release"]["commit"], candidate_commit)
                     candidate_container = compose_container(install_dir)
@@ -2061,7 +2043,7 @@ class RC12ToV020CandidateDockerTests(unittest.TestCase):
                     self.check_provider_quota(port, owner_cookie, "1048576", "0")
                     # Re-running the same pinned upgrade and recreating the
                     # container must not stage duplicate generations or rotate pins.
-                    install_candidate()
+                    install.install(args_candidate)
                     install.run(install.compose_command(
                         install_dir / "compose.yaml", "up", "-d", "--no-build", "--force-recreate",
                         "--wait", "--wait-timeout", "180", "archiver",

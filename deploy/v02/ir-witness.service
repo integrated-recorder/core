@@ -1,0 +1,22 @@
+[Unit]
+Description=Integrated Recorder Identity Witness
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ir-witness
+Group=ir-witness
+EnvironmentFile=/etc/ir-witness/service.env
+ExecStart=/usr/local/libexec/ir-identity-witness
+StateDirectory=ir-witness
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

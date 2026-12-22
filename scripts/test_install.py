@@ -727,9 +727,11 @@ class ComposeAndInstallSafetyTests(unittest.TestCase):
         config = deployment_config()
         mounts = [{"Destination": "/data", "Name": install.STATE_VOLUME},
                   {"Destination": "/data/recordings", "Type": "volume", "Name": "live-nfs", "RW": True}]
+        ports = {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18080"}],
+                 "8443/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8443"}]}
         def discover():
             with mock.patch.object(install, "run", side_effect=[
-                mock.Mock(stdout=value) for value in ("abc", json.dumps(mounts), "live-nfs")]):
+                mock.Mock(stdout=value) for value in ("abc", json.dumps(mounts), json.dumps(ports), "live-nfs")]):
                 return install.existing_archive_volume(config, None)
         self.assertEqual(discover(), "live-nfs")
         config["recordings_volume"] = "live-nfs"
@@ -739,7 +741,12 @@ class ComposeAndInstallSafetyTests(unittest.TestCase):
             self.assertIn("external: true", rendered)
             self.assertIn('name: "live-nfs"', rendered)
             self.assertNotIn(config["recordings_dir"], rendered)
+        ports["8080/tcp"][0]["HostIp"] = "0.0.0.0"
+        with self.assertRaisesRegex(install.InstallError, "bindings"):
+            discover()
+        ports["8080/tcp"][0]["HostIp"] = "127.0.0.1"
         for change in ({"Name": "replacement"}, {"Type": "bind"}, {"RW": False}):
+            mounts[1] = dict(Type="volume", Name="live-nfs", RW=True, Destination="/data/recordings")
             mounts[1].update(change)
             with self.assertRaises(install.InstallError):
                 discover()
@@ -749,7 +756,9 @@ class ComposeAndInstallSafetyTests(unittest.TestCase):
         self.assertNotIn("IR_DEVELOPMENT_UPDATES", install.render_compose(config))
         with tempfile.TemporaryDirectory() as root:
             public = Path(root) / "public.json"
-            args = install.cli_parser().parse_args(["--dev-update-dir", root, "--dev-trust-file", str(public)])
+            inbox = Path(root) / "inbox"
+            inbox.mkdir()
+            args = install.cli_parser().parse_args(["--dev-update-dir", str(inbox), "--dev-trust-file", str(public)])
             key = {"key_id": "dev-test", "public_key_base64": base64.b64encode(os.urandom(32)).decode()}
             public.write_text(json.dumps([key]))
             config["dev_updates"] = install.dev_update_settings(args, None, True)

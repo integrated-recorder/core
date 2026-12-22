@@ -529,6 +529,18 @@ def existing_archive_volume(current, pending) -> str | None:
         name = archive.get("Name")
         if archive.get("Type") != "volume" or not name or (saved and name != saved):
             raise InstallError("Cannot identify the pinned archive volume.")
+        # An override might also have changed public listeners. Never silently
+        # expose a private deployment on the installer's old bind address.
+        ports = json.loads(run(["docker", "inspect", "--format", "{{json .HostConfig.PortBindings}}", ids[0]]).stdout)
+        def matches(meta):
+            if not meta:
+                return False
+            addr = meta.get("bind", "127.0.0.1")
+            expected = {f"{p}/tcp": [{"HostIp": addr, "HostPort": str(meta.get(key, p))}]
+                        for p, key in ((CONTAINER_HTTP_PORT, "port"), (CONTAINER_HTTPS_PORT, "https_port"))}
+            return ports == expected
+        if not matches(current) and not matches(pending):
+            raise InstallError("Existing Compose port bindings differ from installer metadata; no listeners changed.")
         saved = name
     elif not saved:
         raise InstallError("No archiver container to confirm the previous archive mount. Start the original Compose project first.")
@@ -567,8 +579,12 @@ def dev_update_settings(args, prior, development):
         if previous and previous != config:
             raise InstallError("Existing development trust or inbox cannot be replaced during upgrade.")
         previous = config
-    if not Path(previous["directory"]).is_dir():
+    inbox = Path(previous["directory"])
+    if not inbox.is_dir() or inbox.resolve() != inbox:
         raise InstallError("The development update inbox must already exist.")
+    if any(not COMMIT_SHA.fullmatch(item.name) or item.is_symlink() or not item.is_dir()
+           for item in inbox.iterdir()):
+        raise InstallError("Use a dedicated inbox containing only development SHA directories.")
     return previous
 
 

@@ -76,5 +76,5 @@ class StableWebTest(unittest.TestCase):
     def test_installer_cannot_erase_transition_trust(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "compose.before-stable-0.2.0.yaml").touch()
-            with self.assertRaisesRegex(install.InstallError, "Stable web transition"):
+            with self.assertRaisesRegex(install.InstallError, "stable web transition"):
                 install.install(install.cli_parser().parse_args(["--install-dir", tmp]))

@@ -340,7 +340,7 @@ func (c *updateController) beginPluginOperation(ctx context.Context) (context.Co
 	if ctx == nil {
 		return nil, nil, httpapi.NewControllerError("internal_error")
 	}
-	operationCtx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+	operationCtx, cancel := context.WithTimeout(ctx, c.startupOperationTimeout())
 	if c.installation == nil || c.installation.Snapshot().State != installation.StateReady {
 		cancel()
 		return nil, nil, httpapi.NewControllerError("installation_incomplete")
@@ -583,7 +583,7 @@ func (c *updateController) reconcileRegistryPluginsAutomatically(ctx context.Con
 		}
 		c.setPluginAutoUpdateState("updating", "", &checkedAt, nil)
 		slog.Info("plugin_auto_update_started", "plugin_id", candidate.ID, "plugin_type", candidate.Type, "from_version", candidate.InstalledVersion, "to_version", candidate.AvailableVersion)
-		operationCtx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+		operationCtx, cancel := context.WithTimeout(ctx, c.startupOperationTimeout())
 		var updateErr error
 		if candidate.Type == pluginregistry.TypeStorage {
 			_, updateErr = c.installStoragePluginLocked(operationCtx, candidate.ID, true)
@@ -661,7 +661,7 @@ func startPeriodicPluginAutoUpdateReconciliation(ctx context.Context, store *ins
 		return done
 	}
 	return startPeriodicPluginAutoUpdateWorker(ctx, store, controller.pluginAutoUpdateWake, interval, jitter, func(callCtx context.Context) bool {
-		callCtx, cancel := context.WithTimeout(callCtx, controller.operationTimeout)
+		callCtx, cancel := context.WithTimeout(callCtx, controller.startupOperationTimeout())
 		defer cancel()
 		return controller.reconcileRegistryPluginsAutomatically(callCtx)
 	})

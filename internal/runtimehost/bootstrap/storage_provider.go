@@ -840,3 +840,10 @@ func pluginregistryIDValid(id string) bool {
 	}
 	return true
 }
+
+func compatibleLocalUpgrade(old, next storagecatalog.Set, instance string) bool {
+	return instance == storagecatalog.LegacyStorageInstanceID("local") &&
+		old.Artifact.ID == "local" && next.Artifact.ID == "local" &&
+		old.EffectiveAttestation().Provenance == plugintrust.Bundled && next.EffectiveAttestation().Provenance == plugintrust.Bundled &&
+		len(old.Config.Values["root"]) > 0 && reflect.DeepEqual(old.Config, next.Config)
+}

@@ -45,6 +45,16 @@ const (
 	handoverMigrationQueueCapacity  = 8
 )
 
+// startupOperationTimeout reserves the Engine readiness budget in addition to
+// the normal operation budget for Control startup and activation.
+func (c *updateController) startupOperationTimeout() time.Duration {
+	wait := c.config.EngineReadyWait
+	if wait <= 0 {
+		wait = defaultEngineWait
+	}
+	return c.operationTimeout + wait
+}
+
 type updateSupervisor interface {
 	Snapshot() supervisor.Snapshot
 	StartEngine(context.Context, supervisor.ProcessSpec) error
@@ -446,7 +456,7 @@ func (c *updateController) Activate(ctx context.Context) (httpapi.Status, error)
 	if !c.archiveCompatibleWithRuntime(installed.Manifest) {
 		return httpapi.Status{}, c.fail("release_incompatible")
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.startupOperationTimeout())
 	defer cancel()
 	attachment, err := c.startEngine(ctx, candidate.ID, installed.Directory, installed.Manifest, installed.ArtifactPaths)
 	if err != nil {
@@ -519,7 +529,7 @@ func (c *updateController) Rollback(ctx context.Context) (httpapi.Status, error)
 	if previousID == "" || !exists || previous.State != generation.StateDraining {
 		return httpapi.Status{}, httpapi.NewControllerError("rollback_unavailable")
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.startupOperationTimeout())
 	defer cancel()
 	installed, _, err := c.loadGeneration(previous)
 	if err != nil {
@@ -611,7 +621,7 @@ func (c *updateController) ReconcileAdapters(ctx context.Context) (httpapi.Adapt
 	if ctx == nil {
 		return httpapi.AdapterReconcileResult{}, httpapi.NewControllerError("internal_error")
 	}
-	operationCtx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+	operationCtx, cancel := context.WithTimeout(ctx, c.startupOperationTimeout())
 	defer cancel()
 	result, _, err := c.reconcileAdapters(operationCtx, true)
 	return result, err
@@ -722,7 +732,7 @@ func (c *updateController) reconcileAdaptersWithGate(ctx context.Context, wait, 
 		c.failCandidate(ctx, genID)
 		return httpapi.AdapterReconcileResult{State: "failed", ActiveAdapterCount: activeCount, FailureCode: "candidate_not_ready"}, true, nil
 	}
-	operationCtx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+	operationCtx, cancel := context.WithTimeout(ctx, c.startupOperationTimeout())
 	defer cancel()
 	attachment, err := c.startEngine(operationCtx, genID, directory, manifest, paths)
 	if err == nil {

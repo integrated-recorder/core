@@ -17,6 +17,21 @@ import install
 COMMIT = "0547bd128ec309d281100bc1f3a45f35c233b00b"
 BUILD_TIME_API = "2025-04-05T06:07:08Z"
 BUILD_TIME_GIT = "2025-04-05T06:07:08+00:00"
+IMAGE_ID = "sha256:" + "a" * 64
+
+
+def docker_identity_result(argv):
+    if argv[0:3] == ["docker", "image", "inspect"] and "{{.Id}}" in argv:
+        return subprocess.CompletedProcess(argv, 0, IMAGE_ID, "")
+    if argv[0:2] == ["docker", "compose"] and "ps" in argv:
+        return subprocess.CompletedProcess(argv, 0, "container", "")
+    if argv[0:2] == ["docker", "inspect"] and "{{.Image}}" in argv:
+        return subprocess.CompletedProcess(argv, 0, IMAGE_ID, "")
+    return None
+
+
+def identity_run(argv, **kwargs):
+    return docker_identity_result(argv) or subprocess.CompletedProcess(argv, 0, "", "")
 
 
 def release(tag="v1.2.3", prerelease=False, published="2025-01-01T00:00:00Z", draft=False):
@@ -331,9 +346,10 @@ class ReleaseSelectionTests(unittest.TestCase):
 
                 def fake_run(argv, **kwargs):
                     run_calls.append(list(argv))
-                    return subprocess.CompletedProcess(argv, 0, "", "")
+                    return identity_run(argv, **kwargs)
 
                 with mock.patch.object(install, "docker_preflight", return_value="amd64"), \
+                     mock.patch.object(install, "live_rollback_image", return_value=IMAGE_ID), \
                      mock.patch.object(install, "existing_archive_volume", return_value=None), \
                      mock.patch.object(install, "verify_existing_state_volume"), \
                      mock.patch.object(install, "prepare_source", return_value=(source, BUILD_TIME_GIT)) as prepare, \
@@ -697,7 +713,8 @@ class DevelopmentInstallerTests(unittest.TestCase):
                  mock.patch.object(install, "development_source", return_value=(path, BUILD_TIME_GIT)), \
                  mock.patch.object(install, "prepare_release", side_effect=AssertionError("published path")), \
                  mock.patch.object(install, "prepare_source", side_effect=AssertionError("tag fetch")), \
-                 mock.patch.object(install, "run"), mock.patch.object(install, "probe_archive_permissions"), \
+                 mock.patch.object(install, "live_rollback_image", return_value=IMAGE_ID), \
+                 mock.patch.object(install, "run", side_effect=identity_run), mock.patch.object(install, "probe_archive_permissions"), \
                  mock.patch.object(install, "verify_image_labels") as labels, \
                  mock.patch.object(install, "verify_image_binaries") as binaries, \
                  mock.patch.object(install, "wait_for_runtime", side_effect=[install.InstallError("fault"), status, status]):
@@ -723,6 +740,41 @@ class DevelopmentInstallerTests(unittest.TestCase):
 
 
 class ComposeAndInstallSafetyTests(unittest.TestCase):
+    def test_live_image_identity_is_captured_and_drift_is_rejected(self):
+        current = {"image": "localhost/integrated-recorder-core:" + COMMIT}
+        def results(image_id=IMAGE_ID, tagged=IMAGE_ID, configured=None):
+            return [subprocess.CompletedProcess([], 0, value, "") for value in (
+                "container", json.dumps(image_id), json.dumps(configured or current["image"]), tagged)]
+        with mock.patch.object(install, "run", side_effect=results()):
+            self.assertEqual(install.live_rollback_image(Path("/unused"), current), IMAGE_ID)
+        with mock.patch.object(install, "run", side_effect=results(tagged="sha256:" + "b" * 64)):
+            with self.assertRaisesRegex(install.InstallError, "tag has moved"):
+                install.live_rollback_image(Path("/unused"), current)
+        with mock.patch.object(install, "run", side_effect=results(tagged="sha256:" + "b" * 64)), \
+             mock.patch.object(install, "verify_image_labels") as labels, \
+             mock.patch.object(install, "verify_image_binaries") as binaries:
+            current["release"] = deployment_config()["release"]
+            self.assertEqual(install.live_rollback_image(Path("/unused"), current, expected_id=IMAGE_ID), IMAGE_ID)
+            labels.assert_called_once_with(IMAGE_ID, current["release"])
+            binaries.assert_called_once_with(IMAGE_ID, current["release"])
+        with mock.patch.object(install, "run", side_effect=results()):
+            with self.assertRaisesRegex(install.InstallError, "live image differs"):
+                install.live_rollback_image(Path("/unused"), current, expected_id="sha256:" + "b" * 64)
+        pending = {"rollback_image_id": IMAGE_ID, "candidate_image_id": "sha256:" + "b" * 64,
+                   "image": "candidate"}
+        with mock.patch.object(install, "run", side_effect=results(
+                image_id=pending["candidate_image_id"], configured="candidate")):
+            self.assertEqual(install.live_rollback_image(Path("/unused"), current, pending), IMAGE_ID)
+
+    def test_bundled_local_opt_in_requires_explicit_transition(self):
+        cfg = deployment_config(version="0.2.1")
+        cfg["upgrade_bundled_local"] = True
+        self.assertNotIn("IR_UPGRADE_BUNDLED_LOCAL", install.render_compose(cfg))
+        cfg["bundle_upgrade_from"] = {"version": "0.2.0", "commit": COMMIT}
+        self.assertIn('IR_UPGRADE_BUNDLED_LOCAL: "1"', install.render_compose(cfg))
+        cfg.pop("upgrade_bundled_local")
+        self.assertNotIn("IR_UPGRADE_BUNDLED_LOCAL", install.render_compose(cfg))
+
     def test_preserve_named_archive_and_reject_volume_switch(self):
         config = deployment_config()
         mounts = [{"Destination": "/data", "Name": install.STATE_VOLUME},
@@ -907,6 +959,9 @@ class ComposeAndInstallSafetyTests(unittest.TestCase):
 
             def fake_run(argv, **kwargs):
                 nonlocal inspect_attempts
+                identity = docker_identity_result(argv)
+                if identity:
+                    return identity
                 if argv[1:3] == ["image", "inspect"]:
                     inspect_attempts += 1
                     labels = failure_labels if inspect_attempts == 1 else image_labels
@@ -1016,7 +1071,7 @@ class ComposeAndInstallSafetyTests(unittest.TestCase):
                  mock.patch.object(install, "candidate_generation_state", return_value="uncommitted"), \
                  mock.patch.object(install, "wait_for_runtime", readiness) as wait_runtime, \
                  mock.patch.object(install, "bind_port_available", return_value=True), \
-                 mock.patch.object(install, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                 mock.patch.object(install, "run", side_effect=identity_run):
                 with self.assertRaisesRegex(install.InstallError, "100.78.57.60"):
                     install.install(args)
 
@@ -1048,8 +1103,10 @@ class ComposeAndInstallSafetyTests(unittest.TestCase):
             verify_volume.assert_called_with(True)
             wait_runtime.assert_has_calls([
                 mock.call(18080, mock.ANY, bind="100.78.57.60",
+                          timeout=install.COMPOSE_WAIT_SECONDS,
                           compose_file=install_dir.resolve() / "compose.pending.yaml", https_port=18443),
                 mock.call(18080, mock.ANY, bind="100.78.57.60",
+                          timeout=install.COMPOSE_WAIT_SECONDS,
                           compose_file=install_dir.resolve() / "compose.pending.yaml", https_port=18443),
             ])
             self.assertIsNone(install.read_pending(pending_path))

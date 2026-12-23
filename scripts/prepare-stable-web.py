@@ -162,7 +162,7 @@ def prepare(root):
     print("Prepared stable", VERSION, COMMIT, "without restarting any container.")
     print("After backups and stopping recordings, run:")
     print(shlex.join(command + ["up", "-d", "--no-deps", "--no-build", "--pull", "never",
-                                "--wait", "--wait-timeout", "180", "archiver"]))
+                                "--wait", "--wait-timeout", str(install.COMPOSE_WAIT_SECONDS), "archiver"]))
     print("Then open /system/updates and check, stage and activate the verified release.")
 
 

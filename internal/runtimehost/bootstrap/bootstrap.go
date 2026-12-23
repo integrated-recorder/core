@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -55,6 +56,8 @@ const (
 	defaultAdapterDirs       = "/external-adapters"
 	defaultPluginRegistryURL = pluginregistry.OfficialCatalogV3URL
 	defaultControlWait       = 45 * time.Second
+	defaultEngineWait        = 600 * time.Second
+	maxEngineWait            = 1800 * time.Second
 	controlPrepareWait       = 2 * time.Minute
 	defaultCloseWait         = 20 * time.Second
 	maxControlTrustBytes     = 64 << 10
@@ -89,6 +92,7 @@ type Config struct {
 	// a legacy image-bundled generation from a signed release without changing
 	// or reinterpreting the immutable generation record.
 	BundleUpgradeFrom            buildinfo.Info
+	UpgradeBundledLocal          bool
 	StorageLocalBinary           string
 	BundledHLSBinary             string
 	ListenAddr                   string
@@ -123,6 +127,7 @@ type Config struct {
 	// it is still verified against TrustedReleaseKeys before installation.
 	ReleaseBundleDir   string
 	DevelopmentUpdates bool
+	EngineReadyWait    time.Duration
 	ControlReadyWait   time.Duration
 	ShutdownTimeout    time.Duration
 }
@@ -131,7 +136,7 @@ func DefaultConfig() Config {
 	return Config{
 		DataDir: defaultDataDir, BundleDir: defaultBundleDir, StorageLocalBinary: defaultStorageLocalBinary, BundledHLSBinary: defaultBundledHLSBinary,
 		ListenAddr: defaultListenAddr, HTTPPublicPort: defaultHTTPPublicPort, HTTPSListenAddr: defaultHTTPSListenAddr, HTTPSPublicPort: defaultHTTPSPublicPort, AdapterDirs: defaultAdapterDirs, PluginRegistryURL: defaultPluginRegistryURL,
-		ControlReadyWait: defaultControlWait, ShutdownTimeout: defaultCloseWait,
+		EngineReadyWait: defaultEngineWait, ControlReadyWait: defaultControlWait, ShutdownTimeout: defaultCloseWait,
 		PluginAutoUpdateInterval: defaultPluginAutoUpdateInterval,
 	}
 }
@@ -181,6 +186,13 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	if value := strings.TrimSpace(getenv("IR_STORAGE_LOCAL_PLUGIN")); value != "" {
 		c.StorageLocalBinary = value
 	}
+	if value := strings.TrimSpace(getenv("IR_ENGINE_READY_TIMEOUT_SECONDS")); value != "" {
+		seconds, err := strconv.Atoi(value)
+		if err != nil || seconds < 1 || seconds > int(maxEngineWait/time.Second) {
+			return Config{}, errors.New("IR_ENGINE_READY_TIMEOUT_SECONDS must be an integer from 1 to 1800")
+		}
+		c.EngineReadyWait = time.Duration(seconds) * time.Second
+	}
 	c.AuthDisabled = getenv("AUTH_DISABLED") == "1"
 	c.ForceSecureCookies = getenv("COOKIE_SECURE") == "1"
 	c.DevelopmentUpdates = getenv("IR_DEVELOPMENT_UPDATES") == "1"
@@ -191,6 +203,7 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		if !imageBundleUpgradeIdentityPattern.MatchString(fromVersion) || !imageBundleUpgradeCommitPattern.MatchString(fromCommit) {
 			return Config{}, errors.New("image-bundle upgrade source identity is invalid")
 		}
+		c.UpgradeBundledLocal = getenv("IR_UPGRADE_BUNDLED_LOCAL") == "1"
 		c.BundleUpgradeFrom = buildinfo.Info{Version: fromVersion, Commit: fromCommit}
 	}
 	if value := strings.TrimSpace(getenv("IR_PLUGIN_REGISTRY_URL")); value != "" {
@@ -293,7 +306,7 @@ func (c Config) Validate() error {
 	if c.AuthDisabled && !listenIsLoopback(c.ListenAddr) {
 		return errors.New("AUTH_DISABLED is allowed only when the Runtime Host listener binds to loopback")
 	}
-	if c.ControlReadyWait <= 0 || c.ControlReadyWait > 2*time.Minute || c.ShutdownTimeout <= 0 || c.ShutdownTimeout > 2*time.Minute {
+	if c.EngineReadyWait <= 0 || c.EngineReadyWait > maxEngineWait || c.ControlReadyWait <= 0 || c.ControlReadyWait > 2*time.Minute || c.ShutdownTimeout <= 0 || c.ShutdownTimeout > 2*time.Minute {
 		return errors.New("runtime startup and shutdown timeouts are invalid")
 	}
 	if c.PluginAutoUpdateInterval < 100*time.Millisecond || c.PluginAutoUpdateInterval > 24*time.Hour {
@@ -410,7 +423,7 @@ func Run(ctx context.Context, config Config) error {
 	}()
 
 	launcher := supervisor.ExecLauncher{}
-	readiness := newProcessReadiness(config.ControlReadyWait)
+	readiness := newProcessReadiness(config.EngineReadyWait, config.ControlReadyWait)
 	lifecycle := newControlLifecycle()
 	sup, err := supervisor.New(supervisor.Options{
 		Launcher: launcher, Readiness: readiness, ControlLifecycle: lifecycle,
@@ -515,6 +528,10 @@ func Run(ctx context.Context, config Config) error {
 			return errors.New("active Runtime Host adapter set is unavailable")
 		}
 	}
+	if config.UpgradeBundledLocal && activeExists {
+		// Even an independently signed active application keeps its adapter tuple.
+		selected.preserveActivePins = true
+	}
 	if selected.preserveActivePins && activeExists && activeGeneration.AdapterSetID != "" && adapterSet.ID != activeGeneration.AdapterSetID {
 		// An image-bundle application upgrade does not implicitly accept plugin
 		// source changes. The new application generation inherits the exact
@@ -535,6 +552,19 @@ func Run(ctx context.Context, config Config) error {
 		}
 		if activeGeneration.StorageInstanceID != "" {
 			storageInstanceID = activeGeneration.StorageInstanceID
+		}
+	}
+	// Explicit image maintenance may advance the bundled local executable,
+	// never a custom provider, location, instance or unresolved activation.
+	if config.UpgradeBundledLocal && activeExists && registrySnapshot.ActivationPreviousGenerationID == "" && storageSetID != localStorageSet.ID {
+		prior, loadErr := storageCatalog.LoadSet(storageSetID)
+		if loadErr != nil {
+			return errors.New("active storage set unavailable during local update")
+		}
+		if compatibleLocalUpgrade(prior, localStorageSet, storageInstanceID) {
+			storageSetID = localStorageSet.ID
+			// Adapter and instance were already pinned above. Stage a new tuple.
+			selected.preserveActivePins = false
 		}
 	}
 	selected, startupGeneration, needsRegistryStage, err := prepareStartupGeneration(selected, registrySnapshot, adapterSet.ID, storageSetID, storageInstanceID)
@@ -607,9 +637,10 @@ func Run(ctx context.Context, config Config) error {
 			return fmt.Errorf("mark bundled generation verified: %w", err)
 		}
 	}
-	startCtx, cancelStart := context.WithTimeout(ctx, config.ControlReadyWait)
-	defer cancelStart()
-	if err := sup.StartEngine(startCtx, engineSpec); err != nil {
+	engineCtx, cancelEngine := context.WithTimeout(ctx, config.EngineReadyWait)
+	err = sup.StartEngine(engineCtx, engineSpec)
+	cancelEngine()
+	if err != nil {
 		if needsRegistryStage {
 			_ = registry.Fail(generationID)
 		}
@@ -673,7 +704,10 @@ func Run(ctx context.Context, config Config) error {
 		Env: controlEnv,
 	}
 	readiness.register(generationID, supervisor.RoleControl, controlSocket, controlTokenPath)
-	if err := sup.StartControl(startCtx, controlSpec, controlTarget); err != nil {
+	controlCtx, cancelControl := context.WithTimeout(ctx, config.ControlReadyWait)
+	err = sup.StartControl(controlCtx, controlSpec, controlTarget)
+	cancelControl()
+	if err != nil {
 		if needsRegistryStage {
 			_ = registry.Fail(generationID)
 		}
@@ -720,7 +754,10 @@ func Run(ctx context.Context, config Config) error {
 			}
 		}
 	}
-	if err := sup.ActivateControl(startCtx, generationID); err != nil {
+	activationCtx, cancelActivation := context.WithTimeout(ctx, config.ControlReadyWait)
+	err = sup.ActivateControl(activationCtx, generationID)
+	cancelActivation()
+	if err != nil {
 		return fmt.Errorf("activate bundled Control Plane: %w", err)
 	}
 	if registry.Snapshot().ActivationPreviousGenerationID != "" {
@@ -1210,6 +1247,8 @@ func startPeriodicAdapterReconciliation(ctx context.Context, store *installation
 		if interval <= 0 {
 			return
 		}
+		var nextAttempt time.Time
+		backoff := time.Minute
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -1220,9 +1259,25 @@ func startPeriodicAdapterReconciliation(ctx context.Context, store *installation
 				if store == nil || store.Snapshot().State != installation.StateReady || controller == nil {
 					continue
 				}
-				callCtx, cancel := context.WithTimeout(ctx, controller.operationTimeout)
-				_, _ = controller.reconcileAdaptersIfIdle(callCtx)
+				if time.Now().Before(nextAttempt) {
+					continue
+				}
+				callCtx, cancel := context.WithTimeout(ctx, controller.startupOperationTimeout())
+				result, ran, err := controller.reconcileAdapters(callCtx, false)
 				cancel()
+				if !ran {
+					continue
+				}
+				if err != nil || result.State == "failed" {
+					// Failed candidates may have performed expensive storage scans.
+					// Back off before starting another process against the same data.
+					nextAttempt = time.Now().Add(backoff)
+					slog.Warn("adapter_reconciliation_deferred", "retry_seconds", backoff.Seconds())
+					backoff = min(backoff*2, 15*time.Minute)
+				} else {
+					nextAttempt = time.Time{}
+					backoff = time.Minute
+				}
 			}
 		}
 	}()
@@ -1640,15 +1695,16 @@ type endpoint struct {
 }
 
 type processReadiness struct {
-	wait      time.Duration
-	mu        chan struct{}
-	endpoints map[string]endpoint
-	engines   map[string]recorderengine.ReadyResult
-	controls  map[string]controlplane.LifecycleSnapshot
+	engineWait  time.Duration
+	controlWait time.Duration
+	mu          chan struct{}
+	endpoints   map[string]endpoint
+	engines     map[string]recorderengine.ReadyResult
+	controls    map[string]controlplane.LifecycleSnapshot
 }
 
-func newProcessReadiness(wait time.Duration) *processReadiness {
-	r := &processReadiness{wait: wait, mu: make(chan struct{}, 1), endpoints: make(map[string]endpoint), engines: make(map[string]recorderengine.ReadyResult), controls: make(map[string]controlplane.LifecycleSnapshot)}
+func newProcessReadiness(engineWait, controlWait time.Duration) *processReadiness {
+	r := &processReadiness{engineWait: engineWait, controlWait: controlWait, mu: make(chan struct{}, 1), endpoints: make(map[string]endpoint), engines: make(map[string]recorderengine.ReadyResult), controls: make(map[string]controlplane.LifecycleSnapshot)}
 	r.mu <- struct{}{}
 	return r
 }
@@ -1679,11 +1735,15 @@ func (r *processReadiness) controlIdentity(generationID string) (controlplane.Li
 	return result, nil
 }
 
-func (r *processReadiness) WaitReady(ctx context.Context, spec supervisor.ProcessSpec, child supervisor.Child) error {
-	if ctx == nil || child == nil || r.wait <= 0 {
+func (r *processReadiness) WaitReady(ctx context.Context, spec supervisor.ProcessSpec, child supervisor.Child) (resultErr error) {
+	wait := r.controlWait
+	if spec.Role == supervisor.RoleEngine {
+		wait = r.engineWait
+	}
+	if ctx == nil || child == nil || wait <= 0 {
 		return supervisor.ErrInvalidConfig
 	}
-	deadlineCtx, cancel := context.WithTimeout(ctx, r.wait)
+	deadlineCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	<-r.mu
 	e, ok := r.endpoints[spec.GenerationID+"/"+string(spec.Role)]
@@ -1699,9 +1759,31 @@ func (r *processReadiness) WaitReady(ctx context.Context, spec supervisor.Proces
 	if err != nil {
 		return errors.New("runtime process readiness client is invalid")
 	}
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
+	started := time.Now()
+	nextProgress := started.Add(15 * time.Second)
+	delay := 100 * time.Millisecond
+	slog.Info("runtime_process_starting", "generation", spec.GenerationID, "role", spec.Role, "timeout_seconds", wait.Seconds())
+	defer func() {
+		slog.Info("runtime_process_readiness_finished", "generation", spec.GenerationID, "role", spec.Role, "ready", resultErr == nil, "elapsed_ms", time.Since(started).Milliseconds())
+	}()
+	waitRetry := func() error {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-deadlineCtx.Done():
+			return fmt.Errorf("runtime process readiness: %w", deadlineCtx.Err())
+		case <-child.Done():
+			return supervisor.ErrCandidateNotReady
+		case <-timer.C:
+			delay = min(delay*2, time.Second)
+			return nil
+		}
+	}
 	for {
+		if now := time.Now(); now.After(nextProgress) {
+			slog.Info("runtime_process_readiness_pending", "generation", spec.GenerationID, "role", spec.Role, "elapsed_ms", now.Sub(started).Milliseconds())
+			nextProgress = now.Add(15 * time.Second)
+		}
 		select {
 		case <-child.Done():
 			return supervisor.ErrCandidateNotReady
@@ -1717,14 +1799,10 @@ func (r *processReadiness) WaitReady(ctx context.Context, spec supervisor.Proces
 					strictErr = strict.Call(deadlineCtx, recorderengine.OperationReady, nil, &verified)
 				}
 				if strictErr != nil || !verified.Ready || verified.GenerationID != spec.GenerationID || verified.InstanceID != ready.InstanceID || verified.ProtocolVersion != runtimeipc.ProtocolVersion {
-					select {
-					case <-deadlineCtx.Done():
-						return errors.New("runtime process readiness timed out")
-					case <-child.Done():
-						return supervisor.ErrCandidateNotReady
-					case <-ticker.C:
-						continue
+					if err := waitRetry(); err != nil {
+						return err
 					}
+					continue
 				}
 				<-r.mu
 				r.engines[spec.GenerationID] = verified
@@ -1748,12 +1826,8 @@ func (r *processReadiness) WaitReady(ctx context.Context, spec supervisor.Proces
 				}
 			}
 		}
-		select {
-		case <-deadlineCtx.Done():
-			return errors.New("runtime process readiness timed out")
-		case <-child.Done():
-			return supervisor.ErrCandidateNotReady
-		case <-ticker.C:
+		if err := waitRetry(); err != nil {
+			return err
 		}
 	}
 }

@@ -7,6 +7,7 @@ import argparse
 import base64
 import datetime as dt
 import http.client
+import importlib.util
 import ipaddress
 import json
 import mmap
@@ -40,6 +41,7 @@ CONTAINER_UID = 10001
 CONTAINER_GID = 10001
 CONTAINER_HTTP_PORT = 8080
 CONTAINER_HTTPS_PORT = 8443
+COMPOSE_WAIT_SECONDS = 1920
 CONTAINER_TURN_SECRET_FILE = "/run/secrets/ir-peer-turn-secret"
 MAX_ICE_URLS = 8
 MAX_TURN_SECRET_BYTES = 1024
@@ -593,10 +595,12 @@ def render_compose(config: dict[str, Any]) -> str:
     source_dir = quote_yaml(str(config["source_dir"]))
     volume = config.get("recordings_volume")
     dev = config.get("dev_updates")
-    trust = quote_yaml(json.dumps(dev["keys"]) if dev else "")
+    stable_web = config.get("stable_web")
+    trusted_keys = stable_web["keys"] if stable_web else dev["keys"] if dev else config.get("release_trusted_keys")
+    trust = quote_yaml(json.dumps(trusted_keys) if trusted_keys else "")
     dev_env = ""
     dev_mount = ""
-    if dev:
+    if dev and not stable_web:
         dev_env = """
       IR_DEVELOPMENT_UPDATES: "1"
       IR_RELEASE_BUNDLE_DIR: /run/ir-dev-updates"""
@@ -604,6 +608,17 @@ def render_compose(config: dict[str, Any]) -> str:
       - type: bind
         source: {quote_yaml(dev["directory"])}
         target: /run/ir-dev-updates
+        read_only: true
+        bind:
+          create_host_path: false"""
+    elif stable_web:
+        dev_env = """
+      IR_DEVELOPMENT_UPDATES: "0"
+      IR_RELEASE_BUNDLE_DIR: /run/ir-stable-0.2.0"""
+        dev_mount = f"""
+      - type: bind
+        source: {quote_yaml(stable_web["directory"])}
+        target: /run/ir-stable-0.2.0
         read_only: true
         bind:
           create_host_path: false"""
@@ -629,6 +644,8 @@ def render_compose(config: dict[str, Any]) -> str:
                 f'      IR_IMAGE_BUNDLE_UPGRADE_FROM_VERSION: {quote_yaml(transition_version)}\n'
                 f'      IR_IMAGE_BUNDLE_UPGRADE_FROM_COMMIT: {quote_yaml(transition_commit)}\n'
             )
+            if config.get("upgrade_bundled_local"):
+                transition_env += '      IR_UPGRADE_BUNDLED_LOCAL: "1"\n'
     identity_env = ""
     network = config.get("identity_network")
     if network:
@@ -719,7 +736,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 12
-      start_period: 20s
+      start_period: 1860s
 volumes:
   application-state:
     name: {STATE_VOLUME}
@@ -793,6 +810,74 @@ def previous_image_bundle_identity(deployment: dict[str, Any] | None) -> dict[st
     ):
         return None
     return {"version": version, "commit": commit.lower()}
+
+
+def prepared_stable_web(root: Path, current: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Recover only the exact, checksum-pinned 0.2.0 bridge configuration."""
+    backup = root / "compose.before-stable-0.2.0.yaml"
+    if not backup.exists():
+        return (current or {}).get("stable_web")
+    if current and current.get("stable_web"):
+        return current["stable_web"]
+    if not current or not current["release"].get("development_branch") or backup.is_symlink():
+        raise InstallError("Unexpected stable web transition; installation was left untouched.")
+    spec = importlib.util.spec_from_file_location("ir_stable_bridge", Path(__file__).with_name("prepare-stable-web.py"))
+    if not spec or not spec.loader:
+        raise InstallError("Cannot verify the stable web transition.")
+    bridge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge)
+    bundle_path = root / ("web-release-" + bridge.VERSION)
+    if not bundle_path.is_dir() or bundle_path.is_symlink():
+        raise InstallError("Missing prepared stable web bundle.")
+    try:
+        bundle, key = bridge.prepare_bundle(root, current["architecture"], GitHub())
+        original = backup.read_text()
+        actual = (root / "compose.yaml").read_text()
+        if actual != bridge.configure(original, current, bundle, key):
+            raise InstallError("Prepared Compose differs from the verified stable web bridge.")
+    except RuntimeError as exc:
+        raise InstallError(str(exc)) from exc
+    keys = list((current.get("dev_updates") or {}).get("keys", []))
+    return {"directory": str(bundle), "keys": keys + [key]}
+
+
+def live_rollback_image(root: Path, current: dict[str, Any] | None, pending: dict[str, Any] | None = None,
+                        expected_id: str | None = None) -> str | None:
+    """Capture the exact running image before a build can move its tag."""
+    if not current:
+        return None
+    ids = run(["docker", "ps", "-aq", "--no-trunc", "--filter",
+               f"label=com.docker.compose.project={COMPOSE_PROJECT}", "--filter",
+               "label=com.docker.compose.service=archiver", "--filter",
+               "label=com.docker.compose.oneoff=False"]).stdout.split()
+    if len(ids) != 1:
+        raise InstallError("Expected exactly one existing Recorder container; no image was changed.")
+    def inspect(field):
+        return json.loads(run(["docker", "inspect", "--format", "{{json " + field + "}}", ids[0]]).stdout)
+    image_id = inspect(".Image")
+    configured = inspect(".Config.Image")
+    saved = (pending or {}).get("rollback_image_id")
+    candidate_id = (pending or {}).get("candidate_image_id")
+    if (isinstance(saved, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", saved)
+            and (image_id == saved and configured in (current.get("image"), saved)
+                 or image_id == candidate_id and configured in (pending.get("image"), candidate_id))):
+        if run(["docker", "image", "inspect", "--format", "{{.Id}}", saved]).stdout.strip() != saved:
+            raise InstallError("The saved rollback image is missing; preserve the pending deployment.")
+        if expected_id and expected_id != saved:
+            raise InstallError("The saved rollback image differs from --expected-running-image-id.")
+        return saved
+    if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) or configured != current.get("image"):
+        raise InstallError("Live container image differs from deployment metadata; no image was changed.")
+    tagged_id = run(["docker", "image", "inspect", "--format", "{{.Id}}", configured]).stdout.strip()
+    if expected_id:
+        if image_id != expected_id:
+            raise InstallError("The live image differs from --expected-running-image-id.")
+        verify_image_labels(image_id, current["release"])
+        verify_image_binaries(image_id, current["release"])
+        return image_id
+    if tagged_id != image_id:
+        raise InstallError("The live image tag has moved. Preserve the running container and restore its original image tag first.")
+    return image_id
 
 
 def permission_failure_message(path: Path) -> str:
@@ -1558,6 +1643,7 @@ def cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--disable-peer-ice", action="store_true", help="remove persisted optional STUN/TURN settings")
     parser.add_argument("--install-dir", help="deployment metadata and exact release source (platform-specific user-data default)")
     parser.add_argument("--upgrade", action="store_true", help="explicitly select/build another release for an existing installation")
+    parser.add_argument("--expected-running-image-id", metavar="SHA256", help="verify an explicitly identified live image when its tag moved")
     return parser
 
 
@@ -1576,13 +1662,11 @@ def main(argv: list[str] | None = None) -> int:
 
 def install(args: argparse.Namespace) -> None:
     install_dir = absolute_path(args.install_dir, "installation directory") if args.install_dir else default_install_dir().resolve(strict=False)
-    if (install_dir / "compose.before-stable-0.2.0.yaml").exists():
-        raise InstallError("Stable web transition configured. Preserve the active trust keys and compose.yaml. "
-                           "Use prepare-stable-web.py to resume the transition.")
     metadata_path = install_dir / "deployment.json"
     pending_path = install_dir / "deployment.pending.json"
     current = load_metadata(metadata_path)
     pending = read_pending(pending_path)
+    stable_web = prepared_stable_web(install_dir, current)
     ensure_install_dir(install_dir, current is not None or pending is not None)
     requested_recordings = absolute_path(args.recordings_dir, "recording directory") if args.recordings_dir else None
     if current or pending:
@@ -1607,8 +1691,13 @@ def install(args: argparse.Namespace) -> None:
         dev_commit or pending["release"].get("development_branch")
     ):
         raise InstallError("Resume the pending deployment before switching builds.")
-    if current and current["release"].get("development_branch") and not pending and args.upgrade and not dev_commit:
-        raise InstallError("A development upgrade requires --dev-commit. Do not downgrade its state to RC12.")
+    migrating_development = bool(current and current["release"].get("development_branch") and args.upgrade and not dev_commit)
+    if migrating_development and requested_pin:
+        match = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", requested_pin)
+        if not match or tuple(map(int, match.groups())) < (0, 2, 1):
+            raise InstallError("Refusing a downgrade. Development installations can migrate only to stable 0.2.1 or newer.")
+    if migrating_development and pending and pending["release"].get("development_branch"):
+        raise InstallError("Resume the pending development deployment before migrating to stable.")
 
     policy, stored_release = pinned_release_decision(
         current.get("release") if current else None,
@@ -1661,6 +1750,16 @@ def install(args: argparse.Namespace) -> None:
         if channel == "prerelease":
             print(f"Notice: selected official prerelease {tag}.", file=sys.stderr)
 
+    if migrating_development and (channel != "stable" or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                                  or tuple(map(int, version.split("."))) < (0, 2, 1)):
+        raise InstallError("Development installations can migrate only to published stable 0.2.1 or newer.")
+    if stable_web and current and current["release"].get("development_branch") and not args.upgrade:
+        raise InstallError("The stable web bridge is configured. Pass --upgrade to migrate to the patched Host.")
+    expected_id = args.expected_running_image_id
+    if expected_id and (not current or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_id)):
+        raise InstallError("--expected-running-image-id requires an existing installation and a full sha256 image ID.")
+    rollback_image = live_rollback_image(install_dir, current, pending, expected_id) if current else None
+
     previous_bind = normalize_bind(prior_deployment.get("bind", "127.0.0.1")) if prior_deployment else None
     previous_http_port = None
     if prior_deployment and previous_bind == selected_bind:
@@ -1678,7 +1777,10 @@ def install(args: argparse.Namespace) -> None:
     )
 
     volume = existing_archive_volume(current, pending)
-    dev_updates = dev_update_settings(args, prior_deployment, development)
+    trust_prior = dict(prior_deployment or {})
+    if migrating_development:
+        trust_prior.pop("dev_updates", None)
+    dev_updates = dev_update_settings(args, trust_prior, development)
     if pending and dev_updates != pending.get("dev_updates"):
         raise InstallError("Resume the pending deployment before enabling development updates.")
     archive_created = False if volume else ensure_archive_dir(archive)
@@ -1747,38 +1849,67 @@ def install(args: argparse.Namespace) -> None:
     # must require that volume, even if a retry stops during image preflight.
     if pending and pending.get("compose_started"):
         candidate["compose_started"] = True
+        if pending.get("candidate_image_id"):
+            candidate["candidate_image_id"] = pending["candidate_image_id"]
     if bundle_upgrade_from is not None:
         candidate["bundle_upgrade_from"] = bundle_upgrade_from
+        if (not development and channel == "stable" and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                and tuple(map(int, version.split("."))) >= (0, 2, 1)):
+            candidate["upgrade_bundled_local"] = True
     if volume:
         candidate["recordings_volume"] = volume
     if dev_updates:
         candidate["dev_updates"] = dev_updates
+    if rollback_image:
+        candidate["rollback_image_id"] = rollback_image
+    if stable_web:
+        candidate["stable_web"] = stable_web
+    elif migrating_development:
+        keys = (current.get("dev_updates") or {}).get("keys")
+        if keys:
+            candidate["release_trusted_keys"] = keys
+    elif (prior_deployment or {}).get("release_trusted_keys"):
+        candidate["release_trusted_keys"] = prior_deployment["release_trusted_keys"]
     old_compose = install_dir / "compose.yaml"
     candidate_compose = install_dir / "compose.pending.yaml"
     write_compose(candidate_compose, candidate)
     write_metadata(pending_path, candidate)
 
     run(compose_command(candidate_compose, "build", "archiver"), capture=False)
-    verify_image_labels(image, release_data)
-    verify_image_binaries(image, release_data)
+    candidate_image = run(["docker", "image", "inspect", "--format", "{{.Id}}", image]).stdout.strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", candidate_image):
+        raise InstallError("Docker did not return a valid immutable candidate image ID.")
+    verify_image_labels(candidate_image, release_data)
+    verify_image_binaries(candidate_image, release_data)
+    candidate["candidate_image_id"] = candidate_image
     verify_peer_ice_secret_access(candidate_compose, candidate)
     if volume:
-        probe_archive_permissions(image, archive, False, volume)
+        probe_archive_permissions(candidate_image, archive, False, volume)
         # An old operator override can be absent from the base compose file.
         # Even a pre-activation rollback must retain the live NFS mount.
         if current and not current.get("recordings_volume"):
             current["recordings_volume"] = volume
-            write_compose(old_compose, current)
+            rollback_config = dict(current)
+            if stable_web:
+                rollback_config.pop("dev_updates", None)
+                rollback_config["stable_web"] = stable_web
+                current["stable_web"] = stable_web
+            write_compose(old_compose, rollback_config)
             write_metadata(metadata_path, current)
     else:
-        probe_archive_permissions(image, archive, archive_created)
+        probe_archive_permissions(candidate_image, archive, archive_created)
 
     try:
+        if run(["docker", "image", "inspect", "--format", "{{.Id}}", image]).stdout.strip() != candidate_image:
+            raise InstallError("The candidate image tag changed after verification; no container was started.")
         candidate["compose_started"] = True
         write_metadata(pending_path, candidate)
-        run(compose_command(candidate_compose, "up", "-d", "--no-build", "--wait", "--wait-timeout", "180", "archiver"), capture=False)
+        run(compose_command(candidate_compose, "up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", str(COMPOSE_WAIT_SECONDS), "archiver"), capture=False)
+        ids = run(compose_command(candidate_compose, "ps", "-q", "archiver")).stdout.split()
+        if len(ids) != 1 or run(["docker", "inspect", "--format", "{{.Image}}", ids[0]]).stdout.strip() != candidate_image:
+            raise InstallError("The running candidate does not match the verified image ID.")
         setup_status = wait_for_runtime(selected_port, release_data, bind=selected_bind,
-                                        compose_file=candidate_compose, https_port=selected_https_port)
+                                        timeout=COMPOSE_WAIT_SECONDS, compose_file=candidate_compose, https_port=selected_https_port)
     except InstallError:
         generation_state = candidate_generation_state(candidate_compose, release_data) if current is not None else "unknown"
         if generation_state == "committed":
@@ -1794,7 +1925,11 @@ def install(args: argparse.Namespace) -> None:
             )
         elif old_compose.is_file() and current is not None:
             try:
-                run(compose_command(old_compose, "up", "-d", "--no-build", "--wait", "--wait-timeout", "180", "archiver"), capture=False)
+                with tempfile.TemporaryDirectory(prefix="ir-rollback-") as tmp:
+                    override = Path(tmp) / "image.yaml"
+                    override.write_text("services:\n  archiver:\n    image: " + quote_yaml(rollback_image) + "\n")
+                    run(compose_command(old_compose, "-f", str(override), "up", "-d", "--no-build", "--pull", "never",
+                                        "--wait", "--wait-timeout", str(COMPOSE_WAIT_SECONDS), "archiver"), capture=False)
             except InstallError:
                 print("The previous Compose definition could not be restored automatically; its data volume was not removed.", file=sys.stderr)
         raise
@@ -1803,9 +1938,12 @@ def install(args: argparse.Namespace) -> None:
     # identity. The one-shot legacy transition hint is no longer needed for
     # subsequent restarts or Compose recreations.
     candidate.pop("bundle_upgrade_from", None)
+    candidate.pop("upgrade_bundled_local", None)
     write_compose(candidate_compose, candidate)
     os.replace(candidate_compose, old_compose)
     candidate.pop("compose_started", None)
+    candidate.pop("candidate_image_id", None)
+    candidate.pop("rollback_image_id", None)
     candidate["installed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
     candidate["setup_state"] = setup_status["state"]
     candidate["owner_setup_required"] = not bool(setup_status.get("administrator_configured")) and not bool(setup_status.get("auth_disabled"))

@@ -235,7 +235,7 @@ func (s *Supervisor) startRoleLocked(ctx context.Context, spec ProcessSpec, targ
 			mp.state = ProcessStopping
 			s.mu.Unlock()
 		}
-		return fmt.Errorf("%s generation readiness failed", spec.Role)
+		return fmt.Errorf("%s generation readiness failed: %w", spec.Role, err)
 	}
 	select {
 	case <-child.Done():

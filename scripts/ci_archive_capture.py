@@ -56,14 +56,18 @@ if __name__ == "__main__":
                     return response.read(65536) if response.status == 200 else b""
             finally:
                 conn.close()
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            lines = read(base + "/play/tracks/main/playlist.m3u8").decode().splitlines()
-            if any(line.startswith(base + "/play/segments/") and read(line) == Source.media for line in lines):
-                break
-            time.sleep(.25)
-        else:
-            raise SystemExit("first canonical segment did not round-trip")
-        print("first byte-exact VOD segment seconds", round(time.monotonic()-float(start), 3))
+        def check_segment(route):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                lines = read(base + route + "tracks/main/playlist.m3u8").decode().splitlines()
+                if any(line.startswith(base + "/play/segments/") and read(line) == Source.media for line in lines):
+                    return
+                time.sleep(.25)
+            raise SystemExit("canonical segment did not round-trip via " + route)
+
+        check_segment("/play/live/")
+        print("first byte-exact live segment seconds", round(time.monotonic()-float(start), 3))
         installed_api(int(port), owner, base + "/stop", "POST", {})
+        check_segment("/play/")
+        print("byte-exact VOD after stop verified")
         server.shutdown()

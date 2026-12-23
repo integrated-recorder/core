@@ -188,3 +188,13 @@ func currentHostCompatibility() release.HostCompatibility {
 		ArchiveWriteFormat:     generation.CurrentArchiveFormatVersion, ManagementSchemaVersion: currentManagementSchema,
 	}
 }
+
+// supportsImagePatch only applies to a verified signed predecessor of this
+// maintenance release. Other signed selections must never be displaced.
+func supportsImagePatch(prior, target buildinfo.Info) bool {
+	if target.Version != "0.2.1" || target.ReleaseChannel != "stable" {
+		return false
+	}
+	return prior.ReleaseChannel == "stable" && prior.Version == "0.2.0" && prior.Commit == "46f5f4b092755bfd9bcc08e7f8b45bb40376c866" ||
+		prior.ReleaseChannel == "prerelease" && imageBundleUpgradeCommitPattern.MatchString(prior.Commit) && prior.Version == "0.2.0-dev.g"+prior.Commit
+}

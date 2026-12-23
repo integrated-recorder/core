@@ -876,7 +876,7 @@ def live_rollback_image(root: Path, current: dict[str, Any] | None, pending: dic
         verify_image_binaries(image_id, current["release"])
         return image_id
     if tagged_id != image_id:
-        raise InstallError("The live image tag has moved. Preserve the running container and restore its original image tag first.")
+        raise InstallError("The live image tag has moved. Preserve the running container. After reviewing its image, retry the official upgrade with --expected-running-image-id and the full live sha256 ID.")
     return image_id
 
 
@@ -1910,6 +1910,8 @@ def install(args: argparse.Namespace) -> None:
             raise InstallError("The running candidate does not match the verified image ID.")
         setup_status = wait_for_runtime(selected_port, release_data, bind=selected_bind,
                                         timeout=COMPOSE_WAIT_SECONDS, compose_file=candidate_compose, https_port=selected_https_port)
+        if candidate.get("upgrade_bundled_local") and candidate_generation_state(candidate_compose, release_data) != "committed":
+            raise InstallError("The patched Host is ready but the selected application generation is not active.")
     except InstallError:
         generation_state = candidate_generation_state(candidate_compose, release_data) if current is not None else "unknown"
         if generation_state == "committed":
@@ -1938,7 +1940,13 @@ def install(args: argparse.Namespace) -> None:
     # identity. The one-shot legacy transition hint is no longer needed for
     # subsequent restarts or Compose recreations.
     candidate.pop("bundle_upgrade_from", None)
-    candidate.pop("upgrade_bundled_local", None)
+    if candidate.pop("upgrade_bundled_local", None):
+        # The old trust stays in the rollback Compose until commit. Never
+        # promote a development inbox key to a stable update authority.
+        candidate.pop("release_trusted_keys", None)
+        if stable_web:
+            candidate["stable_web"]["keys"] = [key for key in stable_web["keys"]
+                                               if not key["key_id"].startswith("dev-")]
     write_compose(candidate_compose, candidate)
     os.replace(candidate_compose, old_compose)
     candidate.pop("compose_started", None)

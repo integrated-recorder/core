@@ -465,6 +465,28 @@ func Run(ctx context.Context, config Config) error {
 	if err != nil {
 		return err
 	}
+	// The installer explicitly requested the image patch. Do not activate it
+	// until selection has authenticated any existing signed application.
+	if config.UpgradeBundledLocal && selected.manifest != nil && (selected.appBuild.Commit != build.Commit || selected.appBuild.Version != build.Version) {
+		if registrySnapshot.ActivationPreviousGenerationID != "" || !supportsImagePatch(selected.appBuild, build) ||
+			(selected.manifest.Channel == "stable" && strings.HasPrefix(selected.manifest.KeyID, "dev-")) {
+			return errors.New("finish or reconcile the active signed application before image migration")
+		}
+		selected = runtimeRelease{appBuild: build, directory: config.BundleDir,
+			controlPath: filepath.Join(config.BundleDir, "control-plane"), enginePath: filepath.Join(config.BundleDir, "recorder-engine"),
+			preserveActivePins: true, imageBundleUpgradeSourceGenerationID: registrySnapshot.ActiveGenerationID}
+	}
+	// Development keys may authenticate the predecessor during migration,
+	// but never participate in subsequent stable update checks.
+	if config.UpgradeBundledLocal {
+		stableKeys := make(map[string]ed25519.PublicKey)
+		for id, key := range config.TrustedReleaseKeys {
+			if !strings.HasPrefix(id, "dev-") {
+				stableKeys[id] = key
+			}
+		}
+		config.TrustedReleaseKeys = stableKeys
+	}
 	// A development inbox changes application binaries only. On cold restart
 	// reuse the verified generation's inherited pins, just as for an image
 	// restart. The bundled local provider can differ from the pinned writer.
@@ -637,9 +659,14 @@ func Run(ctx context.Context, config Config) error {
 			return fmt.Errorf("mark bundled generation verified: %w", err)
 		}
 	}
+	finishRetry, err := engineRetry(ctx, config.DataDir, build.Commit)
+	if err != nil {
+		return err
+	}
 	engineCtx, cancelEngine := context.WithTimeout(ctx, config.EngineReadyWait)
 	err = sup.StartEngine(engineCtx, engineSpec)
 	cancelEngine()
+	finishRetry(err == nil)
 	if err != nil {
 		if needsRegistryStage {
 			_ = registry.Fail(generationID)
@@ -1781,7 +1808,13 @@ func (r *processReadiness) WaitReady(ctx context.Context, spec supervisor.Proces
 	}
 	for {
 		if now := time.Now(); now.After(nextProgress) {
-			slog.Info("runtime_process_readiness_pending", "generation", spec.GenerationID, "role", spec.Role, "elapsed_ms", now.Sub(started).Milliseconds())
+			attrs := []any{"generation", spec.GenerationID, "role", spec.Role, "elapsed_ms", now.Sub(started).Milliseconds()}
+			if spec.Role == supervisor.RoleEngine {
+				if info, err := os.Lstat(e.socket + ".progress"); err == nil && info.Mode().IsRegular() {
+					attrs = append(attrs, "phase", "archive_recovery", "provider_operations", info.Size(), "last_progress_seconds_ago", int(time.Since(info.ModTime()).Seconds()))
+				}
+			}
+			slog.Info("runtime_process_readiness_pending", attrs...)
 			nextProgress = now.Add(15 * time.Second)
 		}
 		select {

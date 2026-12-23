@@ -66,7 +66,7 @@ for version in ("baseline", "candidate"):
         directory = root / rid
         directory.mkdir(mode=0o700)
         os.chown(directory, 10001, 10001)
-        doc = dict(format_version=1, id=rid, title=f"Fixture {i}", state="stopped",
+        doc = dict(format_version=2, archive_sealed=True, sharded_archive={}, id=rid, title=f"Fixture {i}", state="stopped",
                    created_at="2025-01-01T00:00:00Z", started_at="2025-01-01T00:00:00Z",
                    tracks={"main": {"id": "main", "segments": []}})
         (directory / "recording.json").write_text(json.dumps(doc))
@@ -85,7 +85,7 @@ git archive "$GITHUB_SHA" | tar -x -C "$root/candidate-src"
 for version in baseline candidate; do
   sha="$GITHUB_SHA"
   identity="0.2.0-dev.g$sha"
-  channel=development
+  channel=prerelease
   if [[ $version == baseline ]]; then
     sha=$(git rev-parse 'v0.2.0^{commit}')
     [[ $sha == 46f5f4b092755bfd9bcc08e7f8b45bb40376c866 ]]
@@ -118,7 +118,6 @@ for version in baseline candidate; do
     --mount "type=volume,src=$volume,dst=/archive,volume-nocopy" "$prefix-$version" 3600 >/dev/null
   keepers+=("$keeper")
   mountpoint=$(docker volume inspect -f '{{.Mountpoint}}' "$volume")
-  mountstats "$mountpoint" > "$root/$version-before.json"
   data="$root/$version-data"
   sudo install -d -m 0750 -o 10001 -g 10001 "$data"
   container="$prefix-run-$version"
@@ -132,6 +131,24 @@ for version in baseline candidate; do
     --mount "type=volume,src=$volume,dst=/data/recordings,volume-nocopy" \
     "$prefix-$version" >/dev/null
   port=$(docker port "$container" 8080/tcp | sed 's/.*://')
+  python3 scripts/ci_archive_performance_metrics.py wait "$port" "$started" "$limit" "$container"
+  # Fresh setup starts a passive engine. Measure only installed cold recovery.
+  PYTHONPATH=scripts python3 - "$port" <<'PYSETUP'
+import sys
+from test_storage_provider_linux_acceptance import bootstrap_and_capture_session, installed_api
+port = int(sys.argv[1])
+owner = bootstrap_and_capture_session(port)
+for op in ("begin", "storage-test", "complete"):
+    result = installed_api(port, owner, "/api/setup/" + op, "POST", {})
+if result.get("state") != "ready":
+    raise SystemExit("setup incomplete")
+PYSETUP
+  docker stop -t 20 "$container" >/dev/null
+  mountstats "$mountpoint" > "$root/$version-before.json"
+  started=$(python3 -c 'import time; print(time.monotonic())')
+  docker start "$container" >/dev/null
+  port=$(docker port "$container" 8080/tcp | sed 's/.*://')
+  echo "Installed recovery: $version"
   if ! python3 scripts/ci_archive_performance_metrics.py wait "$port" "$started" "$limit" "$container"; then
     docker inspect -f 'state={{.State.Status}} exit={{.State.ExitCode}}' "$container"
     [[ $version == baseline ]] || exit 1
@@ -149,6 +166,7 @@ for version in baseline candidate; do
       docker stop -t 20 "$container" >/dev/null
       started=$(python3 -c 'import time; print(time.monotonic())')
       docker start "$container" >/dev/null
+      port=$(docker port "$container" 8080/tcp | sed 's/.*://')
       echo "$version warm restart $iteration"
       python3 scripts/ci_archive_performance_metrics.py wait "$port" "$started" 90 "$container"
     done

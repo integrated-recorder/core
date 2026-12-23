@@ -111,6 +111,7 @@ func run() error {
 		return fmt.Errorf("discover adapters: %w", err)
 	}
 	client, validateSource := newAcquisitionClient(25 * time.Second)
+	stopProgress := reportRecoveryProgress(socketPath, providerRuntime)
 	var manager *acquire.Manager
 	if managedRuntime && mode == acquire.RecoverExisting {
 		manager, err = acquire.NewManagerWithFencedRecovery(store, client, adapters, validateSource, ownerStore, ownerStore)
@@ -124,6 +125,7 @@ func run() error {
 	} else {
 		manager, err = acquire.NewManagerWithMode(store, client, adapters, validateSource, mode)
 	}
+	stopProgress()
 	if err != nil {
 		if manager != nil {
 			_ = manager.Close(context.Background())
@@ -375,4 +377,36 @@ func engineInstanceID(getenv func(string) string) (string, error) {
 		return "", errors.New("ENGINE_INSTANCE_ID is invalid")
 	}
 	return configured, nil
+}
+
+// Use only a private, per-launch sparse counter. No archive names or child
+// output reach Host logs. A stalled call cannot advance the counter.
+func reportRecoveryProgress(socket string, provider *storageprocess.Runtime) func() {
+	if provider == nil {
+		return func() {}
+	}
+	path := socket + ".progress"
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return func() {}
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		var last uint64
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if n := provider.CompletedOperations(); n != last && n < 1<<31 {
+					_ = file.Truncate(int64(n))
+					last = n
+				}
+			}
+		}
+	}()
+	return func() { close(stop); <-done; _ = file.Close(); _ = os.Remove(path) }
 }

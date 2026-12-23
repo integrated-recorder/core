@@ -61,8 +61,9 @@ func providerFailure(stage, fallback string, base, cause error) error {
 // Provider configuration is sent over authenticated IPC and never placed in
 // the child's environment or a public response.
 type Runtime struct {
-	mu     sync.Mutex
-	opGate chan struct{}
+	completed uint64
+	mu        sync.Mutex
+	opGate    chan struct{}
 	// readGate bounds response bodies retained after their serialized open
 	// operation has returned. Provider control operations still use opGate.
 	readGate chan struct{}
@@ -655,8 +656,15 @@ func (r *Runtime) noteRestartFailureLocked() {
 	r.restartNotBefore = time.Now().Add(delay)
 }
 
+// CompletedOperations is a diagnostic count, never a readiness signal.
+func (r *Runtime) CompletedOperations() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.completed
+}
 func (r *Runtime) markOperationSucceeded() {
 	r.mu.Lock()
+	r.completed++
 	r.restartStreak = 0
 	r.restartNotBefore = time.Time{}
 	r.mu.Unlock()

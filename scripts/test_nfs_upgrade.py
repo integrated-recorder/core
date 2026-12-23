@@ -288,6 +288,42 @@ class NFSUpgrade(unittest.TestCase):
                             fixtures.run_upgrade_archive_fixture(self, restarted, "verify", before[1])
                             fixtures.check_upgrade_vod(self, port, viewer_cookie)
                         print("NFSv3 stable web update and restart PASS", flush=True)
+                        # The tag is not published during development. Substitute only
+                        # publication discovery with this runner's verified checkout.
+                        # All image, prior signature, mount and activation checks run.
+                        print("Testing local 0.2.1 image fixture (not a published release)", flush=True)
+                        src, stamp = install.development_source(app, candidate)
+                        selection = ({"tag_name": "v0.2.1"}, candidate, stamp,
+                                     {"channel": "stable", "manifest_identity_checked": False})
+                        patch_args = install.cli_parser().parse_args([
+                            "--install-dir", str(app), "--upgrade", "--version", "v0.2.1",
+                            "--expected-running-image-id",
+                            fixtures.docker(["inspect", "-f", "{{.Image}}", restarted]).stdout.strip(),
+                        ])
+                        with mock.patch.object(install, "prepare_release", return_value=selection), \
+                                mock.patch.object(install, "prepare_source", return_value=(src, stamp)):
+                            install.install(patch_args)
+                        patched = fixtures.compose_container(app)
+                        patched_state, patched_active = fixtures.active_generation(patched)
+                        patched_pins = fixtures.generation_pins(patched_active)
+                        self.assertEqual(patched_pins[2], before[2])
+                        self.assertNotEqual(patched_pins[1], before[1])
+                        for attempt in range(2):
+                            if attempt:
+                                fixtures.docker(["restart", patched])
+                                install.run(install.compose_command(app / "compose.yaml", "up", "-d", "--no-recreate",
+                                                                    "--wait", "--wait-timeout", "180", "archiver"))
+                            verify_mount_and_state(patched)
+                            status = fixtures.installed_api(port, owner, "/api/runtime/update")
+                            for role in ("host", "application", "active_control", "default_engine"):
+                                self.assertEqual(status[role]["commit"], candidate)
+                                self.assertEqual(status[role]["version"], "0.2.1")
+                            current_state, active = fixtures.active_generation(patched)
+                            self.assertEqual(current_state["active_generation_id"], patched_state["active_generation_id"])
+                            self.assertEqual(fixtures.generation_pins(active)[1:], patched_pins[1:])
+                            fixtures.assert_storage_pin(self, patched, patched_pins[1])
+                            fixtures.check_upgrade_vod(self, port, viewer_cookie)
+                        print("NFSv3 signed 0.2.0 application to local patch image fixture PASS", flush=True)
                     fixtures.check_viewer_relogin(port, viewer, viewer_cookie, accounts["viewer"][0])
                 finally:
                     for path in (app / "compose.yaml", app / "compose.pending.yaml"):

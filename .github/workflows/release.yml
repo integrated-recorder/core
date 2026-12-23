@@ -139,8 +139,8 @@ jobs:
               gh release create "${TAG}" dist/* --title "${TAG}" --generate-notes --prerelease
             fi
           else
-            if [[ "${TAG}" == "v0.2.0" ]]; then
-              gh release create "${TAG}" dist/* --verify-tag --title "${TAG}" --notes-file docs/RELEASE_NOTES_v0.2.0.md --latest
+            if [[ "${TAG}" == "v0.2.0" || "${TAG}" == "v0.2.1" ]]; then
+              gh release create "${TAG}" dist/* --verify-tag --title "${TAG}" --notes-file "docs/RELEASE_NOTES_${TAG}.md" --latest
             else
               gh release create "${TAG}" dist/* --title "${TAG}" --generate-notes
             fi

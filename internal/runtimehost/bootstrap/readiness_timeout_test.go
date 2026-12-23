@@ -84,3 +84,28 @@ func TestStartupOperationTimeoutIncludesEngineBudget(t *testing.T) {
 		t.Fatalf("startup operation timeout = %v", got)
 	}
 }
+
+func TestEngineRetrySurvivesRestartAndResets(t *testing.T) {
+	data := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(data, "runtime", "state"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	commit := strings.Repeat("a", 40)
+	finish, err := engineRetry(context.Background(), data, commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish(false)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err = engineRetry(ctx, data, commit); !errors.Is(err, context.Canceled) {
+		t.Fatal("failed startup did not back off")
+	}
+	if _, err = engineRetry(ctx, data, strings.Repeat("b", 40)); err != nil {
+		t.Fatal("rollback was delayed")
+	}
+	finish(true)
+	if _, err = engineRetry(ctx, data, commit); err != nil {
+		t.Fatal("backoff not cleared")
+	}
+}

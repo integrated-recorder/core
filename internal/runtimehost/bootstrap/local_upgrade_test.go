@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"encoding/json"
+	"github.com/integrated-recorder/core/internal/buildinfo"
 	"testing"
 
 	"github.com/integrated-recorder/core/internal/plugintrust"
@@ -29,5 +30,27 @@ func TestBundledLocalTransitionRequiresSameLocationAndTrust(t *testing.T) {
 		if compatibleLocalUpgrade(bad, next, local) || compatibleLocalUpgrade(old, bad, local) {
 			t.Fatal("unsafe provider replacement")
 		}
+	}
+}
+
+func TestImagePatchOnlyForKnownSignedPredecessors(t *testing.T) {
+	target := buildinfo.Info{Version: "0.2.1", ReleaseChannel: "stable"}
+	prior := buildinfo.Info{Version: "0.2.0", ReleaseChannel: "stable", Commit: "46f5f4b092755bfd9bcc08e7f8b45bb40376c866"}
+	if !supportsImagePatch(prior, target) {
+		t.Fatal("known predecessor rejected")
+	}
+	prior.Commit = "abcdef"
+	if supportsImagePatch(prior, target) {
+		t.Fatal("unknown predecessor accepted")
+	}
+	prior.Commit = "1111111111111111111111111111111111111111"
+	prior.Version = "0.2.0-dev.g" + prior.Commit
+	prior.ReleaseChannel = "prerelease"
+	if !supportsImagePatch(prior, target) {
+		t.Fatal("development predecessor rejected")
+	}
+	target.ReleaseChannel = "development"
+	if supportsImagePatch(prior, target) {
+		t.Fatal("development target accepted")
 	}
 }

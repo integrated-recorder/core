@@ -1,0 +1,27 @@
+name: Archive performance on Linux NFSv3
+
+on:
+  push:
+    branches:
+      - feat/v0.2-m0-foundation
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-performance-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare production startup on isolated NFSv3 volumes
+        env:
+          IR_RUNNER_KIND: ${{ runner.environment }}
+        run: bash scripts/ci_archive_performance.sh

@@ -2013,6 +2013,7 @@ func TestWatchCheckPreservesOnlyAllowlistedProtocolErrorCodes(t *testing.T) {
 		{name: "authentication", wantCode: "authentication_required", wantTyped: true},
 		{name: "interaction", wantCode: "interaction_required", wantTyped: true},
 		{name: "configuration", wantCode: "configuration_required", wantTyped: true},
+		{name: "offline", wantCode: "not_live", wantTyped: true},
 		{name: "disallowed", wantCode: "remote_failure_secret_sentinel"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

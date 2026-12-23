@@ -54,7 +54,7 @@ func (e *SafeProtocolError) Error() string { return "adapter returned an error" 
 
 func isSafeProtocolErrorCode(code string) bool {
 	switch code {
-	case "authentication_required", "interaction_required", "configuration_required":
+	case "authentication_required", "interaction_required", "configuration_required", "not_live":
 		return true
 	default:
 		return false

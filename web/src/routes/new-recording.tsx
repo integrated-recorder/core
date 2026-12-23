@@ -20,13 +20,14 @@ import { APIError } from '@/api/client'
 import { ResourceBreadcrumbs } from '@/components/adapter/resource-breadcrumbs'
 import { errorMessage } from '@/lib/errors'
 import { AdapterMark } from '@/components/adapter/adapter-mark'
+import { sourceHint } from '@/lib/watches'
 import { useI18n } from '@/i18n/provider'
 
 const steps = ['wizard.step.source', 'wizard.step.resource', 'wizard.step.input', 'wizard.step.review'] as const
 export function NewRecordingPage() {
   const [step, setStep] = useState(0); const [adapterId, setAdapterId] = useState(''); const [resource, setResource] = useState<ResourceRef>(); const [input, setInput] = useState<Record<string, unknown>>({}); const [secrets, setSecrets] = useState<Record<string, string>>({}); const [title, setTitle] = useState(''); const [previewMode, setPreviewMode] = useState<'disabled' | 'segment'>('segment'); const [resourceQuery, setResourceQuery] = useState(''); const [resourceSearchTerm, setResourceSearchTerm] = useState(''); const [resourceType, setResourceType] = useState(''); const [appliedResourceType, setAppliedResourceType] = useState(''); const [browseError, setBrowseError] = useState('')
   const adapters = useQuery(adaptersQuery); const authorization = useQuery(accountAuthorizationQuery); const client = useQueryClient(); const navigate = useNavigate(); const { toast } = useToast()
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const selected = adapters.data?.find(adapter => adapter.status.id === adapterId)
   const canConfigure = authorization.data?.permissions?.includes('plugin.configure') ?? false
   const canBrowse = supportsCapability(selected, 'resource_browse')
@@ -35,7 +36,10 @@ export function NewRecordingPage() {
   const start = useMutation({ mutationFn: () => recordingsAPI.start({ adapter_id: adapterId, input: { ...input, ...secrets }, resource, title: title.trim() || undefined, preview_mode: previewMode }), onSuccess: async result => {
     if ('workflow_id' in result) { toast(t('wizard.toast.needsInput')); await navigate({ to: '/workflows/$workflowId', params: { workflowId: result.workflow_id } }); void client.invalidateQueries({ queryKey: qk.workflows }) }
     else { toast(t('wizard.toast.started')); await client.invalidateQueries({ queryKey: qk.dashboard }); await client.invalidateQueries({ queryKey: ['recordings'] }); await navigate({ to: '/recordings/$recordingId', params: { recordingId: result.id } }) }
-  }, onError: error => toast(t('wizard.toast.startFailed'), errorMessage(error), 'error') })
+  }, onError: error => {
+    const code = error instanceof APIError && error.errorCode?.startsWith('source_') ? error.errorCode.slice(7) : undefined
+    toast(t('wizard.toast.startFailed'), sourceHint(adapterId, code, locale) ?? errorMessage(error), 'error')
+  } })
   const readyAdapters = adapters.data?.filter(item => item.descriptor) ?? []
   const selectedSchema = schema.data?.input_schema
   const loadResources = () => { setBrowseError(''); const nextTerm = resourceQuery.trim(); const nextType = resourceType.trim(); if (nextTerm === resourceSearchTerm && nextType === appliedResourceType) void resources.refetch().then(result => { if (result.error instanceof APIError && result.error.status === 501) setBrowseError(t('wizard.browse.unsupported')) }); else { setResourceSearchTerm(nextTerm); setAppliedResourceType(nextType) } }

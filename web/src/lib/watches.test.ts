@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { watchCapableAdapters, watchEventLabel, watchErrorLabel } from './watches'
+import { sourceHint, watchCapableAdapters, watchEventLabel, watchErrorLabel } from './watches'
 import { watchStateLabel } from './labels'
 import { watchDetailPollInterval, watchListPollInterval } from '@/api/queries'
 import type { Adapter } from '@/types/api'
@@ -32,4 +32,13 @@ describe('Watch presentation helpers', () => {
     expect(watchListPollInterval([{ state: 'recording' }, { state: 'disabled' }])).toBe(4_000)
     expect(watchDetailPollInterval({ state: 'disabled', enabled: false })).toBe(false)
   })
+})
+
+it('distinguishes source access failures without exposing arbitrary adapter errors', () => {
+  expect(sourceHint('chzzk', 'not_live', 'ko-KR')).toContain('종료')
+  expect(watchErrorLabel('authentication_required', 'ko-KR', 'chzzk')).toContain('로그인')
+  expect(watchErrorLabel('configuration_required', 'ko-KR', 'chzzk')).toContain('만료')
+  expect(watchErrorLabel('interaction_required', 'ko-KR', 'chzzk')).toContain('성인인증')
+  expect(sourceHint('other', 'interaction_required', 'en-US')).toBeUndefined()
+  expect(sourceHint('chzzk', 'unknown', 'ko-KR')).toBeUndefined()
 })

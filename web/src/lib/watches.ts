@@ -17,7 +17,17 @@ export function watchEventLabel(event: WatchEvent, locale: ResolvedLocale = 'ko-
   return translate(locale, eventLabels[event.type] ?? 'watch.event.changed')
 }
 
-export function watchErrorLabel(code?: string, locale: ResolvedLocale = 'ko-KR'): string | undefined {
+export function sourceHint(adapterId: string | undefined, code: string | undefined, locale: ResolvedLocale) {
+  if (code === 'not_live') return translate(locale, 'source.offline')
+  if (adapterId !== 'chzzk') return
+  switch (code) {
+    case 'authentication_required': return translate(locale, 'source.naverLogin')
+    case 'configuration_required': return translate(locale, 'source.naverRenew')
+    case 'interaction_required': return translate(locale, 'source.naverAge')
+  }
+}
+
+export function watchErrorLabel(code?: string, locale: ResolvedLocale = 'ko-KR', adapterId?: string): string | undefined {
   if (!code) return undefined
   const labels: Record<string, TranslationKey> = {
     adapter_unavailable: 'watch.error.adapterUnavailable', adapter_disabled: 'watch.error.adapterDisabled',
@@ -25,7 +35,7 @@ export function watchErrorLabel(code?: string, locale: ResolvedLocale = 'ko-KR')
     authentication_required: 'watch.error.authenticationRequired', interaction_required: 'watch.error.interactionRequired',
     check_failed: 'watch.error.checkFailed', resolve_failed: 'watch.error.resolveFailed',
   }
-  return translate(locale, labels[code] ?? 'watch.error.unknown')
+  return sourceHint(adapterId, code, locale) ?? translate(locale, labels[code] ?? 'watch.error.unknown')
 }
 
 export async function invalidateWatchData(client: QueryClient, id?: string) {

@@ -423,6 +423,14 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	progress, err := s.adapters.BeginResolution(r.Context(), request.AdapterID, request.Input, request.Resource)
 	if err != nil {
+		var safe *adapterhost.SafeProtocolError
+		if errors.As(err, &safe) {
+			switch safe.Code {
+			case "not_live", "authentication_required", "configuration_required", "interaction_required":
+				writeCodedError(w, http.StatusBadRequest, "source_"+safe.Code, "Source unavailable")
+				return
+			}
+		}
 		if errors.Is(err, adapterhost.ErrWorkflowFailed) {
 			writeError(w, http.StatusBadGateway, "adapter resolution failed")
 			return

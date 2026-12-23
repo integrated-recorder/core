@@ -1,0 +1,65 @@
+"""Private HLS fixture and first-write probe on the performance runner."""
+import http.client
+import http.server
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import threading
+import time
+
+from test_storage_provider_linux_acceptance import installed_api
+
+
+class Source(http.server.BaseHTTPRequestHandler):
+    media = (b"\x47\x40\x00\x10" + bytes(184)) * 16
+    playlist = (b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n"
+                b"#EXTINF:2,\na.ts\n#EXTINF:2,\nb.ts\n#EXTINF:2,\nc.ts\n")
+
+    def do_GET(self):
+        value = self.playlist if self.path == "/index.m3u8" else self.media
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.apple.mpegurl" if self.path.endswith(".m3u8") else "video/mp2t")
+        self.send_header("Content-Length", str(len(value)))
+        self.end_headers()
+        self.wfile.write(value)
+
+
+if __name__ == "__main__":
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("IR_RUNNER_KIND") != "github-hosted":
+        raise SystemExit("requires isolated runner")
+    port, start, session, container = sys.argv[1:]
+    owner = pathlib.Path(session).read_text()
+    pathlib.Path(session).unlink()
+    gateway = subprocess.check_output(["docker", "inspect", "-f", "{{.NetworkSettings.Networks.bridge.Gateway}}",
+                                       container], text=True).strip()
+    with http.server.ThreadingHTTPServer((gateway, 0), Source) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        value = installed_api(int(port), owner, "/api/recordings", "POST", {
+            "adapter_id": "hls", "title": "NFS first capture", "preview_mode": "disabled",
+            "input": {"manifest_url": f"http://{gateway}:{server.server_port}/index.m3u8"}})
+        rid = value["id"]
+        if not re.fullmatch("[0-9a-f]{32}", rid):
+            raise SystemExit("unexpected recording id")
+        print("first recording accepted seconds", round(time.monotonic()-float(start), 3))
+        base = f"/api/recordings/{rid}"
+        def read(path):
+            conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
+            try:
+                conn.request("GET", path, headers={"Cookie": owner})
+                with conn.getresponse() as response:
+                    return response.read(65536) if response.status == 200 else b""
+            finally:
+                conn.close()
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            lines = read(base + "/play/tracks/main/playlist.m3u8").decode().splitlines()
+            if any(line.startswith(base + "/play/segments/") and read(line) == Source.media for line in lines):
+                break
+            time.sleep(.25)
+        else:
+            raise SystemExit("first canonical segment did not round-trip")
+        print("first byte-exact VOD segment seconds", round(time.monotonic()-float(start), 3))
+        installed_api(int(port), owner, base + "/stop", "POST", {})
+        server.shutdown()

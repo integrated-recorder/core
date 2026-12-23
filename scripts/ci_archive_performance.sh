@@ -133,11 +133,14 @@ for version in baseline candidate; do
   port=$(docker port "$container" 8080/tcp | sed 's/.*://')
   python3 scripts/ci_archive_performance_metrics.py wait "$port" "$started" "$limit" "$container"
   # Fresh setup starts a passive engine. Measure only installed cold recovery.
-  PYTHONPATH=scripts python3 - "$port" <<'PYSETUP'
+  PYTHONPATH=scripts python3 - "$port" "$root/$version-session" <<'PYSETUP'
 import sys
 from test_storage_provider_linux_acceptance import bootstrap_and_capture_session, installed_api
 port = int(sys.argv[1])
 owner = bootstrap_and_capture_session(port)
+import os
+with os.fdopen(os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+    f.write(owner)
 for op in ("begin", "storage-test", "complete"):
     result = installed_api(port, owner, "/api/setup/" + op, "POST", {})
 if result.get("state") != "ready":
@@ -194,6 +197,32 @@ PYUI
   metadata "$exported/$version" > "$root/$version-metadata-after.json"
   cmp "$root/$version-metadata-before.json" "$root/$version-metadata-after.json"
   cat "$root/$version-metadata-after.json"
+  if [[ $version == candidate ]]; then
+    # Separate from timed reads: time a fresh process with the original session.
+    docker stop -t 20 "$container" >/dev/null
+    started=$(python3 -c 'import time; print(time.monotonic())')
+    docker start "$container" >/dev/null
+    port=$(docker port "$container" 8080/tcp | sed 's/.*://')
+    python3 scripts/ci_archive_performance_metrics.py wait "$port" "$started" 90 "$container"
+    python3 scripts/ci_archive_capture.py "$port" "$started" "$root/$version-session" "$container"
+    # Interrupt only this disposable VM's loopback NFSv3 flow. An uncached
+    # lookup on a hard mount must wait for service, then return the right bytes.
+    sudo sh -c 'echo restored > "$1/outage-check"' sh "$exported/$version"
+    (
+      rule=(-o lo -d 127.0.0.1 -p tcp --dport 2049 -j DROP)
+      sudo iptables -I OUTPUT "${rule[@]}"
+      trap 'sudo iptables -D OUTPUT "${rule[@]}"' EXIT
+      timeout 110 docker exec "$container" cat /data/recordings/outage-check >"$root/readback" &
+      lookup=$!
+      sleep 3
+      kill -0 "$lookup"
+      sudo iptables -D OUTPUT "${rule[@]}"
+      trap - EXIT
+      wait "$lookup"
+      grep -qx restored "$root/readback"
+    )
+    echo "hard mount lookup recovered after loopback interruption"
+  fi
   docker rm -f "$container" >/dev/null
   if [[ $version == baseline ]]; then
     # Recover the same state after the original Host failed or shut down.

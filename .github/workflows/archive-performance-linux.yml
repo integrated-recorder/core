@@ -21,7 +21,30 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - name: Compare production startup on isolated NFSv3 volumes
         env:
           IR_RUNNER_KIND: ${{ runner.environment }}
         run: bash scripts/ci_archive_performance.sh
+
+  signed-rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Exercise pre-publication gate with existing signed 0.2.0 assets
+        env:
+          IR_RUNNER_KIND: ${{ runner.environment }}
+          IR_SIGNED_ASSETS: dist
+        run: |
+          GH_TOKEN="${{ github.token }}" gh release download v0.2.0 --dir dist
+          npm --prefix web ci
+          bash scripts/ci_archive_nfs.sh

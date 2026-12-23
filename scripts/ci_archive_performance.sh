@@ -47,8 +47,8 @@ CONFIG
 sudo apt-get install -y --no-install-recommends nfs-kernel-server nfs-common
 sudo install -d -m 0755 "$exported"
 # Fixed-size backing store bounds the fixture and confines writes.
-truncate -s 512M "$root/nfs.ext4"
-mkfs.ext4 -q -b 4096 -m 0 -N 131072 "$root/nfs.ext4"
+truncate -s 2G "$root/nfs.ext4"
+mkfs.ext4 -q -b 4096 -m 0 -N 360000 "$root/nfs.ext4"
 sudo mount -o loop,nodev,nosuid,noexec "$root/nfs.ext4" "$exported"
 sudo systemctl start nfs-server
 sudo exportfs -i -o rw,sync,root_squash,no_subtree_check,fsid=0 "127.0.0.1:$exported"
@@ -155,6 +155,24 @@ PYSETUP
     echo 'Baseline exceeded readiness ceiling'
     docker kill "$container" >/dev/null 2>&1 || true
   fi
+  if [[ $version == candidate ]]; then
+    python3 - "$started" "$port" <<'PYUI'
+import json,sys,time,urllib.request
+start = float(sys.argv[1])
+elapsed = time.monotonic() - start
+if elapsed > 10:
+    raise SystemExit(f"cold readiness exceeded 10s: {elapsed:.3f}")
+base = "http://127.0.0.1:" + sys.argv[2]
+with urllib.request.urlopen(base + "/api/setup/status", timeout=5) as response:
+    if json.load(response)["state"] != "ready":
+        raise SystemExit("unexpected installation state")
+with urllib.request.urlopen(urllib.request.Request(base + "/login", headers={"Accept":"text/html"}), timeout=5) as response:
+    if response.status != 200 or response.headers.get_content_type() != "text/html":
+        raise SystemExit("no browser UI")
+print("installed login page available at", round(time.monotonic()-start,3))
+PYUI
+    docker exec "$container" sh -c 'cat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.peak' | grep -E '^(usage_usec |[0-9]+$)'
+  fi
   mountstats "$mountpoint" > "$root/$version-after.json"
   python3 scripts/ci_archive_performance_metrics.py delta "$root/$version-before.json" "$root/$version-after.json"
   if [[ $(docker inspect -f '{{.State.Running}}' "$container") == true ]]; then
@@ -177,5 +195,77 @@ PYSETUP
   cmp "$root/$version-metadata-before.json" "$root/$version-metadata-after.json"
   cat "$root/$version-metadata-after.json"
   docker rm -f "$container" >/dev/null
+  if [[ $version == baseline ]]; then
+    # Recover the same state after the original Host failed or shut down.
+    patched="$prefix-from-baseline"
+    containers+=("$patched")
+    started=$(python3 -c 'import time; print(time.monotonic())')
+    docker run -d --name "$patched" -p 127.0.0.1::8080 \
+      -e IR_IMAGE_BUNDLE_UPGRADE_FROM_COMMIT=46f5f4b092755bfd9bcc08e7f8b45bb40376c866 \
+      -e IR_IMAGE_BUNDLE_UPGRADE_FROM_VERSION=0.2.0 -e IR_UPGRADE_BUNDLED_LOCAL=1 \
+      --mount "type=bind,src=$data,dst=/data" \
+      --mount "type=volume,src=$volume,dst=/data/recordings,volume-nocopy" \
+      "$prefix-candidate" >/dev/null
+    port=$(docker port "$patched" 8080/tcp | sed 's/.*://')
+    python3 scripts/ci_archive_performance_metrics.py wait "$port" "$started" 90 "$patched"
+    docker exec "$patched" cat /data/runtime/state/generations.json | python3 -c '
+import json, os, sys
+s=json.load(sys.stdin)
+a=s["generations"][s["active_generation_id"]]
+assert a["state"]=="active" and a["commit"]==os.environ["GITHUB_SHA"]
+print("Recovered active candidate",a["commit"])'
+    metadata "$exported/baseline" > "$root/recovered.json"
+    cmp "$root/baseline-metadata-before.json" "$root/recovered.json"
+    docker rm -f "$patched" >/dev/null
+  fi
   docker rm -f "$keeper" >/dev/null
+done
+
+python3 - "$root" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+def count(v):
+    def read(s):
+        return json.loads((root / (v + "-" + s + ".json")).read_text())["GETATTR"]
+    return read("after") - read("before")
+if not (0 < count("candidate") * 100 <= count("baseline")):
+    raise SystemExit("GETATTR reduction below 99% on fixed media fixture")
+PY
+
+# Use the same reader harness on both implementations. The old client has
+# no root projection, so compile its ordinary List call with no hint.
+for version in baseline candidate; do
+  src="$root/$version-src"
+  cp scripts/ci_archive_scale.go "$src/measure.go"
+  if [[ $version == baseline ]]; then
+    sed -i '/ctx = storageproto.WithRecordingRoots(ctx)/d' "$src/measure.go"
+  fi
+  (cd "$src" && CGO_ENABLED=0 go build -o "$root/$version-reader" measure.go)
+done
+sudo install -d -o 10001 -g 10001 -m 0700 "$exported/scale"
+for fs in local nfs3; do
+  volume="$prefix-scale-$fs"
+  volumes+=("$volume")
+  copy_option=",volume-nocopy"
+  if [[ $fs == local ]]; then
+    copy_option=""
+    docker volume create "$volume" >/dev/null
+  else
+    docker volume create --driver local --opt type=nfs       --opt 'o=addr=127.0.0.1,vers=3,proto=tcp,mountproto=tcp,hard,nosuid,nodev,noexec'       --opt "device=:$exported/scale" "$volume" >/dev/null
+  fi
+  keeper="$prefix-hold-$fs"
+  keepers+=("$keeper")
+  docker run -d --name "$keeper" --network none --entrypoint /bin/sleep     --mount "type=volume,src=$volume,dst=/data$copy_option" "$prefix-candidate" 3600 >/dev/null
+  reader() {
+    docker run --rm --user 10001:10001 --network none -e IR_SCALE_FIXTURE=1       --mount "type=volume,src=$volume,dst=/data,volume-nocopy"       --mount "type=bind,src=$root/$1-reader,dst=/reader,readonly"       --entrypoint /reader "$prefix-candidate" "$2" "$3" "$prev"
+  }
+  echo "Scale sweep $fs"
+  prev=0
+  for n in 0 100 1000 10000 100000; do
+    reader candidate seed "$n"
+    for version in baseline candidate; do
+      reader "$version" "$version" "$n"
+    done
+    prev=$n
+  done
 done

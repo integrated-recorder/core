@@ -766,6 +766,16 @@ class ComposeAndInstallSafetyTests(unittest.TestCase):
                 image_id=pending["candidate_image_id"], configured="candidate")):
             self.assertEqual(install.live_rollback_image(Path("/unused"), current, pending), IMAGE_ID)
 
+    def test_completed_stable_transition_retires_offline_update_source(self):
+        cfg = deployment_config(version="0.2.1")
+        cfg["stable_web"] = {"keys": [{"key_id": "official"}], "directory": "/tmp/old-package"}
+        stable = install.render_compose(cfg)
+        self.assertIn("official", stable)
+        self.assertNotIn("IR_RELEASE_BUNDLE_DIR", stable)
+        self.assertNotIn("/tmp/old-package", stable)
+        cfg["release"]["development_branch"] = install.DEV_BRANCH
+        self.assertIn("IR_RELEASE_BUNDLE_DIR", install.render_compose(cfg))
+
     def test_bundled_local_opt_in_requires_explicit_transition(self):
         cfg = deployment_config(version="0.2.1")
         cfg["upgrade_bundled_local"] = True

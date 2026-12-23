@@ -611,7 +611,7 @@ def render_compose(config: dict[str, Any]) -> str:
         read_only: true
         bind:
           create_host_path: false"""
-    elif stable_web:
+    elif stable_web and release.get("development_branch"):
         dev_env = """
       IR_DEVELOPMENT_UPDATES: "0"
       IR_RELEASE_BUNDLE_DIR: /run/ir-stable-0.2.0"""

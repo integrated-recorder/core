@@ -3,7 +3,7 @@
 set -euo pipefail
 if [[ ${GITHUB_ACTIONS:-} != true || ${IR_RUNNER_KIND:-} != github-hosted ||
       ${RUNNER_OS:-} != Linux || ${GITHUB_REPOSITORY:-} != integrated-recorder/core ||
-      $(uname -s) != Linux || ${GITHUB_REF:-} != refs/heads/feat/v0.2-m0-foundation ]]; then
+      $(uname -s) != Linux || ( ${GITHUB_REF:-} != refs/heads/feat/v0.2-m0-foundation && ${GITHUB_REF:-} != refs/tags/v0.2.1 ) ]]; then
   echo 'Requires the disposable Linux acceptance workflow' >&2
   exit 1
 fi
@@ -59,6 +59,13 @@ trap cleanup EXIT
 sudo mount -t nfs4 -o vers=4.2,proto=tcp,hard,nosuid,nodev,noexec 127.0.0.1:/ "$client"
 findmnt -n -o FSTYPE,SOURCE,OPTIONS --mountpoint "$client"
 [[ $(stat -c '%u:%g:%a' "$client/archive") == 10001:10001:755 ]]
+if [[ -n ${IR_SIGNED_ASSETS:-} ]]; then
+  docker volume create --driver local --opt type=nfs \
+    --opt "o=addr=127.0.0.1,vers=3,proto=tcp,mountproto=tcp,hard,nosuid,nodev,noexec" \
+    --opt "device=:$exported/archive" "$volume" >/dev/null
+  /usr/bin/python3 scripts/ci_signed_nfs.py "$volume"
+  exit 0
+fi
 # A client root write must be squashed, even on loopback.
 sudo python3 - "$client/archive/forbidden" <<'PYTHON'
 import pathlib

@@ -257,15 +257,15 @@ class NFSUpgrade(unittest.TestCase):
                         desired = catalog["storage_instances"][before[2]]["desired_set_id"]
                         self.assertNotEqual(desired, before[1], "must exercise an inherited storage pin")
                         print("Before stable update: desired provider differs from the active pin", flush=True)
-                        for _ in range(2):
-                            subprocess.run(["python3", "scripts/prepare-stable-web.py", "--install-dir", str(app)],
-                                           check=True)
                         # Rehearse the operator's 15-minute maintenance configuration.
                         compose = app / "compose.yaml"
                         text = compose.read_text()
                         self.assertEqual(text.count("    environment:\n"), 1)
                         compose.write_text(text.replace("    environment:\n",
                             '    environment:\n      IR_ENGINE_READY_TIMEOUT_SECONDS: "900"\n'))
+                        for _ in range(2):
+                            subprocess.run(["python3", "scripts/prepare-stable-web.py", "--install-dir", str(app)],
+                                           check=True)
                         install.run(install.compose_command(app / "compose.yaml", "up", "-d", "--no-build",
                                                             "--pull", "never", "--wait", "--wait-timeout", "180",
                                                             "archiver"))

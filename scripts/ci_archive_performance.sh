@@ -29,6 +29,7 @@ cleanup() {
   set +e
   for container in "${containers[@]}" "${keepers[@]}"; do docker rm -f "$container" >/dev/null 2>&1; done
   for volume in "${volumes[@]}"; do docker volume rm "$volume" >/dev/null 2>&1; done
+  docker network rm "$prefix-hls" >/dev/null 2>&1
   sudo exportfs -u "127.0.0.1:$exported" 2>/dev/null
   sudo systemctl stop nfs-server
   mountpoint -q "$exported" && sudo umount "$exported"
@@ -199,6 +200,11 @@ PYUI
   cat "$root/$version-metadata-after.json"
   if [[ $version == candidate ]]; then
     # Separate from timed reads: time a fresh process with the original session.
+    # The production source policy rejects private/loopback targets. Use an
+    # internal-only synthetic public-unicast link, with the gateway owned by
+    # this ephemeral runner. The fixture never uses an external source.
+    docker network create --internal --subnet 192.31.196.248/29 --gateway 192.31.196.249 "$prefix-hls" >/dev/null
+    docker network connect "$prefix-hls" "$container"
     docker stop -t 20 "$container" >/dev/null
     started=$(python3 -c 'import time; print(time.monotonic())')
     docker start "$container" >/dev/null

@@ -32,8 +32,12 @@ if __name__ == "__main__":
     port, start, session, container = sys.argv[1:]
     owner = pathlib.Path(session).read_text()
     pathlib.Path(session).unlink()
-    gateway = subprocess.check_output(["docker", "inspect", "-f", "{{.NetworkSettings.Networks.bridge.Gateway}}",
-                                       container], text=True).strip()
+    gateway = "192.31.196.249"
+    networks = subprocess.check_output(["docker", "inspect", "-f",
+                                        "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", container],
+                                       text=True).split()
+    if not any(addr.startswith("192.31.196.25") for addr in networks):
+        raise SystemExit("missing isolated HLS link")
     with http.server.ThreadingHTTPServer((gateway, 0), Source) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         value = installed_api(int(port), owner, "/api/recordings", "POST", {

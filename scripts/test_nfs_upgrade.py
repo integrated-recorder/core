@@ -260,6 +260,12 @@ class NFSUpgrade(unittest.TestCase):
                         for _ in range(2):
                             subprocess.run(["python3", "scripts/prepare-stable-web.py", "--install-dir", str(app)],
                                            check=True)
+                        # Rehearse the operator's 15-minute maintenance configuration.
+                        compose = app / "compose.yaml"
+                        text = compose.read_text()
+                        self.assertEqual(text.count("    environment:\n"), 1)
+                        compose.write_text(text.replace("    environment:\n",
+                            '    environment:\n      IR_ENGINE_READY_TIMEOUT_SECONDS: "900"\n'))
                         install.run(install.compose_command(app / "compose.yaml", "up", "-d", "--no-build",
                                                             "--pull", "never", "--wait", "--wait-timeout", "180",
                                                             "archiver"))
@@ -295,6 +301,13 @@ class NFSUpgrade(unittest.TestCase):
                         src, stamp = install.development_source(app, candidate)
                         selection = ({"tag_name": "v0.2.1"}, candidate, stamp,
                                      {"channel": "stable", "manifest_identity_checked": False})
+                        # Move only this disposable runner's development Docker tag.
+                        image_tag = fixtures.docker(["inspect", "-f", "{{.Config.Image}}", restarted]).stdout.strip()
+                        self.assertIn(candidate[:8], image_tag)
+                        fixtures.docker(["pull", "alpine:3.21"])
+                        fixtures.docker(["image", "tag", "alpine:3.21", image_tag])
+                        with self.assertRaisesRegex(install.InstallError, "tag has moved"):
+                            install.live_rollback_image(app, json.loads((app / "deployment.json").read_text()))
                         patch_args = install.cli_parser().parse_args([
                             "--install-dir", str(app), "--upgrade", "--version", "v0.2.1",
                             "--expected-running-image-id",

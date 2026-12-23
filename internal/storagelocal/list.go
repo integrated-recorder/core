@@ -83,23 +83,37 @@ func readNames(ctx context.Context, fd, depth int, b *listBudget) ([]string, err
 	defer dir.Close()
 	var names []string
 	for {
-		entries, err := dir.ReadDir(readDirBatchSize)
-		for _, e := range entries {
+		// Go 1.26 ReadDir falls back to lstat(file.Name()/entry) for
+		// DT_UNKNOWN (NFS READDIR). Our fd has no usable pathname.
+		entries, err := dir.Readdirnames(readDirBatchSize)
+		for _, name := range entries {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			if err := b.visit(depth); err != nil {
 				return nil, err
 			}
-			name := e.Name()
+
 			if name == "" || name == "." || name == ".." || strings.Contains(name, "/") || strings.HasPrefix(name, temporaryPrefix) {
 				continue
 			}
 			// Sort directories with their slash: "a.bin" precedes "a/part".
-			if e.IsDir() {
-				name += "/"
+			// In the header projection only directories are candidates.
+			// openDirAt verifies the type without following symlinks.
+			if !b.roots {
+				directory, statErr := directoryAt(fd, name)
+				if isMissing(statErr) {
+					continue
+				}
+				if statErr != nil {
+					return nil, fmt.Errorf("classify storage entry: %w", statErr)
+				}
+				if !directory {
+					names = append(names, name)
+					continue
+				}
 			}
-			names = append(names, name)
+			names = append(names, name+"/")
 		}
 		if errors.Is(err, io.EOF) {
 			break

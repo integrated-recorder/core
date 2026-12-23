@@ -257,12 +257,32 @@ for fs in local nfs3; do
   keepers+=("$keeper")
   docker run -d --name "$keeper" --network none --entrypoint /bin/sleep     --mount "type=volume,src=$volume,dst=/data$copy_option" "$prefix-candidate" 3600 >/dev/null
   reader() {
-    docker run --rm --user 10001:10001 --network none -e IR_SCALE_FIXTURE=1       --mount "type=volume,src=$volume,dst=/data,volume-nocopy"       --mount "type=bind,src=$root/$1-reader,dst=/reader,readonly"       --entrypoint /reader "$prefix-candidate" "$2" "$3" "$prev"
+    docker run --rm --user 10001:10001 --network none -e IR_SCALE_FIXTURE=1 -e IR_SCALE_FS="$fs"       --mount "type=volume,src=$volume,dst=/data,volume-nocopy"       --mount "type=bind,src=$root/$1-reader,dst=/reader,readonly"       --entrypoint /reader "$prefix-candidate" "$2" "$3" "$prev"
   }
   echo "Scale sweep $fs"
   prev=0
   for n in 0 100 1000 10000 100000; do
-    reader candidate seed "$n"
+    if [[ $fs == nfs3 ]]; then
+      # Populate locally on the backing export, never benchmark network writes.
+      sudo python3 - "$exported/scale/scale" "$prev" "$n" <<'PYSEED'
+import os, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+if int(sys.argv[3]) == 0:
+    root.mkdir(mode=0o700)
+    os.chown(root,10001,10001)
+for i in range(int(sys.argv[2]),int(sys.argv[3])):
+    d = root / f"{i:032x}"
+    d.mkdir(mode=0o700)
+    (d / "recording.json").write_bytes(b"{}")
+    os.chown(d,10001,10001)
+    os.chown(d / "recording.json",10001,10001)
+PYSEED
+      # Remount after out-of-band seeding to avoid stale client directory caches.
+      docker rm -f "$keeper" >/dev/null
+      docker run -d --name "$keeper" --network none --entrypoint /bin/sleep --mount "type=volume,src=$volume,dst=/data,volume-nocopy" "$prefix-candidate" 3600 >/dev/null
+    else
+      reader candidate seed "$n"
+    fi
     for version in baseline candidate; do
       reader "$version" "$version" "$n"
     done

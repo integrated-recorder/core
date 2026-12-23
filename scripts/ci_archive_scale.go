@@ -58,6 +58,8 @@ func main() {
 		start := time.Now()
 		cursor := ""
 		seen := 0
+		last := -1
+		missing := 0
 		var first, next time.Duration
 		for {
 			pageStart := time.Now()
@@ -73,13 +75,21 @@ func main() {
 				next = time.Since(pageStart)
 			}
 			for _, entry := range page.Items {
-				if entry.Key != fmt.Sprintf("recordings/%032x/recording.json", seen) || entry.Size != 2 {
+				id, parseErr := strconv.ParseInt(filepath.Base(filepath.Dir(entry.Key)), 16, 32)
+				if parseErr != nil || int(id) <= last || int(id) >= count || entry.Key != fmt.Sprintf("recordings/%032x/recording.json", id) || entry.Size != 2 {
 					panic("unexpected object")
 				}
+				missing += int(id) - last - 1
+				last = int(id)
 				seen++
 			}
 			if page.NextCursor == "" {
-				if seen != count {
+				missing += count - last - 1
+				if missing > 0 && os.Args[1] == "baseline" && os.Getenv("IR_SCALE_FS") == "nfs3" {
+					fmt.Printf("baseline INVALID incomplete NFS listing n=%d trial=%d seen=%d missing=%d\n", count, trial, seen, missing)
+					break
+				}
+				if seen != count || missing != 0 {
 					panic("incomplete listing")
 				}
 				fmt.Printf("%s n=%d trial=%d total=%s first=%s next=%s\n", os.Args[1], count, trial, time.Since(start), first, next)

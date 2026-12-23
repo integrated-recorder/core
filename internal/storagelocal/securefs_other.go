@@ -23,3 +23,5 @@ func platformIsAlreadyExists(error) bool                    { return false }
 func platformIsNotDirectory(error) bool                     { return false }
 func platformIsSymlink(error) bool                          { return false }
 func platformIsUnsafeEntry(error) bool                      { return false }
+
+func directoryAt(int, string) (bool, error) { return false, storageproto.ErrUnsupported }

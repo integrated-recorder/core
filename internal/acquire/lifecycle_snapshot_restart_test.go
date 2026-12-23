@@ -11,6 +11,18 @@ import (
 	"github.com/integrated-recorder/core/internal/storage"
 )
 
+type startupRootReadCounter struct {
+	storage.StorageBackend
+	reads int
+}
+
+func (b *startupRootReadCounter) LoadRecordingContext(ctx context.Context, id string) (*domain.Recording, error) {
+	b.reads++
+	return b.StorageBackend.(interface {
+		LoadRecordingContext(context.Context, string) (*domain.Recording, error)
+	}).LoadRecordingContext(ctx, id)
+}
+
 func TestLifecycleSnapshotLoadsBoundedV2RootWithoutEntry(t *testing.T) {
 	store, err := storage.New(t.TempDir())
 	if err != nil {
@@ -178,11 +190,19 @@ func TestV2LifecycleSurvivesRestartRepairAndSeal(t *testing.T) {
 	}
 	closeManagerForLifecycleTest(t, second)
 
+	// Sealed archives do not need live-tail or latest-metadata hydration on
+	// startup. Both would otherwise read the root again for each archive.
+	counter := &startupRootReadCounter{StorageBackend: store.StorageBackend}
+	store.StorageBackend = counter
 	third, err := NewManager(store, nil, nil, nil)
+	store.StorageBackend = counter.StorageBackend
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer closeManagerForLifecycleTest(t, third)
+	if counter.reads != 0 {
+		t.Fatalf("sealed archive performed %d extra startup root reads", counter.reads)
+	}
 	reopened, err := third.Get(id)
 	if err != nil || reopened.FormatVersion != storage.ShardedArchiveFormatVersion || reopened.State != domain.StateCompleted || !reopened.ArchiveSealed {
 		t.Fatalf("sealed V2 archive reopen: recording=%#v err=%v", reopened, err)

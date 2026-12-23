@@ -860,7 +860,7 @@ func (s *Store) PublishShardedMedia(ctx context.Context, header *domain.Recordin
 	lock := s.v2Lock(header.ID)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := s.reconcileLivePromotionIntentLocked(ctx, header.ID); err != nil {
+	if _, err := s.reconcileLivePromotionIntentLocked(ctx, header.ID); err != nil {
 		return fmt.Errorf("reconcile pending live presentation promotion: %w", err)
 	}
 	current, err := s.loadRecordingContext(ctx, header.ID)
@@ -1036,46 +1036,46 @@ func (s *Store) applyV2LivePromotion(ctx context.Context, id string, existing, p
 // before any new publication. Root state remains the visibility marker: the
 // intent is outside the root and live high-water changes publish only after all
 // index representations are durable.
-func (s *Store) reconcileLivePromotionIntentLocked(ctx context.Context, id string) error {
+func (s *Store) reconcileLivePromotionIntentLocked(ctx context.Context, id string) (bool, error) {
 	var intent v2LivePromotionIntent
 	err := s.loadV2JSON(ctx, id, v2LivePromotionIntentPath, archiveRootMaxBytes, &intent)
 	if errors.Is(err, ErrNotFound) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if intent.Version != 1 {
-		return ErrShardedArchiveInvalid
+		return false, ErrShardedArchiveInvalid
 	}
 	if !intent.Pending {
-		return nil
+		return false, nil
 	}
 	if intent.Header == nil || validateV2Header(intent.Header) != nil || intent.Header.ID != id || validateV2Record(intent.Header, intent.Record) != nil {
-		return ErrShardedArchiveInvalid
+		return false, ErrShardedArchiveInvalid
 	}
 	current, err := s.loadRecordingContext(ctx, id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if current.FormatVersion != ShardedArchiveFormatVersion {
-		return ErrShardedArchiveUnavailable
+		return false, ErrShardedArchiveUnavailable
 	}
 	track := current.Tracks[intent.Record.Segment.TrackID]
 	if track == nil || intent.Record.Segment.ArchiveOrdinal > track.MediaHighWater {
-		return ErrShardedArchiveInvalid
+		return false, ErrShardedArchiveInvalid
 	}
 	pageNo, offset := mediaPageSlot(intent.Record.Segment.ArchiveOrdinal)
 	page, err := s.loadV2MediaPage(ctx, id, intent.Record.Segment.TrackID, false, pageNo)
 	if err != nil || int(offset) >= len(page.Entries) {
 		if err != nil {
-			return err
+			return false, err
 		}
-		return ErrShardedArchiveInvalid
+		return false, ErrShardedArchiveInvalid
 	}
 	existing := page.Entries[offset]
 	if !sameV2Media(existing, intent.Record) && !sameV2PromotionBase(existing, intent.Record) {
-		return ErrShardedArchiveConflict
+		return false, ErrShardedArchiveConflict
 	}
 	desired := cloneRecordingHeader(intent.Header)
 	mergeV2HighWater(desired, current)
@@ -1084,19 +1084,19 @@ func (s *Store) reconcileLivePromotionIntentLocked(ctx context.Context, id strin
 	}
 	mergeUint64(&desired.Tracks[intent.Record.Segment.TrackID].LiveSlotHighWater, intent.Record.Segment.LivePresentationOrdinal)
 	if err := reconcileV2LivePresentation(desired.Tracks[intent.Record.Segment.TrackID], intent.Record.Segment); err != nil {
-		return err
+		return false, err
 	}
 	indexTrack := livePromotionIndexTrack(desired.Tracks[intent.Record.Segment.TrackID], track)
 	if err := s.applyV2LivePromotion(ctx, id, existing, intent.Record, indexTrack); err != nil {
-		return err
+		return false, err
 	}
 	if err := s.saveHeaderLocked(ctx, desired, current); err != nil {
-		return err
+		return false, err
 	}
 	intent.Pending = false
 	intent.Record = V2MediaRecord{}
 	intent.Header = nil
-	return s.saveV2JSON(ctx, id, v2LivePromotionIntentPath, intent, archiveRootMaxBytes)
+	return true, s.saveV2JSON(ctx, id, v2LivePromotionIntentPath, intent, archiveRootMaxBytes)
 }
 
 // AppendShardedMedia is a convenience for storage tests and callers that do
@@ -1547,11 +1547,26 @@ func (s *Store) IterateShardedLiveSlots(ctx context.Context, id, trackID string,
 	}
 	entries := make([]v2LiveIndexEntry, 0, limit)
 	ordinals := make([]uint64, 0, limit)
+	// A live window usually shares a single index page and media page.
+	// Cache only for this bounded read; canonical updates remain visible to
+	// subsequent calls without any invalidation protocol.
+	livePages := make(map[uint64]v2LivePage)
 	for ordinal := start; ordinal <= end; ordinal++ {
 		if err := checkV2Context(ctx); err != nil {
 			return err
 		}
-		entry, err := s.loadLiveEntry(ctx, id, trackID, ordinal)
+		pageNo, _ := pageSlot(ordinal)
+		page, ok := livePages[pageNo]
+		if !ok {
+			if err := s.loadV2JSON(ctx, id, v2LivePagePath(trackID, pageNo), archiveShardMaxBytes, &page); err != nil {
+				if errors.Is(err, ErrNotFound) {
+					return ErrShardedArchiveInvalid
+				}
+				return err
+			}
+			livePages[pageNo] = page
+		}
+		entry, err := liveEntryFromPage(page, trackID, ordinal)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
 				return ErrShardedArchiveInvalid
@@ -1562,6 +1577,8 @@ func (s *Store) IterateShardedLiveSlots(ctx context.Context, id, trackID string,
 		ordinals = append(ordinals, ordinal)
 	}
 	started := false
+	timelinePages := make(map[string]v2TimelinePage)
+	mediaPages := newV2MediaPageCache(s, ctx, id, trackID, limit)
 	for i, entry := range entries {
 		ordinal := ordinals[i]
 		if entry.Reserved {
@@ -1579,11 +1596,42 @@ func (s *Store) IterateShardedLiveSlots(ctx context.Context, id, trackID string,
 			gap := *entry.Gap
 			slot.Gap = &gap
 		} else {
-			record, err := s.LookupShardedMediaByCoordinate(ctx, id, entry.Coordinate)
+			if entry.ArchiveOrdinal == 0 || entry.ArchiveOrdinal > track.MediaHighWater {
+				return ErrShardedArchiveInvalid
+			}
+			coordinate, err := canonicalV2Coordinate(entry.Coordinate)
+			if err != nil || coordinate != entry.Coordinate {
+				return ErrShardedArchiveInvalid
+			}
+			pagePath, err := v2CoordinatePath(coordinate)
 			if err != nil {
 				return err
 			}
-			if record.Segment.ArchiveOrdinal != entry.ArchiveOrdinal || record.Segment.LivePresentationOrdinal != entry.PresentationOrdinal {
+			page, ok := timelinePages[pagePath]
+			if !ok {
+				if err := s.loadV2JSON(ctx, id, pagePath, archiveShardMaxBytes, &page); err != nil {
+					return err
+				}
+				if err := validateV2TimelinePage(page, trackID, coordinate); err != nil {
+					return err
+				}
+				timelinePages[pagePath] = page
+			}
+			found := false
+			for _, indexed := range page.Entries {
+				if indexed.Coordinate == coordinate && indexed.ArchiveOrdinal == entry.ArchiveOrdinal {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return ErrShardedArchiveInvalid
+			}
+			record, err := mediaPages.record(entry.ArchiveOrdinal)
+			if err != nil {
+				return err
+			}
+			if record.Coordinate != coordinate || record.Segment.LivePresentationOrdinal != entry.PresentationOrdinal {
 				return ErrShardedArchiveInvalid
 			}
 			segment := record.Segment
@@ -2310,12 +2358,15 @@ func (s *Store) ReconcileShardedArchive(ctx context.Context, id string) error {
 	if header.ArchiveSealed {
 		return ErrArchiveSealed
 	}
-	if err := s.reconcileLivePromotionIntentLocked(ctx, id); err != nil {
+	promoted, err := s.reconcileLivePromotionIntentLocked(ctx, id)
+	if err != nil {
 		return fmt.Errorf("reconcile live presentation promotion: %w", err)
 	}
-	header, err = s.loadRecordingContext(ctx, id)
-	if err != nil {
-		return err
+	if promoted {
+		header, err = s.loadRecordingContext(ctx, id)
+		if err != nil {
+			return err
+		}
 	}
 	// The coverage-state index is derived from gap/coverage observations. Do
 	// not create its marker during cold recovery when the canonical archive has
@@ -3788,11 +3839,16 @@ func sameV2LiveEntry(left, right v2LiveIndexEntry) bool {
 }
 
 func (s *Store) loadLiveEntry(ctx context.Context, id, trackID string, ordinal uint64) (v2LiveIndexEntry, error) {
-	page, offset := pageSlot(ordinal)
+	page, _ := pageSlot(ordinal)
 	var doc v2LivePage
 	if err := s.loadV2JSON(ctx, id, v2LivePagePath(trackID, page), archiveShardMaxBytes, &doc); err != nil {
 		return v2LiveIndexEntry{}, err
 	}
+	return liveEntryFromPage(doc, trackID, ordinal)
+}
+
+func liveEntryFromPage(doc v2LivePage, trackID string, ordinal uint64) (v2LiveIndexEntry, error) {
+	page, offset := pageSlot(ordinal)
 	if doc.Version != 1 || doc.TrackID != trackID || doc.Number != page || int(offset) >= len(doc.Entries) {
 		return v2LiveIndexEntry{}, ErrShardedArchiveInvalid
 	}

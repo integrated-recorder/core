@@ -283,7 +283,11 @@ func providerHandler(provider Provider, token []byte, maxConcurrentReads int) ht
 			writeError(w, http.StatusBadRequest, "invalid_limit", "list limit is invalid")
 			return
 		}
-		page, err := provider.List(r.Context(), prefix, cursor, limit)
+		ctx := r.Context()
+		if prefix == "recordings/" && r.Header.Get(rootsHeader) == "1" {
+			ctx = WithRecordingRoots(ctx)
+		}
+		page, err := provider.List(ctx, prefix, cursor, limit)
 		if err != nil {
 			writeProviderError(w, err)
 			return

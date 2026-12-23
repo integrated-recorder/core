@@ -332,7 +332,9 @@ func NewManagerWithFencedRecovery(store *storage.Store, client *http.Client, res
 	entries := make(map[string]*entry, len(loaded))
 	for _, recording := range loaded {
 		var metadataLatest *domain.MetadataRevision
-		if isShardedRecording(recording) {
+		// Sealed archives cannot resume or accept historical repair. Their
+		// history remains available through explicit materialization.
+		if isShardedRecording(recording) && (!recording.ArchiveSealed || recording.State == domain.StateRecording) {
 			if err := m.loadShardedRuntimeTail(recording); err != nil {
 				return nil, err
 			}
@@ -418,7 +420,7 @@ func newManagerWithMode(store *storage.Store, client *http.Client, resolver Reso
 	}
 	for _, recording := range loaded {
 		var metadataLatest *domain.MetadataRevision
-		if isShardedRecording(recording) {
+		if isShardedRecording(recording) && (!recording.ArchiveSealed || recording.State == domain.StateRecording) {
 			if err := m.loadShardedRuntimeTail(recording); err != nil {
 				return nil, err
 			}

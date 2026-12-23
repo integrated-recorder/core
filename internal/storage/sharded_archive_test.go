@@ -1443,6 +1443,17 @@ func TestShardedLiveIndexUsesOnlyRootProvenReservations(t *testing.T) {
 			t.Fatalf("tail slot %d = %#v", index, slot)
 		}
 	}
+	// A bounded live window should read each shared page once.
+	local := store.StorageBackend.(*LocalFilesystemBackend)
+	counter := &countingV2Backend{StorageBackend: local, local: local}
+	reader := &Store{StorageBackend: counter}
+	if err := reader.IterateShardedLiveSlots(ctx, header.ID, "main", 12, func(V2LiveSlot) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	stats := counter.snapshot()
+	if stats.rootReads != 1 || stats.sidecarReads > 3 {
+		t.Fatalf("live window reread shared pages: roots=%d sidecars=%d", stats.rootReads, stats.sidecarReads)
+	}
 	badHeader := v2ScaleHeader("d6e2f247ab144c6a850fd5c07fb1e6a3")
 	badHeader.Tracks["main"].LivePresentation = &domain.LivePresentationState{NextOrdinal: 4}
 	bad := v2ScaleMediaRecord(archiveindex.Coordinate{

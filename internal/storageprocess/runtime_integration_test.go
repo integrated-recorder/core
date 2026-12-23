@@ -581,6 +581,14 @@ func TestBundledLocalProviderArchiveRoundTrip(t *testing.T) {
 	}
 
 	store, provider := openStore()
+	roots, err := provider.ObjectStore().List(storageproto.WithRecordingRoots(ctx), "recordings/", "", 100)
+	if err != nil || len(roots.Items) != 1 || roots.Items[0].Key != "recordings/"+recordingID+"/recording.json" {
+		t.Fatalf("root filter across process: %v %v", roots, err)
+	}
+	allObjects, err := provider.ObjectStore().List(ctx, "recordings/", "", 100)
+	if err != nil || len(allObjects.Items) <= 1 {
+		t.Fatalf("ordinary list filtered: %v %v", allObjects, err)
+	}
 	adopted, err := store.LoadAllReadOnly()
 	if err != nil || len(adopted) != 1 || adopted[0].ID != recordingID || adopted[0].SegmentCount() != 1 || adopted[0].Title != title {
 		t.Fatalf("storage.local failed to adopt existing legacy archive: recordings=%+v err=%v", adopted, err)

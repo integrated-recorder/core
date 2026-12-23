@@ -220,7 +220,7 @@ func (b *ObjectStoreArchiveBackend) ensureRecordingRootIDsContext(ctx context.Co
 		b.rootIDsMu.RUnlock()
 
 		roots := make(map[string]struct{})
-		err := b.walkPagesUnbounded(ctx, "recordings/", func(item PhysicalObjectInfo) error {
+		err := b.walkPagesUnbounded(storageproto.WithRecordingRoots(ctx), "recordings/", func(item PhysicalObjectInfo) error {
 			if id, ok := recordingIDFromRootKey(item.Key); ok {
 				roots[id] = struct{}{}
 			}

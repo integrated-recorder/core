@@ -405,6 +405,9 @@ func (c *Client) request(ctx context.Context, method, target string, body io.Rea
 	authorization := "Bearer " + string(c.token)
 	c.tokenMu.RUnlock()
 	req.Header.Set("Authorization", authorization)
+	if RecordingRootsOnly(ctx) && req.URL.Path == "/v1/list" {
+		req.Header.Set(rootsHeader, "1")
+	}
 	return req, nil
 }
 

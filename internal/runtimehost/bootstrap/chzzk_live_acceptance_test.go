@@ -155,8 +155,8 @@ func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
 			version = p.AvailableVersion
 		}
 	}
-	if version != "0.1.0" {
-		t.Fatal("official Registry does not offer CHZZK")
+	if version != "0.1.1" {
+		t.Fatal("official Registry does not offer CHZZK 0.1.1")
 	}
 	code, err = requestRuntimeJSON(client, base, http.MethodPost, httpapi.PluginsEndpoint+"/chzzk/install", map[string]any{}, &plugins)
 	if err != nil || code != http.StatusOK || !pluginStatusHasVersion(plugins, "chzzk", version) {
@@ -197,6 +197,21 @@ func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
 		t.Fatal("active CHZZK adapter lacks expected official Registry identity and trust")
 	}
 	t.Log("Official Registry refreshed; CHZZK artifact verified, installed and activated")
+	var config struct {
+		Secrets map[string]struct {
+			Configured bool `json:"configured"`
+		} `json:"secrets"`
+	}
+	code, err = requestRuntimeJSON(client, base, http.MethodGet, "/api/adapters/chzzk/config", nil, &config)
+	if err != nil || code != http.StatusOK {
+		t.Fatal("CHZZK configuration unavailable")
+	}
+	for _, key := range []string{"NID_AUT", "NID_SES"} {
+		if field, ok := config.Secrets[key]; !ok || field.Configured {
+			t.Fatal("expected unconfigured CHZZK secret field")
+		}
+	}
+	t.Log("CHZZK 0.1.1 session fields present and anonymous")
 	channel := discoverPublicCHZZKChannel(t, ctx)
 	var recording domain.Recording
 	code, err = requestRuntimeJSON(client, base, http.MethodPost, "/api/recordings", map[string]any{

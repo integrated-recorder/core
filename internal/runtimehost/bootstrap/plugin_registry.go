@@ -63,7 +63,28 @@ func (c *updateController) PluginStatus(ctx context.Context) (httpapi.PluginStat
 	if ctx == nil || ctx.Err() != nil {
 		return httpapi.PluginStatus{}, httpapi.NewControllerError("internal_error")
 	}
-	return c.pluginStatus(), nil
+	c.mu.RLock()
+	view := c.priorPluginView
+	if view == nil && c.pluginRegistry != nil {
+		current := c.pluginRegistry.View()
+		view = &current
+	}
+	c.mu.RUnlock()
+	return c.pluginStatusFromView(view), nil
+}
+
+// The operation gate serializes writers. GET must not advertise the durable
+// desired selection until the candidate has passed active identity checks.
+func (c *updateController) holdPluginView() func() {
+	previous := c.pluginRegistry.View()
+	c.mu.Lock()
+	c.priorPluginView = &previous
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		c.priorPluginView = nil
+		c.mu.Unlock()
+	}
 }
 
 func (c *updateController) RefreshPlugins(ctx context.Context) (httpapi.PluginStatus, error) {
@@ -129,16 +150,20 @@ func (c *updateController) UninstallPlugin(ctx context.Context, id string) (http
 		plan.Close()
 		_ = c.pluginRegistry.CollectGarbage()
 	}()
+	restoreView := c.holdPluginView()
+	defer restoreView()
 	if err := plan.Commit(); err != nil {
 		return httpapi.PluginStatus{}, mapPluginRegistryError(err)
 	}
 	result, err := c.reconcileAdaptersLocked(operationCtx)
 	if err != nil || result.State != "activated" && result.State != "unchanged" && result.State != "rejected" {
-		_ = plan.Rollback()
+		rollbackErr := plan.Rollback()
+		slog.Warn("source plugin change failed", "stage", result.State, "failure_code", result.FailureCode, "rollback_failed", rollbackErr != nil)
 		return httpapi.PluginStatus{}, httpapi.NewControllerError("plugin_install_failed")
 	}
 	if err := c.verifyActivePluginAbsent(id); err != nil {
-		_ = plan.Rollback()
+		rollbackErr := plan.Rollback()
+		slog.Warn("source plugin change failed", "stage", result.State, "failure_code", result.FailureCode, "rollback_failed", rollbackErr != nil)
 		return httpapi.PluginStatus{}, httpapi.NewControllerError("plugin_install_failed")
 	}
 	return c.pluginStatus(), nil
@@ -321,12 +346,15 @@ func (c *updateController) changePluginLocked(operationCtx context.Context, id s
 		_ = c.pluginRegistry.CollectGarbage()
 	}()
 	selection := plan.Selection()
+	restoreView := c.holdPluginView()
+	defer restoreView()
 	if err := plan.Commit(); err != nil {
 		return httpapi.PluginStatus{}, mapPluginRegistryError(err)
 	}
 	result, err := c.reconcileAdaptersLocked(operationCtx)
 	if err != nil || result.State != "activated" && result.State != "unchanged" && result.State != "rejected" {
-		_ = plan.Rollback()
+		rollbackErr := plan.Rollback()
+		slog.Warn("source plugin change failed", "stage", result.State, "failure_code", result.FailureCode, "rollback_failed", rollbackErr != nil)
 		return httpapi.PluginStatus{}, httpapi.NewControllerError("plugin_install_failed")
 	}
 	if err := c.verifyActivePlugin(selection); err != nil {
@@ -358,10 +386,18 @@ func (c *updateController) beginPluginOperation(ctx context.Context) (context.Co
 }
 
 func (c *updateController) pluginStatus() httpapi.PluginStatus {
-	view := pluginregistry.View{Plugins: []pluginregistry.PluginView{}}
+	if c.pluginRegistry == nil {
+		return c.pluginStatusFromView(nil)
+	}
+	view := c.pluginRegistry.View()
+	return c.pluginStatusFromView(&view)
+}
+
+func (c *updateController) pluginStatusFromView(snapshot *pluginregistry.View) httpapi.PluginStatus {
+	var view pluginregistry.View
 	status := httpapi.PluginStatus{State: "not_configured", Plugins: []httpapi.PluginStatusItem{}}
-	if c.pluginRegistry != nil {
-		view = c.pluginRegistry.View()
+	if snapshot != nil {
+		view = *snapshot
 		status.State = "ready"
 		if !view.Configured {
 			status.State = "not_configured"

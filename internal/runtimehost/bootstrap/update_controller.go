@@ -170,6 +170,7 @@ type updateController struct {
 
 	handoverWake         chan struct{}
 	pluginAutoUpdateWake chan struct{}
+	priorPluginView      *pluginregistry.View // guarded by mu during source changes
 
 	engines                map[string]engineAttachment
 	manifests              map[string]release.Manifest
@@ -755,7 +756,7 @@ func (c *updateController) reconcileAdaptersWithGate(ctx context.Context, wait, 
 	current := c.registry.Snapshot()
 	if current.ActiveGenerationID != genID || c.supervisor.Snapshot().ActiveControlGeneration != genID {
 		c.failCandidate(operationCtx, genID)
-		_ = activationErr
+		slog.Warn("adapter activation failed", "generation", genID, "drain_pending", errors.Is(activationErr, supervisor.ErrControlDrainPending), "context_done", operationCtx.Err() != nil)
 		return httpapi.AdapterReconcileResult{State: "failed", ActiveAdapterCount: activeCount, FailureCode: "activation_failed"}, true, nil
 	}
 	if err := c.registry.FinalizeActivation(genID); err != nil {

@@ -116,7 +116,14 @@ func TestPluginRegistryInstallUpdateUninstallUsesImmutableGenerationLifecycle(t 
 	if _, code, _ := callPluginAPI(t, hostAPI, http.MethodPost, httpapi.PluginsEndpoint+"/refresh"); code != http.StatusOK {
 		t.Fatalf("POST plugin registry refresh v2: status %d", code)
 	}
+	fixture.controller.adapterCatalog = observingCatalog{catalog, func() {
+		shown, code, _ := callPluginAPI(t, hostAPI, http.MethodGet, httpapi.PluginsEndpoint)
+		if code != http.StatusOK || !pluginStatusHasVersion(shown, "registry_fixture", "1.0.0") {
+			t.Error("registry exposed proposed version before activation")
+		}
+	}}
 	status, code, body = callPluginAPI(t, hostAPI, http.MethodPost, httpapi.PluginsEndpoint+"/registry_fixture/update")
+	fixture.controller.adapterCatalog = catalog
 	if code != http.StatusOK {
 		t.Fatalf("POST plugin update v2: status %d body %s", code, body)
 	}
@@ -167,6 +174,16 @@ func TestPluginRegistryInstallUpdateUninstallUsesImmutableGenerationLifecycle(t 
 	assertCatalogPlugin(t, catalog, v1SetID, "registry_fixture", "1.0.0", sha256Hex(v1))
 	assertCatalogPlugin(t, catalog, v2SetID, "registry_fixture", "2.0.0", sha256Hex(v2))
 	assertPluginAdapterAPI(t, catalog, finalSetID, "registry_fixture", "", false)
+}
+
+type observingCatalog struct {
+	*adaptercatalog.Catalog
+	observe func()
+}
+
+func (c observingCatalog) ReconcileClassified(ctx context.Context, fallback string, sources []adaptercatalog.Source) (adaptercatalog.Snapshot, error) {
+	c.observe()
+	return c.Catalog.ReconcileClassified(ctx, fallback, sources)
 }
 
 type rejectedFallbackCatalog struct{ *adaptercatalog.Catalog }

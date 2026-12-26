@@ -24,21 +24,24 @@ const FlowCell = memo(function FlowCell({ segment: s, actor, selected }: {
   const { t } = useI18n()
   const fraction = actor?.total_bytes && actor.total_bytes > 0
     ? Math.max(0, Math.min(1, (actor.received_bytes ?? 0) / actor.total_bytes)) : 0
+  const hasKnownTotal = Boolean(actor?.total_bytes && actor.total_bytes > 0)
   const state = s.state === 'present' ? 'present' : actor ? 'busy' : s.retrying ? 'retry' : s.state === 'unresolved' ? 'gap' : 'waiting'
   return <button type="button" className={'sf-cell sf-' + state + (selected ? ' sf-selected' : '')}
     style={{ '--fraction': fraction } as CSSProperties} data-testid="flow-segment" data-ordinal={s.presentation_ordinal}
-    data-sequence={s.sequence} data-state={s.state} aria-label={cellTitle(t, s, actor)} aria-pressed={selected}>
+    data-progress={actor ? (hasKnownTotal ? 'known' : 'unknown') : undefined}
+    data-sequence={s.sequence} data-state={s.state} aria-label={cellTitle(t, s, actor)} aria-pressed={selected}
+    aria-description={actor ? `${formatNumber(actor.received_bytes ?? 0)} B received${hasKnownTotal ? ` of ${formatNumber(actor.total_bytes!)} B` : ''}` : undefined}>
     {(s.sequence === 1 || s.sequence % 5 === 0) && <span>#{s.sequence}</span>}
   </button>
 })
 
-type WorkerView = { actor: AcquisitionFlowActor; index: number }
+type WorkerView = { actor: AcquisitionFlowActor; index: number; lane: number }
 const workerKey = (w: WorkerView) => JSON.stringify([w.actor.node_id, w.actor.acquisition_class, w.actor.worker_id])
 function WorkerOutline({ worker, leaving, layoutKey }: { worker: WorkerView; leaving: boolean; layoutKey: string }) {
   const element = useRef<HTMLDivElement>(null)
   const previous = useRef<number | undefined>(undefined)
   const animation = useRef<Animation | undefined>(undefined)
-  const left = worker.index * CELL + 1
+  const left = worker.index * CELL + 1 + worker.lane * 3
   useLayoutEffect(() => {
     const el = element.current
     if (!el) return
@@ -83,7 +86,7 @@ function Workers({ workers, layoutKey }: { workers: WorkerView[]; layoutKey: str
   }, [workers])
   useEffect(() => {
     if (!departing.length) return
-    const timer = window.setTimeout(() => setDeparting([]), 360)
+    const timer = window.setTimeout(() => setDeparting([]), 190)
     return () => window.clearTimeout(timer)
   }, [departing])
   const ids = new Set(workers.map(workerKey))
@@ -137,7 +140,9 @@ export function SegmentAcquisitionFlow({ recordingId, active }: { recordingId: s
       const segment = segments[index]!
       if (segment.state === 'present' || segment.track_id !== actor.track_id || segment.source_epoch !== actor.source_epoch ||
           segment.discontinuity_sequence !== actor.discontinuity_sequence || segment.sequence !== actor.sequence) return []
-      return [{ actor, index }]
+      const lane = (data?.actors ?? []).slice(0, (data?.actors ?? []).indexOf(actor))
+        .filter(other => other.presentation_ordinal === actor.presentation_ordinal && other.state === 'fetching').length
+      return [{ actor, index, lane }]
     })
   }, [segments, data?.actors])
   const actorAt = useMemo(() => new Map(workers.map(w => [w.index, w.actor])), [workers])

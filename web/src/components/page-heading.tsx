@@ -6,6 +6,6 @@ export function PageHeading({ title, description, actions }: { title: ReactNode;
       <h1 className="min-w-0 truncate text-xl font-semibold tracking-tight md:text-2xl">{title}</h1>
       {description && <p className="mt-1 text-sm text-muted-foreground">{description}</p>}
     </div>
-    {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+    {actions && <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}</div>}
   </div>
 }

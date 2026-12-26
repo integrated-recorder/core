@@ -17,6 +17,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Verify numeric release tag and commit before building
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_REF}^{commit}")"
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -53,7 +59,7 @@ jobs:
 
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
-          if [[ "${VERSION}" == *-* ]]; then CHANNEL=prerelease; else CHANNEL=stable; fi
+          CHANNEL=stable
           BUILD_TIME="$(git show -s --format=%cI "${GITHUB_SHA}")"
           mkdir -p dist
           go build -trimpath -o dist/release-pack ./cmd/release-pack
@@ -151,22 +157,16 @@ jobs:
         with:
           name: signed-linux-release-assets
           path: dist
+      - name: Verify downloaded assets against the pinned signing root
+        run: /usr/bin/python3 scripts/verify_stable_assets.py dist "${GITHUB_REF_NAME#v}" "${GITHUB_SHA}"
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          if [[ "${TAG#v}" == *-* ]]; then
-            if [[ "${TAG}" == "v0.1.0-rc.11" ]]; then
-              gh release create "${TAG}" dist/* --title "${TAG}" --notes-file docs/RELEASE_NOTES_v0.1.0-rc.11.md --prerelease
-            else
-              gh release create "${TAG}" dist/* --title "${TAG}" --generate-notes --prerelease
-            fi
+          if [[ -f "docs/RELEASE_NOTES_${TAG}.md" ]]; then
+            gh release create "${TAG}" dist/* --verify-tag --title "${TAG}" --notes-file "docs/RELEASE_NOTES_${TAG}.md" --latest
           else
-            if [[ "${TAG}" == "v0.2.0" || "${TAG}" == "v0.2.1" ]]; then
-              gh release create "${TAG}" dist/* --verify-tag --title "${TAG}" --notes-file "docs/RELEASE_NOTES_${TAG}.md" --latest
-            else
-              gh release create "${TAG}" dist/* --title "${TAG}" --generate-notes
-            fi
+            gh release create "${TAG}" dist/* --verify-tag --title "${TAG}" --generate-notes
           fi

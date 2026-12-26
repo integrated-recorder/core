@@ -192,6 +192,16 @@ func (h *Host) ValidateWatchInput(id string, input json.RawMessage, inputSecrets
 // inheritance, secrets, and state use the same composition path as resolve.
 // Watch input secrets are merged into Input only for the adapter call.
 func (h *Host) WatchCheck(ctx context.Context, id string, input json.RawMessage, inputSecrets map[string]string, resource *adapterproto.ResourceRef) (adapterproto.WatchCheckResult, error) {
+	return h.checkSource(ctx, id, input, inputSecrets, resource, false)
+}
+
+// PreviewSource uses the same validated configuration as a watch observation.
+// No workflow, recording, scheduler entry, or adapter-state commit is made.
+func (h *Host) PreviewSource(ctx context.Context, id string, input json.RawMessage, resource *adapterproto.ResourceRef) (adapterproto.WatchCheckResult, error) {
+	return h.checkSource(ctx, id, input, nil, resource, true)
+}
+
+func (h *Host) checkSource(ctx context.Context, id string, input json.RawMessage, inputSecrets map[string]string, resource *adapterproto.ResourceRef, preview bool) (adapterproto.WatchCheckResult, error) {
 	d, err := h.Descriptor(id)
 	if err != nil {
 		return adapterproto.WatchCheckResult{}, err
@@ -223,13 +233,20 @@ func (h *Host) WatchCheck(ctx context.Context, id string, input json.RawMessage,
 		return adapterproto.WatchCheckResult{}, fmt.Errorf("adapter state is unavailable")
 	}
 	params := adapterproto.WatchCheckParams{Input: composedInput, Resource: cloneResourceRef(resource), Configuration: configuration, Secrets: configSecrets, State: state}
-	raw, err := h.call(ctx, id, adapterproto.MethodWatchCheck, params)
+	raw, _, err := h.callSerialized(ctx, id, adapterproto.MethodWatchCheck, params, 0, preview)
 	if err != nil {
 		return adapterproto.WatchCheckResult{}, err
 	}
 	var result adapterproto.WatchCheckResult
 	if err := json.Unmarshal(raw, &result); err != nil || result.Validate(d.MediaTypes) != nil {
 		return adapterproto.WatchCheckResult{}, fmt.Errorf("adapter returned an invalid watch result")
+	}
+	if preview {
+		if _, err := h.prepareStateMutations(id, resource, result.StateMutations); err != nil {
+			return adapterproto.WatchCheckResult{}, fmt.Errorf("invalid preview state")
+		}
+		result.StateMutations = nil
+		return result, nil
 	}
 	if err := h.applyStateMutations(id, resource, result.StateMutations); err != nil {
 		return adapterproto.WatchCheckResult{}, fmt.Errorf("adapter state could not be saved")

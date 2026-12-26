@@ -1,14 +1,23 @@
+import { readyQueryClient } from '@/test/ready-query-client'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { ArchiveSnapshotRetryAction, Events, ExportRow, MetadataTimeline, Timeline } from './recording-detail'
-import { archiveIndexNextPageParam, orderRecordingEvents, recordingHasCommittedMedia, timelineProjectionOmitted } from './recording-detail-utils'
+import { archiveIndexNextPageParam, lastIntegrityCheck, orderRecordingEvents, recordingHasCommittedMedia, timelineProjectionOmitted } from './recording-detail-utils'
 import { authAPI, userPreferencesAPI } from '@/api'
 import { I18nProvider } from '@/i18n/provider'
 
 afterEach(() => { vi.restoreAllMocks(); document.documentElement.lang = 'ko-KR' })
 
 describe('bounded V2 detail projection', () => {
+  it('does not treat an unset integrity result as an old verification', () => {
+    expect(lastIntegrityCheck('0001-01-01T00:00:00Z')).toBeUndefined()
+    expect(lastIntegrityCheck()).toBeUndefined()
+    expect(lastIntegrityCheck('invalid')).toBeUndefined()
+    expect(lastIntegrityCheck('2026-08-12T12:34:56Z')).toBe('2026-08-12T12:34:56Z')
+  })
+
   it('offers snapshot publication retry only when the sealed archive snapshot is pending', () => {
     const retry = vi.fn()
     const { rerender } = render(<ArchiveSnapshotRetryAction visible label="Retry snapshot publication" pending={false} onRetry={retry} />)
@@ -90,7 +99,7 @@ describe('recording event presentation', () => {
   ])('uses stable event types and localized counts for $locale', async ({ locale, labels, count }) => {
     vi.spyOn(authAPI, 'session').mockResolvedValue({ auth_enabled: true, authenticated: true, needs_bootstrap: false })
     vi.spyOn(userPreferencesAPI, 'get').mockResolvedValue({ locale, theme: 'system', timezone: 'system' })
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const client = readyQueryClient()
     render(<QueryClientProvider client={client}><I18nProvider><Events items={[
       { id: 'manifest', type: 'manifest_observed', at: '2026-01-01T00:00:01Z', count: 74, message: '매니페스트를 확인했습니다. 74 segments' },
       { id: 'stop', type: 'recording_stopped', at: '2026-01-01T00:00:02Z', message: '녹화를 중지했습니다.' },
@@ -109,6 +118,33 @@ describe('recording event presentation', () => {
 })
 
 describe('source metadata timeline', () => {
+  it('links a channel and one broadcast by opaque keys even before the first title update', async () => {
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
+    const source = { channel_key: 'a'.repeat(64), channel_id: 'caster-1', channel_name: '진행자', broadcast_key: 'b'.repeat(64), title: '방송 제목', category: '게임' }
+    const root = createRootRoute()
+    const detail = createRoute({
+      getParentRoute: () => root, path: '/',
+      component: () => <MetadataTimeline data={{ source, items: [], truncated: false }} loading={false} error={null} retry={() => undefined} />,
+    })
+    const list = createRoute({ getParentRoute: () => root, path: '/recordings', component: () => null })
+    const router = createRouter({ routeTree: root.addChildren([detail, list]), history: createMemoryHistory({ initialEntries: ['/'] }) })
+    await router.load()
+    render(<RouterProvider router={router} />)
+    expect(screen.getByRole('link', { name: '진행자 채널 녹화' })).toHaveAttribute('href', '/recordings?channel=' + source.channel_key)
+    expect(screen.getByRole('link', { name: '같은 방송의 녹화' })).toHaveAttribute('href', '/recordings?channel=' + source.channel_key + '&broadcast=' + source.broadcast_key)
+    expect(screen.getByText('게임')).toBeVisible()
+    expect(screen.getByText('방송 제목')).toBeVisible()
+    expect(screen.queryByText('수집된 방송 메타데이터가 없습니다.')).toBeNull()
+  })
+
+  it('preserves title history when the optional channel projection is unavailable', () => {
+    const current = { observed_at: '2026-07-01T00:00:00Z', title: '제목 수정' }
+    render(<MetadataTimeline data={{ source_unavailable: true, current, items: [current], truncated: false }} loading={false} error={null} retry={() => undefined} />)
+    expect(screen.getByRole('status')).toHaveTextContent('채널 정보를 불러오지 못했습니다.')
+    expect(screen.getByText('제목 수정')).toBeVisible()
+    expect(screen.queryByRole('link')).toBeNull()
+  })
+
   it('shows the empty state when an older recording has no metadata history', () => {
     render(<MetadataTimeline data={{ items: [], truncated: false }} loading={false} error={undefined} retry={() => undefined} />)
     expect(screen.getByText('수집된 방송 메타데이터가 없습니다.')).toBeTruthy()
@@ -137,7 +173,7 @@ describe('source metadata timeline', () => {
   it('localizes metadata and capture timeline with the saved English preference', async () => {
     vi.spyOn(authAPI, 'session').mockResolvedValue({ auth_enabled: true, authenticated: true, needs_bootstrap: false })
     vi.spyOn(userPreferencesAPI, 'get').mockResolvedValue({ locale: 'en-US', theme: 'system', timezone: 'system' })
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const client = readyQueryClient()
     render(<QueryClientProvider client={client}><I18nProvider>
       <MetadataTimeline data={{ current: { observed_at: '2026-01-01T00:00:00Z', title: 'Title' }, items: [{ observed_at: '2026-01-01T00:00:00Z', title: 'Title' }], truncated: false }} loading={false} error={undefined} retry={() => undefined} />
       <Timeline segments={[{ trackId: 'main', source_epoch: 0, sequence: 1 }]} gaps={[]} />

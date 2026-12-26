@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { authAPI } from '@/api'
 import { qk, sessionQuery } from '@/api/queries'
+import { replaceAccountSession } from '@/api/account-session'
 import { APIError } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -29,7 +30,7 @@ export function LoginPage() {
     setIsSubmitting(true)
     try {
       const result = await authAPI.login(login, password)
-      client.setQueryData(qk.session, result)
+      replaceAccountSession(client, result)
       await client.invalidateQueries({ queryKey: qk.session })
       await navigate({ to: '/' })
     } catch (error) {

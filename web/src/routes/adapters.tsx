@@ -26,7 +26,7 @@ export function AdaptersPage() {
   const reconcile = useMutation({
     mutationFn: adaptersAPI.reconcile,
     onSuccess: async result => {
-      await client.invalidateQueries({ queryKey: qk.adapters })
+      await Promise.all([client.invalidateQueries({ queryKey: qk.adapters }), client.invalidateQueries({ queryKey: ['adapter'] })])
       if (result.state === 'rejected') toast(t('plugins.scanRejected'), t('plugins.invalidCandidates', { count: result.rejected_count }), 'info')
       else if (result.state === 'failed') toast(t('plugins.scanFailed'), t('plugins.activePreserved'), 'error')
       else if (result.rejected_count > 0) toast(t('plugins.generationActivated'), t('plugins.invalidCandidates', { count: result.rejected_count }), 'info')
@@ -58,7 +58,7 @@ function PluginRegistrySection() {
   const client = useQueryClient()
   const { toast } = useToast()
   const invalidate = async () => {
-    await Promise.all([client.invalidateQueries({ queryKey: qk.plugins }), client.invalidateQueries({ queryKey: qk.adapters })])
+    await Promise.all([client.invalidateQueries({ queryKey: qk.plugins }), client.invalidateQueries({ queryKey: qk.adapters }), client.invalidateQueries({ queryKey: ['adapter'] })])
   }
   const refresh = useMutation({
     mutationFn: pluginsAPI.refresh,

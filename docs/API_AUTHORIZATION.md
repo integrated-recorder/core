@@ -88,6 +88,7 @@ This is the complete product API authorization inventory. The product API table 
 | `GET` | `/api/recordings/{id}/previews/{ordinal}` | `recording.read` |
 | `POST` | `/api/recordings/{id}/previews` | `recording.preview.manage` |
 | `GET` | `/api/v2/recordings` | `recording.read` |
+| `GET` | `/api/v2/channels` | `recording.read` |
 | `GET` | `/api/dashboard` | `recording.read` |
 | `GET` | `/api/search` | `recording.read` |
 | `GET` | `/api/system/storage` | `storage.read` |
@@ -104,6 +105,7 @@ This is the complete product API authorization inventory. The product API table 
 | `GET` | `/api/adapters/{id}` | `recording.create` |
 | `GET` | `/api/adapters/{id}/icon` | `plugin.read` |
 | `GET` | `/api/adapters/{id}/schema` | `recording.create` |
+| `POST` | `/api/adapters/{id}/preview` | `recording.create` |
 | `GET` | `/api/adapters/{id}/config` | `plugin.configure` |
 | `PUT` | `/api/adapters/{id}/config` | `plugin.configure` |
 | `GET` | `/api/adapters/{id}/resources` | `recording.create` |

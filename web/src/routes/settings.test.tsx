@@ -1,3 +1,4 @@
+import { readyQueryClient } from '@/test/ready-query-client'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -50,7 +51,7 @@ function renderSettings(section: SettingsSection = 'preferences') {
   return render(<QueryClientProvider client={client}><ToastProvider><RouterProvider router={settingsRouter(section)} /></ToastProvider></QueryClientProvider>)
 }
 function renderLocalizedSettings(section: SettingsSection = 'preferences') {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  const client = readyQueryClient()
   return render(<QueryClientProvider client={client}><I18nProvider><ToastProvider><RouterProvider router={settingsRouter(section)} /></ToastProvider></I18nProvider></QueryClientProvider>)
 }
 

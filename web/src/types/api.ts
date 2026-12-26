@@ -74,21 +74,27 @@ export type GapCoverageSummary = {
 }
 export type Track = { id?: string; name?: string; type?: string; segments?: Segment[]; init_segments?: Segment[]; [key: string]: unknown }
 export type RecordingSummary = {
+  source?: RecordingSource
   id: string; title?: string; adapter_id?: string; adapter?: { id: string; name?: string; version?: string; protocol_version?: number; fingerprint?: string };
   resource?: ResourceRef & { display_name?: string }; state: RecordingState; created_at: string; started_at: string; stopped_at?: string | null;
   track_count?: number; segment_count?: number; duration_seconds?: number; gap_count?: number; archive_size_bytes?: number;
   media_payload_size_bytes?: number; manifest_size_bytes?: number; init_payload_size_bytes?: number; init_segment_count?: number;
   manifest_snapshot_count?: number; gap_segment_count?: number; gap_duration_seconds?: number | null; integrity?: IntegrityStatus; tags?: string[]; preview?: PreviewSummary
 }
+export type RecordingSource = { channel_key: string; channel_id: string; channel_name?: string; broadcast_key?: string; title?: string; category?: string; started_at?: string }
 export type RecordingListItem = {
+  watch_id?: string
   id: string; title?: string; adapter_id: string; adapter_name?: string; state: RecordingState;
   resource_type?: string; resource_id?: string; tags: string[]; created_at: string; started_at: string;
   duration_seconds: number; archive_size_bytes: number | null; media_payload_size_bytes: number;
   manifest_size_bytes: number; init_payload_size_bytes: number; segment_count: number;
   init_segment_count: number; manifest_snapshot_count: number; gap_count: number;
   gap_segment_count: number; gap_duration_seconds: number | null; integrity: IntegrityStatus; preview?: PreviewSummary;
-  statistics_status?: 'complete' | 'partial'; unavailable_fields?: string[]
+  statistics_status?: 'complete' | 'partial'; unavailable_fields?: string[];
+  source?: RecordingSource
 }
+export type RecordingChannel = { channel_key: string; channel_id: string; channel_name?: string; adapter_id: string; recording_count: number; broadcast_count: number; media_payload_size_bytes: number; last_started_at: string; partial?: boolean }
+export type RecordingChannelsPage = { items: RecordingChannel[]; total: number; unclassified_count: number; next_cursor?: string; total_is_partial?: boolean }
 export type RecordingDetail = {
   format_version?: number; id: string; title?: string; adapter_id?: string;
   adapter?: { id: string; name?: string; version: string; protocol_version: number; descriptor_fingerprint?: string };
@@ -111,20 +117,24 @@ export type AcquisitionFlowActor = {
   track_id: string; source_epoch: number; discontinuity_sequence: number; sequence: number;
   presentation_ordinal?: number; state: 'fetching' | 'retry_wait' | 'refreshing'; attempt?: number
 }
+export type AcquisitionFlowRecentWorker = {
+  actor_id: string; node_id: string; node_label: string; worker_id: string; acquisition_class: 'live' | 'historical' | string;
+  track_id: string; source_epoch: number; discontinuity_sequence: number; sequence: number; presentation_ordinal: number
+}
 export type AcquisitionFlowWindow = { track_id: string; source_epoch: number; discontinuity_sequence: number; first_sequence: number; last_sequence: number; first_ordinal?: number; last_ordinal?: number; segment_count: number; observed_at: string } & { id?: string; kind?: string; label?: string }
 export type AcquisitionFlowSnapshot = {
   recording_id: string; capture_state: RecordingState; live: boolean; archive_revision: number; timeline_revision: number;
   first_ordinal: number; total_ordinals: number; start_ordinal: number; has_older: boolean;
   window?: AcquisitionFlowWindow; windows?: AcquisitionFlowWindow[]; flow_epoch?: string; flow_revision?: number; state_revision?: number;
   counts?: { present: number; pending: number; unresolved: number; fetching: number }
-  segments: AcquisitionFlowSegment[]; actors: AcquisitionFlowActor[]
+  segments: AcquisitionFlowSegment[]; actors: AcquisitionFlowActor[]; recent_workers?: AcquisitionFlowRecentWorker[]
 }
 export type RecordingLifecycle = {
   recording_id: string; capture_state: RecordingState; archive_sealed: boolean; repairable: boolean;
   recovery_state: 'active' | 'idle' | 'sealed' | 'running' | 'scheduled' | 'backoff'; archive_revision: number; timeline_revision: number
 }
 export type SourceMetadataRevision = { observed_at: string; source_updated_at?: string; title?: string | null; description?: string | null }
-export type RecordingMetadata = { current?: SourceMetadataRevision; items: SourceMetadataRevision[]; truncated: boolean }
+export type RecordingMetadata = { current?: SourceMetadataRevision; items: SourceMetadataRevision[]; truncated: boolean; source?: RecordingSource; source_unavailable?: boolean }
 export type IntegrityStatus = 'unknown' | 'verifying' | 'verified' | 'degraded' | 'failed'
 export type RecordingStatistics = {
   duration_seconds?: number; archive_size_bytes?: number | null; media_payload_size_bytes?: number;

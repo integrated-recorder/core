@@ -1618,7 +1618,7 @@ export function GlobalIdentityPanel() {
     item.archive_id === tombstoneArchiveID && !item.snapshot_id && item.audience.kind === 'node' && item.audience.id === localNodeID &&
     item.actions.includes('archive.delete') && item.actions.includes('archive.replicate')) ?? []
 
-  return <Card>
+  return <Card className="min-w-0 [&_button]:h-auto [&_button]:min-h-9 [&_button]:max-w-full [&_button]:whitespace-normal">
     <CardHeader><CardTitle className="flex items-center gap-2"><Fingerprint className="h-4 w-4 text-primary" />{t('identity.title')}</CardTitle><p className="text-xs text-muted-foreground">{t('identity.help')}</p></CardHeader>
     <CardContent className="space-y-4">
       {!isSecurePasskeyContext() && <p role="status" className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-sm">{t('identity.secureContextRequired')}</p>}
@@ -1662,7 +1662,7 @@ export function GlobalIdentityPanel() {
         {identity && ownNodeDelegated && <div className="space-y-3 border-t border-border pt-3">
           <div><p className="text-sm font-medium">{t('identity.peerSessions')}</p><p className="text-xs text-muted-foreground">{t('identity.peerSessionsHelp')}</p></div>
           {peerSessions.error && <p role="alert" className="text-xs text-destructive">{t('identity.peerUnavailable')}: {errorMessage(peerSessions.error)}</p>}
-          {peerSessions.data?.sessions.length ? <ul className="space-y-2">{peerSessions.data.sessions.map(item => <li key={item.node_id} className="flex flex-wrap items-center justify-between gap-2 rounded bg-muted/40 p-2 text-xs">
+          {peerSessions.data?.sessions.length ? <ul className="space-y-2">{peerSessions.data.sessions.map(item => <li key={`${item.identity_id}:${item.node_id}`} className="flex flex-wrap items-center justify-between gap-2 rounded bg-muted/40 p-2 text-xs">
             <span className="min-w-0"><span className="block break-all font-mono">{item.identity_id} · {item.node_id}</span><span className="text-muted-foreground">{t('identity.peerConnectedAt', { time: new Date(item.connected_at).toLocaleString() })}</span>
               <span className="block text-muted-foreground">{t(item.ice_route === 'relay' ? 'identity.peerRelay' : item.ice_route === 'direct' ? 'identity.peerDirect' : 'identity.peerRouteUnknown')}</span>
             </span>

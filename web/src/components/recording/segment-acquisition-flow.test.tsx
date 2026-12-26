@@ -5,7 +5,7 @@ import { SegmentAcquisitionFlow } from './segment-acquisition-flow'
 
 const state = vi.hoisted(() => ({ data: undefined as AcquisitionFlowSnapshot | undefined }))
 vi.mock('./use-acquisition-flow', () => ({ useAcquisitionFlow: () => ({ data: state.data, isError: false }) }))
-vi.mock('@/i18n/provider', () => ({ useI18n: () => ({ t: (key: string, values?: Record<string, string | number>) => key + (values ? JSON.stringify(values) : '') }) }))
+vi.mock('@/i18n/provider', () => ({ useI18n: () => ({ locale: 'en-US', t: (key: string, values?: Record<string, string | number>) => key + (values ? JSON.stringify(values) : '') }) }))
 
 function snapshot(count: number): AcquisitionFlowSnapshot {
   return {
@@ -42,6 +42,97 @@ describe('segment acquisition flow', () => {
     expect(screen.getAllByTestId('flow-segment')[1]).toHaveStyle({ '--fraction': '0.25' })
     fireEvent.click(screen.getAllByTestId('flow-segment')[0]!)
     expect(screen.getByRole('status').textContent).not.toMatch(/recovered/i)
+  })
+
+  it('keeps unknown byte totals indeterminate and exposes received bytes to assistive technology', () => {
+    state.data = snapshot(2)
+    state.data.actors = [{ actor_id: 'attempt-unknown', node_id: 'n', node_label: 'Node', worker_id: 'W1',
+      acquisition_class: 'live', track_id: 'main', source_epoch: 0, discontinuity_sequence: 0, sequence: 2,
+      presentation_ordinal: 2, state: 'fetching', received_bytes: 8192 }]
+    render(<SegmentAcquisitionFlow recordingId="test" active />)
+    const cell = screen.getAllByTestId('flow-segment')[1]!
+    expect(cell).toHaveAttribute('data-progress', 'unknown')
+    expect(cell).toHaveClass('sf-busy')
+    const expectedBytes = new Intl.NumberFormat('en-US', { style: 'unit', unit: 'byte', unitDisplay: 'short', maximumFractionDigits: 0 }).format(8192)
+    expect(cell).toHaveAttribute('aria-description', expectedBytes)
+  })
+
+  it('shows recently released workers as separate fading traces without active progress', () => {
+    state.data = snapshot(1)
+    state.data.counts = { present: 1, pending: 0, unresolved: 0, fetching: 0 }
+    state.data.recent_workers = [{ actor_id: 'released-1', node_id: 'local', node_label: 'Local', worker_id: 'W1',
+      acquisition_class: 'live', track_id: 'main', source_epoch: 0, discontinuity_sequence: 0, sequence: 1, presentation_ordinal: 1 }]
+    render(<SegmentAcquisitionFlow recordingId="test" active />)
+    const ring = screen.getByTestId('flow-worker-ring-W1')
+    expect(ring).toHaveClass('sf-recent')
+    expect(ring).toHaveAttribute('data-recently-released', 'true')
+    expect(ring.textContent).toContain('detail.flow.recentlyActiveWorker')
+    expect(screen.getAllByTestId('flow-segment')[0]).toHaveClass('sf-present')
+    expect(screen.getAllByTestId('flow-segment')[0]).not.toHaveAttribute('data-progress')
+    expect(document.querySelector('.sf-count-fetching')).toHaveTextContent('0')
+  })
+
+  it('briefly marks a canonical transition to present so fast finishes remain visible', () => {
+    state.data = snapshot(1)
+    state.data.segments[0]!.state = 'pending'
+    const view = render(<SegmentAcquisitionFlow recordingId="test" active />)
+    expect(screen.getAllByTestId('flow-segment')[0]).not.toHaveClass('sf-complete')
+    state.data = snapshot(1)
+    state.data.segments[0]!.state = 'present'
+    view.rerender(<SegmentAcquisitionFlow recordingId="test" active />)
+    expect(screen.getAllByTestId('flow-segment')[0]).toHaveClass('sf-complete')
+  })
+
+  it('starts with a fresh baseline when the same coordinate belongs to a different recording', () => {
+    state.data = snapshot(1)
+    state.data.segments[0]!.state = 'pending'
+    const view = render(<SegmentAcquisitionFlow recordingId="test" active />)
+    state.data = { ...snapshot(1), recording_id: 'next' }
+    view.rerender(<SegmentAcquisitionFlow recordingId="next" active />)
+    expect(screen.getByTestId('flow-segment')).not.toHaveClass('sf-complete')
+  })
+
+  it('expires earlier completion markers even if more cells finish before the animation ends', () => {
+    vi.useFakeTimers()
+    state.data = snapshot(3)
+    const view = render(<SegmentAcquisitionFlow recordingId="test" active />)
+    const mark = (index: number) => {
+      state.data = { ...state.data!, segments: state.data!.segments.map((s, i) => i === index ? { ...s, state: 'present' } : s) }
+      view.rerender(<SegmentAcquisitionFlow recordingId="test" active />)
+    }
+    mark(1)
+    act(() => vi.advanceTimersByTime(180))
+    mark(2)
+    act(() => vi.advanceTimersByTime(100))
+    expect(screen.getAllByTestId('flow-segment')[1]).not.toHaveClass('sf-complete')
+    expect(screen.getAllByTestId('flow-segment')[2]).toHaveClass('sf-complete')
+    act(() => vi.advanceTimersByTime(180))
+    expect(screen.getAllByTestId('flow-segment')[2]).not.toHaveClass('sf-complete')
+  })
+
+  it('keeps simultaneous actors on one segment from exactly covering each other', () => {
+    state.data = snapshot(1)
+    state.data.segments[0]!.state = 'pending'
+    const actor = (worker_id: string, actor_id: string) => ({ actor_id, node_id: 'n', node_label: 'Node', worker_id,
+      acquisition_class: 'live' as const, track_id: 'main', source_epoch: 0, discontinuity_sequence: 0, sequence: 1,
+      presentation_ordinal: 1, state: 'fetching' as const, received_bytes: 10 })
+    state.data.actors = [actor('W1', 'a1'), actor('W2', 'a2')]
+    render(<SegmentAcquisitionFlow recordingId="test" active />)
+    expect(screen.getByTestId('flow-worker-ring-W1')).toHaveStyle({ left: '1px' })
+    expect(screen.getByTestId('flow-worker-ring-W2')).toHaveStyle({ left: '5px' })
+  })
+
+  it('keeps an in-flight DVR inspection visible over an already saved cell', () => {
+    state.data = snapshot(1)
+    state.data.actors = [{ actor_id: 'dvr-1', node_id: 'n', node_label: 'Node', worker_id: 'D1',
+      acquisition_class: 'historical', track_id: 'main', source_epoch: 0, discontinuity_sequence: 0, sequence: 1,
+      presentation_ordinal: 1, state: 'fetching', received_bytes: 4096 }]
+    render(<SegmentAcquisitionFlow recordingId="test" active />)
+    const cell = screen.getAllByTestId('flow-segment')[0]!
+    expect(cell).toHaveClass('sf-present')
+    expect(cell).not.toHaveAttribute('data-progress')
+    expect(screen.getByTestId('flow-worker-ring-D1')).toHaveClass('sf-worker-historical')
+    expect(screen.getByTestId('flow-worker-ring-D1').textContent).toContain('detail.flow.historicalWorker')
   })
 
   it('clips live and DVR brackets to their matching contiguous cells', () => {

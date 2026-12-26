@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
+import { createElement, type AnchorHTMLAttributes, type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { RecordingListIdentity } from './list-identity'
-import type { RecordingListItem } from '@/types/api'
+import { RecordingListIdentity, RecordingTitle } from './list-identity'
+import type { Adapter, RecordingListItem } from '@/types/api'
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ to, params, children, ...props }: { to: string; params: { recordingId: string }; children: ReactNode } & AnchorHTMLAttributes<HTMLAnchorElement>) => createElement('a', { ...props, href: `${to}/${params.recordingId}` }, children),
+}))
 
 const realListWireShape: RecordingListItem = {
   id: 'rec-1', title: 'Concert', adapter_id: 'owncast', adapter_name: 'Owncast', state: 'stopped',
@@ -18,5 +23,21 @@ describe('recording list flat API contract', () => {
     render(<QueryClientProvider client={new QueryClient()}><RecordingListIdentity item={realListWireShape} /></QueryClientProvider>)
     expect(screen.getByText('Owncast')).toBeTruthy()
     expect(screen.getByText('channel / demo')).toBeTruthy()
+  })
+
+  it('uses the streamer channel name when legacy resource fields are empty', () => {
+    render(<QueryClientProvider client={new QueryClient()}><RecordingListIdentity item={{ ...realListWireShape, resource_type: undefined, resource_id: undefined, source: { channel_key: 'a'.repeat(64), channel_id: 'demo', channel_name: 'Streamer display name' } }} /></QueryClientProvider>)
+    expect(screen.getByText('Streamer display name')).toBeTruthy()
+    expect(screen.queryByText('—')).toBeNull()
+  })
+
+  it('keeps a compact two-line title and exposes the full recording ID to assistive technology', () => {
+    const queryClient = new QueryClient()
+    const recordingId = 'rec_1234567890abcdef0123456789abcdef'
+    render(<QueryClientProvider client={queryClient}><RecordingTitle compact recordingId={recordingId} title="User selected a long recording title that should wrap to two lines" adapter={{ status: { id: 'owncast' } } as Adapter} /></QueryClientProvider>)
+    const link = screen.getByRole('link', { name: `User selected a long recording title that should wrap to two lines, ${recordingId}` })
+    expect(link.getAttribute('style')).toContain('-webkit-line-clamp: 2')
+    expect(link).toHaveAttribute('title', `User selected a long recording title that should wrap to two lines · ${recordingId}`)
+    expect(screen.getByText(recordingId)).toHaveAttribute('aria-label', recordingId)
   })
 })

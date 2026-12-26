@@ -88,7 +88,7 @@ func (s *Store) load() error {
 	for _, item := range definitions {
 		id := strings.TrimSuffix(item.Name(), ".json")
 		var def Definition
-		if err := readJSON(filepath.Join(s.definitionRoot, item.Name()), maxDefinitionFileBytes, &def); err != nil || def.ID != id || def.AdapterID == "" || len(def.Input) == 0 || len(def.Input) > MaxInputBytes || def.CheckIntervalSeconds < MinIntervalSeconds || def.CheckIntervalSeconds > MaxIntervalSeconds || (def.PreviewMode != "disabled" && def.PreviewMode != "segment") {
+		if err := readJSON(filepath.Join(s.definitionRoot, item.Name()), maxDefinitionFileBytes, &def); err != nil || def.ID != id || !validDefinition(def) {
 			return errors.New("persisted watch definition is invalid")
 		}
 		s.document.Definitions[id] = def
@@ -306,6 +306,22 @@ func (s *Store) Secrets(id string) (map[string]string, error) {
 	return readSecrets(s.secretPath(id))
 }
 
+func validDefinition(def Definition) bool {
+	return watchIDPattern.MatchString(def.ID) && def.AdapterID != "" && len(def.Input) > 0 && len(def.Input) <= MaxInputBytes &&
+		def.CheckIntervalSeconds >= MinIntervalSeconds && def.CheckIntervalSeconds <= MaxIntervalSeconds &&
+		(def.PreviewMode == "disabled" || def.PreviewMode == "segment")
+}
+
+// The saved RawMessage can grow when encoding HTML-sensitive characters.
+// Check the same bound the startup reader applies before replacing secrets.
+func recoverableDefinition(def Definition) bool {
+	if !validDefinition(def) {
+		return false
+	}
+	encoded, err := json.Marshal(def.Input)
+	return err == nil && len(encoded) <= MaxInputBytes
+}
+
 func (s *Store) Create(def Definition, secrets map[string]string, runtime Runtime) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -315,7 +331,7 @@ func (s *Store) Create(def Definition, secrets map[string]string, runtime Runtim
 	if secrets == nil {
 		secrets = map[string]string{}
 	}
-	if !watchIDPattern.MatchString(def.ID) || def.AdapterID == "" || len(def.Input) == 0 || len(def.Input) > MaxInputBytes || !validSecrets(secrets) || !validRuntime(runtime) {
+	if !recoverableDefinition(def) || !validSecrets(secrets) || !validRuntime(runtime) {
 		return ErrInvalid
 	}
 	if _, exists := s.document.Definitions[def.ID]; exists {
@@ -360,7 +376,7 @@ func (s *Store) Update(def Definition, secrets map[string]string, replaceSecrets
 	if !ok {
 		return ErrNotFound
 	}
-	if def.AdapterID == "" || len(def.Input) == 0 || len(def.Input) > MaxInputBytes {
+	if !recoverableDefinition(def) {
 		return ErrInvalid
 	}
 	previousSecrets := map[string]string{}

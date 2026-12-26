@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -416,8 +417,14 @@ func TestTagLookupFailureMarksRecordingQueriesAndSearchPartial(t *testing.T) {
 		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
 			t.Fatalf("decode GET %s: %v", target, err)
 		}
+		// The deliberately invalid ID prevents lookup of either projection.
+		// Only free text searches both. An exact tag filter only needs tags.
+		want := []string{"tags"}
+		if strings.Contains(target, "?q=") {
+			want = append(want, "source")
+		}
 		if response.Code != http.StatusOK || page.Total != 0 || len(page.Items) != 0 ||
-			!page.TotalIsPartial || len(page.PartialErrors) != 1 || page.PartialErrors[0] != "tags" {
+			!page.TotalIsPartial || !slices.Equal(page.PartialErrors, want) {
 			t.Fatalf("GET %s did not identify an incomplete tag-filter result: %s", target, response.Body.String())
 		}
 	}
@@ -435,7 +442,8 @@ func TestTagLookupFailureMarksRecordingQueriesAndSearchPartial(t *testing.T) {
 	}
 	if visible.Code != http.StatusOK || json.Unmarshal(visible.Body.Bytes(), &visiblePage) != nil ||
 		len(visiblePage.Items) != 1 || !containsString(visiblePage.Items[0].UnavailableFields, "tags") ||
-		!visiblePage.TotalIsPartial || len(visiblePage.PartialErrors) != 1 || visiblePage.PartialErrors[0] != "tags" {
+		!containsString(visiblePage.Items[0].UnavailableFields, "source") ||
+		!visiblePage.TotalIsPartial || !slices.Equal(visiblePage.PartialErrors, []string{"tags", "source"}) {
 		t.Fatalf("visible recording lost per-item/query partial state: status=%d body=%s", visible.Code, visible.Body.String())
 	}
 
@@ -446,7 +454,7 @@ func TestTagLookupFailureMarksRecordingQueriesAndSearchPartial(t *testing.T) {
 		PartialErrors []string         `json:"partial_errors"`
 	}
 	if search.Code != http.StatusOK || json.Unmarshal(search.Body.Bytes(), &searchResult) != nil ||
-		len(searchResult.Results) != 0 || len(searchResult.PartialErrors) != 1 || searchResult.PartialErrors[0] != "tags" {
+		len(searchResult.Results) != 0 || !slices.Equal(searchResult.PartialErrors, []string{"tags", "source"}) {
 		t.Fatalf("global search did not return a partial marker: status=%d body=%s", search.Code, search.Body.String())
 	}
 

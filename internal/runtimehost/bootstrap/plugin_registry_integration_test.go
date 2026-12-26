@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/integrated-recorder/core/internal/adapterhost"
@@ -116,16 +118,67 @@ func TestPluginRegistryInstallUpdateUninstallUsesImmutableGenerationLifecycle(t 
 	if _, code, _ := callPluginAPI(t, hostAPI, http.MethodPost, httpapi.PluginsEndpoint+"/refresh"); code != http.StatusOK {
 		t.Fatalf("POST plugin registry refresh v2: status %d", code)
 	}
-	fixture.controller.adapterCatalog = observingCatalog{catalog, func() {
+	// The active set is still v1 even for a fresh Registry view. Do not
+	// advertise a v2 update if that Registry only ships it for another CPU.
+	incompatible, err := pluginregistry.Open(pluginregistry.Config{
+		Root: filepath.Join(fixture.root, "runtime", "registry-arm"), RegistryURL: server.URL + "/registry.json",
+		GOOS: "linux", GOARCH: "arm64", HTTPClient: server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := incompatible.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fixture.controller.pluginRegistry = incompatible
+	armStatus, armCode, _ := callPluginAPI(t, hostAPI, http.MethodGet, httpapi.PluginsEndpoint)
+	fixture.controller.pluginRegistry = registry
+	if armCode != http.StatusOK || !pluginStatusHasVersion(armStatus, "registry_fixture", "1.0.0") || pluginStatusNeedsUpdate(armStatus, "registry_fixture") {
+		t.Error("status must retain active v1 without offering the incompatible v2 artifact")
+	}
+	registryRoot := filepath.Join(fixture.root, "runtime", "plugin-registry")
+	desiredPath := filepath.Join(registryRoot, "desired.json")
+	backupPath := filepath.Join(registryRoot, "desired.rollback-test")
+	fixture.controller.adapterCatalog = rollbackFailureCatalog{Catalog: catalog, desiredPath: desiredPath, backupPath: backupPath, observe: func() {
 		shown, code, _ := callPluginAPI(t, hostAPI, http.MethodGet, httpapi.PluginsEndpoint)
 		if code != http.StatusOK || !pluginStatusHasVersion(shown, "registry_fixture", "1.0.0") {
 			t.Error("registry exposed proposed version before activation")
 		}
 	}}
+	_, code, body = callPluginAPI(t, hostAPI, http.MethodPost, httpapi.PluginsEndpoint+"/registry_fixture/update")
+	if code != http.StatusBadGateway || !strings.Contains(body, "plugin_install_failed") {
+		t.Fatalf("update with rollback storage failure = status %d, body %s", code, body)
+	}
+	if err := os.Remove(desiredPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(backupPath, desiredPath); err != nil {
+		t.Fatal(err)
+	}
+	fixture.controller.adapterCatalog = catalog
+	status, code, _ = callPluginAPI(t, hostAPI, http.MethodGet, httpapi.PluginsEndpoint)
+	if code != http.StatusOK || status.State != "ready" || !pluginStatusHasVersion(status, "registry_fixture", "1.0.0") || !pluginStatusHasAvailableVersion(status, "registry_fixture", "2.0.0") || !pluginStatusHasUpdateAvailable(status, "registry_fixture") {
+		t.Fatalf("after rollback failure status=%+v code=%d, want active v1 and available v2", status, code)
+	}
+	if fixture.registry.Snapshot().ActiveGenerationID != v1Generation {
+		t.Fatal("failed update changed the active generation before explicit retry")
+	}
+	var checked atomic.Bool
+	fixture.controller.adapterCatalog = observeActiveVerification{Catalog: catalog, observe: func() {
+		if fixture.registry.Snapshot().ActiveGenerationID != v1Generation && checked.CompareAndSwap(false, true) {
+			shown, code, _ := callPluginAPI(t, hostAPI, http.MethodGet, httpapi.PluginsEndpoint)
+			if code != http.StatusOK || !pluginStatusHasVersion(shown, "registry_fixture", "1.0.0") {
+				t.Error("status exposed the retry candidate before the active binary was verified")
+			}
+		}
+	}}
 	status, code, body = callPluginAPI(t, hostAPI, http.MethodPost, httpapi.PluginsEndpoint+"/registry_fixture/update")
 	fixture.controller.adapterCatalog = catalog
+	if !checked.Load() {
+		t.Fatal("did not observe the active verification boundary")
+	}
 	if code != http.StatusOK {
-		t.Fatalf("POST plugin update v2: status %d body %s", code, body)
+		t.Fatalf("retry plugin update v2: status %d body %s", code, body)
 	}
 	if !pluginStatusHasVersion(status, "registry_fixture", "2.0.0") {
 		t.Fatalf("update status = %+v, want registry_fixture 2.0.0 installed", status)
@@ -176,9 +229,39 @@ func TestPluginRegistryInstallUpdateUninstallUsesImmutableGenerationLifecycle(t 
 	assertPluginAdapterAPI(t, catalog, finalSetID, "registry_fixture", "", false)
 }
 
+type observeActiveVerification struct {
+	*adaptercatalog.Catalog
+	observe func()
+}
+
+func (c observeActiveVerification) Load(id string) (adaptercatalog.Snapshot, error) {
+	c.observe()
+	return c.Catalog.Load(id)
+}
+
 type observingCatalog struct {
 	*adaptercatalog.Catalog
 	observe func()
+}
+
+type rollbackFailureCatalog struct {
+	*adaptercatalog.Catalog
+	desiredPath string
+	backupPath  string
+	observe     func()
+}
+
+func (c rollbackFailureCatalog) ReconcileClassified(context.Context, string, []adaptercatalog.Source) (adaptercatalog.Snapshot, error) {
+	if c.observe != nil {
+		c.observe()
+	}
+	if err := os.Rename(c.desiredPath, c.backupPath); err != nil {
+		return adaptercatalog.Snapshot{}, err
+	}
+	if err := os.Mkdir(c.desiredPath, 0700); err != nil {
+		return adaptercatalog.Snapshot{}, err
+	}
+	return adaptercatalog.Snapshot{}, errors.New("injected adapter activation failure after preventing desired-state rollback")
 }
 
 func (c observingCatalog) ReconcileClassified(ctx context.Context, fallback string, sources []adaptercatalog.Source) (adaptercatalog.Snapshot, error) {
@@ -298,6 +381,15 @@ func pluginStatusHasAvailableVersion(status httpapi.PluginStatus, id, version st
 func pluginStatusHasInstalled(status httpapi.PluginStatus, id string) bool {
 	for _, item := range status.Plugins {
 		if item.ID == id && item.Installed {
+			return true
+		}
+	}
+	return false
+}
+
+func pluginStatusHasUpdateAvailable(status httpapi.PluginStatus, id string) bool {
+	for _, item := range status.Plugins {
+		if item.ID == id && item.UpdateAvailable {
 			return true
 		}
 	}

@@ -23,6 +23,7 @@ export function useAcquisitionFlow(recordingId: string, active: boolean) {
     let source: EventSource | undefined
     let retry: number | undefined
     let delay = 500
+    let everOpened = false
     function disconnect() {
       window.clearTimeout(retry)
       source?.close()
@@ -34,24 +35,42 @@ export function useAcquisitionFlow(recordingId: string, active: boolean) {
       const stream = new EventSource(`/api/recordings/${encodeURIComponent(recordingId)}/acquisition-flow?limit=${limit}&stream=1`)
       source = stream
       let current: AcquisitionFlowSnapshot | undefined
+      let firstSnapshot = true
+      let suppressRecentOnBaseline = false
+      const clearEphemeralWorkers = () => setState(old => {
+        if (old.id !== recordingId || !old.data) return { ...old, id: recordingId, isError: true }
+        return { id: recordingId, isError: true, data: {
+          ...old.data, actors: [], recent_workers: [],
+          counts: old.data.counts ? { ...old.data.counts, fetching: 0 } : undefined,
+        } }
+      })
       function restart() {
         if (source !== stream) return
         disconnect()
-        setState(old => ({ id: recordingId, data: old.id === recordingId ? old.data : undefined, isError: true }))
+        clearEphemeralWorkers()
         retry = window.setTimeout(connect, delay)
         delay = Math.min(15000, delay * 2)
       }
-      stream.onopen = () => { current = undefined }
+      stream.onopen = () => {
+        current = undefined
+        firstSnapshot = true
+        suppressRecentOnBaseline = everOpened
+        everOpened = true
+        clearEphemeralWorkers()
+      }
       stream.onmessage = event => {
         if (source !== stream) return
         let next: AcquisitionFlowSnapshot
         try { next = JSON.parse(event.data) } catch { restart(); return }
         if (!next || next.recording_id !== recordingId || !Array.isArray(next.actors)) { restart(); return }
         const full = Array.isArray(next.segments)
-        if (current && full && current.flow_epoch !== next.flow_epoch) current = undefined
+        const epochChanged = Boolean(current && full && current.flow_epoch !== next.flow_epoch)
+        if (epochChanged) current = undefined
         if (current && next.flow_revision && next.flow_revision <= (current.flow_revision ?? 0)) return
         if (full) {
-          current = next
+          const hideRecent = (firstSnapshot && suppressRecentOnBaseline) || epochChanged
+          current = hideRecent ? { ...next, recent_workers: [] } : next
+          firstSnapshot = false
         } else if (current && current.state_revision === next.state_revision) {
           current = { ...current, actors: next.actors, flow_revision: next.flow_revision }
         } else {

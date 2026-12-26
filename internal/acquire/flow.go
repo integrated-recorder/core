@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	DefaultAcquisitionFlowLimit = 96
-	MaxAcquisitionFlowLimit     = 128
+	DefaultAcquisitionFlowLimit     = 96
+	MaxAcquisitionFlowLimit         = 128
+	MaxRecentAcquisitionFlowWorkers = 8
 )
 
 var ErrAcquisitionFlowLimit = errors.New("acquisition flow page limit is invalid")
@@ -27,23 +28,24 @@ type AcquisitionFlowCounts struct {
 	Fetching   uint64 `json:"fetching"`
 }
 type AcquisitionFlowSnapshot struct {
-	FlowEpoch        string                   `json:"flow_epoch,omitempty"`
-	FlowRevision     uint64                   `json:"flow_revision,omitempty"`
-	StateRevision    uint64                   `json:"state_revision,omitempty"`
-	Counts           AcquisitionFlowCounts    `json:"counts"`
-	Windows          []AcquisitionFlowWindow  `json:"windows,omitempty"`
-	RecordingID      string                   `json:"recording_id"`
-	CaptureState     domain.RecordingState    `json:"capture_state"`
-	Live             bool                     `json:"live"`
-	ArchiveRevision  uint64                   `json:"archive_revision"`
-	TimelineRevision uint64                   `json:"timeline_revision"`
-	FirstOrdinal     uint64                   `json:"first_ordinal"`
-	TotalOrdinals    uint64                   `json:"total_ordinals"`
-	StartOrdinal     uint64                   `json:"start_ordinal"`
-	HasOlder         bool                     `json:"has_older"`
-	Window           *AcquisitionFlowWindow   `json:"window,omitempty"`
-	Segments         []AcquisitionFlowSegment `json:"segments"`
-	Actors           []AcquisitionFlowActor   `json:"actors"`
+	FlowEpoch        string                        `json:"flow_epoch,omitempty"`
+	FlowRevision     uint64                        `json:"flow_revision,omitempty"`
+	StateRevision    uint64                        `json:"state_revision,omitempty"`
+	Counts           AcquisitionFlowCounts         `json:"counts"`
+	Windows          []AcquisitionFlowWindow       `json:"windows,omitempty"`
+	RecordingID      string                        `json:"recording_id"`
+	CaptureState     domain.RecordingState         `json:"capture_state"`
+	Live             bool                          `json:"live"`
+	ArchiveRevision  uint64                        `json:"archive_revision"`
+	TimelineRevision uint64                        `json:"timeline_revision"`
+	FirstOrdinal     uint64                        `json:"first_ordinal"`
+	TotalOrdinals    uint64                        `json:"total_ordinals"`
+	StartOrdinal     uint64                        `json:"start_ordinal"`
+	HasOlder         bool                          `json:"has_older"`
+	Window           *AcquisitionFlowWindow        `json:"window,omitempty"`
+	Segments         []AcquisitionFlowSegment      `json:"segments"`
+	Actors           []AcquisitionFlowActor        `json:"actors"`
+	RecentWorkers    []AcquisitionFlowRecentWorker `json:"recent_workers,omitempty"`
 }
 
 type AcquisitionFlowWindow struct {
@@ -92,6 +94,22 @@ type AcquisitionFlowActor struct {
 	PresentationOrdinal   uint64 `json:"presentation_ordinal,omitempty"`
 	State                 string `json:"state"`
 	Attempt               int    `json:"attempt,omitempty"`
+}
+
+// AcquisitionFlowRecentWorker is a short-lived visual trace for a worker that
+// has just relinquished its slot. It is deliberately separate from Actors so
+// it cannot be interpreted as currently fetching or counted as active.
+type AcquisitionFlowRecentWorker struct {
+	ActorID               string `json:"actor_id"`
+	NodeID                string `json:"node_id"`
+	NodeLabel             string `json:"node_label"`
+	WorkerID              string `json:"worker_id"`
+	AcquisitionClass      string `json:"acquisition_class"`
+	TrackID               string `json:"track_id"`
+	SourceEpoch           uint64 `json:"source_epoch"`
+	DiscontinuitySequence uint64 `json:"discontinuity_sequence"`
+	Sequence              uint64 `json:"sequence"`
+	PresentationOrdinal   uint64 `json:"presentation_ordinal"`
 }
 
 type historicalAcquisitionActor struct {
@@ -371,6 +389,17 @@ func (m *Manager) projectAcquisitionFlow(ctx context.Context, id string, start u
 			PresentationOrdinal: ordinal, State: "fetching", Attempt: 1,
 		})
 	}
+	for _, worker := range recentAcquisitionFlowWorkers(id) {
+		if worker.PresentationOrdinal < view.StartOrdinal || worker.PresentationOrdinal > end {
+			continue
+		}
+		segment, ok := segments[worker.PresentationOrdinal]
+		if !ok || segment.PresentationOrdinal != worker.PresentationOrdinal || segment.TrackID != worker.TrackID ||
+			segment.SourceEpoch != worker.SourceEpoch || segment.DiscontinuitySequence != worker.DiscontinuitySequence || segment.Sequence != worker.Sequence {
+			continue
+		}
+		view.RecentWorkers = append(view.RecentWorkers, worker)
+	}
 
 	for _, segment := range segments {
 		if segment.PresentationOrdinal >= view.StartOrdinal && segment.PresentationOrdinal <= end {
@@ -396,6 +425,12 @@ func (m *Manager) projectAcquisitionFlow(ctx context.Context, id string, start u
 			return view.Actors[i].PresentationOrdinal < view.Actors[j].PresentationOrdinal
 		}
 		return view.Actors[i].WorkerID < view.Actors[j].WorkerID
+	})
+	sort.Slice(view.RecentWorkers, func(i, j int) bool {
+		if view.RecentWorkers[i].PresentationOrdinal != view.RecentWorkers[j].PresentationOrdinal {
+			return view.RecentWorkers[i].PresentationOrdinal < view.RecentWorkers[j].PresentationOrdinal
+		}
+		return view.RecentWorkers[i].WorkerID < view.RecentWorkers[j].WorkerID
 	})
 	projectFlowWindows(&view, track, window, historicalWindows, coordinateOrdinals)
 	view.Counts = flowCounts(track, &view, segments)
@@ -652,8 +687,10 @@ func (m *Manager) beginHistoricalActor(e *entry, candidate historicalRecoveryWor
 	actorID := fmt.Sprintf("local:historical:%s:%d", workerID, e.nextHistoricalWorkerID)
 	e.historicalWorkers[key] = historicalAcquisitionActor{actorID: actorID, workerID: workerID}
 	id := ""
+	ordinal := uint64(0)
 	if e.recording != nil {
 		id = e.recording.ID
+		ordinal = flowCoordinateOrdinal(e.recording.Tracks["main"], key)
 	}
 	e.mu.Unlock()
 	notifyAcquisitionFlow(id)
@@ -663,6 +700,12 @@ func (m *Manager) beginHistoricalActor(e *entry, candidate historicalRecoveryWor
 			delete(e.historicalWorkers, key)
 		}
 		e.mu.Unlock()
+		rememberRecentAcquisitionFlowWorker(id, AcquisitionFlowRecentWorker{
+			ActorID: actorID, NodeID: "local", NodeLabel: "Local", WorkerID: workerID,
+			AcquisitionClass: "historical", TrackID: "main", SourceEpoch: key.epoch,
+			DiscontinuitySequence: key.discontinuitySequence, Sequence: key.sequence,
+			PresentationOrdinal: ordinal,
+		})
 		clearAcquisitionProgress(id, actorID)
 		notifyAcquisitionFlow(id)
 	}, actorID

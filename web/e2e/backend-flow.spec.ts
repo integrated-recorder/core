@@ -104,10 +104,17 @@ test('actual Go backend: direct HLS capture, VOD, management, and delete', async
   await expect(managementNav.getByRole('link', { name: /Workflows|워크플로/ })).toHaveCount(0)
   expect(requests.some(path => path.includes('bootstrap-token'))).toBe(false)
 
+  const create = page.locator('#main-content').getByRole('link', { name: /^(New recording|새 녹화)$/ })
+  await expect(create).toHaveAttribute('href', '/new')
+  await create.focus()
+  await page.keyboard.press('Tab')
+  expect(await create.evaluate(link => link.contains(document.activeElement))).toBe(false)
+
   const screenshotRoutes = new Set(['/', '/recordings', '/sources', '/account/preferences', '/storage', '/plugins'])
   for (const route of ['/', '/recordings', '/new', '/sources', '/sources/hls', '/workflows', '/account/preferences', '/account/security', '/account/sessions', '/system', '/system/users', '/system/updates', '/system/diagnostics', '/system/audit', '/storage', '/storage/locations', '/storage/retention', '/storage/advanced', '/storage/local-primary', '/plugins']) {
     await page.goto(route)
     await assertResponsive(page)
+    await expect(page.locator('#main-content a button, #main-content button a')).toHaveCount(0)
     await assertNoCSPViolations(cspViolations)
     if (screenshotRoutes.has(route)) {
       await expect(page.locator('#main-content h1').first()).toBeVisible()
@@ -342,6 +349,19 @@ test('actual Go backend: direct HLS capture, VOD, management, and delete', async
   expect(listItem).toMatchObject({ id: recordingID, adapter_id: 'hls', adapter_name: 'HLS', state: 'stopped', tags: ['browser-e2e', 'source-preserved'] })
   expect('adapter' in listItem).toBe(false)
   expect('resource' in listItem).toBe(false)
+  await page.goto('/')
+  const recent = page.getByRole('table', { name: '최근 녹화' })
+  await expect(recent.getByRole('link', { name: /Browser E2E HLS capture/ })).toBeVisible()
+  for (const width of [320, 390, 1440]) {
+    await page.setViewportSize({ width, height: 900 })
+    await expect.poll(() => recent.evaluate(table => {
+      const card = table.closest('section')!.getBoundingClientRect()
+      return Array.from(table.querySelectorAll('td')).every(cell => {
+        const bounds = cell.getBoundingClientRect()
+        return bounds.width > 0 && bounds.left >= card.left && bounds.right <= card.right
+      })
+    })).toBe(true)
+  }
   await page.goto('/recordings?state=stopped')
   await page.screenshot({ path: testInfo.outputPath('recordings-filled-ko-desktop.png'), fullPage: true })
   await expect(page.getByRole('link', { name: 'Browser E2E HLS capture' }).first()).toBeVisible()
@@ -411,6 +431,16 @@ test('actual browser HLS decode: active live playback and terminal VOD seeks', a
   const expectedSegmentSHA256 = createHash('sha256').update(readFileSync(join(dataDir, 'e2e-source-segment'))).digest('hex')
   const fatalPlaybackErrors: string[] = []
   await forceHlsJSPlayback(page)
+  // A recording can have committed media before its rolling live window does.
+  // Only the first browser request is held back. All subsequent media comes
+  // from the real recording without a navigation or a manual player reset.
+  const masterStatuses: number[] = []
+  page.on('response', response => {
+    if (new URL(response.url()).pathname.endsWith('/play/live/master.m3u8')) masterStatuses.push(response.status())
+  })
+  await page.route('**/api/recordings/*/play/live/master.m3u8', route => route.fulfill({
+    status: 409, json: { error: 'recording has no captured media segments yet' },
+  }), { times: 1 })
   page.on('console', message => {
     if (message.type() === 'error' && /hls(?:\.js)?.*(?:fatal|error)|fatal.*hls/i.test(message.text())) fatalPlaybackErrors.push(message.text())
   })
@@ -461,6 +491,8 @@ test('actual browser HLS decode: active live playback and terminal VOD seeks', a
   const liveVideo = page.locator('#vod-player video')
   await expect(liveVideo).toBeVisible()
   await decodeAndAssertPlayback(page, liveVideo)
+  expect(masterStatuses[0]).toBe(409)
+  expect(masterStatuses.slice(1)).toContain(200)
   const secondLiveVariant = await page.request.get(new URL(playlistURI(liveMasterText), liveMaster.url()).toString())
   expect(secondLiveVariant.status()).toBe(200)
   const secondLiveSnapshot = parseMediaPlaylist(await secondLiveVariant.text())
@@ -902,11 +934,33 @@ test('actual Go backend: account password, sessions, and Owner user management',
 
   const memberContext = await browser.newContext({ locale: 'ko-KR' })
   const memberPage = await memberContext.newPage()
-  await memberPage.goto('/login')
+  // Reuse the same mounted app, so a full page reload cannot mask caches
+  // carried over from the previous account.
+  await loginAs(memberPage, 'owner', changedPassword)
+  await expect(memberPage.getByRole('button', { name: /owner/ })).toBeVisible()
+  const otherTab = await memberContext.newPage()
+  await otherTab.goto('/new')
+  await expect(otherTab.getByRole('button', { name: /owner/ })).toBeVisible()
+  await otherTab.locator('input[type=url]').first().fill('https://example.org/unfinished.m3u8')
+  await memberPage.bringToFront()
+  await logoutFromApplication(memberPage)
+  await expect(otherTab).toHaveURL('/login')
+  await expect(otherTab.getByRole('button', { name: /owner/ })).toHaveCount(0)
+  let storageReads = 0
+  memberPage.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/system/storage') storageReads++
+  })
   await memberPage.getByLabel(/Account name|계정 이름/).fill('stage7-member')
   await memberPage.getByLabel(/Password|비밀번호/).fill('stage7-member-password')
   await memberPage.getByRole('button', { name: /Sign in|로그인/ }).click()
   await expect(memberPage).toHaveURL('/')
+  await expect(memberPage.getByRole('button', { name: /stage7-member/ })).toBeVisible()
+  await expect(memberPage.getByRole('button', { name: /owner/ })).toHaveCount(0)
+  await expect(otherTab.getByRole('button', { name: /stage7-member/ })).toBeVisible()
+  await expect(otherTab.locator('input[type=url]').first()).toHaveValue('')
+  await otherTab.close()
+  await expect(memberPage.locator('main a[href="/storage"]')).toHaveCount(0)
+  expect(storageReads).toBe(0)
   await memberPage.goto('/account/security')
   await expect(memberPage.getByRole('heading', { name: /Account information|계정 정보/ })).toBeVisible()
   await expect(memberPage.getByRole('heading', { name: /User management|사용자 관리/ })).toHaveCount(0)
@@ -916,17 +970,21 @@ test('actual Go backend: account password, sessions, and Owner user management',
   await expect(memberPage.locator('html')).toHaveAttribute('lang', 'en-US')
 
   await page.goto('/system/users')
-  await page.getByRole('button', { name: /Disable|비활성화/ }).last().click()
-  await page.getByRole('alertdialog').getByRole('button', { name: /Disable|비활성화/ }).click()
-  await expect(page.getByText(/Disabled|비활성/).last()).toBeVisible()
+  // "활성화" is also a substring of "비활성화". Wait for the refreshed
+  // member row, rather than matching the old button or the Owner's status.
+  const disableMember = async () => {
+    await stage7MemberRow.getByRole('button', { name: /^(Disable|비활성화)$/ }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: /^(Disable|비활성화)$/ }).click()
+    await expect(stage7MemberRow.getByText(/^(Disabled|비활성)$/)).toBeVisible()
+  }
+  await disableMember()
   const disabledSession = await memberPage.request.get('/api/auth/session')
   expect((await disabledSession.json()).authenticated).toBe(false)
-  await page.getByRole('button', { name: /Enable|활성화/ }).click()
-  await expect(page.getByText(/Active|활성/).last()).toBeVisible()
+  await stage7MemberRow.getByRole('button', { name: /^(Enable|활성화)$/ }).click()
+  await expect(stage7MemberRow.getByText(/^(Active|활성)$/)).toBeVisible()
   await memberContext.close()
 
-  await page.getByRole('button', { name: /Disable|비활성화/ }).last().click()
-  await page.getByRole('alertdialog').getByRole('button', { name: /Disable|비활성화/ }).click()
+  await disableMember()
   await page.goto('/account/security')
   const finalPasswordForm = page.locator('form').filter({ has: page.getByRole('button', { name: /Change password|비밀번호 변경/ }) })
   await finalPasswordForm.getByLabel(/Current password|현재 비밀번호/).fill(changedPassword)
@@ -1277,7 +1335,7 @@ async function decodeAndAssertPlayback(page: Page, video: Locator) {
   await expect.poll(() => video.evaluate(node => (node as HTMLVideoElement).videoHeight), { timeout: 30_000 }).toBeGreaterThan(0)
   await expect(page.getByText(/Playback unavailable|재생할 수 없습니다/)).toHaveCount(0)
   const initialTime = await video.evaluate(node => (node as HTMLVideoElement).currentTime)
-  await video.evaluate(node => (node as HTMLVideoElement).play())
+  await page.getByRole('button', { name: /^(재생|Play)$/ }).click()
   await expect.poll(() => video.evaluate(node => (node as HTMLVideoElement).currentTime), { timeout: 15_000 }).toBeGreaterThan(initialTime + 0.2)
   await expect(page.getByText(/Playback unavailable|재생할 수 없습니다/)).toHaveCount(0)
 }

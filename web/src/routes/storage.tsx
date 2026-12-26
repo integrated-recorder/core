@@ -12,6 +12,7 @@ import { EmptyState, ErrorState, LoadingState } from '@/components/query-state'
 import { PageHeading } from '@/components/page-heading'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { buttonClasses } from '@/components/ui/button-classes'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Select, SelectItem } from '@/components/ui/select'
 import { errorMessage } from '@/lib/errors'
@@ -32,7 +33,7 @@ export function StoragePage() {
   const usage = useQuery({ queryKey: qk.storage, queryFn: dashboardAPI.storage, staleTime: 20_000 })
   const archive = archiveUsage({ bytes: usage.data?.recordings_bytes, known: usage.data?.recordings_bytes_known, canonical: usage.data?.canonical_payload_bytes, unavailable: usage.data?.unavailable_fields })
   return <div className="page-enter space-y-5">
-    <PageHeading title={t('storage.pageTitle')} actions={can('storage.manage') && <Link to="/storage/locations"><Button><HardDrive className="h-4 w-4" />{t('storage.instances')}</Button></Link>} />
+    <PageHeading title={t('storage.pageTitle')} actions={can('storage.manage') && <Link to="/storage/locations" className={buttonClasses()}><HardDrive className="h-4 w-4" />{t('storage.instances')}</Link>} />
     {status.isLoading ? <LoadingState label={t('storage.primaryLoading')} /> : status.error ? <ErrorState message={errorMessage(status.error)} retry={() => void status.refetch()} /> : status.data && <>
       <Card><CardHeader><CardTitle>{t('storage.primary')}</CardTitle></CardHeader><CardContent className="space-y-4"><PrimaryStorageSummary status={status.data} /><div className="flex flex-wrap gap-2 border-t border-border pt-3">{(can('recording.delete') || can('system.settings.manage')) && <Link to="/storage/retention" className="text-sm font-medium text-primary hover:underline">{t('settings.retentionTitle')} <ArrowRight className="inline h-3.5 w-3.5" /></Link>}{can('system.settings.manage') && <Link to="/storage/advanced" className="ml-4 text-sm font-medium text-primary hover:underline">{t('settings.advancedStorageTitle')} <ArrowRight className="inline h-3.5 w-3.5" /></Link>}</div></CardContent></Card>
       <section aria-labelledby="storage-drivers-title"><div className="flex items-center justify-between gap-3"><h2 id="storage-drivers-title" className="text-sm font-semibold">{t('storage.providers')}</h2><Link to="/plugins" className="text-xs font-medium text-primary hover:underline">{t('nav.plugins')}</Link></div>{status.data.providers.length ? <ul className="mt-2 divide-y divide-border border-y border-border">{status.data.providers.map(provider => <li key={provider.id} className="flex items-center justify-between gap-3 py-3"><span className="min-w-0"><span className="block truncate text-sm font-medium">{provider.id === 'local' ? 'Local Storage' : provider.name}</span><span className="mt-1 block truncate font-mono text-[11px] text-muted-foreground">{provider.id} · {provider.version}</span></span><Badge tone={provider.distribution === 'bundled' ? 'green' : 'neutral'}>{provider.distribution === 'bundled' ? t('plugins.trust.bundled') : t('storage.providerInstalled')}</Badge></li>)}</ul> : <EmptyState title={t('storage.noProviders')} />}</section>
@@ -46,7 +47,7 @@ export function StorageLocationsPage() {
   const { t } = useI18n()
   const { can } = usePermissions()
   const status = useQuery({ queryKey: ['runtime-storage-provider'], queryFn: storageProvidersAPI.status, staleTime: 5_000 })
-  return <div className="page-enter space-y-4"><PageHeading title={t('storage.instances')} actions={<Link to="/plugins"><Button variant="outline">{t('nav.plugins')} <ArrowRight className="h-4 w-4" /></Button></Link>} />{status.isLoading ? <LoadingState /> : status.error ? <ErrorState message={errorMessage(status.error)} retry={() => void status.refetch()} /> : status.data?.providers.length ? <StorageInstanceManagement providers={status.data.providers} canManage={can('storage.manage')} /> : <EmptyState title={t('storage.noProviders')} description={t('storage.noProvidersHelp')} />}</div>
+  return <div className="page-enter space-y-4"><PageHeading title={t('storage.instances')} actions={<Link to="/plugins" className={buttonClasses({ variant: 'outline' })}>{t('nav.plugins')} <ArrowRight className="h-4 w-4" /></Link>} />{status.isLoading ? <LoadingState /> : status.error ? <ErrorState message={errorMessage(status.error)} retry={() => void status.refetch()} /> : status.data?.providers.length ? <StorageInstanceManagement providers={status.data.providers} canManage={can('storage.manage')} /> : <EmptyState title={t('storage.noProviders')} description={t('storage.noProvidersHelp')} />}</div>
 }
 
 function localInstanceSchema(t: ReturnType<typeof useI18n>['t']): Schema { return { fields: [{ key: 'root', control: 'text', label: t('storage.localRoot'), required: true, constraints: { max_length: 4096 } }] } }
@@ -162,7 +163,7 @@ export function StoragePoolDetailPage() {
   const metrics = useQuery(storageMetricsQuery(poolId, window, !pools.isLoading && !pools.error && Boolean(pool)))
 
   return <div className="page-enter">
-    <PageHeading title={pool?.display_name ?? poolId} actions={<><Select aria-label={t('storage.pool.timeWindow')} value={window} onValueChange={value => setWindow(value as StorageMetricWindow)} className="w-28"><SelectItem value="1h">{t('storage.pool.last1h')}</SelectItem><SelectItem value="6h">{t('storage.pool.last6h')}</SelectItem><SelectItem value="24h">{t('storage.pool.last24h')}</SelectItem></Select><Link to="/storage"><Button variant="outline"><ArrowLeft className="h-4 w-4" />{t('storage.pool.list')}</Button></Link></>} />
+    <PageHeading title={pool?.display_name ?? poolId} actions={<><Select aria-label={t('storage.pool.timeWindow')} value={window} onValueChange={value => setWindow(value as StorageMetricWindow)} className="w-28"><SelectItem value="1h">{t('storage.pool.last1h')}</SelectItem><SelectItem value="6h">{t('storage.pool.last6h')}</SelectItem><SelectItem value="24h">{t('storage.pool.last24h')}</SelectItem></Select><Link to="/storage" className={buttonClasses({ variant: 'outline' })}><ArrowLeft className="h-4 w-4" />{t('storage.pool.list')}</Link></>} />
     {pools.isLoading ? <LoadingState label={t('storage.loading')} /> : pools.error ? <ErrorState message={errorMessage(pools.error)} retry={() => void pools.refetch()} /> : !pool ? <EmptyState title={t('storage.pool.notFound')} description={t('storage.pool.notFoundHelp')} /> : <>
       <PoolDetailSummary pool={pool} />
       <div className="mt-5 flex items-center justify-between gap-3"><h2 className="text-base font-semibold">{t('storage.pool.recentMetrics')}</h2>{metrics.data && <span className="text-xs text-muted-foreground">{t('storage.pool.sampleInterval', { seconds: formatNumber(metrics.data.sample_interval_seconds) })}</span>}</div>

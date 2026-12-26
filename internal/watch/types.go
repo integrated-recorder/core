@@ -12,6 +12,7 @@ import (
 	"github.com/integrated-recorder/core/internal/adapterhost"
 	"github.com/integrated-recorder/core/internal/adapterproto"
 	"github.com/integrated-recorder/core/internal/domain"
+	"github.com/integrated-recorder/core/internal/sourceinfo"
 )
 
 const (
@@ -163,6 +164,7 @@ type RecordingManager interface {
 type PreviewSetter func(recordingID, mode string) error
 
 type Options struct {
+	RecordSource   func(string, string, sourceinfo.Source) error
 	Now            func() time.Time
 	Jitter         func(time.Duration) time.Duration
 	CheckTimeout   time.Duration

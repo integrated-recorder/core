@@ -63,26 +63,41 @@ func (c *updateController) PluginStatus(ctx context.Context) (httpapi.PluginStat
 	if ctx == nil || ctx.Err() != nil {
 		return httpapi.PluginStatus{}, httpapi.NewControllerError("internal_error")
 	}
-	c.mu.RLock()
-	view := c.priorPluginView
-	if view == nil && c.pluginRegistry != nil {
-		current := c.pluginRegistry.View()
-		view = &current
+	for ctx.Err() == nil {
+		c.mu.RLock()
+		held, epoch := c.priorPluginView, c.pluginViewEpoch
+		c.mu.RUnlock()
+		if held != nil {
+			snapshot := *held
+			snapshot.Plugins = append([]httpapi.PluginStatusItem{}, held.Plugins...)
+			automatic := c.pluginAutoUpdateStatusSnapshot()
+			snapshot.AutomaticUpdate = &automatic
+			return snapshot, nil
+		}
+		status := c.pluginStatus()
+		// Do not publish a mixed read if an activation started or finished
+		// while Registry and active catalog data were being joined.
+		c.mu.RLock()
+		current := c.priorPluginView == nil && epoch == c.pluginViewEpoch
+		c.mu.RUnlock()
+		if current {
+			return status, nil
+		}
 	}
-	c.mu.RUnlock()
-	return c.pluginStatusFromView(view), nil
+	return httpapi.PluginStatus{}, httpapi.NewControllerError("internal_error")
 }
 
 // The operation gate serializes writers. GET must not advertise the durable
 // desired selection until the candidate has passed active identity checks.
 func (c *updateController) holdPluginView() func() {
-	previous := c.pluginRegistry.View()
+	previous := c.pluginStatus()
 	c.mu.Lock()
 	c.priorPluginView = &previous
 	c.mu.Unlock()
 	return func() {
 		c.mu.Lock()
 		c.priorPluginView = nil
+		c.pluginViewEpoch++
 		c.mu.Unlock()
 	}
 }
@@ -144,6 +159,11 @@ func (c *updateController) UninstallPlugin(ctx context.Context, id string) (http
 	}
 	plan, err := c.pluginRegistry.PrepareUninstall(id)
 	if err != nil {
+		if errors.Is(err, pluginregistry.ErrNotInstalled) {
+			if status, retried, retryErr := c.retryDesiredSourceActivation(operationCtx, id, nil); retried {
+				return status, retryErr
+			}
+		}
 		return httpapi.PluginStatus{}, mapPluginRegistryError(err)
 	}
 	defer func() {
@@ -339,6 +359,14 @@ func (c *updateController) changePluginLocked(operationCtx context.Context, id s
 	}
 	plan, err := c.pluginRegistry.PrepareInstall(operationCtx, id, update)
 	if err != nil {
+		retryable := update && errors.Is(err, pluginregistry.ErrNoUpdateAvailable) || !update && errors.Is(err, pluginregistry.ErrAlreadyInstalled)
+		if retryable {
+			if selection, installed := c.desiredSourcePlugin(id); installed {
+				if status, retried, retryErr := c.retryDesiredSourceActivation(operationCtx, id, &selection); retried {
+					return status, retryErr
+				}
+			}
+		}
 		return httpapi.PluginStatus{}, mapPluginRegistryError(err)
 	}
 	defer func() {
@@ -362,6 +390,49 @@ func (c *updateController) changePluginLocked(operationCtx context.Context, id s
 		return httpapi.PluginStatus{}, httpapi.NewControllerError("plugin_identity_mismatch")
 	}
 	return c.pluginStatus(), nil
+}
+
+func (c *updateController) desiredSourcePlugin(id string) (pluginregistry.DesiredPlugin, bool) {
+	if c == nil || c.pluginRegistry == nil {
+		return pluginregistry.DesiredPlugin{}, false
+	}
+	for _, item := range c.pluginRegistry.View().Installed {
+		if item.ID == id {
+			return item, true
+		}
+	}
+	return pluginregistry.DesiredPlugin{}, false
+}
+
+// retryDesiredSourceActivation handles an earlier desired-state commit whose
+// activation failed and rollback did not restore the prior desired state. A
+// caller must explicitly retry the matching install, update or uninstall.
+func (c *updateController) retryDesiredSourceActivation(operationCtx context.Context, id string, selection *pluginregistry.DesiredPlugin) (httpapi.PluginStatus, bool, error) {
+	if c == nil || c.pluginRegistry == nil || c.adapterCatalog == nil || c.registry == nil {
+		return httpapi.PluginStatus{}, false, nil
+	}
+	if selection == nil {
+		if _, stillDesired := c.desiredSourcePlugin(id); stillDesired || c.verifyActivePluginAbsent(id) == nil {
+			return httpapi.PluginStatus{}, false, nil
+		}
+	} else if selection.ID != id || c.verifyActivePlugin(*selection) == nil {
+		return httpapi.PluginStatus{}, false, nil
+	}
+	restoreView := c.holdPluginView()
+	defer restoreView()
+	result, err := c.reconcileAdaptersLocked(operationCtx)
+	if err != nil || result.State != "activated" && result.State != "unchanged" && result.State != "rejected" {
+		slog.Warn("source plugin activation retry failed", "plugin_id", id, "stage", result.State, "failure_code", result.FailureCode)
+		return httpapi.PluginStatus{}, true, httpapi.NewControllerError("plugin_install_failed")
+	}
+	if selection == nil {
+		if err := c.verifyActivePluginAbsent(id); err != nil {
+			return httpapi.PluginStatus{}, true, httpapi.NewControllerError("plugin_install_failed")
+		}
+	} else if err := c.verifyActivePlugin(*selection); err != nil {
+		return httpapi.PluginStatus{}, true, httpapi.NewControllerError("plugin_identity_mismatch")
+	}
+	return c.pluginStatus(), true, nil
 }
 
 func (c *updateController) beginPluginOperation(ctx context.Context) (context.Context, context.CancelFunc, error) {
@@ -415,6 +486,7 @@ func (c *updateController) pluginStatusFromView(snapshot *pluginregistry.View) h
 			UpdateAvailable: item.UpdateAvailable, Trust: item.Trust,
 		})
 	}
+	c.projectActiveSourceVersions(&status, view)
 	if c.storageCatalog != nil {
 		installed, err := c.storageCatalog.Installed()
 		if err == nil {
@@ -457,6 +529,90 @@ func (c *updateController) pluginStatusFromView(snapshot *pluginregistry.View) h
 	automatic := c.pluginAutoUpdateStatusSnapshot()
 	status.AutomaticUpdate = &automatic
 	return status
+}
+
+// projectActiveSourceVersions reports the source versions pinned by the active
+// immutable adapter set. Registry desired state may be ahead of activation if
+// activation failed and its best-effort desired-state rollback also failed.
+func (c *updateController) projectActiveSourceVersions(status *httpapi.PluginStatus, view pluginregistry.View) {
+	if c == nil || status == nil || c.pluginRegistry == nil || c.registry == nil || c.adapterCatalog == nil {
+		return
+	}
+	snapshot := c.registry.Snapshot()
+	active, ok := snapshot.Generations[snapshot.ActiveGenerationID]
+	if !ok || active.State != generation.StateActive || active.AdapterSetID == "" {
+		c.markSourceVersionsUnavailable(status)
+		return
+	}
+	set, err := c.adapterCatalog.Load(active.AdapterSetID)
+	if err != nil {
+		c.markSourceVersionsUnavailable(status)
+		return
+	}
+	activeSources := make(map[string]adaptercatalog.Entry)
+	desiredSourceIDs := make(map[string]struct{}, len(view.Installed))
+	for _, item := range view.Installed {
+		desiredSourceIDs[item.ID] = struct{}{}
+	}
+	for _, entry := range set.Entries {
+		_, desiredSource := desiredSourceIDs[entry.AdapterID]
+		if desiredSource || entry.EffectiveAttestation().Provenance == plugintrust.Registry {
+			activeSources[entry.AdapterID] = entry
+		}
+	}
+	seen := make(map[string]struct{}, len(activeSources))
+	for index := range status.Plugins {
+		item := &status.Plugins[index]
+		if item.Type != pluginregistry.TypeSource {
+			continue
+		}
+		entry, present := activeSources[item.ID]
+		if !present {
+			item.Installed = false
+			item.InstalledVersion = ""
+			item.UpdateAvailable = false
+			continue
+		}
+		seen[item.ID] = struct{}{}
+		if !item.Installed || item.InstalledVersion != entry.Version {
+			// Registry views are computed against the desired version. Ask the
+			// same platform-aware selector about the active version on divergence.
+			item.UpdateAvailable = item.AvailableVersion != "" && c.pluginRegistry.UpdateAvailable(item.ID, entry.Version)
+		}
+		item.Installed = true
+		item.InstalledVersion = entry.Version
+		if trust := entry.EffectiveAttestation(); trust.Validate() == nil {
+			item.Trust = trust
+		}
+	}
+	for id, entry := range activeSources {
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		trust := entry.EffectiveAttestation()
+		if trust.Validate() != nil {
+			c.markSourceVersionsUnavailable(status)
+			return
+		}
+		status.Plugins = append(status.Plugins, httpapi.PluginStatusItem{
+			ID: id, Type: pluginregistry.TypeSource, Name: id,
+			InstalledVersion: entry.Version, Installed: true,
+			Trust: trust,
+		})
+	}
+}
+
+func (c *updateController) markSourceVersionsUnavailable(status *httpapi.PluginStatus) {
+	status.State = "unavailable"
+	status.FailureCode = "plugin_registry_unavailable"
+	for index := range status.Plugins {
+		item := &status.Plugins[index]
+		if item.Type == pluginregistry.TypeSource {
+			item.Installed = false
+			item.InstalledVersion = ""
+			item.UpdateAvailable = false
+		}
+	}
 }
 
 // storagePluginLifecycleState separates an imported executable from a provider

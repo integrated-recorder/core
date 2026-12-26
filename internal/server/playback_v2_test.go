@@ -289,6 +289,26 @@ func TestShardedArchiveIndexUsesBoundedHeaderAndIterators(t *testing.T) {
 	}
 }
 
+func TestMetadataWindowOrdersCompleteAndWrappedHistory(t *testing.T) {
+	for _, count := range []int{0, 1, metadataTimelineAPILimit, metadataTimelineAPILimit + 1, metadataTimelineAPILimit * 3, metadataTimelineAPILimit*4 + 9} {
+		window := metadataWindow{items: []domain.MetadataRevision{}}
+		for i := range count {
+			if err := window.add(domain.MetadataRevision{ObservedAt: time.Unix(int64(i), 0)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := window.ordered()
+		if got == nil || len(got) != min(count, metadataTimelineAPILimit) || window.truncated != (count > metadataTimelineAPILimit) {
+			t.Fatalf("incorrect metadata window for %d revisions", count)
+		}
+		for i, item := range got {
+			if item.ObservedAt.Unix() != int64(count-len(got)+i) {
+				t.Fatalf("history order changed at %d after %d revisions", i, count)
+			}
+		}
+	}
+}
+
 func TestShardedMetadataRouteKeepsBoundedTail(t *testing.T) {
 	store, id, _ := newShardedVODFixture(t, 3)
 	at := time.Date(2026, 10, 9, 2, 0, 0, 0, time.UTC)

@@ -3,13 +3,74 @@ package recordquery
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"math/rand"
 	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/integrated-recorder/core/internal/sourceinfo"
 )
+
+func benchmarkItems(count int) []Item {
+	items := make([]Item, count)
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range items {
+		items[i] = Item{
+			ID: fmt.Sprintf("%08d", count-i), Title: "recording",
+			AdapterID: "adapter", AdapterName: "Adapter", State: "completed",
+			ResourceType: "video", ResourceID: fmt.Sprintf("resource-%d", i),
+			Tags: []string{"concert"}, StartedAt: base.Add(time.Duration(count-i) * time.Second),
+			CreatedAt:       base.Add(time.Duration(count-i) * time.Second),
+			DurationSeconds: float64(i % 7200), ArchiveSizeBytes: ptrInt64(int64(i * 4096)),
+			Integrity: "verified",
+		}
+		if i%97 == 0 {
+			items[i].Title = "target recording"
+		}
+	}
+	return items
+}
+
+func BenchmarkPage100k(b *testing.B) {
+	for _, order := range []string{"newest", "oldest", "mixed"} {
+		b.Run(order, func(b *testing.B) {
+			items := benchmarkItems(100_000)
+			switch order {
+			case "oldest":
+				for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+					items[i], items[j] = items[j], items[i]
+				}
+			case "mixed":
+				rand.New(rand.NewSource(97)).Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] })
+			}
+			first, err := Page(items, Query{Limit: maximumLimit})
+			if err != nil || first.NextCursor == "" {
+				b.Fatalf("first page cursor unavailable: %v", err)
+			}
+			for _, test := range []struct {
+				name string
+				q    Query
+			}{
+				{"first_page", Query{Limit: maximumLimit}},
+				{"later_page", Query{Limit: maximumLimit, Cursor: first.NextCursor}},
+				{"search", Query{Limit: maximumLimit, Q: "target"}},
+			} {
+				b.Run(test.name, func(b *testing.B) {
+					b.ReportAllocs()
+					for i := 0; i < b.N; i++ {
+						if _, err := Page(items, test.q); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
 
 func fixtureItems() []Item {
 	base := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -83,6 +144,25 @@ func TestPageSearchesAcrossFieldsCaseInsensitively(t *testing.T) {
 				t.Fatalf("got IDs %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestSearchCaseFoldPreservesUnicodeBehavior(t *testing.T) {
+	for _, input := range []string{"", "Title-42", strings.Repeat("Alpha", 28), strings.Repeat("A", 128), "中文 한글", "Kelvin", "İstanbul", "ABC\xff"} {
+		for _, needle := range []string{"", "a", "alpha", "kelvin", "istanbul", "한글", "42", "�"} {
+			if containsFold(input, needle) != strings.Contains(strings.ToLower(input), needle) {
+				t.Fatalf("fold mismatch for %q, %q", input, needle)
+			}
+		}
+	}
+	items := []Item{{ID: "unicode", Title: "München KÜCHE"}, {ID: "ascii", Title: "Adapter Update"}}
+	page, err := Page(items, Query{Q: "küche", Limit: 10})
+	if err != nil || !reflect.DeepEqual(ids(page.Items), []string{"unicode"}) {
+		t.Fatalf("unicode case-insensitive search = %v, %v", ids(page.Items), err)
+	}
+	page, err = Page(items, Query{Q: "UPdAte", Limit: 10})
+	if err != nil || !reflect.DeepEqual(ids(page.Items), []string{"ascii"}) {
+		t.Fatalf("ASCII case-insensitive search = %v, %v", ids(page.Items), err)
 	}
 }
 
@@ -274,6 +354,168 @@ func TestSizeCursorPaginationHasNoDuplicatesOrSkips(t *testing.T) {
 	}
 }
 
+func referencePage(items []Item, query Query) (Result, error) {
+	q, err := normalize(query)
+	if err != nil {
+		return Result{}, err
+	}
+	fingerprint, err := filterFingerprint(q)
+	if err != nil {
+		return Result{}, err
+	}
+	var cursor *cursorData
+	if q.Cursor != "" {
+		cursor, err = decodeCursor(q.Cursor)
+		if err != nil {
+			return Result{}, err
+		}
+		if cursor.Version != 1 || cursor.Fingerprint != fingerprint || cursor.Key != validSorts[q.Sort] {
+			return Result{}, fmt.Errorf("%w: cursor does not match query", errInvalidQuery)
+		}
+	}
+	filtered := make([]Item, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	needle := strings.ToLower(q.Q)
+	for _, item := range items {
+		if item.ID == "" {
+			return Result{}, fmt.Errorf("%w: item ID is required", errInvalidQuery)
+		}
+		if _, ok := seen[item.ID]; ok {
+			return Result{}, fmt.Errorf("%w: duplicate item ID", errInvalidQuery)
+		}
+		seen[item.ID] = struct{}{}
+		if err := validateItem(&item); err != nil {
+			return Result{}, err
+		}
+		if matches(&item, &q, needle) {
+			filtered = append(filtered, item)
+		}
+	}
+	total := len(filtered)
+	sortItems(filtered, q.Sort)
+	start := 0
+	if cursor != nil {
+		anchor, err := cursorItem(*cursor, q.Sort)
+		if err != nil {
+			return Result{}, err
+		}
+		for start < len(filtered) && compare(filtered[start], anchor, q.Sort) <= 0 {
+			start++
+		}
+	}
+	end := min(start+q.Limit, len(filtered))
+	pageItems := append([]Item(nil), filtered[start:end]...)
+	next := ""
+	if end < len(filtered) && len(pageItems) > 0 {
+		next, err = encodeCursor(pageItems[len(pageItems)-1], q.Sort, fingerprint)
+		if err != nil {
+			return Result{}, err
+		}
+	}
+	return Result{Items: pageItems, NextCursor: next, Total: total}, nil
+}
+
+func TestPageMatchesFullSortReferenceAcrossFiltersAndCursors(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	items := benchmarkItems(503)
+	for i := range items {
+		items[i].DurationSeconds = float64(rng.Intn(30))
+		items[i].StartedAt = items[i].StartedAt.Truncate(10 * time.Minute)
+		items[i].CreatedAt = items[i].CreatedAt.Truncate(10 * time.Minute)
+		if i%7 == 0 {
+			items[i].ArchiveSizeBytes = nil
+		}
+		if i%2 == 0 {
+			items[i].Source = &sourceinfo.Source{ChannelKey: "channel-a", BroadcastKey: "broadcast-a", ChannelName: "Alpha"}
+		} else {
+			items[i].Source = &sourceinfo.Source{ChannelKey: "channel-b", BroadcastKey: "broadcast-b", ChannelName: "Beta"}
+		}
+		if i%5 == 0 {
+			items[i].State = "stopped"
+		}
+		if i%3 == 0 {
+			items[i].Tags = []string{"target", "concert"}
+		}
+	}
+	original := append([]Item(nil), items...)
+	queries := []Query{
+		{Sort: "started_at", Limit: 17}, {Sort: "-started_at", Limit: 7},
+		{Sort: "created_at", Limit: 13}, {Sort: "-created_at", Limit: 19},
+		{Sort: "duration", Limit: 11}, {Sort: "-duration", Limit: 23},
+		{Sort: "size", Limit: 9}, {Sort: "-size", Limit: 8},
+		{Sort: "-started_at", Limit: 5, Channel: "channel-a"},
+		{Sort: "created_at", Limit: 6, Broadcast: "broadcast-b"},
+		{Sort: "duration", Limit: 3, Q: "TARGET", State: "stopped"},
+		{Sort: "size", Limit: 4, Adapter: "adapter", Tag: "CONCERT"},
+	}
+	for _, initial := range queries {
+		query := initial
+		for pageIndex := 0; pageIndex < 12; pageIndex++ {
+			want, wantErr := referencePage(items, query)
+			got, gotErr := Page(items, query)
+			if (wantErr != nil) != (gotErr != nil) || wantErr == nil && !reflect.DeepEqual(got, want) {
+				t.Fatalf("query %+v page %d differs from reference\n got: %+v (%v)\nwant: %+v (%v)", initial, pageIndex, got, gotErr, want, wantErr)
+			}
+			if gotErr != nil || got.NextCursor == "" {
+				break
+			}
+			query.Cursor = got.NextCursor
+			if pageIndex%2 == 0 {
+				query.Limit = (query.Limit % 20) + 1
+			}
+		}
+	}
+	if !reflect.DeepEqual(items, original) {
+		t.Fatal("Page modified input items")
+	}
+}
+
+func TestPageReverseOrderedInputMatchesFullSortReference(t *testing.T) {
+	items := benchmarkItems(257)
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range items {
+		items[i].StartedAt = base.Add(time.Duration(i) * time.Second)
+	}
+	query := Query{Limit: 7}
+	for pageIndex := 0; pageIndex < 8; pageIndex++ {
+		want, wantErr := referencePage(items, query)
+		got, gotErr := Page(items, query)
+		if (wantErr != nil) != (gotErr != nil) || wantErr == nil && !reflect.DeepEqual(got, want) {
+			t.Fatalf("reverse-order page %d differs\n got: %+v (%v)\nwant: %+v (%v)", pageIndex, got, gotErr, want, wantErr)
+		}
+		if gotErr != nil || got.NextCursor == "" {
+			break
+		}
+		query.Cursor = got.NextCursor
+	}
+}
+
+func TestWrappedSuffixPromotesToHeapWhenInputOrderChanges(t *testing.T) {
+	for _, pivot := range []int{3, 8, 9, 128, 249, 256} {
+		items := benchmarkItems(257)
+		base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+		for i := range items {
+			items[i].StartedAt = base.Add(time.Duration(i) * time.Second)
+		}
+		items[pivot].StartedAt = base
+		q := Query{Limit: 7}
+		for {
+			want, err := referencePage(items, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := Page(items, q)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("mismatch at pivot %d, %v, got %v want %v", pivot, err, ids(got.Items), ids(want.Items))
+			}
+			if got.NextCursor == "" {
+				break
+			}
+			q.Cursor = got.NextCursor
+		}
+	}
+}
+
 func TestCursorPagesHaveNoDuplicatesOrSkips(t *testing.T) {
 	items := fixtureItems()
 	query := Query{Sort: "started_at", Limit: 2}
@@ -345,6 +587,53 @@ func TestPageEmptySetAndLimitBounds(t *testing.T) {
 	}
 }
 
+func TestPageStillRejectsDuplicateIDsOutsideCurrentFilterAndCursor(t *testing.T) {
+	items := []Item{{ID: "same", State: "stopped"}, {ID: "same", State: "active"}}
+	if _, err := Page(items, Query{State: "missing"}); err == nil {
+		t.Fatal("duplicate IDs outside the filter were accepted")
+	}
+	first, err := Page([]Item{{ID: "a", State: "after"}, {ID: "b", State: "after"}}, Query{State: "after", Limit: 1})
+	if err != nil || first.NextCursor == "" {
+		t.Fatalf("prepare cursor: page=%+v err=%v", first, err)
+	}
+	items = []Item{{ID: "same", State: "before"}, {ID: "same", State: "before"}}
+	if _, err := Page(items, Query{State: "after", Cursor: first.NextCursor}); err == nil {
+		t.Fatal("duplicate IDs before the cursor and outside the filter were accepted")
+	}
+}
+
+func TestPagePreservesItemValidationBeforeMalformedCursorValue(t *testing.T) {
+	fingerprint, err := filterFingerprint(Query{Sort: "duration"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformed, err := encodeCursor(Item{ID: "anchor", DurationSeconds: 1}, "duration", fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := base64.RawURLEncoding.DecodeString(malformed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cursor cursorData
+	if err := json.Unmarshal(data, &cursor); err != nil {
+		t.Fatal(err)
+	}
+	cursor.Value = "NaN"
+	data, err = json.Marshal(cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformed = base64.RawURLEncoding.EncodeToString(data)
+	if _, err := NewSelection(Query{Sort: "duration", Cursor: malformed}, true); err == nil {
+		t.Fatal("streaming query accepted an invalid sort value before reading storage")
+	}
+	_, err = Page([]Item{{ID: "invalid", DurationSeconds: -1}}, Query{Sort: "duration", Cursor: malformed})
+	if err == nil || !strings.Contains(err.Error(), "invalid duration summary") {
+		t.Fatalf("error precedence = %v, want item validation before malformed cursor value", err)
+	}
+}
+
 func TestParseQueryRejectsUnknownRepeatedAndOversizedFilters(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -382,4 +671,70 @@ func ids(items []Item) []string {
 // base64String produces a URL-safe cursor-shaped value for malformed-payload tests.
 func base64String(value string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(value))
+}
+
+func TestStreamingSelectionRetainsOnlyCandidatesAndRejectsReorderedIDs(t *testing.T) {
+	items := benchmarkItems(1198)
+	for i := range items {
+		items[i].ID = fmt.Sprintf("%08d", i)
+	}
+	for _, sortKey := range []string{"duration", "-duration", "-started_at", "started_at"} {
+		query := Query{Sort: sortKey, Limit: 9}
+		for page := 0; page < 4; page++ {
+			selector, err := NewSelection(query, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			held := map[string]bool{}
+			var reused Item
+			for _, item := range items {
+				reused = item
+				kept, evicted, err := selector.Offer(&reused)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if evicted != "" {
+					if !held[evicted] {
+						t.Fatal("unrecognized eviction")
+					}
+					delete(held, evicted)
+				}
+				if kept {
+					held[item.ID] = true
+				}
+				if len(held) > query.Limit+1 {
+					t.Fatal("retained more than the page and lookahead")
+				}
+			}
+			got, err := selector.Finish()
+			want, refErr := referencePage(items, query)
+			if err != nil || refErr != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("order %q page %d differs: %v, %v", sortKey, page, err, refErr)
+			}
+			for _, item := range got.Items {
+				if !held[item.ID] {
+					t.Fatal("page item has no retained summary")
+				}
+			}
+			query.Cursor = got.NextCursor
+		}
+	}
+	s, _ := NewSelection(Query{}, true)
+	s.ReserveIDs(len(items))
+	_, _, _ = s.Offer(&items[1])
+	if _, _, err := s.Offer(&items[0]); err == nil {
+		t.Fatal("reversal should invalidate ordered input")
+	}
+	unordered, err := NewSelection(Query{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unordered.ReserveIDs(len(items))
+	if _, _, err = unordered.Offer(&items[0]); err != nil {
+		t.Fatal(err)
+	}
+	unordered.ReserveIDs(len(items) * 2)
+	if _, _, err = unordered.Offer(&items[0]); err == nil {
+		t.Fatal("resizing must not lose duplicate detection")
+	}
 }

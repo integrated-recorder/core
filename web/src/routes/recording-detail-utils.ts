@@ -2,6 +2,11 @@ import type { RecordingDetail } from '@/types/api'
 
 export type RecordingEventView = { id: string; at: string; type?: string }
 
+// Go's zero time is returned for a recording which has never been verified.
+export function lastIntegrityCheck(value?: string) {
+  return value && value !== '0001-01-01T00:00:00Z' && Number.isFinite(Date.parse(value)) ? value : undefined
+}
+
 export function archiveIndexNextPageParam(page: { next_cursor?: string }) {
   return page.next_cursor || undefined
 }

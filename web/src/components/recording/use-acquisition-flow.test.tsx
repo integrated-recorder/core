@@ -13,6 +13,7 @@ class Source {
   onmessage = (_event: {data: string}) => { void _event }
   onerror = () => {}
   constructor(public url: string) { Source.latest = this }
+  open() { act(() => this.onopen()) }
   send(data: object) { act(() => this.onmessage({ data: JSON.stringify({ recording_id: 'demo', actors: [], ...data }) })) }
 }
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
@@ -26,6 +27,7 @@ it('retains the media page on progress, rejects stale revisions and resynchroniz
   })
   const source = Source.latest
   expect(source.url).toContain('stream=1')
+  source.open()
   source.send({segments: [], flow_revision: 9, state_revision: 9})
   const page = hook.result.current.data?.segments
   source.send({actors: [{received_bytes: 34}], flow_revision: 10, state_revision: 9})
@@ -43,4 +45,63 @@ it('retains the media page on progress, rejects stale revisions and resynchroniz
   expect(fetch).not.toHaveBeenCalled()
   hook.unmount()
   expect(Source.latest.close).toHaveBeenCalled()
+})
+
+it('shows a released worker on the first live page, then suppresses recent workers in a reconnect baseline', () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('EventSource', Source)
+  const client = new QueryClient()
+  const hook = renderHook(() => useAcquisitionFlow('demo', true), {
+    wrapper: ({children}) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+  })
+  const recent = { actor_id: 'released-1', node_id: 'local', node_label: 'Local', worker_id: 'W1', acquisition_class: 'live',
+    track_id: 'main', source_epoch: 2, discontinuity_sequence: 1, sequence: 11, presentation_ordinal: 47 }
+  const segment = {track_id:'main',source_epoch:2,discontinuity_sequence:1,sequence:11,presentation_ordinal:47,state:'present',observed:true}
+  Source.latest.open()
+  Source.latest.send({segments: [segment], flow_revision: 20, state_revision: 20, recent_workers: [recent]})
+  expect(hook.result.current.data?.recent_workers).toEqual([recent])
+
+  Source.latest.readyState = Source.CLOSED
+  act(() => Source.latest.onerror())
+  act(() => vi.advanceTimersByTime(550))
+  const reconnect = Source.latest
+  reconnect.open()
+  reconnect.send({segments: [segment], flow_revision: 21, state_revision: 20, recent_workers: [recent]})
+  expect(hook.result.current.data?.recent_workers).toEqual([])
+  reconnect.send({actors: [], flow_revision: 22, state_revision: 20, recent_workers: [recent]})
+  expect(hook.result.current.data?.recent_workers).toEqual([])
+  reconnect.send({segments: [{...segment,sequence:12,presentation_ordinal:48}], flow_revision: 23, state_revision: 21,
+    recent_workers: [{...recent, actor_id:'released-2',sequence:12,presentation_ordinal:48}]})
+  expect(hook.result.current.data?.recent_workers?.map(worker => worker.actor_id)).toEqual(['released-2'])
+  hook.unmount()
+})
+
+it('shows recent workers after the initial live connection but suppresses a reconnect baseline', () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('EventSource', Source)
+  const client = new QueryClient()
+  const hook = renderHook(() => useAcquisitionFlow('demo', true), {
+    wrapper: ({children}) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+  })
+  const recent = { actor_id: 'released-1', node_id: 'local', node_label: 'Local', worker_id: 'W1', acquisition_class: 'live',
+    track_id: 'main', source_epoch: 2, discontinuity_sequence: 1, sequence: 11, presentation_ordinal: 47 }
+  Source.latest.open()
+  Source.latest.send({segments: [{track_id:'main',source_epoch:2,discontinuity_sequence:1,sequence:11,presentation_ordinal:47,state:'present',observed:true}],
+    flow_revision: 20, state_revision: 20, recent_workers: [recent]})
+  expect(hook.result.current.data?.recent_workers).toEqual([recent])
+
+  Source.latest.readyState = Source.CLOSED
+  act(() => Source.latest.onerror())
+  act(() => vi.advanceTimersByTime(550))
+  const reconnect = Source.latest
+  reconnect.open()
+  reconnect.send({segments: [{track_id:'main',source_epoch:2,discontinuity_sequence:1,sequence:11,presentation_ordinal:47,state:'present',observed:true}],
+    flow_revision: 21, state_revision: 20, recent_workers: [recent]})
+  expect(hook.result.current.data?.recent_workers).toEqual([])
+  reconnect.send({actors: [], flow_revision: 22, state_revision: 20, recent_workers: [recent]})
+  expect(hook.result.current.data?.recent_workers).toEqual([])
+  reconnect.send({segments: [{track_id:'main',source_epoch:2,discontinuity_sequence:1,sequence:12,presentation_ordinal:48,state:'present',observed:true}],
+    flow_revision: 23, state_revision: 21, recent_workers: [{...recent, actor_id:'released-2',sequence:12,presentation_ordinal:48}]})
+  expect(hook.result.current.data?.recent_workers?.map(worker => worker.actor_id)).toEqual(['released-2'])
+  hook.unmount()
 })

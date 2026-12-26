@@ -3,6 +3,9 @@ package storage
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -81,6 +84,46 @@ func TestLoadManagementPageUsesBoundedV2RootCursor(t *testing.T) {
 	}
 }
 
+// BenchmarkConcurrentColdManagementIndex measures duplicated work when many
+// callers request the management index immediately after a cache invalidation.
+func BenchmarkConcurrentColdManagementIndex(b *testing.B) {
+	const roots, callers = 10_000, 8
+	root := b.TempDir()
+	recordings := filepath.Join(root, "recordings")
+	if err := os.Mkdir(recordings, 0700); err != nil {
+		b.Fatal(err)
+	}
+	for i := 0; i < roots; i++ {
+		if err := os.Mkdir(filepath.Join(recordings, fmt.Sprintf("%032x", i)), 0700); err != nil {
+			b.Fatal(err)
+		}
+	}
+	store, err := New(root)
+	if err != nil {
+		b.Fatal(err)
+	}
+	backend := store.StorageBackend.(*LocalFilesystemBackend)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		backend.managementRootsMu.Lock()
+		backend.managementRootIDsReady = false
+		backend.managementRootIDs = nil
+		backend.managementRootsMu.Unlock()
+		var wg sync.WaitGroup
+		wg.Add(callers)
+		for j := 0; j < callers; j++ {
+			go func() {
+				defer wg.Done()
+				if err := backend.ensureManagementRootIDs(context.Background()); err != nil {
+					b.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+}
+
 func TestLoadManagementPageRejectsUnboundedRequest(t *testing.T) {
 	store, err := New(t.TempDir())
 	if err != nil {
@@ -91,6 +134,35 @@ func TestLoadManagementPageRejectsUnboundedRequest(t *testing.T) {
 	}
 	if _, err := store.LoadManagementPageContext(context.Background(), fmt.Sprintf("%032x", 1), ManagementPageLimit); err != nil {
 		t.Fatalf("valid ID cursor rejected: %v", err)
+	}
+}
+
+func TestConcurrentColdManagementIndexBuild(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := store.StorageBackend.(*LocalFilesystemBackend)
+	const callers = 16
+	start := make(chan struct{})
+	results := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			<-start
+			results <- backend.ensureManagementRootIDs(context.Background())
+		}()
+	}
+	close(start)
+	for i := 0; i < callers; i++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	backend.managementRootsMu.RLock()
+	ready, count := backend.managementRootIDsReady, len(backend.managementRootIDs)
+	backend.managementRootsMu.RUnlock()
+	if !ready || count != 0 {
+		t.Fatalf("cold index state = ready %v with %d IDs, want ready empty index", ready, count)
 	}
 }
 
@@ -128,4 +200,48 @@ func TestObjectManagementPageWarmCacheCopiesOnlyBoundedPage(t *testing.T) {
 	if fullSnapshotCopied != 0 {
 		t.Fatalf("warm page traversal copied %d full-index IDs, want 0", fullSnapshotCopied)
 	}
+}
+
+// The next generation must rebuild from its view of the archive, even if
+// the previous one recorded private deltas before its first successful scan.
+func TestInvalidationDropsEarlierRootChanges(t *testing.T) {
+	const staleID = "4123456789abcdef0123456789abcdef"
+	const actualID = "5123456789abcdef0123456789abcdef"
+	ctx := context.Background()
+	t.Run("local", func(t *testing.T) {
+		root := t.TempDir()
+		store, err := New(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := store.StorageBackend.(*LocalFilesystemBackend)
+		b.noteManagementRoot(staleID, true)
+		b.noteManagementRoot(actualID, false)
+		if err := os.MkdirAll(filepath.Join(root, "recordings", actualID), 0700); err != nil {
+			t.Fatal(err)
+		}
+		b.InvalidateManagementRootCache()
+		ids, _, err := b.managementRootIDsPageContext(ctx, "", 5)
+		if err != nil || len(ids) != 1 || ids[0] != actualID {
+			t.Fatalf("new root snapshot %v, want only the current root, err=%v", ids, err)
+		}
+	})
+	t.Run("object", func(t *testing.T) {
+		objects := newMemoryPhysicalObjects()
+		w, err := NewWithObjectStore(t.TempDir(), objects)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &ObjectStoreArchiveBackend{objects: objects}
+		b.noteRecordingRoot(staleID, true)
+		b.noteRecordingRoot(actualID, false)
+		if err := w.CreateRecording(stoppedRecording(actualID)); err != nil {
+			t.Fatal(err)
+		}
+		b.InvalidateManagementRootCache()
+		ids, err := b.recordingRootIDsSnapshotContext(ctx)
+		if err != nil || len(ids) != 1 || ids[0] != actualID {
+			t.Fatalf("new root snapshot %v, want only the current root, err=%v", ids, err)
+		}
+	})
 }

@@ -3,6 +3,7 @@ package acquire
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -103,16 +104,23 @@ func TestAcquisitionFlowUsesObservedCoordinatesAndEphemeralActors(t *testing.T) 
 	}
 
 	scheduler.mu.Lock()
-	scheduler.tasks[key].state = segmentTaskRetryWait
-	scheduler.tasks[key].workerID = ""
-	scheduler.tasks[key].actorID = ""
+	released := scheduler.tasks[key]
+	rememberRecentAcquisitionFlowWorker(e.recording.ID, AcquisitionFlowRecentWorker{
+		ActorID: released.actorID, NodeID: "local", NodeLabel: "Local", WorkerID: released.workerID,
+		AcquisitionClass: "live", TrackID: "main", SourceEpoch: key.epoch,
+		DiscontinuitySequence: key.discontinuitySequence, Sequence: key.sequence, PresentationOrdinal: released.ordinal,
+	})
+	released.state = segmentTaskRetryWait
+	released.workerID = ""
+	released.actorID = ""
 	scheduler.mu.Unlock()
 	view, err = manager.AcquisitionFlowSnapshot(context.Background(), e.recording.ID, 0, 96)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(view.Actors) != 0 || len(view.Segments) != 2 || !view.Segments[1].Retrying {
-		t.Fatalf("retry wait should show a transient outline without claiming a free worker: actors=%#v segments=%#v", view.Actors, view.Segments)
+	if len(view.Actors) != 0 || len(view.RecentWorkers) != 1 || view.RecentWorkers[0].WorkerID != "W1" ||
+		view.RecentWorkers[0].PresentationOrdinal != 2 || view.Counts.Fetching != 0 || len(view.Segments) != 2 || !view.Segments[1].Retrying {
+		t.Fatalf("released worker should be a separate recent trace, not active: actors=%#v recent=%#v counts=%#v segments=%#v", view.Actors, view.RecentWorkers, view.Counts, view.Segments)
 	}
 
 	e.mu.Lock()
@@ -139,6 +147,65 @@ func TestAcquisitionFlowUsesObservedCoordinatesAndEphemeralActors(t *testing.T) 
 	}
 	if len(view.Actors) != 0 || len(view.Segments) != 2 || view.Segments[1].State != "present" {
 		t.Fatalf("released worker or recovered media was projected incorrectly: actors=%#v segments=%#v", view.Actors, view.Segments)
+	}
+}
+
+func TestStaleFlowExpiryDoesNotCloseAReplacementOrWakeTwice(t *testing.T) {
+	id := t.Name()
+	old := &flowSignal{changed: make(chan struct{})}
+	flowSignals.Store(id, old)
+	t.Cleanup(func() { flowSignals.Delete(id) })
+	old.expire(id)
+	select {
+	case <-old.changed:
+	default:
+		t.Fatal("expired signal did not wake its subscribers")
+	}
+	replacement := &flowSignal{changed: make(chan struct{})}
+	flowSignals.Store(id, replacement)
+	// A timer already scheduled for the old subscription can still fire.
+	old.expire(id)
+	if current, _ := flowSignals.Load(id); current != replacement {
+		t.Fatal("a stale timer removed the replacement signal")
+	}
+	select {
+	case <-replacement.changed:
+		t.Fatal("a stale timer woke a new subscriber")
+	default:
+	}
+}
+
+func TestRecentAcquisitionFlowWorkersAreBoundedAndPruned(t *testing.T) {
+	id := fmt.Sprintf("recent-flow-%d", time.Now().UnixNano())
+	s := watchedFlow(id)
+	defer func() {
+		s.mu.Lock()
+		s.expires = time.Now().Add(-time.Second)
+		s.mu.Unlock()
+		s.expire(id)
+	}()
+	for i := 1; i <= MaxRecentAcquisitionFlowWorkers*2; i++ {
+		rememberRecentAcquisitionFlowWorker(id, AcquisitionFlowRecentWorker{
+			ActorID: fmt.Sprintf("actor-%02d", i), NodeID: "local", WorkerID: "W1", AcquisitionClass: "live",
+			TrackID: "main", SourceEpoch: 3, DiscontinuitySequence: 2, Sequence: uint64(i), PresentationOrdinal: uint64(i),
+		})
+	}
+	recent := recentAcquisitionFlowWorkers(id)
+	if len(recent) != MaxRecentAcquisitionFlowWorkers {
+		t.Fatalf("recent worker retention = %d, want bounded limit %d", len(recent), MaxRecentAcquisitionFlowWorkers)
+	}
+	for i, worker := range recent {
+		want := MaxRecentAcquisitionFlowWorkers + i + 1
+		if worker.ActorID != fmt.Sprintf("actor-%02d", want) || worker.PresentationOrdinal != uint64(want) {
+			t.Fatalf("recent worker %d = %#v, want actor/ordinal %d", i, worker, want)
+		}
+	}
+	s.mu.Lock()
+	expiry := s.recentWorkers[0].expires
+	actorID := s.recentWorkers[0].worker.ActorID
+	s.mu.Unlock()
+	if !expireRecentAcquisitionFlowWorker(id, s, actorID, expiry) || len(recentAcquisitionFlowWorkers(id)) != MaxRecentAcquisitionFlowWorkers-1 {
+		t.Fatal("released worker expiry did not remove exactly its bounded trace")
 	}
 }
 

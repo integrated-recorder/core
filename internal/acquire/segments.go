@@ -1144,6 +1144,14 @@ func (s *segmentScheduler) workerWithID(burst bool, workerID string, workerSlot 
 		// The worker slot is released as soon as this fetch attempt ends. A
 		// retry timer may keep the task pending, but it does not own a worker
 		// ring until a worker picks it up again.
+		if task.actorID != "" && task.workerID != "" {
+			rememberRecentAcquisitionFlowWorker(s.recordingID, AcquisitionFlowRecentWorker{
+				ActorID: task.actorID, NodeID: "local", NodeLabel: "Local", WorkerID: task.workerID,
+				AcquisitionClass: "live", TrackID: "main", SourceEpoch: task.key.epoch,
+				DiscontinuitySequence: task.key.discontinuitySequence, Sequence: task.key.sequence,
+				PresentationOrdinal: task.ordinal,
+			})
+		}
 		task.workerID = ""
 		clearAcquisitionProgress(s.recordingID, task.actorID)
 		task.actorID = ""

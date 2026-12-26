@@ -1,6 +1,7 @@
+import { readyQueryClient } from '@/test/ready-query-client'
 import { describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { authAPI, userPreferencesAPI } from '@/api'
 import { qk } from '@/api/queries'
@@ -32,7 +33,7 @@ describe('dashboard Watch summary', () => {
     const watchesRoute = createRoute({ getParentRoute: () => root, path: '/watches', component: () => null })
     const router = createRouter({ routeTree: root.addChildren([summaryRoute, watchesRoute]), history: createMemoryHistory({ initialEntries: ['/'] }), scrollRestoration: false })
     await router.load()
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const client = readyQueryClient()
     render(<QueryClientProvider client={client}><I18nProvider><RouterProvider router={router} /></I18nProvider></QueryClientProvider>)
     expect(await screen.findByText('Registered watches')).toBeInTheDocument()
     expect(screen.getByText('Enabled watches').parentElement).toHaveTextContent('4')

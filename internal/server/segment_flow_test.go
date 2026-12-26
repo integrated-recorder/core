@@ -177,8 +177,15 @@ func TestAcquisitionStreamProgressAndResync(t *testing.T) {
 	if msg := receive(); msg.delta == nil || !strings.Contains(string(msg.delta), `"flow_revision":2`) {
 		t.Fatalf("expected progress delta: %+v", msg)
 	}
+	manager.mu.Lock()
+	manager.view.RecentWorkers = []acquire.AcquisitionFlowRecentWorker{{
+		ActorID: "released-1", NodeID: "local", NodeLabel: "Local", WorkerID: "W1", AcquisitionClass: "live",
+		TrackID: "main", SourceEpoch: 0, DiscontinuitySequence: 0, Sequence: 7, PresentationOrdinal: 7,
+	}}
+	manager.mu.Unlock()
 	manager.advance(true)
-	if msg := receive(); msg.delta != nil || !strings.Contains(string(msg.full), `"state_revision":2`) {
+	if msg := receive(); msg.delta != nil || !strings.Contains(string(msg.full), `"state_revision":2`) ||
+		!strings.Contains(string(msg.full), `"recent_workers":[{"actor_id":"released-1"`) || strings.Contains(string(msg.full), `"actors":[{"actor_id":"released-1"`) {
 		t.Fatalf("expected structural snapshot: %+v", msg)
 	}
 	manager.mu.Lock()

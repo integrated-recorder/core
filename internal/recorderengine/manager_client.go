@@ -420,7 +420,8 @@ func (m *ManagerClient) AcquisitionFlowSnapshot(ctx context.Context, id string, 
 }
 
 func validateAcquisitionFlowSnapshot(view acquire.AcquisitionFlowSnapshot, id string) error {
-	if view.RecordingID != id || len(view.Segments) > acquire.MaxAcquisitionFlowLimit+16 || len(view.Actors) > 16 || view.StartOrdinal == 0 && view.TotalOrdinals > 0 {
+	if view.RecordingID != id || len(view.Segments) > acquire.MaxAcquisitionFlowLimit+16 || len(view.Actors) > 16 ||
+		len(view.RecentWorkers) > acquire.MaxRecentAcquisitionFlowWorkers || view.StartOrdinal == 0 && view.TotalOrdinals > 0 {
 		return errors.New("recorder engine acquisition flow snapshot is invalid")
 	}
 	for _, segment := range view.Segments {
@@ -432,6 +433,17 @@ func validateAcquisitionFlowSnapshot(view acquire.AcquisitionFlowSnapshot, id st
 		if actor.ActorID == "" || actor.WorkerID == "" || actor.State != "fetching" && actor.State != "retry_wait" && actor.State != "refreshing" || actor.AcquisitionClass != "live" && actor.AcquisitionClass != "historical" {
 			return errors.New("recorder engine acquisition flow actor is invalid")
 		}
+	}
+	seenRecentWorkers := make(map[string]struct{}, len(view.RecentWorkers))
+	for _, worker := range view.RecentWorkers {
+		if worker.ActorID == "" || worker.WorkerID == "" || worker.TrackID == "" || worker.Sequence == 0 || worker.PresentationOrdinal == 0 ||
+			(worker.AcquisitionClass != "live" && worker.AcquisitionClass != "historical") {
+			return errors.New("recorder engine acquisition flow recent worker is invalid")
+		}
+		if _, duplicate := seenRecentWorkers[worker.ActorID]; duplicate {
+			return errors.New("recorder engine acquisition flow recent worker is duplicated")
+		}
+		seenRecentWorkers[worker.ActorID] = struct{}{}
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -104,5 +105,34 @@ func TestAuthPublicRoutesExposeOnlySPAAndStaticGetRequests(t *testing.T) {
 		if authRoutePublic(request) {
 			t.Errorf("unexpected public route: %s %s", request.Method, request.URL.Path)
 		}
+	}
+}
+
+// Checking only the files that made it into embed.FS cannot detect a missing
+// dependency (e.g. Vite's underscore-prefixed WebCrypto fallback).
+func TestEmbeddedJSImportsResolve(t *testing.T) {
+	refs := regexp.MustCompile(`(?:import\(|from\s*|import\s*)["']\./([A-Za-z0-9_.$-]+\.js)["']`)
+	entries, err := staticFiles.ReadDir("static/ui/assets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".js") {
+			continue
+		}
+		data, err := staticFiles.ReadFile("static/ui/assets/" + entry.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range refs.FindAllSubmatch(data, -1) {
+			if _, err := fs.Stat(staticFiles, "static/ui/assets/"+string(m[1])); err != nil {
+				t.Errorf("%s imports missing asset %s", entry.Name(), m[1])
+			}
+			checked++
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no JS import paths were checked")
 	}
 }

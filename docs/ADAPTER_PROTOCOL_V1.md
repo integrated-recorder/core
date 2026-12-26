@@ -458,9 +458,27 @@ is restrictive when omitted. The supported forwarding modes are
 path/query/fragment. This policy only controls forwarding adapter-supplied
 headers. Core retains independent network/SSRF checks.
 
-`session_ref` and `refresh` are opaque adapter data. `metadata` is opaque JSON
-and is not interpreted as the title/description timeline. `refresh_policy`
-may provide an RFC3339 `expires_at`, a `refresh_before_seconds` value from 0 to
+`session_ref` and `refresh` are opaque adapter data. `metadata` is private
+except for the optional `integrated_recorder_public_v1` object. It does not
+replace the title/description timeline. Older readers can ignore this object.
+No new method, top-level field or protocol version is required.
+
+The public object requires a stable, platform-scoped `channel_id` matching
+`^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$`. It may contain `channel_name`, `title`,
+`category`, RFC3339 `started_at` and `access` (`public` or `age_restricted`).
+Access describes the broadcast at preview time, never account entitlement.
+Never put credentials, manifest URLs, playback tokens or private references in
+these fields. Core reads only the documented fields. Omitted or invalid
+identity leaves a recording unclassified.
+
+Core derives channel keys from the adapter ID and channel ID. A stable
+adapter session reference also allows a per-channel broadcast key. Names and
+titles never establish identity. These deterministic keys can be correlated
+and are neither anonymous identifiers nor authorization. The optional local
+library stores the projection separately from canonical media. It never
+infers source identity from a legacy title, a URL or a recording ID.
+
+`refresh_policy` may provide an RFC3339 `expires_at`, a `refresh_before_seconds` value from 0 to
 31,536,000, and unique HTTP statuses from 100 through 599. Core only triggers
 refresh according to declared policy; it does not infer platform expiry
 semantics. `archive_policy.source_uri` is `sensitive` by default or explicitly

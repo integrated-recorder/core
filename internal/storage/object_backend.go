@@ -176,16 +176,30 @@ func (b *ObjectStoreArchiveBackend) recordingRootIDsSnapshot() ([]string, error)
 }
 
 func (b *ObjectStoreArchiveBackend) recordingRootIDsSnapshotContext(ctx context.Context) ([]string, error) {
-	if err := b.ensureRecordingRootIDsContext(ctx); err != nil {
+	if err := b.lockLoadedRecordingRoots(ctx); err != nil {
 		return nil, err
 	}
-	b.rootIDsMu.RLock()
 	defer b.rootIDsMu.RUnlock()
 	ids := append([]string(nil), b.rootIDList...)
 	if b.onRootIDSnapshotClone != nil {
 		b.onRootIDSnapshotClone(len(ids))
 	}
 	return ids, nil
+}
+
+// lockLoadedRecordingRoots returns with the shared lock held on a complete
+// snapshot. A concurrent generation change must not look like an empty page.
+func (b *ObjectStoreArchiveBackend) lockLoadedRecordingRoots(ctx context.Context) error {
+	for {
+		if err := b.ensureRecordingRootIDsContext(ctx); err != nil {
+			return err
+		}
+		b.rootIDsMu.RLock()
+		if b.rootIDsLoaded {
+			return nil
+		}
+		b.rootIDsMu.RUnlock()
+	}
 }
 
 // ensureRecordingRootIDsContext initializes the process-local root cache
@@ -294,14 +308,13 @@ func (b *ObjectStoreArchiveBackend) managementRootIDsPageContext(ctx context.Con
 		}
 		return nil, "", errors.New("recording deletion state is unavailable")
 	}
-	if err := b.ensureRecordingRootIDsContext(ctx); err != nil {
+	if err := b.lockLoadedRecordingRoots(ctx); err != nil {
 		return nil, "", err
 	}
+	defer b.rootIDsMu.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	b.rootIDsMu.RLock()
-	defer b.rootIDsMu.RUnlock()
 	start := sort.SearchStrings(b.rootIDList, afterID)
 	if afterID != "" && start < len(b.rootIDList) && b.rootIDList[start] == afterID {
 		start++
@@ -332,6 +345,7 @@ func (b *ObjectStoreArchiveBackend) managementRootIDsPageContext(ctx context.Con
 func (b *ObjectStoreArchiveBackend) InvalidateManagementRootCache() {
 	b.rootIDsMu.Lock()
 	b.rootIDsEpoch++
+	b.rootIDChanges = nil
 	b.rootIDs = nil
 	b.rootIDList = nil
 	b.rootIDsLoaded = false

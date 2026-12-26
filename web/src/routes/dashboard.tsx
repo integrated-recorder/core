@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, HardDrive, Radio, Video, Waves } from 'lucide-react'
-import { Link } from '@tanstack/react-router'
-import { dashboardAPI, recordingsAPI } from '@/api'
+import { Link, Navigate } from '@tanstack/react-router'
+import { recordingsAPI } from '@/api'
 import { adaptersQuery, dashboardQuery, qk } from '@/api/queries'
 import { formatDate, formatDuration, resourceLabel } from '@/lib/utils'
 import { PageHeading } from '@/components/page-heading'
@@ -12,10 +12,12 @@ import { PreviewThumbnail } from '@/components/recording/previews'
 import { RecordingTitle } from '@/components/recording/list-identity'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { buttonClasses } from '@/components/ui/button-classes'
 import { Confirm } from '@/components/ui/confirm'
 import { LoadingState, ErrorState, EmptyState } from '@/components/query-state'
 import { useToast } from '@/components/ui/use-toast'
 import type { RecordingSummary } from '@/types/api'
+import { SourceLink } from '@/components/adapter/source-link'
 import { WatchSummary } from '@/components/watch/watch-summary'
 import { useI18n } from '@/i18n/provider'
 import { usePermissions } from '@/hooks/use-permissions'
@@ -25,9 +27,13 @@ import { FilesystemCapacity } from '@/components/storage/filesystem-capacity'
 export function DashboardPage() {
   const client = useQueryClient(); const { toast } = useToast()
   const { t } = useI18n()
-  const { can } = usePermissions()
-  const dash = useQuery(dashboardQuery); const adapters = useQuery(adaptersQuery); const storage = useQuery({ queryKey: qk.storage, queryFn: dashboardAPI.storage, staleTime: 30_000 })
+  const { can, authorization } = usePermissions()
+  const canRead = can('recording.read')
+  const dash = useQuery({ ...dashboardQuery, enabled: canRead })
+  const canCreate = can('recording.create')
+  const adapters = useQuery({ ...adaptersQuery, enabled: canCreate })
   const stop = useMutation({ mutationFn: recordingsAPI.stop, onSuccess: () => { toast(t('dashboard.stop')); void client.invalidateQueries({ queryKey: qk.dashboard }); void client.invalidateQueries({ queryKey: ['recordings'] }) }, onError: error => toast(t('dashboard.stop'), errorMessage(error), 'error') })
+  if (!canRead) return authorization.isLoading ? <LoadingState label={t('dashboard.loading')} /> : <Navigate to="/account/security" replace />
   if (dash.isLoading) return <LoadingState label={t('dashboard.loading')} />
   if (dash.error || !dash.data) return <ErrorState message={errorMessage(dash.error)} retry={() => void dash.refetch()} />
   const data = dash.data
@@ -41,21 +47,75 @@ export function DashboardPage() {
     [t('dashboard.metric.integrityVerified'), data.integrity.verified ?? 0], [t('dashboard.metric.integrityIssues'), (data.integrity.degraded ?? 0) + (data.integrity.failed ?? 0)],
   ] as const
   const adapterByID = new Map((adapters.data ?? []).map(adapter => [adapter.status.id, adapter]))
-  return <div className="page-enter"><PageHeading title={t('dashboard.title')} actions={can('recording.create') && <Link to="/new"><Button><Video className="h-4 w-4" />{t('nav.newRecording')}</Button></Link>} />
+  return <div className="page-enter"><PageHeading title={t('dashboard.title')} actions={canCreate && <Link to="/new" className={buttonClasses()}><Video className="h-4 w-4" />{t('nav.newRecording')}</Link>} />
     <Card className="p-4">
-      <div className="grid grid-cols-2 gap-x-4 gap-y-4 xl:grid-cols-4">{primaryMetrics.map(([label, value, Icon, color]) => <div key={label} className="flex min-w-0 items-start justify-between gap-2"><div className="min-w-0"><p className="truncate text-xs text-muted-foreground">{label}</p><p className="mt-1 text-2xl font-semibold tracking-tight tabular-nums">{value}</p></div><Icon className={`mt-0.5 h-4 w-4 shrink-0 ${color}`} /></div>)}</div>
-      <div className="mt-4 grid grid-cols-2 gap-x-5 gap-y-2 border-t border-border pt-3 sm:grid-cols-4">{healthMetrics.map(([label, value]) => <div key={label} className="flex min-w-0 items-baseline justify-between gap-2"><span className="truncate text-xs text-muted-foreground">{label}</span><span className="shrink-0 text-sm font-semibold tabular-nums">{value}</span></div>)}</div>
+      <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
+        {primaryMetrics.map(([label, value, Icon, color]) => <div key={label} className="flex min-w-0 flex-col justify-between gap-1">
+          <div className="flex items-start justify-between gap-2">
+            <p className="text-xs text-muted-foreground">{label}</p>
+            <Icon aria-hidden className={`mt-0.5 hidden h-4 w-4 shrink-0 min-[380px]:block ${color}`} />
+          </div>
+          <p className="text-xl font-semibold tracking-tight tabular-nums [overflow-wrap:anywhere] sm:text-2xl">{value}</p>
+        </div>)}
+      </div>
+      <div className="mt-4 grid grid-cols-1 gap-x-5 gap-y-2 border-t border-border pt-3 min-[420px]:grid-cols-2 lg:grid-cols-4">
+        {healthMetrics.map(([label, value]) => <div key={label} className="flex items-baseline justify-between gap-2">
+          <span className="text-xs text-muted-foreground">{label}</span>
+          <span className="shrink-0 text-sm font-semibold tabular-nums">{value}</span>
+        </div>)}
+      </div>
     </Card>
-    {data.watches && <div className="mt-3"><WatchSummary summary={data.watches} /></div>}
-    <div className="mt-5 grid gap-4 xl:grid-cols-[1.55fr_1fr]">
+    {canCreate && <div className="mt-4"><SourceLink adapters={adapters.data} mode="dashboard" /></div>}
+    {can('watch.read') && data.watches && <div className="mt-3"><WatchSummary summary={data.watches} /></div>}
+    <div className={canCreate ? "mt-5 grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]" : "mt-5"}>
       <Card><CardHeader className="flex-row items-center justify-between"><CardTitle>{t('dashboard.active.title')}</CardTitle><Link to="/recordings" search={{ state: 'recording' }} className="text-xs font-medium text-primary">{t('common.viewAll')} <ArrowRight className="inline h-3 w-3" /></Link></CardHeader><CardContent className="space-y-2">{data.active_recordings.length ? data.active_recordings.map(recording => <ActiveRow key={recording.id} recording={recording} adapter={adapterByID.get(recording.adapter_id ?? '')} onStop={() => stop.mutate(recording.id)} busy={stop.isPending} canStop={can('recording.stop')} />) : <EmptyState title={t('dashboard.empty.active')} />}</CardContent></Card>
-      <Card><CardHeader><CardTitle>{t('dashboard.adapters.title')}</CardTitle></CardHeader><CardContent className="space-y-3">{adapters.data?.length ? adapters.data.map(adapter => <Link key={adapter.status.id} to="/sources/$adapterId" params={{ adapterId: adapter.status.id }} search={{ tab: undefined }} className="flex min-w-0 items-center gap-3 rounded-md px-2 py-2 hover:bg-muted/60"><AdapterMark adapter={adapter} size="sm" /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{adapter.descriptor?.name ?? adapter.status.name ?? adapter.status.id}</span><span className="block truncate text-xs text-muted-foreground">{adapter.status.id} · v{adapter.descriptor?.version ?? adapter.status.version ?? '—'}</span></span><StatusBadge state={adapter.status.state} /></Link>) : adapters.isLoading ? <LoadingState /> : <EmptyState title={t('dashboard.empty.plugins')} />}</CardContent></Card>
+      {canCreate && <Card><CardHeader><CardTitle>{t('dashboard.adapters.title')}</CardTitle></CardHeader><CardContent className="space-y-3">{adapters.data?.length ? adapters.data.map(adapter => <Link key={adapter.status.id} to="/sources/$adapterId" params={{ adapterId: adapter.status.id }} search={{ tab: undefined }} className="flex min-w-0 items-center gap-3 rounded-md px-2 py-2 hover:bg-muted/60"><AdapterMark adapter={adapter} size="sm" /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{adapter.descriptor?.name ?? adapter.status.name ?? adapter.status.id}</span><span className="block truncate text-xs text-muted-foreground">{adapter.status.id} · v{adapter.descriptor?.version ?? adapter.status.version ?? '—'}</span></span><StatusBadge state={adapter.status.state} /></Link>) : adapters.isLoading ? <LoadingState /> : <EmptyState title={t('dashboard.empty.plugins')} />}</CardContent></Card>}
     </div>
-    <div className="mt-4 grid gap-4 xl:grid-cols-[1.2fr_.8fr]">
-      <Card className="min-w-0"><CardHeader className="flex-row items-center justify-between"><CardTitle>{t('dashboard.recent.title')}</CardTitle><Link to="/recordings" className="text-xs font-medium text-primary">{t('dashboard.recent.open')} <ArrowRight className="inline h-3 w-3" /></Link></CardHeader><CardContent className="min-w-0 overflow-x-auto"><table className="w-full min-w-[620px] text-left text-sm"><thead><tr className="border-b border-border text-[11px] text-muted-foreground"><th className="pb-2 font-medium">{t('dashboard.table.state')}</th><th className="pb-2 font-medium">{t('dashboard.table.title')}</th><th className="pb-2 font-medium">{t('dashboard.table.source')}</th><th className="pb-2 text-right font-medium">{t('dashboard.table.started')}</th><th className="pb-2 text-right font-medium">{t('dashboard.table.segments')}</th></tr></thead><tbody>{data.recent_recordings.map(recording => <tr key={recording.id} className="border-b border-border/60 last:border-0"><td className="py-3"><StatusBadge state={recording.state} /></td><td className="max-w-[290px] py-3"><RecordingTitle recordingId={recording.id} title={recording.title} preview={recording.preview} adapterId={recording.adapter_id} adapterName={recording.adapter?.name} adapter={adapterByID.get(recording.adapter_id ?? '')} /></td><td className="max-w-48 py-3"><div className="flex min-w-0 items-center gap-2"><AdapterMark adapter={adapterByID.get(recording.adapter_id ?? '')} adapterId={recording.adapter_id} name={recording.adapter?.name} size="xs" /><span className="min-w-0"><span className="block truncate text-xs">{adapterByID.get(recording.adapter_id ?? '')?.descriptor?.name ?? recording.adapter?.name ?? recording.adapter_id ?? '—'}</span><span className="block truncate text-[11px] text-muted-foreground">{resourceLabel(recording.resource)}</span></span></div></td><td className="py-3 text-right text-xs text-muted-foreground">{formatDate(recording.started_at)}</td><td className="py-3 text-right tabular-nums">{recording.segment_count ?? 0}</td></tr>)}</tbody></table>{!data.recent_recordings.length && <EmptyState title={t('dashboard.empty.recordings')} />}</CardContent></Card>
-      <Card><CardHeader><CardTitle>{t('nav.storage')}</CardTitle></CardHeader><CardContent><div className="flex items-baseline justify-between"><span className="text-2xl font-semibold">{archive.value}</span><span className="text-xs text-muted-foreground">{archive.kind === 'canonical' ? t('settings.canonicalPayload') : t('dashboard.storage.archive')}</span></div><div className="mt-4"><FilesystemCapacity known={data.capacity_known} total={data.filesystem_total_bytes} used={data.filesystem_used_bytes} available={data.filesystem_free_bytes} /></div><div className="mt-3 text-xs"><StorageStat label={t('dashboard.storage.recordings')} value={storage.data?.recording_count ?? data.recordings_total} /></div><Link to="/storage" className="mt-4 inline-block text-xs font-medium text-primary">{t('dashboard.storage.details')} <ArrowRight className="inline h-3 w-3" /></Link></CardContent></Card>
+    <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,.8fr)]">
+      <Card className="min-w-0">
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
+          <CardTitle>{t('dashboard.recent.title')}</CardTitle>
+          <Link to="/recordings" className="text-xs font-medium text-primary">{t('dashboard.recent.open')} <ArrowRight className="inline h-3 w-3" /></Link>
+        </CardHeader>
+        <CardContent className="recent-recordings">
+          {data.recent_recordings.length ? <table role="table" className="w-full table-fixed text-left text-sm" aria-label={t('dashboard.recent.title')}>
+            <thead role="rowgroup">
+              <tr role="row" className="border-b border-border text-[11px] text-muted-foreground">
+                <th role="columnheader" scope="col" className="w-[17%] pb-2 font-medium">{t('dashboard.table.state')}</th>
+                <th role="columnheader" scope="col" className="pb-2 font-medium">{t('dashboard.table.title')}</th>
+                <th role="columnheader" scope="col" className="w-1/5 pb-2 font-medium">{t('dashboard.table.source')}</th>
+                <th role="columnheader" scope="col" className="w-1/5 pb-2 text-right font-medium">{t('dashboard.table.started')}</th>
+                <th role="columnheader" scope="col" className="w-[12%] pb-2 text-right font-medium">{t('dashboard.table.segments')}</th>
+              </tr>
+            </thead>
+            <tbody role="rowgroup">{data.recent_recordings.map(recording => {
+              const adapter = adapterByID.get(recording.adapter_id ?? '')
+              return <tr role="row" key={recording.id} className="border-b border-border/60 last:border-0">
+                <td role="cell" className="recent-state py-3"><StatusBadge state={recording.state} /></td>
+                <td role="cell" className="recent-title py-3 pr-2">
+                  <RecordingTitle compact recordingId={recording.id} title={recording.title} preview={recording.preview} adapterId={recording.adapter_id} adapterName={recording.adapter?.name} adapter={adapter} />
+                </td>
+                <td role="cell" className="recent-source py-3">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <AdapterMark adapter={adapter} adapterId={recording.adapter_id} name={recording.adapter?.name} size="xs" />
+                    <span className="min-w-0">
+                      <span className="block truncate text-xs">{adapter?.descriptor?.name ?? recording.adapter?.name ?? recording.adapter_id ?? '—'}</span>
+                      <span className="block truncate text-[11px] text-muted-foreground">{recording.source?.channel_name || recording.source?.channel_id || resourceLabel(recording.resource)}</span>
+                    </span>
+                  </div>
+                </td>
+                <td role="cell" className="py-3 text-right text-xs text-muted-foreground">{formatDate(recording.started_at)}</td>
+                <td role="cell" className="py-3 text-right tabular-nums [overflow-wrap:anywhere]">
+                  <span aria-hidden className="recent-count-label hidden">{t('dashboard.table.segments')} </span>{recording.segment_count ?? 0}
+                </td>
+              </tr>
+            })}</tbody>
+          </table> : <EmptyState title={t('dashboard.empty.recordings')} />}
+        </CardContent>
+      </Card>
+      <Card><CardHeader><CardTitle>{t('nav.storage')}</CardTitle></CardHeader><CardContent><div className="flex items-baseline justify-between"><span className="text-2xl font-semibold">{archive.value}</span><span className="text-xs text-muted-foreground">{archive.kind === 'canonical' ? t('settings.canonicalPayload') : t('dashboard.storage.archive')}</span></div><div className="mt-4"><FilesystemCapacity known={data.capacity_known} total={data.filesystem_total_bytes} used={data.filesystem_used_bytes} available={data.filesystem_free_bytes} /></div><div className="mt-3 text-xs"><StorageStat label={t('dashboard.storage.recordings')} value={data.recordings_total} /></div>{(can('storage.read') || can('storage.manage')) && <Link to="/storage" className="mt-4 inline-block text-xs font-medium text-primary">{t('dashboard.storage.details')} <ArrowRight className="inline h-3 w-3" /></Link>}</CardContent></Card>
     </div>
   </div>
 }
 function StorageStat({ label, value }: { label: string; value: string | number }) { return <div><p className="text-muted-foreground">{label}</p><p className="mt-1 font-medium tabular-nums">{value}</p></div> }
-function ActiveRow({ recording, onStop, busy, adapter, canStop }: { recording: RecordingSummary; onStop: () => void; busy: boolean; canStop: boolean; adapter?: import('@/types/api').Adapter }) { const { t } = useI18n(); return <div className="flex min-w-0 flex-wrap items-center gap-3 rounded-md border border-border/70 px-3 py-3"><StatusBadge state={recording.state} /><span className="relative shrink-0"><PreviewThumbnail recordingId={recording.id} summary={recording.preview} adapter={adapter} adapterId={recording.adapter_id} adapterName={recording.adapter?.name} className="w-16" /><span className="absolute -right-0.5 -top-0.5 h-2 w-2 animate-pulse rounded-full bg-emerald-500 ring-2 ring-card" /></span><div className="min-w-0 flex-1"><Link to="/recordings/$recordingId" params={{ recordingId: recording.id }} className="block truncate text-sm font-medium hover:text-primary" title={recording.title}>{recording.title || t('recordings.noTitle')}</Link><p className="mt-1 truncate text-xs text-muted-foreground">{adapter?.descriptor?.name ?? recording.adapter?.name ?? recording.adapter_id ?? '—'} · {resourceLabel(recording.resource)}</p></div><div className="hidden shrink-0 text-right sm:block"><p className="text-sm tabular-nums">{formatDuration(recording.duration_seconds)}</p><p className="text-[11px] text-muted-foreground">{t('timeline.segmentCount', { count: recording.segment_count ?? 0 })} · {t('recordings.gapsCount', { count: recording.gap_count ?? 0 })}</p></div>{canStop && <Confirm trigger={<Button variant="outline" size="sm">{t('dashboard.stop')}</Button>} title={t('dashboard.empty.stopTitle')} description={t('dashboard.empty.stopDescription')} confirmLabel={t('dashboard.empty.stopAction')} onConfirm={onStop} disabled={busy} />}</div> }
+function ActiveRow({ recording, onStop, busy, adapter, canStop }: { recording: RecordingSummary; onStop: () => void; busy: boolean; canStop: boolean; adapter?: import('@/types/api').Adapter }) { const { t } = useI18n(); return <div className="flex min-w-0 flex-wrap items-center gap-3 rounded-md border border-border/70 px-3 py-3"><StatusBadge state={recording.state} /><span className="relative shrink-0"><PreviewThumbnail recordingId={recording.id} summary={recording.preview} adapter={adapter} adapterId={recording.adapter_id} adapterName={recording.adapter?.name} className="w-16" /><span className="absolute -right-0.5 -top-0.5 h-2 w-2 animate-pulse rounded-full bg-emerald-500 ring-2 ring-card" /></span><div className="min-w-0 flex-1 max-sm:order-last max-sm:basis-full"><Link to="/recordings/$recordingId" params={{ recordingId: recording.id }} className="block break-words text-sm font-medium hover:text-primary sm:truncate" title={recording.title}>{recording.title || t('recordings.noTitle')}</Link><p className="mt-1 truncate text-xs text-muted-foreground">{adapter?.descriptor?.name ?? recording.adapter?.name ?? recording.adapter_id ?? '—'} · {recording.source?.channel_name || recording.source?.channel_id || resourceLabel(recording.resource)}</p></div><div className="hidden shrink-0 text-right sm:block"><p className="text-sm tabular-nums">{formatDuration(recording.duration_seconds)}</p><p className="text-[11px] text-muted-foreground">{t('timeline.segmentCount', { count: recording.segment_count ?? 0 })} · {t('recordings.gapsCount', { count: recording.gap_count ?? 0 })}</p></div>{canStop && <Confirm trigger={<Button variant="outline" size="sm">{t('dashboard.stop')}</Button>} title={t('dashboard.empty.stopTitle')} description={t('dashboard.empty.stopDescription')} confirmLabel={t('dashboard.empty.stopAction')} onConfirm={onStop} disabled={busy} />}</div> }

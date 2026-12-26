@@ -60,6 +60,7 @@ type Adapter struct {
 
 type entry struct {
 	opMu            sync.Mutex
+	nextPreview     time.Time // protected by opMu
 	stateMu         sync.Mutex
 	descriptor      *adapterproto.Descriptor
 	process         *process
@@ -718,11 +719,37 @@ func (h *Host) callAtGeneration(ctx context.Context, id, method string, params a
 }
 
 func (h *Host) callGeneration(ctx context.Context, id, method string, params any, expected uint64) (json.RawMessage, uint64, error) {
+	return h.callSerialized(ctx, id, method, params, expected, false)
+}
+
+var ErrPreviewBusy = errors.New("source preview is busy")
+
+func (h *Host) callSerialized(ctx context.Context, id, method string, params any, expected uint64, preview bool) (json.RawMessage, uint64, error) {
 	e, err := h.entryFor(id)
 	if err != nil {
 		return nil, 0, err
 	}
-	e.opMu.Lock()
+	if preview {
+		// A speculative form lookup must not queue behind an acquisition or
+		// restart. Once sent, finish its bounded IPC round trip even if the
+		// user edits the input. Canceling in-flight IPC kills the shared child.
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		if !e.opMu.TryLock() {
+			return nil, 0, ErrPreviewBusy
+		}
+		if time.Now().Before(e.nextPreview) {
+			e.opMu.Unlock()
+			return nil, 0, ErrPreviewBusy
+		}
+		e.nextPreview = time.Now().Add(500 * time.Millisecond)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), defaultCallTimeout)
+		defer cancel()
+	} else {
+		e.opMu.Lock()
+	}
 	defer e.opMu.Unlock()
 	p, err := h.ensureProcess(ctx, e)
 	if err != nil {

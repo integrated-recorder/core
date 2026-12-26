@@ -197,3 +197,43 @@ func TestDeleteAttemptsAllCleanupAfterUnsafeRuntimeSidecar(t *testing.T) {
 		t.Errorf("secret byte index = %d, want 0", store.secretBytes)
 	}
 }
+
+func TestWatchRejectsUnrecoverableDefinitionBeforeChangingAnyFiles(t *testing.T) {
+	root := t.TempDir()
+	store, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := Definition{ID: strings.Repeat("b", 32), AdapterID: "test", Input: json.RawMessage(`{"channel":"ok"}`), CheckIntervalSeconds: MinIntervalSeconds, PreviewMode: "disabled"}
+	for _, change := range []func(*Definition){
+		func(d *Definition) { d.CheckIntervalSeconds = MinIntervalSeconds - 1 },
+		func(d *Definition) { d.CheckIntervalSeconds = MaxIntervalSeconds + 1 },
+		func(d *Definition) { d.PreviewMode = "unknown" },
+		func(d *Definition) {
+			d.Input = json.RawMessage(`{"channel":"` + strings.Repeat("&", MaxInputBytes/4) + `"}`)
+		},
+	} {
+		invalid := good
+		change(&invalid)
+		if err := store.Create(invalid, nil, Runtime{State: StateDisabled}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("unrecoverable definition accepted by Create: %v", err)
+		}
+		if err := store.Create(good, map[string]string{"test": "original"}, Runtime{State: StateDisabled}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Update(invalid, map[string]string{"test": "replacement"}, true); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("unrecoverable update accepted: %v", err)
+		}
+		reopened, err := Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, secrets, err := reopened.Get(good.ID)
+		if err != nil || string(got.Input) != string(good.Input) || secrets["test"] != "original" {
+			t.Fatal("prior definition or settings changed")
+		}
+		if err := store.Delete(good.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

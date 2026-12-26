@@ -4,6 +4,7 @@
 package recordquery
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -16,10 +17,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/integrated-recorder/core/internal/preview"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/integrated-recorder/core/internal/preview"
+	"github.com/integrated-recorder/core/internal/sourceinfo"
 )
 
 const (
@@ -36,37 +38,41 @@ var errInvalidQuery = errors.New("invalid recording query")
 // Item is a prepared recording read-model item. Fields are populated by the
 // caller from canonical recording data and management projections.
 type Item struct {
-	ID                    string           `json:"id"`
-	Title                 string           `json:"title"`
-	AdapterID             string           `json:"adapter_id"`
-	AdapterName           string           `json:"adapter_name"`
-	State                 string           `json:"state"`
-	ResourceType          string           `json:"resource_type,omitempty"`
-	ResourceID            string           `json:"resource_id,omitempty"`
-	Tags                  []string         `json:"tags"`
-	StartedAt             time.Time        `json:"started_at"`
-	CreatedAt             time.Time        `json:"created_at"`
-	DurationSeconds       float64          `json:"duration_seconds"`
-	ArchiveSizeBytes      *int64           `json:"archive_size_bytes"`
-	MediaPayloadSizeBytes int64            `json:"media_payload_size_bytes"`
-	ManifestSizeBytes     int64            `json:"manifest_size_bytes"`
-	InitPayloadSizeBytes  int64            `json:"init_payload_size_bytes"`
-	SegmentCount          int              `json:"segment_count"`
-	InitSegmentCount      int              `json:"init_segment_count"`
-	ManifestSnapshotCount int              `json:"manifest_snapshot_count"`
-	GapCount              int              `json:"gap_count"`
-	GapSegmentCount       int              `json:"gap_segment_count"`
-	GapDurationSeconds    *float64         `json:"gap_duration_seconds"`
-	Integrity             string           `json:"integrity"`
-	Preview               *preview.Summary `json:"preview,omitempty"`
-	StatisticsStatus      string           `json:"statistics_status"`
-	UnavailableFields     []string         `json:"unavailable_fields"`
+	WatchID               string             `json:"watch_id,omitempty"`
+	Source                *sourceinfo.Source `json:"source,omitempty"`
+	ID                    string             `json:"id"`
+	Title                 string             `json:"title"`
+	AdapterID             string             `json:"adapter_id"`
+	AdapterName           string             `json:"adapter_name"`
+	State                 string             `json:"state"`
+	ResourceType          string             `json:"resource_type,omitempty"`
+	ResourceID            string             `json:"resource_id,omitempty"`
+	Tags                  []string           `json:"tags"`
+	StartedAt             time.Time          `json:"started_at"`
+	CreatedAt             time.Time          `json:"created_at"`
+	DurationSeconds       float64            `json:"duration_seconds"`
+	ArchiveSizeBytes      *int64             `json:"archive_size_bytes"`
+	MediaPayloadSizeBytes int64              `json:"media_payload_size_bytes"`
+	ManifestSizeBytes     int64              `json:"manifest_size_bytes"`
+	InitPayloadSizeBytes  int64              `json:"init_payload_size_bytes"`
+	SegmentCount          int                `json:"segment_count"`
+	InitSegmentCount      int                `json:"init_segment_count"`
+	ManifestSnapshotCount int                `json:"manifest_snapshot_count"`
+	GapCount              int                `json:"gap_count"`
+	GapSegmentCount       int                `json:"gap_segment_count"`
+	GapDurationSeconds    *float64           `json:"gap_duration_seconds"`
+	Integrity             string             `json:"integrity"`
+	Preview               *preview.Summary   `json:"preview,omitempty"`
+	StatisticsStatus      string             `json:"statistics_status"`
+	UnavailableFields     []string           `json:"unavailable_fields"`
 }
 
 // Query contains the normalized recording-list filters. StartedAfter and
 // StartedBefore are inclusive UTC boundaries. A zero Limit means defaultLimit;
 // limits above maximumLimit are clamped, while negative limits are rejected.
 type Query struct {
+	Channel       string
+	Broadcast     string
 	Q             string
 	State         string
 	Adapter       string
@@ -104,7 +110,7 @@ var validSorts = map[string]string{
 // greater than 100 are clamped; a negative limit is rejected.
 func ParseQuery(values url.Values) (Query, error) {
 	allowed := map[string]struct{}{
-		"q": {}, "state": {}, "adapter": {}, "resource_type": {},
+		"q": {}, "channel": {}, "broadcast": {}, "state": {}, "adapter": {}, "resource_type": {},
 		"started_after": {}, "started_before": {}, "has_gaps": {},
 		"integrity": {}, "tag": {}, "sort": {}, "limit": {}, "cursor": {},
 	}
@@ -116,6 +122,12 @@ func ParseQuery(values url.Values) (Query, error) {
 	var q Query
 	var err error
 	if q.Q, err = one(values, "q"); err != nil {
+		return Query{}, err
+	}
+	if q.Channel, err = one(values, "channel"); err != nil {
+		return Query{}, err
+	}
+	if q.Broadcast, err = one(values, "broadcast"); err != nil {
 		return Query{}, err
 	}
 	if q.State, err = one(values, "state"); err != nil {
@@ -229,6 +241,9 @@ func normalize(q Query) (Query, error) {
 	if q.Limit > maximumLimit {
 		q.Limit = maximumLimit
 	}
+	if (q.Channel != "" && !sourceinfo.ValidKey(q.Channel)) || (q.Broadcast != "" && !sourceinfo.ValidKey(q.Broadcast)) {
+		return Query{}, errInvalidQuery
+	}
 	if len(q.Q) > maxSearchLen || !validFilter(q.Q) ||
 		len(q.State) > maxFilterLen || !validFilter(q.State) ||
 		len(q.Adapter) > maxFilterLen || !validFilter(q.Adapter) ||
@@ -262,72 +277,229 @@ func validFilter(value string) bool {
 // modified. Cursor fingerprints intentionally exclude limit so clients may
 // change page size while continuing the same filtered query.
 func Page(items []Item, query Query) (Result, error) {
-	q, err := normalize(query)
+	s, err := newSelection(query, false, len(items))
 	if err != nil {
 		return Result{}, err
 	}
+	for i := range items {
+		if _, _, err := s.Offer(&items[i]); err != nil {
+			return Result{}, err
+		}
+	}
+	return s.Finish()
+}
+
+// Selection collects one stable page while a manager streams recording headers.
+// Only the page and its lookahead candidate are held. Unordered sources also
+// need a duplicate-ID set. Ordered sources check a strict high-water mark.
+type Selection struct {
+	query       Query
+	fingerprint string
+	order       sortOrder
+	needle      string
+	anchor      *Item
+	anchorErr   error
+	seen        map[string]struct{}
+	lastID      string
+	total       int
+	slots       []Item
+	rows        []*Item
+	oldest      int
+	monotone    bool
+	previous    *Item
+}
+
+// NewSelection requires strictly ascending, unique IDs when increasingIDs is
+// true. The public result still uses the caller's requested ordering.
+// Validate cursor values before a streaming caller starts reading storage.
+// Page retains its original input-item error precedence for in-memory callers.
+func NewSelection(query Query, increasingIDs bool) (*Selection, error) {
+	s, err := newSelection(query, increasingIDs, 0)
+	if err != nil {
+		return nil, err
+	}
+	if s.anchorErr != nil {
+		return nil, s.anchorErr
+	}
+	return s, nil
+}
+
+func newSelection(query Query, increasingIDs bool, count int) (*Selection, error) {
+	q, err := normalize(query)
+	if err != nil {
+		return nil, err
+	}
 	fingerprint, err := filterFingerprint(q)
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
 	var cursor *cursorData
 	if q.Cursor != "" {
 		cursor, err = decodeCursor(q.Cursor)
 		if err != nil {
-			return Result{}, err
+			return nil, err
 		}
 		if cursor.Version != 1 || cursor.Fingerprint != fingerprint || cursor.Key != validSorts[q.Sort] {
-			return Result{}, fmt.Errorf("%w: cursor does not match query", errInvalidQuery)
+			return nil, fmt.Errorf("%w: cursor does not match query", errInvalidQuery)
 		}
 	}
-
-	filtered := make([]Item, 0, len(items))
-	seen := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		if item.ID == "" {
-			return Result{}, fmt.Errorf("%w: item ID is required", errInvalidQuery)
-		}
-		if _, ok := seen[item.ID]; ok {
-			return Result{}, fmt.Errorf("%w: duplicate item ID", errInvalidQuery)
-		}
-		seen[item.ID] = struct{}{}
-		if err := validateItem(item); err != nil {
-			return Result{}, err
-		}
-		if matches(item, q) {
-			filtered = append(filtered, item)
-		}
-	}
-	total := len(filtered)
-	sortItems(filtered, q.Sort)
-
-	start := 0
+	var anchor Item
+	var anchorErr error
 	if cursor != nil {
-		anchor, err := cursorItem(*cursor, q.Sort)
-		if err != nil {
-			return Result{}, err
-		}
-		for start < len(filtered) && compare(filtered[start], anchor, q.Sort) <= 0 {
-			start++
-		}
+		anchor, anchorErr = cursorItem(*cursor, q.Sort)
 	}
-	end := start + q.Limit
-	if end > len(filtered) {
-		end = len(filtered)
+
+	s := &Selection{query: q, fingerprint: fingerprint, order: parseSortOrder(q.Sort),
+		needle: strings.ToLower(q.Q), anchorErr: anchorErr, monotone: true,
+		slots: make([]Item, q.Limit+1), rows: make([]*Item, 0, q.Limit+1)}
+	if cursor != nil {
+		s.anchor = &anchor
 	}
-	pageItems := append(make([]Item, 0, end-start), filtered[start:end]...)
-	next := ""
-	if end < len(filtered) && len(pageItems) > 0 {
-		last := pageItems[len(pageItems)-1]
-		next, err = encodeCursor(last, q.Sort, fingerprint)
-		if err != nil {
-			return Result{}, err
-		}
+	if !increasingIDs {
+		s.seen = make(map[string]struct{}, count)
 	}
-	return Result{Items: pageItems, NextCursor: next, Total: total}, nil
+	return s, nil
 }
 
-func validateItem(item Item) error {
+// ReserveIDs sizes the duplicate check when the unordered input count becomes
+// known after cursor validation. It must never discard IDs already offered.
+func (s *Selection) ReserveIDs(count int) {
+	if s.seen != nil && len(s.seen) == 0 && count > 0 {
+		s.seen = make(map[string]struct{}, count)
+	}
+}
+
+// Offer copies a retained summary. The caller can keep additional per-row
+// data for the same bounded set by dropping evictedID before adding item.ID.
+func (s *Selection) Offer(item *Item) (kept bool, evictedID string, err error) {
+	if item == nil || item.ID == "" {
+		return false, "", fmt.Errorf("%w: item ID is required", errInvalidQuery)
+	}
+	if s.seen != nil {
+		if _, ok := s.seen[item.ID]; ok {
+			return false, "", fmt.Errorf("%w: duplicate item ID", errInvalidQuery)
+		}
+		s.seen[item.ID] = struct{}{}
+	} else {
+		if item.ID <= s.lastID {
+			return false, "", fmt.Errorf("%w: unordered item ID", errInvalidQuery)
+		}
+		s.lastID = item.ID
+	}
+	if err := validateItem(item); err != nil {
+		return false, "", err
+	}
+	if !matches(item, &s.query, s.needle) {
+		return false, "", nil
+	}
+	s.total++
+	if s.anchor != nil && (s.anchorErr != nil || compareOrdered(item, s.anchor, s.order) <= 0) {
+		return false, "", nil
+	}
+
+	// An improving prefix needs only a circular suffix. On the first change
+	// of direction, promote that suffix to a max heap. Previously discarded
+	// rows already have at least limit+1 better candidates.
+	if s.monotone && s.previous != nil && compareOrdered(item, s.previous, s.order) >= 0 {
+		sort.Slice(s.rows, func(i, j int) bool { return compareOrdered(s.rows[i], s.rows[j], s.order) > 0 })
+		s.monotone = false
+	}
+	if len(s.rows) < len(s.slots) {
+		slot := &s.slots[len(s.rows)]
+		*slot = *item
+		if s.monotone {
+			s.rows = append(s.rows, slot)
+			s.previous = slot
+		} else {
+			pushTopK(&s.rows, slot, s.order)
+		}
+		return true, "", nil
+	}
+	if s.monotone {
+		slot := s.rows[s.oldest]
+		evictedID = slot.ID
+		*slot = *item
+		s.previous = slot
+		s.oldest = (s.oldest + 1) % len(s.rows)
+		return true, evictedID, nil
+	}
+	if compareOrdered(item, s.rows[0], s.order) >= 0 {
+		return false, "", nil
+	}
+	evictedID = s.rows[0].ID
+	*s.rows[0] = *item
+	siftDown(s.rows, s.order)
+	return true, evictedID, nil
+}
+
+// Finish returns the page after the last input row.
+func (s *Selection) Finish() (Result, error) {
+	if s.anchorErr != nil {
+		return Result{}, s.anchorErr
+	}
+	filtered, q, order := s.rows, s.query, s.order
+	sort.Slice(filtered, func(i, j int) bool { return compareOrdered(filtered[i], filtered[j], order) < 0 })
+	end := min(q.Limit, len(filtered))
+	pageItems := make([]Item, end)
+	for i, item := range filtered[:end] {
+		pageItems[i] = *item
+	}
+	next := ""
+	if len(filtered) > q.Limit && end > 0 {
+		last := pageItems[len(pageItems)-1]
+		var err error
+		next, err = encodeCursor(last, q.Sort, s.fingerprint)
+		if err != nil {
+			return Result{}, err
+		}
+	}
+	return Result{Items: pageItems, NextCursor: next, Total: s.total}, nil
+}
+
+type sortOrder struct {
+	key  string
+	desc bool
+}
+
+func parseSortOrder(sortKey string) sortOrder {
+	return sortOrder{key: strings.TrimPrefix(sortKey, "-"), desc: strings.HasPrefix(sortKey, "-")}
+}
+
+// The root is the least preferred row still eligible for this page.
+func pushTopK(items *[]*Item, item *Item, order sortOrder) {
+	heap := append(*items, item)
+	index := len(heap) - 1
+	for index > 0 {
+		parent := (index - 1) / 2
+		if compareOrdered(heap[parent], heap[index], order) >= 0 {
+			break
+		}
+		heap[parent], heap[index] = heap[index], heap[parent]
+		index = parent
+	}
+	*items = heap
+}
+
+func siftDown(heap []*Item, order sortOrder) {
+	for index := 0; ; {
+		left := index*2 + 1
+		if left >= len(heap) {
+			break
+		}
+		worst := left
+		right := left + 1
+		if right < len(heap) && compareOrdered(heap[left], heap[right], order) < 0 {
+			worst = right
+		}
+		if compareOrdered(heap[index], heap[worst], order) >= 0 {
+			break
+		}
+		heap[index], heap[worst] = heap[worst], heap[index]
+		index = worst
+	}
+}
+
+func validateItem(item *Item) error {
 	if math.IsNaN(item.DurationSeconds) || math.IsInf(item.DurationSeconds, 0) || item.DurationSeconds < 0 {
 		return fmt.Errorf("%w: invalid duration summary", errInvalidQuery)
 	}
@@ -340,13 +512,21 @@ func validateItem(item Item) error {
 	return nil
 }
 
-func matches(item Item, q Query) bool {
+func matches(item *Item, q *Query, searchNeedle string) bool {
+	if q.Channel != "" && (item.Source == nil || item.Source.ChannelKey != q.Channel) {
+		return false
+	}
+	if q.Broadcast != "" && (item.Source == nil || item.Source.BroadcastKey != q.Broadcast) {
+		return false
+	}
 	if q.Q != "" {
-		needle := strings.ToLower(q.Q)
-		found := containsFold(item.Title, needle) || containsFold(item.AdapterID, needle) || containsFold(item.AdapterName, needle) || containsFold(item.ResourceID, needle)
+		found := containsFold(item.Title, searchNeedle) || containsFold(item.AdapterID, searchNeedle) || containsFold(item.AdapterName, searchNeedle) || containsFold(item.ResourceID, searchNeedle)
+		if !found && item.Source != nil {
+			found = containsFold(item.Source.ChannelID, searchNeedle) || containsFold(item.Source.ChannelName, searchNeedle) || containsFold(item.Source.Title, searchNeedle) || containsFold(item.Source.Category, searchNeedle)
+		}
 		if !found {
 			for _, tag := range item.Tags {
-				if containsFold(tag, needle) {
+				if containsFold(tag, searchNeedle) {
 					found = true
 					break
 				}
@@ -387,6 +567,22 @@ func matches(item Item, q Query) bool {
 }
 
 func containsFold(value, lowerNeedle string) bool {
+	// Adapter names and identifiers often repeat across the entire archive.
+	// Fold short ASCII fields on the stack instead of allocating per match.
+	var folded [128]byte
+	if len(value) <= len(folded) {
+		for i := 0; i < len(value); i++ {
+			c := value[i]
+			if c >= 0x80 {
+				return strings.Contains(strings.ToLower(value), lowerNeedle)
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			folded[i] = c
+		}
+		return bytes.Contains(folded[:len(value)], []byte(lowerNeedle))
+	}
 	return strings.Contains(strings.ToLower(value), lowerNeedle)
 }
 
@@ -400,16 +596,17 @@ func hasTag(tags []string, wanted string) bool {
 }
 
 func sortItems(items []Item, sortKey string) {
-	// Sorting is implemented locally to keep the package's behavior explicit
-	// and avoid modifying the caller's slice.
-	sort.Slice(items, func(i, j int) bool { return compare(items[i], items[j], sortKey) < 0 })
+	order := parseSortOrder(sortKey)
+	sort.Slice(items, func(i, j int) bool { return compareOrdered(&items[i], &items[j], order) < 0 })
 }
 
 func compare(a, b Item, sortKey string) int {
-	desc := strings.HasPrefix(sortKey, "-")
-	key := strings.TrimPrefix(sortKey, "-")
+	return compareOrdered(&a, &b, parseSortOrder(sortKey))
+}
+
+func compareOrdered(a, b *Item, order sortOrder) int {
 	primary := 0
-	switch key {
+	switch order.key {
 	case "started_at":
 		primary = compareTime(a.StartedAt, b.StartedAt)
 	case "created_at":
@@ -417,9 +614,9 @@ func compare(a, b Item, sortKey string) int {
 	case "duration":
 		primary = compareFloat(a.DurationSeconds, b.DurationSeconds)
 	case "size":
-		primary = compareArchiveSize(a.ArchiveSizeBytes, b.ArchiveSizeBytes, desc)
+		primary = compareArchiveSize(a.ArchiveSizeBytes, b.ArchiveSizeBytes, order.desc)
 	}
-	if desc && key != "size" {
+	if order.desc && order.key != "size" {
 		primary = -primary
 	}
 	if primary != 0 {
@@ -581,6 +778,8 @@ func sortValue(item Item, key string) (string, error) {
 
 func filterFingerprint(q Query) (string, error) {
 	type filter struct {
+		Channel       string `json:"channel,omitempty"`
+		Broadcast     string `json:"broadcast,omitempty"`
 		Q             string `json:"q"`
 		State         string `json:"state"`
 		Adapter       string `json:"adapter"`
@@ -592,7 +791,7 @@ func filterFingerprint(q Query) (string, error) {
 		Tag           string `json:"tag"`
 		Sort          string `json:"sort"`
 	}
-	f := filter{Q: q.Q, State: q.State, Adapter: q.Adapter, ResourceType: q.ResourceType, HasGaps: q.HasGaps, Integrity: q.Integrity, Tag: q.Tag, Sort: q.Sort}
+	f := filter{Channel: q.Channel, Broadcast: q.Broadcast, Q: q.Q, State: q.State, Adapter: q.Adapter, ResourceType: q.ResourceType, HasGaps: q.HasGaps, Integrity: q.Integrity, Tag: q.Tag, Sort: q.Sort}
 	if q.StartedAfter != nil {
 		f.StartedAfter = q.StartedAfter.UTC().Format(time.RFC3339Nano)
 	}

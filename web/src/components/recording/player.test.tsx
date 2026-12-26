@@ -1,5 +1,6 @@
+import { readyQueryClient } from '@/test/ready-query-client'
 import { act, render, screen, waitFor } from '@testing-library/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { authAPI, userPreferencesAPI } from '@/api'
 import { I18nProvider } from '@/i18n/provider'
@@ -16,7 +17,17 @@ vi.mock('hls.js', () => ({ default: class HlsMock {
   destroy() { hlsState.destroy() }
 } }))
 
-afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); document.documentElement.lang = 'ko-KR' })
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.clearAllMocks(); document.documentElement.lang = 'ko-KR' })
+
+function simulateMedia() {
+  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined)
+  vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined)
+}
+
+function failPlaylist(code: number, details = 'manifestLoadError') {
+  const handler = hlsState.on.mock.calls.find(([event]) => event === 'error')![1]
+  act(() => handler('error', { fatal: true, response: { code }, details }))
+}
 
 function playlist(...segments: Array<[string, number]>): string {
   return `#EXTM3U\n#EXT-X-VERSION:7\n${segments.map(([uri, duration]) => `#EXTINF:${duration},\n${uri}`).join('\n')}\n#EXT-X-ENDLIST\n`
@@ -59,7 +70,7 @@ describe('RecordingPlayer lifecycle', () => {
   ])('localizes VOD accessible labels for $locale', async ({ locale, ariaLabel, bufferingLabel, badge }) => {
     vi.spyOn(authAPI, 'session').mockResolvedValue({ auth_enabled: true, authenticated: true, needs_bootstrap: false })
     vi.spyOn(userPreferencesAPI, 'get').mockResolvedValue({ locale, theme: 'system', timezone: 'system' })
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const queryClient = readyQueryClient()
     const view = render(<QueryClientProvider client={queryClient}><I18nProvider><RecordingPlayer recordingId="rec-locale" /></I18nProvider></QueryClientProvider>)
 
     const video = await screen.findByLabelText(ariaLabel) as HTMLVideoElement
@@ -92,6 +103,136 @@ describe('RecordingPlayer lifecycle', () => {
     expect(video).toHaveAttribute('aria-label', '녹화 중 실시간 HLS 재생')
     vi.spyOn(video, 'pause').mockImplementation(() => undefined)
     vi.spyOn(video, 'load').mockImplementation(() => undefined)
+    view.unmount()
+  })
+
+  it('retries the empty live window without a reload, then stops retrying once playback starts', async () => {
+    simulateMedia()
+    const view = render(<RecordingPlayer recordingId="rec-live" active />)
+    await waitFor(() => expect(hlsState.loadSource).toHaveBeenCalledTimes(1))
+    vi.useFakeTimers()
+    failPlaylist(409)
+    failPlaylist(409)
+    expect(view.getByRole('status')).toHaveTextContent('실시간 재생 구간을 준비 중입니다.')
+    act(() => vi.advanceTimersByTime(499))
+    expect(hlsState.loadSource).toHaveBeenCalledTimes(1)
+    act(() => vi.advanceTimersByTime(1))
+    expect(hlsState.loadSource).toHaveBeenCalledTimes(2)
+    expect(hlsState.loadSource).toHaveBeenLastCalledWith('/api/recordings/rec-live/play/live/master.m3u8')
+    act(() => { view.container.querySelector('video')!.dispatchEvent(new Event('loadedmetadata')) })
+    expect(view.queryByRole('status')).toBeNull()
+    failPlaylist(409, 'levelLoadError')
+    expect(view.getByRole('alert')).toBeVisible()
+    act(() => vi.advanceTimersByTime(30000))
+    expect(hlsState.loadSource).toHaveBeenCalledTimes(2)
+    view.unmount()
+  })
+
+  it.each([
+    [true, 401, 'manifestLoadError'], [true, 403, 'manifestLoadError'],
+    [true, 409, 'fragLoadError'], [false, 409, 'manifestLoadError'],
+  ] as const)('does not retry other failures (active=%s, status=%s, %s)', async (active, code, detail) => {
+    simulateMedia()
+    const view = render(<RecordingPlayer recordingId="rec-denied" active={active} />)
+    await waitFor(() => expect(hlsState.loadSource).toHaveBeenCalledTimes(1))
+    vi.useFakeTimers()
+    failPlaylist(code, detail)
+    expect(view.getByRole('alert')).toBeVisible()
+    act(() => vi.advanceTimersByTime(30000))
+    expect(hlsState.loadSource).toHaveBeenCalledTimes(1)
+    view.unmount()
+  })
+
+  it('limits automatic attempts and lets the viewer retry a stalled live window', async () => {
+    simulateMedia()
+    const view = render(<RecordingPlayer recordingId="rec-live" active />)
+    await waitFor(() => expect(hlsState.loadSource).toHaveBeenCalledTimes(1))
+    vi.useFakeTimers()
+    for (let i = 0; i < 9; i++) {
+      failPlaylist(409)
+      act(() => vi.advanceTimersByTime(4000))
+    }
+    expect(hlsState.loadSource).toHaveBeenCalledTimes(9)
+    vi.useRealTimers()
+    act(() => view.getByRole('button', { name: '다시 시도' }).click())
+    await waitFor(() => expect(hlsState.loadSource).toHaveBeenCalledTimes(10))
+    expect(view.queryByRole('alert')).toBeNull()
+    view.unmount()
+  })
+
+  it('cancels pending live retries on transition to VOD', async () => {
+    simulateMedia()
+    const view = render(<RecordingPlayer recordingId="rec-stop" active />)
+    await waitFor(() => expect(hlsState.loadSource).toHaveBeenCalledTimes(1))
+    vi.useFakeTimers()
+    failPlaylist(409)
+    view.rerender(<RecordingPlayer recordingId="rec-stop" />)
+    await act(() => vi.advanceTimersByTimeAsync(30000))
+    expect(hlsState.loadSource.mock.calls.map(([url]) => url)).toEqual([
+      '/api/recordings/rec-stop/play/live/master.m3u8', '/api/recordings/rec-stop/play/master.m3u8',
+    ])
+    expect(view.queryByRole('status')).toBeNull()
+    view.unmount()
+  })
+
+  it('checks the native live master only after an error and aborts a pending probe on unmount', async () => {
+    simulateMedia()
+    vi.stubGlobal('MediaSource', undefined)
+    vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('probably')
+    const request = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 409 }))
+      .mockImplementationOnce(() => new Promise(() => {}))
+    vi.useFakeTimers()
+    const view = render(<RecordingPlayer recordingId="rec-live" active />)
+    const video = view.container.querySelector('video')!
+    expect(request).not.toHaveBeenCalled()
+    await act(async () => { video.dispatchEvent(new Event('error')) })
+    expect(view.getByRole('status')).toBeVisible()
+    await act(() => vi.advanceTimersByTimeAsync(500))
+    expect(request).toHaveBeenCalledTimes(2)
+    const [url, init] = request.mock.calls[1]
+    expect(url).toBe('/api/recordings/rec-live/play/live/master.m3u8')
+    expect(init).toMatchObject({ mode: 'same-origin', redirect: 'error' })
+    view.unmount()
+    expect(init?.signal?.aborted).toBe(true)
+  })
+
+  it('does not re-probe or reload repeatedly after a native decoder rejects a ready playlist', async () => {
+    simulateMedia()
+    vi.stubGlobal('MediaSource', undefined)
+    vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('maybe')
+    const request = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 409 }))
+      .mockResolvedValueOnce(new Response('#EXTM3U'))
+    vi.useFakeTimers()
+    const view = render(<RecordingPlayer recordingId="rec-live" active />)
+    const video = view.container.querySelector('video')!
+    await act(async () => { video.dispatchEvent(new Event('error')) })
+    await act(() => vi.advanceTimersByTimeAsync(500))
+    expect(view.queryByRole('status')).toBeNull()
+    await act(async () => { video.dispatchEvent(new Event('error')) })
+    expect(view.getByRole('alert')).toBeVisible()
+    expect(request).toHaveBeenCalledTimes(2)
+    view.unmount()
+  })
+
+  it('prefers MSE for a growing playlist without native TS support, retaining native VOD', async () => {
+    simulateMedia()
+    vi.stubGlobal('MediaSource', class MediaSource {})
+    vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockImplementation(type => type === 'video/mp2t' ? '' : 'maybe')
+    const view = render(<RecordingPlayer recordingId="rec-native" active />)
+    await waitFor(() => expect(hlsState.loadSource).toHaveBeenCalledWith('/api/recordings/rec-native/play/live/master.m3u8'))
+    view.rerender(<RecordingPlayer recordingId="rec-native" />)
+    expect(hlsState.destroy).toHaveBeenCalledTimes(1)
+    expect(view.container.querySelector('video')).toHaveAttribute('src', '/api/recordings/rec-native/play/master.m3u8')
+    view.unmount()
+  })
+
+  it('keeps native live HLS when both transport streams and MSE are supported', () => {
+    simulateMedia()
+    vi.stubGlobal('MediaSource', class MediaSource {})
+    vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('maybe')
+    const view = render(<RecordingPlayer recordingId="rec-ts" active />)
+    expect(view.container.querySelector('video')).toHaveAttribute('src', '/api/recordings/rec-ts/play/live/master.m3u8')
+    expect(hlsState.loadSource).not.toHaveBeenCalled()
     view.unmount()
   })
 

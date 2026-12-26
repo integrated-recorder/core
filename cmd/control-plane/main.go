@@ -641,6 +641,7 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 		}
 	}()
 	watchService, err := watch.New(config.dataDir, adapters, manager, watch.Options{
+		RecordSource: products.RecordSource,
 		Preview: func(recordingID, mode string) error {
 			_, setErr := previewService.SetMode(recordingID, preview.Mode(mode))
 			return setErr

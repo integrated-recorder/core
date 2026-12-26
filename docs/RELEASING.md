@@ -1,7 +1,14 @@
 # Building signed application releases
 
-Official application releases are built for `linux/amd64` and `linux/arm64` from
-`v*` tags by `.github/workflows/release.yml`. The workflow runs the web checks
+Official application releases are built for `linux/amd64` and `linux/arm64` by
+`.github/workflows/release.yml`. New tags must match `vMAJOR.MINOR.PATCH`.
+Each component is zero or a decimal integer without leading zeros. Suffixes
+and build metadata are rejected before signing. Releases use the stable
+channel. Existing tags, prerelease assets and compatibility paths are preserved.
+Before publishing, the workflow verifies the downloaded file set, both signed
+manifests, role digests, target commit and `SHA256SUMS` against the pinned
+release root in `scripts/verify_stable_assets.py`.
+The workflow runs the web checks
 and Go test suite before building the Runtime Host, Control Plane, Recorder
 Engine, and bundled generic HLS source adapter. The Docker image separately
 bundles the `storage.local` Storage Provider Protocol v1 executable. Owncast

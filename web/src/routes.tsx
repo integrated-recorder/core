@@ -26,7 +26,7 @@ import { NotFoundPage } from '@/routes/not-found'
 import { isRecordingState } from '@/types/api'
 
 type RouterContext = { queryClient: QueryClient }
-type RecordRouteSearch = { q?: string; state?: string; adapter?: string; resource_type?: string; started_after?: string; started_before?: string; has_gaps?: string; integrity?: string; tag?: string; sort?: string; limit?: number; cursor?: string }
+type RecordRouteSearch = { q?: string; state?: string; adapter?: string; resource_type?: string; started_after?: string; started_before?: string; has_gaps?: string; integrity?: string; tag?: string; sort?: string; limit?: number; cursor?: string; channel?: string; broadcast?: string }
 const rootRoute = createRootRouteWithContext<RouterContext>()({
   beforeLoad: async ({ context, location }) => {
     const path = location.pathname
@@ -82,6 +82,8 @@ const recordingsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/r
   has_gaps: typeof search.has_gaps === 'string' ? search.has_gaps : undefined, integrity: typeof search.integrity === 'string' ? search.integrity : undefined,
   tag: typeof search.tag === 'string' ? search.tag : undefined, sort: typeof search.sort === 'string' ? search.sort : '-started_at',
   limit: typeof search.limit === 'number' ? search.limit : 25, cursor: typeof search.cursor === 'string' ? search.cursor : undefined,
+  channel: typeof search.channel === 'string' && /^[a-f0-9]{64}$/.test(search.channel) ? search.channel : undefined,
+  broadcast: typeof search.broadcast === 'string' && /^[a-f0-9]{64}$/.test(search.broadcast) ? search.broadcast : undefined,
 }), component: RecordingsPage })
 const recordingRoute = createRoute({ getParentRoute: () => rootRoute, path: '/recordings/$recordingId', component: RecordingDetailPage })
 const newRoute = createRoute({ getParentRoute: () => rootRoute, path: '/new', component: NewRecordingPage })

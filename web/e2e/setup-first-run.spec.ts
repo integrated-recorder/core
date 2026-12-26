@@ -342,6 +342,17 @@ test('fresh installation completes through product APIs and remains ready after 
     data: { roles: ['viewer', customRole.id] },
   })
   expect(roleAssignResponse.ok()).toBeTruthy()
+  const originalViewport = page.viewportSize()
+  await page.goto('/system/users')
+  const customChoice = page.locator('label').filter({ has: page.locator('input[name="roles"]') }).filter({ hasText: customRole.id })
+  await expect(customChoice).toContainText('Diagnostics reader')
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBe(0)
+    await customChoice.scrollIntoViewIfNeeded()
+    await expect(customChoice).toBeInViewport({ ratio: 1 })
+  }
+  if (originalViewport) await page.setViewportSize(originalViewport)
   await operatorContext.close()
   const assignedOperatorContext = await browser.newContext({ baseURL, locale: 'ko-KR' })
   const assignedOperatorPage = await assignedOperatorContext.newPage()

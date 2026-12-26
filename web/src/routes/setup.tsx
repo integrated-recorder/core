@@ -4,6 +4,7 @@ import { useNavigate } from '@tanstack/react-router'
 import { AlertTriangle, ArrowLeft, ArrowRight, Check, CheckCircle2, HardDrive, LoaderCircle, RefreshCw, Server } from 'lucide-react'
 import { adaptersAPI, authAPI, dashboardAPI, setupAPI } from '@/api'
 import { installationQuery, qk, sessionQuery } from '@/api/queries'
+import { replaceAccountSession } from '@/api/account-session'
 import { AdapterMark } from '@/components/adapter/adapter-mark'
 import { AppBrand } from '@/components/layout/app-brand'
 import { Badge } from '@/components/ui/badge'
@@ -135,7 +136,7 @@ export function SetupPage() {
     setIsBootstrapping(true)
     try {
       const result = await authAPI.bootstrap(login, password)
-      client.setQueryData(qk.session, result)
+      replaceAccountSession(client, result)
       setFormError(undefined)
       try {
         const next = await setupAPI.begin()
@@ -165,7 +166,7 @@ export function SetupPage() {
     setIsLoggingIn(true)
     try {
       const result = await authAPI.login(login, password)
-      client.setQueryData(qk.session, result)
+      replaceAccountSession(client, result)
       setFormError(undefined)
     } catch {
       setFormError('setup.error.loginFailed')

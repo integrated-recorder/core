@@ -41,6 +41,7 @@ import (
 	"github.com/integrated-recorder/core/internal/plugintrust"
 	"github.com/integrated-recorder/core/internal/preview"
 	"github.com/integrated-recorder/core/internal/replication"
+	"github.com/integrated-recorder/core/internal/sourceinfo"
 	"github.com/integrated-recorder/core/internal/storage"
 	"github.com/integrated-recorder/core/internal/storagediagnostic"
 	"github.com/integrated-recorder/core/internal/systemsettings"
@@ -123,36 +124,69 @@ type recordingManagementPager interface {
 // do not freeze a snapshot across concurrent creates or deletes. Test/embed
 // managers without the page capability retain the legacy bounded fallback.
 func listManagementSummaries(ctx context.Context, manager recordingManager) ([]*domain.Recording, error) {
+	var rows []*domain.Recording
+	err := visitManagementSummaries(ctx, manager, func(rec *domain.Recording) {
+		rows = append(rows, rec)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// Engine pages are strictly ordered by recording ID. Check the high-water
+// mark instead of retaining every previous record to detect duplicates.
+// Consumers such as the channel library can now release each processed page.
+func visitManagementSummaries(ctx context.Context, manager recordingManager, visit func(*domain.Recording)) error {
 	if manager == nil {
-		return nil, errors.New("recording manager is unavailable")
+		return errors.New("recording manager is unavailable")
 	}
 	pager, ok := manager.(recordingManagementPager)
 	if !ok {
-		return manager.ListForManagement(ctx, maxGlobalSearchScan)
+		page, err := manager.ListForManagement(ctx, maxGlobalSearchScan)
+		if err != nil {
+			return err
+		}
+		for _, rec := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if rec == nil {
+				return errors.New("recording summary is missing")
+			}
+			visit(rec)
+		}
+		return ctx.Err()
 	}
-	var recordings []*domain.Recording
-	seen := make(map[string]struct{})
 	cursor := ""
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		page, next, err := pager.ListForManagementPage(ctx, cursor, storage.ManagementPageLimit)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		for _, recording := range page {
-			if recording == nil || recording.ID == "" {
-				return nil, errors.New("recording summary page is invalid")
+		if len(page) > storage.ManagementPageLimit {
+			return errors.New("recording summary page exceeds limit")
+		}
+		last := cursor
+		for _, rec := range page {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			if _, duplicate := seen[recording.ID]; duplicate {
-				return nil, errors.New("recording summary paging returned a duplicate")
+			if rec == nil || rec.ID <= last {
+				return errors.New("recording summary page is invalid or out of order")
 			}
-			seen[recording.ID] = struct{}{}
-			recordings = append(recordings, recording)
+			last = rec.ID
+			visit(rec)
 		}
 		if next == "" {
-			return recordings, nil
+			return ctx.Err()
 		}
-		if next <= cursor {
-			return nil, errors.New("recording summary cursor did not advance")
+		// Deletions may leave the page empty or the cursor beyond its last row.
+		if next <= cursor || next < last {
+			return errors.New("recording summary cursor did not advance")
 		}
 		cursor = next
 	}
@@ -227,7 +261,10 @@ const (
 	maxWorkflowTitles = 128
 )
 
-//go:embed static/*
+// Direct asset matches include chunks beginning with an underscore. Directory
+// traversal alone silently skips them. Keep dotfiles outside the public FS.
+//
+//go:embed static/* static/ui/assets/[a-zA-Z0-9_]*.js
 var staticFiles embed.FS
 
 func New(manager recordingManager, adapters *adapterhost.Host, configs *pluginconfig.Service) http.Handler {
@@ -298,6 +335,7 @@ func NewWithOptions(manager recordingManager, adapters *adapterhost.Host, config
 	s.mux.HandleFunc("GET /api/adapters/{id}", s.adapterGet)
 	s.mux.HandleFunc("GET /api/adapters/{id}/icon", s.adapterIcon)
 	s.mux.HandleFunc("GET /api/adapters/{id}/schema", s.adapterSchema)
+	s.mux.HandleFunc("POST /api/adapters/{id}/preview", s.sourcePreview)
 	s.mux.HandleFunc("GET /api/adapters/{id}/config", s.configGet)
 	s.mux.HandleFunc("PUT /api/adapters/{id}/config", s.configPut)
 	s.mux.HandleFunc("GET /api/recordings", s.list)
@@ -423,13 +461,8 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	progress, err := s.adapters.BeginResolution(r.Context(), request.AdapterID, request.Input, request.Resource)
 	if err != nil {
-		var safe *adapterhost.SafeProtocolError
-		if errors.As(err, &safe) {
-			switch safe.Code {
-			case "not_live", "authentication_required", "configuration_required", "interaction_required":
-				writeCodedError(w, http.StatusBadRequest, "source_"+safe.Code, "Source unavailable")
-				return
-			}
+		if writeSourceError(w, err) {
+			return
 		}
 		if errors.Is(err, adapterhost.ErrWorkflowFailed) {
 			writeError(w, http.StatusBadGateway, "adapter resolution failed")
@@ -451,7 +484,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	s.appendWorkflowHistory(progress, "started")
 	s.appendWorkflowHistory(progress, "resolved")
-	recording, err := s.manager.StartResolved(r.Context(), progress.AdapterID, *progress.Media, progress.Resource, strings.TrimSpace(request.Title), &progress.Provenance)
+	recording, err := s.startResolved(r.Context(), progress, strings.TrimSpace(request.Title))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "recording could not be started")
 		return
@@ -464,6 +497,18 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, response)
+}
+
+func (s *Server) startResolved(ctx context.Context, progress adapterhost.WorkflowProgress, title string) (*domain.Recording, error) {
+	public, _ := sourceinfo.Read(progress.Media.Metadata)
+	if title == "" {
+		title = public.Title
+	}
+	recording, err := s.manager.StartResolved(ctx, progress.AdapterID, *progress.Media, progress.Resource, title, &progress.Provenance)
+	if err == nil {
+		s.observeSource(recording, public, progress.Media.SessionRef != "")
+	}
+	return recording, err
 }
 
 func (s *Server) workflowGet(w http.ResponseWriter, r *http.Request) {
@@ -585,7 +630,7 @@ func (s *Server) workflowContinue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	workflow := s.takeWorkflowTitle(progress.WorkflowID)
-	recording, err := s.manager.StartResolved(r.Context(), progress.AdapterID, *progress.Media, progress.Resource, workflow.title, &progress.Provenance)
+	recording, err := s.startResolved(r.Context(), progress, workflow.title)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "recording could not be started")
 		return
@@ -858,6 +903,7 @@ func resourceQuery(r *http.Request) (*adapterproto.ResourceRef, error) {
 type recordingSummary struct {
 	ID                      string                    `json:"id"`
 	Title                   string                    `json:"title,omitempty"`
+	Source                  *sourceinfo.Source        `json:"source,omitempty"`
 	AdapterID               string                    `json:"adapter_id,omitempty"`
 	Adapter                 *domain.AdapterProvenance `json:"adapter,omitempty"`
 	SourceURIClassification string                    `json:"source_uri_classification"`

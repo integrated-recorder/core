@@ -7,6 +7,14 @@ export class APIError extends Error {
   }
 }
 
+// A retry cannot install a missing service or grant a permission. Keep the
+// one automatic retry for network failures, timeouts and transient 5xx errors.
+export function retryQuery(failureCount: number, error: Error) {
+  if (failureCount >= 1) return false
+  if (!(error instanceof APIError)) return true
+  return error.status === 0 || error.status === 408 || (error.status >= 500 && error.status !== 501)
+}
+
 let csrfToken = ''
 let unauthorizedEventSent = false
 export function setCSRFToken(token: string | undefined) { csrfToken = token ?? ''; if (token) unauthorizedEventSent = false }
@@ -14,6 +22,7 @@ export function invalidateCSRFToken() { csrfToken = '' }
 
 type RequestOptions = Omit<RequestInit, 'body'> & { body?: unknown }
 export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const requestToken = csrfToken
   const method = (options.method ?? 'GET').toUpperCase()
   const headers = new Headers(options.headers)
   if (options.body !== undefined) headers.set('Content-Type', 'application/json')
@@ -31,7 +40,7 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
   const data: unknown = contentType.includes('json') ? await response.json().catch(() => null) : await response.text().catch(() => '')
   if (!response.ok) {
     const isCredentialSubmission = path === '/api/auth/login' || path === '/api/auth/bootstrap'
-    if (response.status === 401 && path !== '/api/auth/session' && !isCredentialSubmission && !unauthorizedEventSent) {
+    if (response.status === 401 && requestToken === csrfToken && path !== '/api/auth/session' && !isCredentialSubmission && !unauthorizedEventSent) {
       unauthorizedEventSent = true
       invalidateCSRFToken()
       window.dispatchEvent(new CustomEvent('ir:unauthorized'))
@@ -44,7 +53,7 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
     const detail = typeof payloadMessage === 'string' && payloadMessage.trim() ? payloadMessage : typeof payloadError === 'string' && payloadError.trim() ? payloadError : `요청 실패 (${response.status})`
     throw new APIError(response.status, detail, response.headers.get('X-Request-ID') ?? undefined, typeof payloadCode === 'string' ? payloadCode : undefined)
   }
-  if (typeof data === 'object' && data !== null && 'csrf_token' in data) {
+  if (requestToken === csrfToken && typeof data === 'object' && data !== null && 'csrf_token' in data) {
     const token = (data as { csrf_token?: unknown }).csrf_token
     if (typeof token === 'string') setCSRFToken(token)
   }

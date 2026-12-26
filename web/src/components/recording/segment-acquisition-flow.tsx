@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useI18n } from '@/i18n/provider'
 import { formatNumber } from '@/lib/formatting'
-import type { AcquisitionFlowActor, AcquisitionFlowSegment } from '@/types/api'
+import type { AcquisitionFlowActor, AcquisitionFlowRecentWorker, AcquisitionFlowSegment } from '@/types/api'
 import { useAcquisitionFlow } from './use-acquisition-flow'
 import './segment-acquisition-flow.css'
 
@@ -16,39 +16,46 @@ function cellTitle(t: ReturnType<typeof useI18n>['t'], s: AcquisitionFlowSegment
     return actor ? t('detail.flow.segmentWithWorker', { sequence: formatNumber(s.sequence), status, worker: actor.worker_id }) : t('detail.flow.segment', { sequence: formatNumber(s.sequence), status })
   }
 
+function formatBytes(locale: string, bytes: number) {
+  try { return new Intl.NumberFormat(locale, { style: 'unit', unit: 'byte', unitDisplay: 'short', maximumFractionDigits: 0 }).format(bytes) }
+  catch { return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(bytes)} B` }
+}
+
 // Progress messages retain page identity. Only cells with a changed actor
 // need to render while the active requests are receiving bytes.
-const FlowCell = memo(function FlowCell({ segment: s, actor, selected }: {
-  segment: AcquisitionFlowSegment; actor?: AcquisitionFlowActor; selected: boolean
+const FlowCell = memo(function FlowCell({ segment: s, actor, selected, justSaved }: {
+  segment: AcquisitionFlowSegment; actor?: AcquisitionFlowActor; selected: boolean; justSaved: boolean
 }) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const fraction = actor?.total_bytes && actor.total_bytes > 0
     ? Math.max(0, Math.min(1, (actor.received_bytes ?? 0) / actor.total_bytes)) : 0
   const hasKnownTotal = Boolean(actor?.total_bytes && actor.total_bytes > 0)
   const state = s.state === 'present' ? 'present' : actor ? 'busy' : s.retrying ? 'retry' : s.state === 'unresolved' ? 'gap' : 'waiting'
-  return <button type="button" className={'sf-cell sf-' + state + (selected ? ' sf-selected' : '')}
+  return <button type="button" className={'sf-cell sf-' + state + (selected ? ' sf-selected' : '') + (justSaved ? ' sf-complete' : '')}
     style={{ '--fraction': fraction } as CSSProperties} data-testid="flow-segment" data-ordinal={s.presentation_ordinal}
     data-progress={actor ? (hasKnownTotal ? 'known' : 'unknown') : undefined}
-    data-sequence={s.sequence} data-state={s.state} aria-label={cellTitle(t, s, actor)} aria-pressed={selected}
-    aria-description={actor ? `${formatNumber(actor.received_bytes ?? 0)} B received${hasKnownTotal ? ` of ${formatNumber(actor.total_bytes!)} B` : ''}` : undefined}>
+    data-sequence={s.sequence} data-state={s.state} aria-label={cellTitle(t, s, actor)} aria-current={selected ? 'true' : undefined}
+    aria-description={actor ? `${formatBytes(locale, actor.received_bytes ?? 0)}${hasKnownTotal ? ` / ${formatBytes(locale, actor.total_bytes!)}` : ''}` : undefined}>
     {(s.sequence === 1 || s.sequence % 5 === 0) && <span>#{s.sequence}</span>}
   </button>
 })
 
-type WorkerView = { actor: AcquisitionFlowActor; index: number; lane: number }
+type FlowWorker = AcquisitionFlowActor | AcquisitionFlowRecentWorker
+type WorkerView = { actor: FlowWorker; index: number; lane: number; recent: boolean }
 const workerKey = (w: WorkerView) => JSON.stringify([w.actor.node_id, w.actor.acquisition_class, w.actor.worker_id])
 function WorkerOutline({ worker, leaving, layoutKey }: { worker: WorkerView; leaving: boolean; layoutKey: string }) {
   const element = useRef<HTMLDivElement>(null)
   const previous = useRef<number | undefined>(undefined)
   const animation = useRef<Animation | undefined>(undefined)
-  const left = worker.index * CELL + 1 + worker.lane * 3
+  const left = worker.index * CELL + 1 + (worker.lane % 2) * 4
+  const top = -3 + Math.floor(worker.lane / 2) * 11
   useLayoutEffect(() => {
     const el = element.current
     if (!el) return
     const target = worker.actor.presentation_ordinal ?? worker.index
     const old = previous.current
     previous.current = target
-    if (old == null || old === target || reduced() || typeof el.animate !== 'function') return
+    if (worker.recent || old == null || old === target || reduced() || typeof el.animate !== 'function') return
     const transform = getComputedStyle(el).transform
     const current = transform !== 'none' && typeof DOMMatrixReadOnly !== 'undefined' ? new DOMMatrixReadOnly(transform).m41 : 0
     animation.current?.cancel()
@@ -60,22 +67,22 @@ function WorkerOutline({ worker, leaving, layoutKey }: { worker: WorkerView; lea
       return { transform: `translate3d(${distance*(1-progress)}px,${-4*lift}px,0) scale(${1+.055*lift})`,
         boxShadow: `0 4px 9px rgba(35,115,220,${.21*lift})` }
     })
-    animation.current = el.animate(path, { duration: Math.min(850, 590 + Math.abs(distance)*.65), easing: 'linear' })
-  }, [left, layoutKey, worker.actor.presentation_ordinal, worker.index])
+    animation.current = el.animate(path, { duration: Math.min(320, 180 + Math.abs(distance)*.25), easing: 'linear' })
+  }, [left, layoutKey, worker.actor.presentation_ordinal, worker.index, worker.recent])
   useEffect(() => () => animation.current?.cancel(), [])
   const { t } = useI18n()
-  return <div ref={element} className={'sf-worker' + (leaving ? ' sf-leaving' : '')}
-    style={{ left }} data-testid={'flow-worker-ring-' + worker.actor.worker_id}
-    data-presentation-ordinal={worker.actor.presentation_ordinal}>
-    <b>{worker.actor.worker_id}</b><span className="sf-sr">{t('detail.flow.liveWorker', { worker: worker.actor.worker_id })}</span>
+  return <div ref={element} className={'sf-worker sf-worker-' + worker.actor.acquisition_class + (worker.recent ? ' sf-recent' : '') + (leaving ? ' sf-leaving' : '')}
+    style={{ left, top }} data-testid={'flow-worker-ring-' + worker.actor.worker_id}
+    data-presentation-ordinal={worker.actor.presentation_ordinal} data-recently-released={worker.recent || undefined}>
+    <b>{worker.actor.worker_id}</b><span className="sf-sr">{t(worker.recent ? 'detail.flow.recentlyActiveWorker' : worker.actor.acquisition_class === 'historical' ? 'detail.flow.historicalWorker' : 'detail.flow.liveWorker', { worker: worker.actor.worker_id })}</span>
   </div>
 }
 
-function Workers({ workers, layoutKey }: { workers: WorkerView[]; layoutKey: string }) {
+function Workers({ workers, recentWorkers, layoutKey }: { workers: WorkerView[]; recentWorkers: WorkerView[]; layoutKey: string }) {
   const [departing, setDeparting] = useState<WorkerView[]>([])
   const previous = useRef(workers)
   useEffect(() => {
-    const current = new Set(workers.map(workerKey))
+    const current = new Set([...workers, ...recentWorkers].map(workerKey))
     const removed = previous.current.filter(w => !current.has(workerKey(w)))
     previous.current = workers
     if (removed.length && !reduced()) setDeparting(old => {
@@ -83,19 +90,28 @@ function Workers({ workers, layoutKey }: { workers: WorkerView[]; layoutKey: str
       for (const worker of removed) leaving.set(workerKey(worker), worker)
       return [...leaving.values()]
     })
-  }, [workers])
+  }, [workers, recentWorkers])
   useEffect(() => {
     if (!departing.length) return
     const timer = window.setTimeout(() => setDeparting([]), 190)
     return () => window.clearTimeout(timer)
   }, [departing])
-  const ids = new Set(workers.map(workerKey))
+  const ids = new Set([...workers, ...recentWorkers].map(workerKey))
   return <>{departing.filter(w => !ids.has(workerKey(w))).map(w =>
     <WorkerOutline key={'out-' + workerKey(w)} worker={w} leaving layoutKey={layoutKey} />)}
-    {workers.map(w => <WorkerOutline key={workerKey(w)} worker={w} leaving={false} layoutKey={layoutKey} />)}</>
+    {workers.map(w => <WorkerOutline key={workerKey(w)} worker={w} leaving={false} layoutKey={layoutKey} />)}
+    {recentWorkers.map(w => <WorkerOutline key={'recent:' + w.actor.actor_id} worker={w} leaving={false} layoutKey={layoutKey} />)}</>
 }
 
-export function SegmentAcquisitionFlow({ recordingId, active }: { recordingId: string; active: boolean }) {
+type FlowProps = { recordingId: string; active: boolean }
+
+export function SegmentAcquisitionFlow(props: FlowProps) {
+  // Worker IDs, presentation coordinates and pending animations are local to
+  // one recording, even when the router reuses the detail page.
+  return <RecordingFlow key={props.recordingId} {...props} />
+}
+
+function RecordingFlow({ recordingId, active }: FlowProps) {
   const { t } = useI18n()
   const { data, isError } = useAcquisitionFlow(recordingId, active)
   const box = useRef<HTMLDivElement>(null)
@@ -114,8 +130,32 @@ export function SegmentAcquisitionFlow({ recordingId, active }: { recordingId: s
   const [seconds, setSeconds] = useState(5)
   const [returning, setReturning] = useState(false)
   const [selected, setSelected] = useState<string>()
+  const [recentlySaved, setRecentlySaved] = useState<Map<string, number>>(() => new Map())
+  const previousStates = useRef(new Map<string, string>())
   const [width, setWidth] = useState(0)
   const recent = useMemo(() => [...(data?.segments ?? [])].sort((a,b) => a.presentation_ordinal - b.presentation_ordinal).slice(-LIMIT), [data?.segments])
+  useEffect(() => {
+    const next = new Map(recent.map(segment => [identity(segment), segment.state]))
+    const saved = recent.filter(segment => segment.state === 'present' && previousStates.current.get(identity(segment)) != null &&
+      previousStates.current.get(identity(segment)) !== 'present').map(identity)
+    previousStates.current = next
+    if (!saved.length) return
+    const until = performance.now() + 260
+    setRecentlySaved(old => {
+      const updated = new Map([...old].filter(([key]) => next.get(key) === 'present'))
+      for (const key of saved) updated.set(key, until)
+      return updated
+    })
+  }, [recent])
+  useEffect(() => {
+    if (!recentlySaved.size) return
+    const due = Math.min(...recentlySaved.values())
+    const id = window.setTimeout(() => {
+      const now = Math.max(due, performance.now())
+      setRecentlySaved(old => new Map([...old].filter(([, until]) => until > now)))
+    }, Math.ceil(due - performance.now()))
+    return () => window.clearTimeout(id)
+  }, [recentlySaved])
   const segments = useMemo(() => {
     if (!pinned) return recent
     const latest = new Map(recent.map(s => [identity(s), s]))
@@ -134,18 +174,33 @@ export function SegmentAcquisitionFlow({ recordingId, active }: { recordingId: s
   latest.current = { segments, recent }
   const workers = useMemo(() => {
     const indices = new Map(segments.map((s, i) => [s.presentation_ordinal, i]))
+    const lanes = new Map<number, number>()
     return (data?.actors ?? []).flatMap(actor => {
       const index = actor.presentation_ordinal == null ? undefined : indices.get(actor.presentation_ordinal)
       if (index == null || actor.state !== 'fetching') return []
       const segment = segments[index]!
-      if (segment.state === 'present' || segment.track_id !== actor.track_id || segment.source_epoch !== actor.source_epoch ||
+      if ((segment.state === 'present' && actor.acquisition_class !== 'historical') || segment.track_id !== actor.track_id || segment.source_epoch !== actor.source_epoch ||
           segment.discontinuity_sequence !== actor.discontinuity_sequence || segment.sequence !== actor.sequence) return []
-      const lane = (data?.actors ?? []).slice(0, (data?.actors ?? []).indexOf(actor))
-        .filter(other => other.presentation_ordinal === actor.presentation_ordinal && other.state === 'fetching').length
-      return [{ actor, index, lane }]
+      const lane = lanes.get(index) ?? 0
+      lanes.set(index, lane + 1)
+      return [{ actor, index, lane, recent: false }]
     })
   }, [segments, data?.actors])
-  const actorAt = useMemo(() => new Map(workers.map(w => [w.index, w.actor])), [workers])
+  const recentWorkers = useMemo(() => {
+    const indices = new Map(segments.map((segment, index) => [segment.presentation_ordinal, index]))
+    const lanes = new Map<number, number>()
+    return (data?.recent_workers ?? []).flatMap(actor => {
+      const index = indices.get(actor.presentation_ordinal)
+      if (index == null) return []
+      const segment = segments[index]!
+      if (segment.presentation_ordinal !== actor.presentation_ordinal || segment.track_id !== actor.track_id ||
+          segment.source_epoch !== actor.source_epoch || segment.discontinuity_sequence !== actor.discontinuity_sequence || segment.sequence !== actor.sequence) return []
+      const lane = lanes.get(index) ?? 0
+      lanes.set(index, lane + 1)
+      return [{ actor, index, lane, recent: true }]
+    })
+  }, [segments, data?.recent_workers])
+  const actorAt = useMemo(() => new Map(workers.filter(w => segments[w.index]?.state !== 'present').map(w => [w.index, w.actor])), [workers, segments])
   const windows = useMemo(() => {
     if (data?.windows?.length) return data.windows
     return data?.window ? [{ ...data.window, id: 'live', kind: 'live' }] : []
@@ -250,16 +305,7 @@ export function SegmentAcquisitionFlow({ recordingId, active }: { recordingId: s
     timer.current = undefined
     frame.current = undefined
   }
-  useEffect(() => () => clearTimers(), [recordingId])
-  useEffect(() => {
-    pinnedRef.current = false
-    programmatic.current = false
-    lastOrdinal.current = undefined
-    setPinned(null)
-    setReturnTail([])
-    setSelected(undefined)
-    setReturning(false)
-  }, [recordingId])
+  useEffect(() => () => clearTimers(), [])
   function returnLive() {
     clearTimers()
     const el = box.current
@@ -323,7 +369,7 @@ export function SegmentAcquisitionFlow({ recordingId, active }: { recordingId: s
   if (!data) return isError ? <p role="status" className="text-xs text-muted-foreground">{t('detail.flow.loadFailed')}</p> : null
   const counts = data.counts ?? {
     present: segments.filter(s => s.state === 'present').length,
-    pending: segments.filter(s => s.state === 'pending' && !s.retrying && !actorAt.has(segments.indexOf(s))).length,
+    pending: segments.filter((s, index) => s.state === 'pending' && !s.retrying && !actorAt.has(index)).length,
     unresolved: segments.filter(s => s.state === 'unresolved').length,
     fetching: workers.length,
   }
@@ -366,8 +412,8 @@ export function SegmentAcquisitionFlow({ recordingId, active }: { recordingId: s
             if (segment) { browse(); setSelected(identity(segment)) }
           }}>
           {segments.map((segment, index) => <FlowCell key={identity(segment)} segment={segment}
-            actor={actorAt.get(index)} selected={selected === identity(segment)} />)}
-          <Workers workers={workers} layoutKey={segments.length + ":" + width} />
+            actor={actorAt.get(index)} selected={selected === identity(segment)} justSaved={segment.state === 'present' && recentlySaved.has(identity(segment))} />)}
+          <Workers workers={workers} recentWorkers={recentWorkers} layoutKey={segments.length + ":" + width} />
         </div>
         <div className="sf-brackets" aria-hidden="true">
           {bounds.map(b => <div key={b.id} data-testid="flow-live-window" className={'sf-bracket sf-window-' + (b.kind === 'live' ? 'live' : 'other') + (b.start ? ' sf-start' : '') + (b.end ? ' sf-end' : '')}

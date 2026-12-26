@@ -376,7 +376,7 @@ func TestPreviewTimelineRevisionRepositionsStableArchiveFrames(t *testing.T) {
 		service.mu.Unlock()
 		t.Fatalf("revised starts=%v revised=%t, want [0 1 3 6] and a revision", starts, revised)
 	}
-	if !service.refreshFrameTimingsLocked(id, current, starts) {
+	if !service.refreshFrameTimingsLocked(id, "main", current, starts) {
 		service.mu.Unlock()
 		t.Fatal("cached frame timeline metadata was not refreshed")
 	}

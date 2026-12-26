@@ -55,7 +55,7 @@ export function HTTPSSettings() {
     setRedirectHTTP(value.redirect_http)
     setUseACME(value.acme)
   }, [value?.configured, savedHosts, value?.redirect_http, value?.acme])
-  return <Card className="xl:col-span-2">
+  return <Card className="min-w-0 xl:col-span-2 [&_button]:h-auto [&_button]:min-h-9 [&_button]:max-w-full [&_button]:whitespace-normal">
     <CardHeader><CardTitle className="flex items-center gap-2"><LockKeyhole className="h-4 w-4" />{t('https.title')}</CardTitle></CardHeader>
     <CardContent className="space-y-4">
       <p className="text-sm leading-6 text-muted-foreground">{t('https.help')}</p>

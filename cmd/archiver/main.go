@@ -133,6 +133,7 @@ func run() error {
 		return fmt.Errorf("initialize preview projections: %w", err)
 	}
 	watchService, err := watch.New(dataDir, adapters, manager, watch.Options{
+		RecordSource: products.RecordSource,
 		Preview: func(recordingID, mode string) error {
 			_, setErr := previewService.SetMode(recordingID, preview.Mode(mode))
 			return setErr

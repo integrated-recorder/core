@@ -170,7 +170,8 @@ type updateController struct {
 
 	handoverWake         chan struct{}
 	pluginAutoUpdateWake chan struct{}
-	priorPluginView      *pluginregistry.View // guarded by mu during source changes
+	priorPluginView      *httpapi.PluginStatus // full verified projection, guarded by mu
+	pluginViewEpoch      uint64
 
 	engines                map[string]engineAttachment
 	manifests              map[string]release.Manifest

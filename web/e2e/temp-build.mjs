@@ -1,10 +1,14 @@
-import { chmodSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import process from 'node:process'
 
-const prefix = 'integrated-recorder-e2e-build-'
+// Keep /private/tmp/<root>/data/runtime/ipc/<engine socket> within Core's
+// 100-byte socket limit. Previously marked roots must remain reclaimable.
+const prefix = 'ir-e2e-build-'
+const isBuildName = name => name.startsWith(prefix) || name.startsWith('integrated-recorder-e2e-build-')
 const markerName = '.ir-e2e-build-owner.json'
+const goBuildInputRoots = new Set(['go.mod', 'go.sum', 'cmd', 'internal', 'adapters', 'protocol'])
 // Leave a short grace period for a detached `go build` child after the Node
 // runner is killed; dead owners are otherwise reclaimed on the next E2E run.
 const staleAfterMs = 5 * 60 * 1000
@@ -12,7 +16,7 @@ const staleAfterMs = 5 * 60 * 1000
 function ownedDirectory(path, parent) {
   const resolvedParent = resolve(parent)
   const resolvedPath = resolve(path)
-  if (dirname(resolvedPath) !== resolvedParent || !basename(resolvedPath).startsWith(prefix)) return false
+  if (dirname(resolvedPath) !== resolvedParent || !isBuildName(basename(resolvedPath))) return false
   try {
     const info = lstatSync(resolvedPath)
     return info.isDirectory() && !info.isSymbolicLink() && info.uid === process.getuid?.()
@@ -128,7 +132,7 @@ export function cleanupStaleBuildDirs(parent = tmpdir(), { now = Date.now(), isA
   }
   let removed = 0
   for (const entry of entries) {
-    if (!entry.name.startsWith(prefix)) continue
+    if (!isBuildName(entry.name)) continue
     const path = join(root, entry.name)
     if (!ownedDirectory(path, root)) continue
     const marker = readMarker(path)
@@ -137,4 +141,47 @@ export function cleanupStaleBuildDirs(parent = tmpdir(), { now = Date.now(), isA
     // Best effort: a later E2E run can retry the same owned orphan.
   }
   return removed
+}
+
+// npm's package build appends forwarded arguments to the Vite command. Keep
+// the CLI override explicit so Vite's configured emptyOutDir never targets the
+// source tree's embedded static assets.
+export function isolatedViteBuildArgs(outputDir) {
+  return ['run', 'build', '--', '--outDir', resolve(outputDir)]
+}
+
+// Copy only source inputs needed by the E2E Go binaries into a marker-owned
+// root. The live repository's Git data and embedded UI tree are never copied.
+// The browser fixture backend may opt into `web/e2e`, while all other web
+// assets and node_modules remain excluded. Callers install the exact staged
+// Vite bundle at the omitted UI path before invoking go build.
+export function copyWorkspaceForBuild(sourceRoot, destination, buildRoot, { includeWebE2E = false } = {}) {
+  const source = resolve(sourceRoot)
+  const target = resolve(destination)
+  const ownedRoot = resolve(buildRoot)
+  if (!ownedDirectory(ownedRoot, dirname(ownedRoot)) || !readMarker(ownedRoot)) {
+    throw new Error('E2E source copy requires a marked temporary build root')
+  }
+  const rel = relative(ownedRoot, target)
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || resolve(target) === source || resolve(target).startsWith(`${source}${sep}`)) {
+    throw new Error('E2E source copy destination is unsafe')
+  }
+  if (existsSync(target)) throw new Error('E2E source copy destination already exists')
+  cpSync(source, target, {
+    recursive: true,
+    dereference: false,
+    filter(path) {
+      const pathRelative = relative(source, resolve(path))
+      if (!pathRelative) return true
+      const parts = pathRelative.split(sep)
+      if (parts[0] === 'web') {
+        if (!includeWebE2E) return false
+        if (parts.length === 1) return true
+        if (parts[1] !== 'e2e') return false
+      } else if (parts.length === 1 && !goBuildInputRoots.has(parts[0])) return false
+      if (parts.includes('.git') || parts.includes('node_modules')) return false
+      return !(parts.length >= 4 && parts[0] === 'internal' && parts[1] === 'server' && parts[2] === 'static' && parts[3] === 'ui')
+    },
+  })
+  return target
 }

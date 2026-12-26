@@ -197,10 +197,17 @@ func (s *Store) LoadManagementPageContext(ctx context.Context, afterID string, l
 }
 
 func (s *LocalFilesystemBackend) managementRootIDsPageContext(ctx context.Context, afterID string, limit int) ([]string, string, error) {
-	if err := s.ensureManagementRootIDs(ctx); err != nil {
-		return nil, "", err
+	for {
+		if err := s.ensureManagementRootIDs(ctx); err != nil {
+			return nil, "", err
+		}
+		s.managementRootsMu.RLock()
+		if s.managementRootIDsReady {
+			break
+		}
+		// Invalidation won between the initial scan and acquiring the lock.
+		s.managementRootsMu.RUnlock()
 	}
-	s.managementRootsMu.RLock()
 	defer s.managementRootsMu.RUnlock()
 	start := sort.SearchStrings(s.managementRootIDs, afterID)
 	if afterID != "" && start < len(s.managementRootIDs) && s.managementRootIDs[start] == afterID {
@@ -223,28 +230,48 @@ func (s *LocalFilesystemBackend) ensureManagementRootIDs(ctx context.Context) er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.managementRootsMu.RLock()
+		s.managementRootsMu.Lock()
 		ready := s.managementRootIDsReady
-		s.managementRootsMu.RUnlock()
 		if ready {
+			s.managementRootsMu.Unlock()
 			return nil
 		}
-
-		s.managementRootsMu.RLock()
+		if building := s.managementRootsBuild; building != nil {
+			s.managementRootsMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-building:
+				continue
+			}
+		}
 		epoch := s.managementRootEpoch
-		s.managementRootsMu.RUnlock()
+		building := make(chan struct{})
+		s.managementRootsBuild = building
+		s.managementRootsMu.Unlock()
+		finishBuild := func() {
+			s.managementRootsMu.Lock()
+			if s.managementRootsBuild == building {
+				s.managementRootsBuild = nil
+				close(building)
+			}
+			s.managementRootsMu.Unlock()
+		}
 		base := filepath.Join(s.root, "recordings")
 		baseInfo, err := os.Lstat(base)
 		if err != nil || !baseInfo.IsDir() || baseInfo.Mode()&os.ModeSymlink != 0 {
+			finishBuild()
 			return errors.New("recording root is not a safe directory")
 		}
 		entries, err := os.ReadDir(base)
 		if err != nil {
+			finishBuild()
 			return err
 		}
 		roots := make(map[string]struct{}, len(entries))
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
+				finishBuild()
 				return err
 			}
 			if recordingIDPattern.MatchString(entry.Name()) {
@@ -253,6 +280,8 @@ func (s *LocalFilesystemBackend) ensureManagementRootIDs(ctx context.Context) er
 		}
 		s.managementRootsMu.Lock()
 		if s.managementRootEpoch != epoch {
+			s.managementRootsBuild = nil
+			close(building)
 			s.managementRootsMu.Unlock()
 			continue
 		}
@@ -271,6 +300,8 @@ func (s *LocalFilesystemBackend) ensureManagementRootIDs(ctx context.Context) er
 		sort.Strings(ids)
 		s.managementRootIDs = ids
 		s.managementRootIDsReady = true
+		s.managementRootsBuild = nil
+		close(building)
 		s.managementRootsMu.Unlock()
 		return nil
 	}
@@ -303,6 +334,8 @@ func (s *LocalFilesystemBackend) noteManagementRoot(id string, present bool) {
 func (s *LocalFilesystemBackend) InvalidateManagementRootCache() {
 	s.managementRootsMu.Lock()
 	s.managementRootEpoch++
+	// A fresh scan must not replay changes from the outgoing generation.
+	s.managementRootChanges = nil
 	s.managementRootIDs = nil
 	s.managementRootIDsReady = false
 	s.managementRootsMu.Unlock()
@@ -420,6 +453,7 @@ type LocalFilesystemBackend struct {
 	managementRootsMu      sync.RWMutex
 	managementRootIDs      []string
 	managementRootIDsReady bool
+	managementRootsBuild   chan struct{}
 	managementRootEpoch    uint64
 	managementRootChanges  map[string]bool
 

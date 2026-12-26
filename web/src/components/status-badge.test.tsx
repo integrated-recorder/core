@@ -1,5 +1,6 @@
+import { readyQueryClient } from '@/test/ready-query-client'
 import { render, screen } from '@testing-library/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { authAPI, userPreferencesAPI } from '@/api'
 import { I18nProvider } from '@/i18n/provider'
@@ -18,7 +19,7 @@ describe('recording status labels', () => {
   it('localizes plugin readiness with the saved user locale', async () => {
     vi.spyOn(authAPI, 'session').mockResolvedValue({ auth_enabled: true, authenticated: true, needs_bootstrap: false })
     vi.spyOn(userPreferencesAPI, 'get').mockResolvedValue({ locale: 'en-US', theme: 'system', timezone: 'system' })
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const client = readyQueryClient()
     render(<QueryClientProvider client={client}><I18nProvider><StatusBadge state="ready" /></I18nProvider></QueryClientProvider>)
 
     expect(await screen.findByText('Ready')).toBeInTheDocument()

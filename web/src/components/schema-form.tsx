@@ -12,6 +12,8 @@ import { useI18n } from '@/i18n/provider'
 type Props = {
   schema: Schema
   initialValues?: Record<string, unknown>
+  onTextChange?: (key: string, value: string) => void
+  normalizeText?: (key: string, value: string) => string
   storedValues?: Record<string, unknown>
   initialSecrets?: Record<string, { configured: boolean }> | Record<string, boolean>
   valueSources?: Record<string, string>
@@ -22,7 +24,7 @@ type Props = {
   busy?: boolean
   allowPersistence?: boolean
 }
-export function SchemaForm({ schema, initialValues, storedValues, initialSecrets, valueSources, secretSources, mode = 'input', submitLabel, onSubmit, busy, allowPersistence = true }: Props) {
+export function SchemaForm({ schema, initialValues, onTextChange, normalizeText, storedValues, initialSecrets, valueSources, secretSources, mode = 'input', submitLabel, onSubmit, busy, allowPersistence = true }: Props) {
   const { t } = useI18n()
   const initial = useMemo(() => ({ ...defaultValues(schema), ...(initialValues ?? {}) }), [schema, initialValues])
   const [values, setValues] = useState<Record<string, unknown>>(initial)
@@ -41,7 +43,14 @@ export function SchemaForm({ schema, initialValues, storedValues, initialSecrets
   const optionalPersistence = (field: SchemaField) => field.persistence?.mode === 'optional'
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
-    const nextErrors = validateSchema(schema, values, secrets, mode !== 'config', t)
+    const normalized = { ...values }
+    if (normalizeText) {
+      for (const field of schema.fields) {
+        const value = values[field.key]
+        if (field.control === 'text' && typeof value === 'string') normalized[field.key] = normalizeText(field.key, value)
+      }
+    }
+    const nextErrors = validateSchema(schema, normalized, secrets, mode !== 'config', t)
     if (mode === 'watch') {
       for (const field of schema.fields) {
         const secretInfo = initialSecrets?.[field.key]
@@ -52,12 +61,12 @@ export function SchemaForm({ schema, initialValues, storedValues, initialSecrets
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length) { setFormError(t('schema.checkInput')); return }
     setFormError('')
-    const visible = schema.fields.filter(field => field.control !== 'action' && field.control !== 'status' && isVisible(field.visible_when, values))
+    const visible = schema.fields.filter(field => field.control !== 'action' && field.control !== 'status' && isVisible(field.visible_when, normalized))
     const submittedValues: Record<string, unknown> = {}
     const submittedSecrets: Record<string, string> = {}
     for (const field of visible) {
       if (field.control === 'secret') { if (secrets[field.key]) submittedSecrets[field.key] = secrets[field.key] }
-      else if (values[field.key] !== undefined && !clearValues.includes(field.key) && (mode !== 'config' || dirtyFields.includes(field.key))) submittedValues[field.key] = values[field.key]
+      else if (values[field.key] !== undefined && !clearValues.includes(field.key) && (mode !== 'config' || dirtyFields.includes(field.key))) submittedValues[field.key] = normalized[field.key]
     }
     const requiredPersistence = allowPersistence ? schema.fields.filter(field => field.persistence?.mode === 'required').map(field => field.key) : []
     await onSubmit({ values: submittedValues, secrets: submittedSecrets, clearValues, clearSecrets, persistFields: Array.from(new Set([...requiredPersistence, ...persistFields])) })
@@ -83,7 +92,7 @@ export function SchemaForm({ schema, initialValues, storedValues, initialSecrets
             </div>
             {field.description && <p id={descriptionId} className="-mt-1 text-xs leading-5 text-muted-foreground">{field.description}</p>}
           </>}
-          {field.control === 'text' && <Input id={inputId} aria-describedby={describedBy} value={typeof value === 'string' ? value : ''} maxLength={field.constraints?.max_length} minLength={field.constraints?.min_length} onChange={event => update(field.key, event.target.value)} aria-invalid={Boolean(errors[field.key])} />}
+          {field.control === 'text' && <Input id={inputId} aria-describedby={describedBy} value={typeof value === 'string' ? value : ''} maxLength={field.constraints?.max_length} minLength={field.constraints?.min_length} onChange={event => { update(field.key, event.target.value); onTextChange?.(field.key, event.target.value) }} aria-invalid={Boolean(errors[field.key])} />}
           {field.control === 'textarea' && <Textarea id={inputId} aria-describedby={describedBy} value={typeof value === 'string' ? value : ''} maxLength={field.constraints?.max_length} minLength={field.constraints?.min_length} onChange={event => update(field.key, event.target.value)} aria-invalid={Boolean(errors[field.key])} />}
           {field.control === 'number' && <Input id={inputId} aria-describedby={describedBy} type="number" value={typeof value === 'number' ? value : ''} min={field.constraints?.min} max={field.constraints?.max} onChange={event => update(field.key, event.target.value === '' ? undefined : Number(event.target.value))} aria-invalid={Boolean(errors[field.key])} />}
           {field.control === 'boolean' && <div><label className="flex min-h-9 items-center gap-2 text-sm"><input id={inputId} aria-describedby={describedBy} type="checkbox" checked={typeof value === 'boolean' ? value : false} onChange={event => update(field.key, event.target.checked)} className="h-4 w-4 accent-primary" />{fieldLabel(field)}</label>{field.description && <p id={descriptionId} className="mt-1 text-xs leading-5 text-muted-foreground">{field.description}</p>}</div>}

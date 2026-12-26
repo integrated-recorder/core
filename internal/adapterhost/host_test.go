@@ -105,10 +105,21 @@ func runHelperAdapter() int {
 				}
 				resourceTypes = []adapterproto.ResourceType{{Type: "alpha"}}
 			}
-			if mode == "watch" || strings.HasPrefix(mode, "watch_error_") {
+			if mode == "watch" || strings.HasPrefix(mode, "watch_error_") || strings.HasPrefix(mode, "watch_preview") {
 				capabilities = append(capabilities, adapterproto.CapabilityWatch)
 				if mode == "watch" {
 					inputSchema.Fields = append(inputSchema.Fields, adapterproto.Field{Key: "token", Control: "secret", Label: "Token", Required: true})
+				}
+				if strings.HasPrefix(mode, "watch_preview") {
+					inputSchema.Fields = []adapterproto.Field{
+						{Key: "channel", Control: "text", Label: "Channel", Required: true},
+						{Key: "password", Control: "secret", Label: "Password"},
+					}
+					configurationSchema = adapterproto.Schema{Fields: []adapterproto.Field{
+						{Key: "profile", Control: "text", Label: "Profile", Inherit: true},
+						{Key: "config_token", Control: "secret", Label: "Configuration token", Inherit: true},
+					}}
+					resourceTypes = []adapterproto.ResourceType{{Type: "alpha", ConfigurationSchema: configurationSchema}}
 				}
 			}
 			if variant == "capabilities" {
@@ -296,7 +307,7 @@ func runHelperAdapter() int {
 				response = adapterproto.Failure(request.ID, code, "remote-message-secret-sentinel", map[string]string{"detail": "remote-details-secret-sentinel"})
 				break
 			}
-			if mode != "watch" {
+			if mode != "watch" && !strings.HasPrefix(mode, "watch_preview") {
 				response = adapterproto.Failure(request.ID, "unsupported_method", "unsupported", nil)
 				break
 			}
@@ -308,14 +319,42 @@ func runHelperAdapter() int {
 			var input struct {
 				ManifestURL string `json:"manifest_url"`
 				Token       string `json:"token"`
+				Channel     string `json:"channel"`
+				Password    string `json:"password"`
 			}
 			_ = json.Unmarshal(params.Input, &input)
-			if input.Token != "split-watch-secret" || params.Secrets["token"] != "" || input.ManifestURL == "" {
-				response = adapterproto.Failure(request.ID, "invalid_watch_input", "invalid watch input", nil)
+			if mode == "watch" {
+				if input.Token != "split-watch-secret" || params.Secrets["token"] != "" || input.ManifestURL == "" {
+					response = adapterproto.Failure(request.ID, "invalid_watch_input", "invalid watch input", nil)
+					break
+				}
+				media := adapterproto.MediaSource{Type: "hls", ManifestURL: input.ManifestURL}
+				response, _ = adapterproto.Success(request.ID, adapterproto.WatchCheckResult{State: "live", SessionRef: "opaque-session", Media: &media})
 				break
 			}
-			media := adapterproto.MediaSource{Type: "hls", ManifestURL: input.ManifestURL}
-			response, _ = adapterproto.Success(request.ID, adapterproto.WatchCheckResult{State: "live", SessionRef: "opaque-session", Media: &media})
+			if input.Channel != "public-channel" || input.Password != "" && input.Password != "split-input-secret" ||
+				params.Resource == nil || params.Resource.Type != "alpha" || params.Resource.ID != "child" ||
+				string(params.Configuration["profile"]) != `"child-profile"` || params.Secrets["config_token"] != "child-config-secret" {
+				response = adapterproto.Failure(request.ID, "invalid_preview_context", "invalid preview context", nil)
+				break
+			}
+			marker := os.Getenv("IR_ADAPTER_MARKER")
+			if marker != "" {
+				file, openErr := os.OpenFile(marker, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+				if openErr != nil {
+					return 9
+				}
+				_, _ = fmt.Fprintln(file, "watch.check")
+				_ = file.Close()
+			}
+			if mode == "watch_preview_slow" {
+				time.Sleep(350 * time.Millisecond)
+			}
+			media := adapterproto.MediaSource{Type: "hls", ManifestURL: "https://preview.example/live.m3u8"}
+			response, _ = adapterproto.Success(request.ID, adapterproto.WatchCheckResult{
+				State: "live", SessionRef: "opaque-preview-session", Media: &media,
+				StateMutations: []adapterproto.StateMutation{{Secrets: map[string]string{"session": "preview-updated-secret"}}},
+			})
 		case adapterproto.MethodRefresh:
 			if mode != "refresh" {
 				response = adapterproto.Failure(request.ID, "unsupported_method", "unsupported", nil)
@@ -1914,6 +1953,148 @@ func TestWatchCheckUsesSeparatedInputSecretAndLegacyResolveKeepsInlineSecret(t *
 	}
 }
 
+func newPreviewTestHost(t *testing.T, mode string) (*Host, *pluginconfig.Service, *pluginconfig.StateService, *adapterproto.ResourceRef, json.RawMessage) {
+	t.Helper()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "watch-calls")
+	writeAdapterWithMarker(t, dir, mode, "watch-preview", marker)
+	configStore, secretStore, state, err := pluginconfig.NewTypedFileStoresAndState(filepath.Join(t.TempDir(), "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs, err := pluginconfig.NewService(configStore, secretStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := DiscoverWithState(context.Background(), dir, configs, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { host.Close() })
+	descriptor, err := host.Descriptor("watch-preview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootScope := pluginconfig.Scope{PluginID: "watch-preview"}
+	if err = configs.Put(rootScope, descriptor.ConfigurationSchema,
+		map[string]json.RawMessage{"profile": json.RawMessage(`"root-profile"`)},
+		map[string]string{"config_token": "root-config-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	resource := &adapterproto.ResourceRef{Type: "alpha", ID: "child"}
+	resourceScope := pluginconfig.Scope{PluginID: "watch-preview", Resource: resource}
+	if err = configs.Put(resourceScope, descriptor.ResourceTypes[0].ConfigurationSchema,
+		map[string]json.RawMessage{"profile": json.RawMessage(`"child-profile"`)},
+		map[string]string{"config_token": "child-config-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = state.Apply([]pluginconfig.StateMutation{{Scope: rootScope, Secrets: map[string]string{"session": "initial-state-secret"}}}); err != nil {
+		t.Fatal(err)
+	}
+	return host, configs, state, resource, json.RawMessage(`{"channel":"public-channel"}`)
+}
+
+func TestPreviewSourceUsesScopedConfigurationAndDoesNotCommitState(t *testing.T) {
+	host, _, state, resource, input := newPreviewTestHost(t, "watch_preview")
+	entry, err := host.entryFor("watch-preview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(filepath.Dir(entry.path), "watch-calls")
+	result, err := host.PreviewSource(context.Background(), "watch-preview", input, resource)
+	if err != nil || result.State != "live" || result.Media == nil || result.Media.ManifestURL != "https://preview.example/live.m3u8" || result.SessionRef != "opaque-preview-session" {
+		t.Fatalf("PreviewSource result=%#v err=%v", result, err)
+	}
+	if len(result.StateMutations) != 0 {
+		t.Fatalf("preview returned state mutations %#v", result.StateMutations)
+	}
+	doc, err := state.Get(pluginconfig.Scope{PluginID: "watch-preview"})
+	if err != nil || doc.Secrets["session"] != "initial-state-secret" {
+		t.Fatalf("preview persisted state mutation %#v err=%v", doc.Secrets, err)
+	}
+	if data, readErr := os.ReadFile(marker); readErr != nil || bytes.Count(data, []byte("watch.check\n")) != 1 {
+		t.Fatalf("preview call count after successful lookup = %q, err=%v", data, readErr)
+	}
+	if _, err = host.PreviewSource(context.Background(), "watch-preview", json.RawMessage(`{"channel":"public-channel","password":"inline-secret"}`), resource); err == nil {
+		t.Fatal("PreviewSource accepted inline secret input")
+	}
+	if data, readErr := os.ReadFile(marker); readErr != nil || bytes.Count(data, []byte("watch.check\n")) != 1 {
+		t.Fatalf("inline-secret input reached child: %q, err=%v", data, readErr)
+	}
+	doc, err = state.Get(pluginconfig.Scope{PluginID: "watch-preview"})
+	if err != nil || doc.Secrets["session"] != "initial-state-secret" {
+		t.Fatalf("inline-secret rejection changed state %#v err=%v", doc.Secrets, err)
+	}
+	watchResult, err := host.WatchCheck(context.Background(), "watch-preview", json.RawMessage(`{"channel":"public-channel"}`), map[string]string{"password": "split-input-secret"}, resource)
+	if err != nil || watchResult.State != "live" {
+		t.Fatalf("ordinary WatchCheck result=%#v err=%v", watchResult, err)
+	}
+	doc, err = state.Get(pluginconfig.Scope{PluginID: "watch-preview"})
+	if err != nil || doc.Secrets["session"] != "preview-updated-secret" {
+		t.Fatalf("ordinary WatchCheck did not preserve state commit behavior %#v err=%v", doc.Secrets, err)
+	}
+	if data, readErr := os.ReadFile(marker); readErr != nil || bytes.Count(data, []byte("watch.check\n")) != 2 {
+		t.Fatalf("ordinary WatchCheck call count = %q, err=%v", data, readErr)
+	}
+}
+
+func TestPreviewSourceIsBusyDuringIPCAndCallerCancellationDoesNotKillChild(t *testing.T) {
+	t.Run("concurrent preview reports busy", func(t *testing.T) {
+		host, _, _, resource, input := newPreviewTestHost(t, "watch_preview_slow")
+		first := make(chan error, 1)
+		go func() {
+			_, err := host.PreviewSource(context.Background(), "watch-preview", input, resource)
+			first <- err
+		}()
+		entry, err := host.entryFor("watch-preview")
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForFile(t, filepath.Join(filepath.Dir(entry.path), "watch-calls"))
+		if _, err := host.PreviewSource(context.Background(), "watch-preview", input, resource); !errors.Is(err, ErrPreviewBusy) {
+			t.Fatalf("concurrent preview error = %v, want ErrPreviewBusy", err)
+		}
+		if err := <-first; err != nil {
+			t.Fatalf("first preview failed: %v", err)
+		}
+	})
+
+	t.Run("caller cancellation leaves shared child usable", func(t *testing.T) {
+		host, _, _, resource, input := newPreviewTestHost(t, "watch_preview_slow")
+		entry, err := host.entryFor("watch-preview")
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(filepath.Dir(entry.path), "watch-calls")
+		ctx, cancel := context.WithCancel(context.Background())
+		resultCh := make(chan error, 1)
+		go func() {
+			_, previewErr := host.PreviewSource(ctx, "watch-preview", input, resource)
+			resultCh <- previewErr
+		}()
+		waitForFile(t, marker)
+		cancel()
+		if err := <-resultCh; err != nil {
+			t.Fatalf("preview after caller cancellation failed: %v", err)
+		}
+		if _, err := host.WatchCheck(context.Background(), "watch-preview", json.RawMessage(`{"channel":"public-channel"}`), map[string]string{"password": "split-input-secret"}, resource); err != nil {
+			t.Fatalf("shared child was unusable after canceled caller: %v", err)
+		}
+	})
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for adapter marker %q", path)
+}
+
 func TestPrepareMetadataUsesEffectiveContextAndDefersStateMutation(t *testing.T) {
 	dir := t.TempDir()
 	writeAdapter(t, dir, binaryPrefix+"metadata", "metadata", "metadata", true)
@@ -2001,6 +2182,9 @@ func TestWatchCheckRejectsAdapterWithoutCapability(t *testing.T) {
 	defer host.Close()
 	if _, err := host.WatchCheck(context.Background(), "plain", json.RawMessage(`{"manifest_url":"https://plain.example/live.m3u8"}`), nil, nil); err == nil || !strings.Contains(err.Error(), "does not support watch") {
 		t.Fatalf("WatchCheck without capability error = %v", err)
+	}
+	if _, err := host.PreviewSource(context.Background(), "plain", json.RawMessage(`{"manifest_url":"https://plain.example/live.m3u8"}`), nil); err == nil || !strings.Contains(err.Error(), "does not support watch") {
+		t.Fatalf("PreviewSource without capability error = %v", err)
 	}
 }
 

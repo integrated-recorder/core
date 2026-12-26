@@ -2,6 +2,7 @@ import { Download, MessageSquare } from 'lucide-react'
 import type { TimedEvent } from '@/types/api'
 import { formatDuration } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import { buttonClasses } from '@/components/ui/button-classes'
 import { useI18n } from '@/i18n/provider'
 
 function messageText(event: TimedEvent) {
@@ -44,7 +45,7 @@ export function TimedEventTimeline({ items, loading, errorMessage, retry, live, 
   return <section aria-label={t('timedEvents.title')}>
     <div className="mb-2 flex items-center justify-between gap-3">
       <h3 className="text-sm font-semibold">{t('timedEvents.title')}</h3>
-      {exportHref && <a href={exportHref} download><Button size="sm" variant="ghost"><Download className="h-3.5 w-3.5" />{t('timedEvents.export')}</Button></a>}
+      {exportHref && <a href={exportHref} download className={buttonClasses({ size: 'sm', variant: 'ghost' })}><Download className="h-3.5 w-3.5" />{t('timedEvents.export')}</a>}
     </div>
     <ol className="max-h-[28rem] divide-y divide-border overflow-y-auto rounded-md border border-border" aria-label={t('timedEvents.title')}>
       {items.map(event => {

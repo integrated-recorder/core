@@ -18,23 +18,28 @@ def require(ok, detail):
 
 
 def verify(root, version, commit):
+    # The release publisher uploads dist/*. Do not let an extra file ride
+    # along with otherwise valid signed manifests and checksums.
+    expected = {"release-trust.json"}
+    for arch in ("amd64", "arm64"):
+        expected.update((f"release-linux-{arch}.json", f"release-linux-{arch}.json.sig"))
+        expected.update(f"{role}-linux-{arch}" for role in ROLES)
+    require({p.name for p in root.iterdir()} == expected | {"SHA256SUMS"}
+            and all(p.is_file() and not p.is_symlink() for p in root.iterdir()), "unexpected release files")
     public = Ed25519PublicKey.from_public_bytes(base64.b64decode(KEY, validate=True))
     trust = "release-trust.json"
     require(json.loads((root / trust).read_bytes()) == [{"key_id": KEY_ID, "public_key_base64": KEY}], trust)
-    expected = {trust}
     for arch in ("amd64", "arm64"):
         platform = "linux-" + arch
         name = "release-" + platform + ".json"
         raw = (root / name).read_bytes()
         public.verify(base64.b64decode((root / (name + ".sig")).read_bytes().strip(), validate=True), raw)
-        expected.update((name, name + ".sig"))
         manifest = json.loads(raw)
         require([manifest[k] for k in ("release_version", "commit", "channel", "platform", "architecture", "key_id")]
                 == [version, commit, "stable", "linux", arch, KEY_ID], name)
         require(sorted(a["role"] for a in manifest["artifacts"]) == sorted(ROLES), name)
         for item in manifest["artifacts"]:
             filename = item["role"] + "-" + platform
-            expected.add(filename)
             payload = root / filename
             require(item["filename"] == filename and payload.stat().st_size == item["size"] > 0
                     and hashlib.sha256(payload.read_bytes()).hexdigest() == item["sha256"], filename)

@@ -133,7 +133,7 @@ export const storageProvidersAPI = {
   probe: (id: string) => api<void>(`/api/runtime/storage/providers/${encodeURIComponent(id)}/probe`, { method: 'POST', body: {} }),
   activate: (id: string) => api<StorageProviderStatus>(`/api/runtime/storage/providers/${encodeURIComponent(id)}/activate`, { method: 'POST', body: {} }),
 }
-export type RecordingQuery = { q?: string; state?: string; adapter?: string; resource_type?: string; started_after?: string; started_before?: string; has_gaps?: string; integrity?: string; tag?: string; sort?: string; limit?: number; cursor?: string }
+export type RecordingQuery = { q?: string; state?: string; adapter?: string; resource_type?: string; started_after?: string; started_before?: string; has_gaps?: string; integrity?: string; tag?: string; sort?: string; limit?: number; cursor?: string; channel?: string; broadcast?: string }
 export type PreviewQuery = { sampling: 'uniform' | 'recent' | 'nearest'; limit: number; time_seconds?: number }
 function encodeRef(ref: ResourceRef) { return btoa(unescape(encodeURIComponent(JSON.stringify(ref)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') }
 export const recordingsAPI = {

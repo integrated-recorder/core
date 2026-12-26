@@ -41,6 +41,7 @@ type Store struct {
 	mu   sync.Mutex
 
 	tags             map[string][]string
+	sources          map[string]*sourceDocument
 	recordingEvents  map[string][]RecordingEvent
 	forgetting       map[string]bool
 	disabledAdapters map[string]struct{}
@@ -72,7 +73,7 @@ func Open(root string) (*Store, error) {
 	if err := ensurePrivateDir(managementRoot); err != nil {
 		return nil, fmt.Errorf("prepare management directory: %w", err)
 	}
-	for _, name := range []string{"recordings", "recording-events", filepath.Join("diagnostics", "recordings")} {
+	for _, name := range []string{sourceDirectory, "recordings", "recording-events", filepath.Join("diagnostics", "recordings")} {
 		if err := ensurePrivateDir(filepath.Join(managementRoot, name)); err != nil {
 			return nil, fmt.Errorf("prepare management %s directory: %w", name, err)
 		}
@@ -86,7 +87,7 @@ func Open(root string) (*Store, error) {
 	if err := syncDirectory(abs); err != nil {
 		return nil, fmt.Errorf("sync data directory: %w", err)
 	}
-	for _, dir := range []string{managementRoot, filepath.Join(managementRoot, "recordings"), filepath.Join(managementRoot, "recording-events"), filepath.Join(managementRoot, "deletions")} {
+	for _, dir := range []string{managementRoot, filepath.Join(managementRoot, sourceDirectory), filepath.Join(managementRoot, "recordings"), filepath.Join(managementRoot, "recording-events"), filepath.Join(managementRoot, "deletions")} {
 		if err := cleanupAtomicTemps(dir); err != nil {
 			return nil, fmt.Errorf("clean management temporary files: %w", err)
 		}
@@ -251,6 +252,10 @@ func (s *Store) recoverPendingDeletions() error {
 }
 
 func (s *Store) removeRecordingProjections(id string) error {
+	if err := removeThroughTombstone(s.sourcePath(id), id+"-source"); err != nil {
+		return err
+	}
+	delete(s.sources, id)
 	if err := removeThroughTombstone(s.recordingPath(id), id+"-tags"); err != nil {
 		return err
 	}

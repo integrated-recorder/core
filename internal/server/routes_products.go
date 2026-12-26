@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,7 @@ import (
 	"github.com/integrated-recorder/core/internal/recorderengine"
 	"github.com/integrated-recorder/core/internal/recordquery"
 	"github.com/integrated-recorder/core/internal/replication"
+	"github.com/integrated-recorder/core/internal/sourceinfo"
 	"github.com/integrated-recorder/core/internal/storage"
 )
 
@@ -59,6 +61,7 @@ var (
 func (s *Server) registerProductRoutes() {
 	s.registerDerivativeRoutes()
 	s.mux.HandleFunc("GET /api/v2/recordings", s.recordingsQuery)
+	s.mux.HandleFunc("GET /api/v2/channels", s.channelsQuery)
 	s.mux.HandleFunc("GET /api/dashboard", s.dashboard)
 	s.mux.HandleFunc("GET /api/system/storage", s.systemStorage)
 	s.mux.HandleFunc("GET /api/storage/pools", s.storagePools)
@@ -897,7 +900,7 @@ func (s *Server) reportReadModelFailure(recordingID, component, category string)
 		}
 	}
 	switch component {
-	case "archive_size", "tags", "statistics_projection":
+	case "archive_size", "tags", "source", "statistics_projection":
 	default:
 		component = "other"
 	}
@@ -937,6 +940,17 @@ func (s *Server) recordingDetail(ctx context.Context, recording *domain.Recordin
 	return response, nil
 }
 
+func recordingPartialErrors(tags, source bool) []string {
+	var partial []string
+	if tags {
+		partial = append(partial, "tags")
+	}
+	if source {
+		partial = append(partial, "source")
+	}
+	return partial
+}
+
 func (s *Server) recordingsQuery(w http.ResponseWriter, r *http.Request) {
 	query, err := recordquery.ParseQuery(r.URL.Query())
 	if err != nil {
@@ -947,28 +961,32 @@ func (s *Server) recordingsQuery(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "recording manager is unavailable")
 		return
 	}
-	recordings, err := listManagementSummaries(r.Context(), s.manager)
-	if errors.Is(err, acquire.ErrListLimit) {
-		writeError(w, http.StatusServiceUnavailable, "recording summary index exceeds supported bounds")
-		return
-	}
+	_, increasingIDs := s.manager.(recordingManagementPager)
+	selection, err := recordquery.NewSelection(query, increasingIDs)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "recording summaries are temporarily unavailable")
+		writeError(w, http.StatusBadRequest, "invalid recording query")
 		return
 	}
-	items := make([]recordquery.Item, 0, len(recordings))
-	byID := make(map[string]*domain.Recording, len(recordings))
+	byID := make(map[string]*domain.Recording, query.Limit+1)
 	includeSearchMetadata := query.Q != "" || query.Tag != ""
-	tagsPartial := false
-	for _, listed := range recordings {
+	sourceFilter := query.Q != "" || query.Channel != "" || query.Broadcast != ""
+	var tagsPartial, sourcePartial bool
+	var scanErr error
+	err = visitManagementSummaries(r.Context(), s.manager, func(listed *domain.Recording) {
+		if scanErr != nil {
+			return
+		}
 		if listed == nil || listed.ID == "" {
-			writeError(w, http.StatusServiceUnavailable, "recording summary metadata is invalid")
+			scanErr = errInvalidRecordingReadModel
 			return
 		}
 		item, itemErr := s.recordingQueryBaseItem(r.Context(), listed, includeSearchMetadata)
 		if itemErr != nil {
-			writeError(w, http.StatusServiceUnavailable, "recording summary metadata is invalid")
+			scanErr = itemErr
 			return
+		}
+		if sourceFilter && !s.recordingSource(listed, &item) {
+			sourcePartial = true
 		}
 		if includeSearchMetadata {
 			for _, unavailable := range item.UnavailableFields {
@@ -978,23 +996,53 @@ func (s *Server) recordingsQuery(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		items = append(items, item)
-		byID[listed.ID] = listed
+		kept, evicted, offerErr := selection.Offer(&item)
+		if offerErr != nil {
+			scanErr = offerErr
+			return
+		}
+		if evicted != "" {
+			delete(byID, evicted)
+		}
+		if kept {
+			byID[item.ID] = listed
+		}
+	})
+	if errors.Is(err, acquire.ErrListLimit) {
+		writeError(w, http.StatusServiceUnavailable, "recording summary index exceeds supported bounds")
+		return
 	}
-	page, err := recordquery.Page(items, query)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "recording summaries are temporarily unavailable")
+		return
+	}
+	if scanErr != nil {
+		writeError(w, http.StatusServiceUnavailable, "recording summary metadata is invalid")
+		return
+	}
+	page, err := selection.Finish()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid recording query")
 		return
 	}
+	principal, authenticated := authn.PrincipalFromContext(r.Context())
+	allowWatchLinks := authenticated && s.watches != nil && authn.HasPermission(principal, authn.PermissionWatchRead)
 	for index := range page.Items {
+		if allowWatchLinks {
+			page.Items[index].WatchID = s.watches.OriginID(page.Items[index].ID)
+		}
 		if recording := byID[page.Items[index].ID]; recording != nil {
 			s.enrichRecordingQueryItem(recording, &page.Items[index], includeSearchMetadata)
+			if !sourceFilter {
+				s.recordingSource(recording, &page.Items[index])
+			}
 		}
 	}
-	if tagsPartial {
+	if tagsPartial || sourcePartial {
+		partial := recordingPartialErrors(tagsPartial, sourcePartial)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"items": page.Items, "next_cursor": page.NextCursor, "total": page.Total,
-			"partial_errors": []string{"tags"}, "total_is_partial": true,
+			"partial_errors": partial, "total_is_partial": true,
 		})
 		return
 	}
@@ -1006,12 +1054,13 @@ func (s *Server) systemStorage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "storage statistics are unavailable")
 		return
 	}
-	recordings, err := listManagementSummaries(r.Context(), s.manager)
+	statsAccumulator := s.newManagementStorageStatsAccumulator()
+	err := visitManagementSummaries(r.Context(), s.manager, statsAccumulator.Add)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "recording summaries are temporarily unavailable")
 		return
 	}
-	stats, unavailable := s.managementStorageStats(recordings)
+	stats, unavailable := statsAccumulator.Result()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"archive_root":               "recordings/",
 		"filesystem_total_bytes":     stats.FilesystemTotalBytes,
@@ -1071,36 +1120,26 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "dashboard data is unavailable")
 		return
 	}
-	items, err := listManagementSummaries(r.Context(), s.manager)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "recording summaries are temporarily unavailable")
-		return
-	}
-	stats, unavailable := s.managementStorageStats(items)
 	now := time.Now().UTC()
 	cutoff := now.Add(-24 * time.Hour)
 	result := dashboardResponse{
-		CapacityKnown:   stats.CapacityKnown,
-		RecordingsTotal: len(items), ArchiveBytes: stats.RecordingBytes, ArchiveBytesKnown: false,
-		CanonicalPayloadBytes: stats.CanonicalPayloadBytes, StatisticsStatus: stats.Status, UnavailableFields: unavailable,
-		FilesystemTotalBytes: stats.FilesystemTotalBytes, FilesystemFreeBytes: stats.FilesystemAvailableBytes,
-		FilesystemUsedBytes: stats.FilesystemUsedBytes,
-		Integrity:           map[string]int{"verified": 0, "degraded": 0, "failed": 0, "unknown": 0, "verifying": 0},
-		Adapters:            map[string]int{"total": 0, "ready": 0, "unavailable": 0, "failed": 0, "rejected": 0},
-		ExportAvailable:     s.derivatives != nil && s.derivatives.Available(),
-		RecentRecordings:    []recordingSummary{}, ActiveRecordingItems: []recordingSummary{},
+		ArchiveBytesKnown: false,
+		Integrity:         map[string]int{"verified": 0, "degraded": 0, "failed": 0, "unknown": 0, "verifying": 0},
+		Adapters:          map[string]int{"total": 0, "ready": 0, "unavailable": 0, "failed": 0, "rejected": 0},
+		ExportAvailable:   s.derivatives != nil && s.derivatives.Available(),
+		RecentRecordings:  []recordingSummary{}, ActiveRecordingItems: []recordingSummary{},
 	}
-	if s.watches != nil {
+	principal, authenticated := authn.PrincipalFromContext(r.Context())
+	if s.watches != nil && authenticated && authn.HasPermission(principal, authn.PermissionWatchRead) {
 		result.Watches = s.watches.Summary()
 	}
-	for _, item := range items {
-		result.SegmentsTotal += item.SegmentCount()
-		result.GapsTotal += recordingGapCount(item)
+	statsAccumulator := s.newManagementStorageStatsAccumulator()
+	var recent, active []*domain.Recording
+	err := visitManagementSummaries(r.Context(), s.manager, func(item *domain.Recording) {
+		statsAccumulator.Add(item)
 		if item.State == domain.StateRecording {
 			result.ActiveRecordingsCount++
-			if len(result.ActiveRecordingItems) < 10 {
-				result.ActiveRecordingItems = append(result.ActiveRecordingItems, s.recordingSummary(item))
-			}
+			active = retainNewestRecording(active, item, 10)
 		}
 		if item.StoppedAt != nil && !item.StoppedAt.Before(cutoff) {
 			if item.State == domain.StateCompleted {
@@ -1115,9 +1154,38 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 			status = string(storage.IntegrityUnknown)
 		}
 		result.Integrity[status]++
+		recent = retainNewestRecording(recent, item, 10)
+	})
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "recording summaries are temporarily unavailable")
+		return
 	}
-	for i := 0; i < len(items) && i < 10; i++ {
-		result.RecentRecordings = append(result.RecentRecordings, s.recordingSummary(items[i]))
+	stats, unavailable := statsAccumulator.Result()
+	result.CapacityKnown = stats.CapacityKnown
+	result.RecordingsTotal = stats.RecordingCount
+	result.SegmentsTotal = stats.SegmentCount
+	result.GapsTotal = stats.GapCount
+	result.ArchiveBytes = stats.RecordingBytes
+	result.CanonicalPayloadBytes = stats.CanonicalPayloadBytes
+	result.StatisticsStatus = stats.Status
+	result.UnavailableFields = unavailable
+	result.FilesystemTotalBytes = stats.FilesystemTotalBytes
+	result.FilesystemFreeBytes = stats.FilesystemAvailableBytes
+	result.FilesystemUsedBytes = stats.FilesystemUsedBytes
+	// Resolve only the two bounded sets shown to recording readers. Watch-only
+	// summaries and unclassified recordings keep their previous representation.
+	dashboardItem := func(recording *domain.Recording) recordingSummary {
+		item := s.recordingSummary(recording)
+		if s.products != nil && recording.AdapterID != "" {
+			item.Source, _ = s.products.RecordingSource(recording.ID, recording.AdapterID)
+		}
+		return item
+	}
+	for _, recording := range recent {
+		result.RecentRecordings = append(result.RecentRecordings, dashboardItem(recording))
+	}
+	for _, recording := range active {
+		result.ActiveRecordingItems = append(result.ActiveRecordingItems, dashboardItem(recording))
 	}
 	if s.adapters != nil {
 		for _, adapter := range s.adapters.List() {
@@ -1138,76 +1206,107 @@ type managementStorageStats struct {
 	RecordingBytesKnown   bool   `json:"recordings_bytes_known"`
 }
 
-func (s *Server) managementStorageStats(recordings []*domain.Recording) (managementStorageStats, []string) {
-	result := managementStorageStats{Status: "partial"}
-	missing := []string{"recording_archive_bytes"}
-	capacityUnavailable := true
-	if s.storage != nil {
-		capacity, err := s.storage.StorageCapacityStats()
-		if err == nil && capacity.CapacityKnown {
-			result.CapacityKnown = true
-			result.FilesystemTotalBytes = capacity.FilesystemTotalBytes
-			result.FilesystemUsedBytes = capacity.FilesystemUsedBytes
-			result.FilesystemAvailableBytes = capacity.FilesystemAvailableBytes
-			capacityUnavailable = false
-		}
+type managementStorageStatsAccumulator struct {
+	server  *Server
+	result  managementStorageStats
+	missing []string
+}
+
+func (s *Server) newManagementStorageStatsAccumulator() *managementStorageStatsAccumulator {
+	return &managementStorageStatsAccumulator{
+		server:  s,
+		result:  managementStorageStats{Status: "partial"},
+		missing: []string{"recording_archive_bytes"},
 	}
-	if capacityUnavailable {
-		missing = append(missing, "filesystem_capacity")
+}
+
+func (a *managementStorageStatsAccumulator) Add(recording *domain.Recording) {
+	if recording == nil {
+		a.result.Status = "partial"
+		return
 	}
-	for _, recording := range recordings {
-		if recording == nil {
-			result.Status = "partial"
-			continue
+	addInt := func(value *int, amount int, field string) {
+		if amount < 0 || *value > int(^uint(0)>>1)-amount {
+			a.result.Status = "partial"
+			a.missing = appendUnique(a.missing, field)
+			return
 		}
-		result.RecordingCount++
-		segments := recording.SegmentCount()
-		if segments > 0 && result.SegmentCount > int(^uint(0)>>1)-segments {
-			result.Status = "partial"
-			missing = appendUnique(missing, "segment_count")
+		*value += amount
+	}
+	addUintFromSummary := func(value *int, amount uint64, field string) {
+		maxInt := uint64(^uint(0) >> 1)
+		if amount > maxInt-uint64(*value) {
+			a.result.Status = "partial"
+			a.missing = appendUnique(a.missing, field)
+			return
+		}
+		*value += int(amount)
+	}
+	addInt(&a.result.RecordingCount, 1, "recording_count")
+	addInt(&a.result.SegmentCount, recording.SegmentCount(), "segment_count")
+	if recording.FormatVersion == storage.ShardedArchiveFormatVersion && recording.ShardedArchive != nil {
+		addUintFromSummary(&a.result.InitSegmentCount, recording.ShardedArchive.InitCount, "init_segment_count")
+		addUintFromSummary(&a.result.ManifestCount, recording.ShardedArchive.ManifestSnapshotCount, "manifest_count")
+		if recording.ShardedArchive.PayloadBytes <= ^uint64(0)-a.result.CanonicalPayloadBytes {
+			a.result.CanonicalPayloadBytes += recording.ShardedArchive.PayloadBytes
 		} else {
-			result.SegmentCount += segments
+			a.result.Status = "partial"
+			a.missing = appendUnique(a.missing, "canonical_payload_bytes")
 		}
-		if recording.FormatVersion == storage.ShardedArchiveFormatVersion && recording.ShardedArchive != nil {
-			if recording.ShardedArchive.InitCount <= uint64(^uint(0)>>1)-uint64(result.InitSegmentCount) {
-				result.InitSegmentCount += int(recording.ShardedArchive.InitCount)
-			} else {
-				result.Status = "partial"
-				missing = appendUnique(missing, "init_segment_count")
-			}
-			if recording.ShardedArchive.ManifestSnapshotCount <= uint64(^uint(0)>>1)-uint64(result.ManifestCount) {
-				result.ManifestCount += int(recording.ShardedArchive.ManifestSnapshotCount)
-			} else {
-				result.Status = "partial"
-				missing = appendUnique(missing, "manifest_count")
-			}
-			if recording.ShardedArchive.PayloadBytes <= ^uint64(0)-result.CanonicalPayloadBytes {
-				result.CanonicalPayloadBytes += recording.ShardedArchive.PayloadBytes
-			} else {
-				result.Status = "partial"
-				missing = appendUnique(missing, "canonical_payload_bytes")
-			}
-			maxInt := uint64(^uint(0) >> 1)
-			if recording.ShardedArchive.GapCount <= maxInt-uint64(result.GapCount) {
-				result.GapCount += int(recording.ShardedArchive.GapCount)
-			} else {
-				result.Status = "partial"
-				missing = appendUnique(missing, "gap_count")
-			}
+		addUintFromSummary(&a.result.GapCount, recording.ShardedArchive.GapCount, "gap_count")
+		return
+	}
+	for _, track := range recording.Tracks {
+		if track == nil {
+			a.result.Status = "partial"
+			a.missing = appendUnique(a.missing, "recording_counts")
 			continue
 		}
-		for _, track := range recording.Tracks {
-			if track == nil {
-				result.Status = "partial"
-				missing = appendUnique(missing, "recording_counts")
-				continue
-			}
-			result.InitSegmentCount += len(track.InitSegments)
-		}
-		result.ManifestCount += len(recording.Snapshots)
-		result.GapCount += len(recording.Gaps)
+		addInt(&a.result.InitSegmentCount, len(track.InitSegments), "init_segment_count")
 	}
-	return result, missing
+	addInt(&a.result.ManifestCount, len(recording.Snapshots), "manifest_count")
+	addInt(&a.result.GapCount, len(recording.Gaps), "gap_count")
+}
+
+func (a *managementStorageStatsAccumulator) Result() (managementStorageStats, []string) {
+	if a.server.storage != nil {
+		capacity, err := a.server.storage.StorageCapacityStats()
+		if err == nil && capacity.CapacityKnown {
+			a.result.CapacityKnown = true
+			a.result.FilesystemTotalBytes = capacity.FilesystemTotalBytes
+			a.result.FilesystemUsedBytes = capacity.FilesystemUsedBytes
+			a.result.FilesystemAvailableBytes = capacity.FilesystemAvailableBytes
+		}
+	}
+	if !a.result.CapacityKnown {
+		a.missing = appendUnique(a.missing, "filesystem_capacity")
+	}
+	return a.result, a.missing
+}
+
+// The two dashboard lists are capped at ten items. Keep them sorted while
+// streaming pages in ID order instead of retaining every recording summary.
+func retainNewestRecording(current []*domain.Recording, recording *domain.Recording, limit int) []*domain.Recording {
+	position := 0
+	for position < len(current) && !recordingNewer(recording, current[position]) {
+		position++
+	}
+	if position >= limit {
+		return current
+	}
+	if len(current) < limit {
+		current = append(current, nil)
+	}
+	copy(current[position+1:], current[position:])
+	current[position] = recording
+	return current
+}
+
+func recordingNewer(a, b *domain.Recording) bool {
+	if !a.StartedAt.Equal(b.StartedAt) {
+		return a.StartedAt.After(b.StartedAt)
+	}
+	return a.ID < b.ID
 }
 
 func recordingGapCount(recording *domain.Recording) int {
@@ -1679,7 +1778,7 @@ func (s *Server) globalSearch(w http.ResponseWriter, r *http.Request) {
 	lower := strings.ToLower(query)
 	results := make([]map[string]any, 0, limit)
 	resources := make(map[string]map[string]any)
-	tagsPartial := false
+	tagsPartial, sourcePartial := false, false
 	add := func(item map[string]any) bool {
 		if len(results) >= limit {
 			return false
@@ -1709,7 +1808,15 @@ func (s *Server) globalSearch(w http.ResponseWriter, r *http.Request) {
 		if recording.Adapter != nil {
 			adapterName = recording.Adapter.Name
 		}
-		blob := strings.ToLower(strings.Join(append([]string{recording.ID, recording.Title, recording.AdapterID, adapterName, resourceID}, tags...), " "))
+		var public recordquery.Item
+		if !s.recordingSource(recording, &public) {
+			sourcePartial = true
+		}
+		fields := []string{recording.ID, recording.Title, recording.AdapterID, adapterName, resourceID}
+		if src := public.Source; src != nil {
+			fields = append(fields, src.ChannelID, src.ChannelName, src.Title, src.Category)
+		}
+		blob := strings.ToLower(strings.Join(append(fields, tags...), " "))
 		if strings.Contains(blob, lower) {
 			if !add(map[string]any{"type": "recording", "id": recording.ID, "title": recording.Title, "state": recording.State, "adapter_id": recording.AdapterID, "resource_type": resourceType, "resource_id": resourceID}) {
 				break
@@ -1783,8 +1890,8 @@ func (s *Server) globalSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response := map[string]any{"results": results}
-	if tagsPartial {
-		response["partial_errors"] = []string{"tags"}
+	if tagsPartial || sourcePartial {
+		response["partial_errors"] = recordingPartialErrors(tagsPartial, sourcePartial)
 	}
 	writeJSON(w, http.StatusOK, response)
 }
@@ -1933,9 +2040,37 @@ func (s *Server) recordingEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 type recordingMetadataResponse struct {
-	Current   *domain.MetadataRevision  `json:"current,omitempty"`
-	Items     []domain.MetadataRevision `json:"items"`
-	Truncated bool                      `json:"truncated"`
+	Current           *domain.MetadataRevision  `json:"current,omitempty"`
+	Items             []domain.MetadataRevision `json:"items"`
+	Truncated         bool                      `json:"truncated"`
+	Source            *sourceinfo.Source        `json:"source,omitempty"`
+	SourceUnavailable bool                      `json:"source_unavailable,omitempty"`
+}
+
+// Keep validating the entire history, but only rotate the retained tail once.
+// Shifting a full window on every observed change is costly on long broadcasts.
+type metadataWindow struct {
+	items     []domain.MetadataRevision
+	next      int
+	truncated bool
+}
+
+func (m *metadataWindow) add(revision domain.MetadataRevision) error {
+	if len(m.items) < metadataTimelineAPILimit {
+		m.items = append(m.items, revision)
+	} else {
+		m.items[m.next] = revision
+		m.next = (m.next + 1) % metadataTimelineAPILimit
+		m.truncated = true
+	}
+	return nil
+}
+
+func (m *metadataWindow) ordered() []domain.MetadataRevision {
+	if m.next == 0 {
+		return m.items
+	}
+	return slices.Concat(m.items[m.next:], m.items[:m.next])
 }
 
 func (s *Server) recordingMetadataGet(w http.ResponseWriter, r *http.Request) {
@@ -1948,42 +2083,31 @@ func (s *Server) recordingMetadataGet(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, err)
 		return
 	}
-	items := make([]domain.MetadataRevision, 0, min(metadataTimelineAPILimit, len(recording.MetadataTimeline)))
-	truncated := recording.MetadataTimelineTruncated
-	var current *domain.MetadataRevision
+	response := recordingMetadataResponse{Truncated: recording.MetadataTimelineTruncated}
 	if recording.FormatVersion == storage.ShardedArchiveFormatVersion {
 		if s.storage == nil {
 			writeError(w, http.StatusServiceUnavailable, "recording metadata history is unavailable")
 			return
 		}
-		err = s.storage.IterateShardedMetadata(r.Context(), id, func(revision domain.MetadataRevision) error {
-			latest := revision
-			current = &latest
-			if len(items) == metadataTimelineAPILimit {
-				copy(items, items[1:])
-				items = items[:len(items)-1]
-				truncated = true
-			}
-			items = append(items, revision)
-			return nil
-		})
-		if err != nil {
+		tail := metadataWindow{items: []domain.MetadataRevision{}}
+		if err := s.storage.IterateShardedMetadata(r.Context(), id, tail.add); err != nil {
 			writeStorageError(w, err)
 			return
 		}
+		response.Items = tail.ordered()
+		response.Truncated = response.Truncated || tail.truncated
 	} else {
-		items = append(items, recording.MetadataTimeline...)
-		if len(items) > metadataTimelineAPILimit {
-			items = items[len(items)-metadataTimelineAPILimit:]
-			truncated = true
-		}
-		if len(recording.MetadataTimeline) > 0 {
-			latest := recording.MetadataTimeline[len(recording.MetadataTimeline)-1]
-			current = &latest
-		}
+		start := max(0, len(recording.MetadataTimeline)-metadataTimelineAPILimit)
+		response.Items = append([]domain.MetadataRevision{}, recording.MetadataTimeline[start:]...)
+		response.Truncated = response.Truncated || start > 0
 	}
-	response := recordingMetadataResponse{Items: items, Truncated: truncated}
-	response.Current = current
+	if n := len(response.Items); n != 0 {
+		response.Current = &response.Items[n-1]
+	}
+	if s.products != nil && recording.AdapterID != "" {
+		response.Source, err = s.products.RecordingSource(id, recording.AdapterID)
+		response.SourceUnavailable = err != nil
+	}
 	writeJSON(w, http.StatusOK, response)
 }
 

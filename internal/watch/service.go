@@ -17,6 +17,7 @@ import (
 	"github.com/integrated-recorder/core/internal/adapterhost"
 	"github.com/integrated-recorder/core/internal/adapterproto"
 	"github.com/integrated-recorder/core/internal/domain"
+	"github.com/integrated-recorder/core/internal/sourceinfo"
 	"github.com/integrated-recorder/core/internal/storage"
 )
 
@@ -371,6 +372,17 @@ func (s *Service) Delete(id string) error {
 }
 
 func (s *Service) Events(id string, limit int) ([]Event, error) { return s.store.Events(id, limit) }
+
+// OriginID reports the retained monitoring definition that created a recording.
+// It never reads stored input, credentials, or a raw adapter session.
+func (s *Service) OriginID(recordingID string) string {
+	relation, err := s.store.Relation(recordingID)
+	if err != nil {
+		return ""
+	}
+	return relation.WatchID
+}
+
 func (s *Service) Relations(id string, limit int) ([]RecordingRelation, error) {
 	return s.store.RelationsForWatch(id, limit)
 }
@@ -866,9 +878,13 @@ func (s *Service) live(ctx context.Context, def Definition, runtime Runtime, sec
 	if err != nil {
 		return s.failed(def, runtime, "adapter_unavailable", false)
 	}
+	public, hasSource := sourceinfo.Read(media.Metadata)
 	title := def.Title
 	if title == "" {
 		title = result.Title
+	}
+	if title == "" {
+		title = public.Title
 	}
 	if err := ctx.Err(); err != nil {
 		s.clearPendingStart(def.ID, pendingID)
@@ -913,6 +929,14 @@ func (s *Service) live(ctx context.Context, def Definition, runtime Runtime, sec
 	}
 	s.mu.Unlock()
 	recording, err := s.manager.StartResolvedWithID(ctx, pendingID, def.AdapterID, *media, def.Resource, title, &provenance)
+	if err == nil && recording != nil && hasSource && s.options.RecordSource != nil {
+		session := ""
+		if media.SessionRef != "" {
+			session = recording.SourceSessionID
+		}
+		// A projection failure cannot turn a successful start into a retry.
+		_ = s.options.RecordSource(recording.ID, def.AdapterID, public.Source(def.AdapterID, session))
+	}
 	s.mu.Lock()
 	if err != nil {
 		_ = s.store.DeleteRelation(pendingID)

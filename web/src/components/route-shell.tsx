@@ -1,13 +1,25 @@
-import { Suspense } from 'react'
-import { Outlet, useRouterState } from '@tanstack/react-router'
+import { Suspense, useState } from 'react'
+import { DraftContext, type SourceDraft } from '@/lib/source-draft'
+import { Navigate, Outlet, useRouterState } from '@tanstack/react-router'
+import { useQuery } from '@tanstack/react-query'
+import { sessionQuery } from '@/api/queries'
 import { AppShell } from '@/components/layout/app-shell'
 import { Button } from '@/components/ui/button'
 import { useI18n } from '@/i18n/provider'
 
+function RecorderShell() {
+  const [draft, setDraft] = useState<SourceDraft>()
+  const { data: session } = useQuery(sessionQuery)
+  if (session?.auth_enabled && !session.authenticated) return <Navigate to="/login" />
+  return <DraftContext.Provider value={{ draft, setDraft }}><AppShell /></DraftContext.Provider>
+}
+
 export function RootComponent() {
-  const pathname = useRouterState({ select: state => state.location.pathname })
+  // The address changes before the previous outlet has been replaced. Switch
+  // shells with the matched page so we never remount a private page at /login.
+  const pathname = useRouterState({ select: state => state.matches.at(-1)?.routeId })
   const { t } = useI18n()
-  return <Suspense fallback={<div className="grid min-h-screen place-items-center bg-background p-6 text-sm text-muted-foreground" role="status">{t('common.loading')}</div>}>{pathname === '/login' || pathname === '/setup' ? <Outlet /> : <AppShell />}</Suspense>
+  return <Suspense fallback={<div className="grid min-h-screen place-items-center bg-background p-6 text-sm text-muted-foreground" role="status">{t('common.loading')}</div>}>{pathname === '/login' || pathname === '/setup' ? <Outlet /> : <RecorderShell />}</Suspense>
 }
 
 export function RootError({ reset }: { reset: () => void }) {

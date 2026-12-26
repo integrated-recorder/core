@@ -1,7 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { authAPI } from '@/api'
-import { qk, userPreferencesQuery } from '@/api/queries'
+import { installationQuery, qk, sessionQuery, userPreferencesQuery } from '@/api/queries'
 import { applyResolvedTheme, resolveTheme, type ThemePreference } from '@/lib/theme'
 import { configureFormatPreferences } from '@/lib/formatting'
 import { resolveLocale, translate, type LocalePreference, type ResolvedLocale, type TranslationKey, type TranslationValues } from './catalog'
@@ -34,8 +33,11 @@ const I18nContext = createContext<I18nContextValue>(fallback)
 export function I18nProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
   const [preferences, setPreferences] = useState<UserPreferences>(defaults)
-  const session = useQuery({ queryKey: ['auth', 'session'], queryFn: authAPI.session, staleTime: 10_000, retry: false })
-  const saved = useQuery({ ...userPreferencesQuery, enabled: session.data?.authenticated === true })
+  const session = useQuery(sessionQuery)
+  // The router and wizard own this query. An authenticated bootstrap
+  // session cannot use account APIs until the installation is ready.
+  const installation = useQuery({ ...installationQuery, enabled: false })
+  const saved = useQuery({ ...userPreferencesQuery, enabled: session.data?.authenticated === true && installation.data?.state === 'ready' })
   useEffect(() => {
     if (session.data?.authenticated === false) {
       setPreferences(defaults)

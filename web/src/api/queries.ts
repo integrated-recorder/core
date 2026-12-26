@@ -1,4 +1,5 @@
 import { queryOptions } from '@tanstack/react-query'
+import { retryQuery } from './client'
 import { accountAPI, adaptersAPI, authAPI, dashboardAPI, derivativeAPI, globalIdentityAPI, integrityAPI, peerSessionsAPI, pluginsAPI, productAPI, recordingsAPI, replicaLeasesAPI, runtimeUpdateAPI, setupAPI, storageAPI, userPreferencesAPI, watchesAPI, workflowsAPI, type PreviewQuery, type RecordingQuery, type StorageMetricWindow } from './index'
 
 export const qk = {
@@ -40,14 +41,18 @@ export const globalIdentitySessionQuery = queryOptions({ queryKey: qk.globalIden
 export const nodeIdentityQuery = queryOptions({ queryKey: qk.nodeIdentity, queryFn: globalIdentityAPI.nodeStatus, staleTime: 0, retry: false })
 export const peerSessionsQuery = queryOptions({ queryKey: qk.peerSessions, queryFn: peerSessionsAPI.list, staleTime: 0, retry: false, refetchInterval: 5_000, refetchIntervalInBackground: false })
 export const replicaLeasesQuery = queryOptions({ queryKey: qk.replicaLeases, queryFn: replicaLeasesAPI.list, staleTime: 0, retry: false, refetchInterval: 15_000, refetchIntervalInBackground: false })
-export const sessionQuery = queryOptions({ queryKey: qk.session, queryFn: authAPI.session, retry: false, staleTime: 10_000 })
+export const sessionQuery = queryOptions({ queryKey: qk.session, queryFn: () => authAPI.session(), retry: false, staleTime: 10_000, refetchOnWindowFocus: 'always' })
 export const userPreferencesQuery = queryOptions({ queryKey: qk.userPreferences, queryFn: () => userPreferencesAPI.get(), staleTime: 60_000, retry: false })
 export const installationQuery = queryOptions({
   queryKey: qk.installation, queryFn: setupAPI.status, retry: false, staleTime: 0,
   refetchInterval: query => query.state.data?.state === 'ready' ? false : 5_000,
   refetchIntervalInBackground: false,
 })
-export const runtimeUpdateQuery = queryOptions({ queryKey: qk.runtimeUpdate, queryFn: () => runtimeUpdateAPI.status(), staleTime: 5_000, refetchInterval: 15_000, refetchIntervalInBackground: false })
+export const runtimeUpdateQuery = queryOptions({
+  queryKey: qk.runtimeUpdate, queryFn: () => runtimeUpdateAPI.status(), staleTime: 5_000,
+  refetchInterval: query => !query.state.error || retryQuery(0, query.state.error) ? 15_000 : false,
+  refetchIntervalInBackground: false,
+})
 export const adaptersQuery = queryOptions({ queryKey: qk.adapters, queryFn: adaptersAPI.list, staleTime: 15_000, refetchInterval: 20_000, refetchIntervalInBackground: false })
 export const pluginsQuery = queryOptions({ queryKey: qk.plugins, queryFn: pluginsAPI.status, staleTime: 15_000, refetchInterval: 30_000, refetchIntervalInBackground: false })
 export const dashboardQuery = queryOptions({ queryKey: qk.dashboard, queryFn: dashboardAPI.get, staleTime: 10_000, refetchInterval: 15_000, refetchIntervalInBackground: false })

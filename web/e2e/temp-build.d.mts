@@ -9,3 +9,5 @@ export function cleanupStaleBuildDirs(
   parent?: string,
   options?: { now?: number; isAlive?: (pid: number) => boolean },
 ): number
+export function isolatedViteBuildArgs(outputDir: string): string[]
+export function copyWorkspaceForBuild(sourceRoot: string, destination: string, buildRoot: string, options?: { includeWebE2E?: boolean }): string

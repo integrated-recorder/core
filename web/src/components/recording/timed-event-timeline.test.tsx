@@ -1,5 +1,6 @@
+import { readyQueryClient } from '@/test/ready-query-client'
 import { fireEvent, render, screen } from '@testing-library/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { authAPI, userPreferencesAPI } from '@/api'
 import { I18nProvider } from '@/i18n/provider'
@@ -8,7 +9,7 @@ import { TimedEventTimeline } from './timed-event-timeline'
 function renderTimeline(props: Partial<Parameters<typeof TimedEventTimeline>[0]> = {}) {
   vi.spyOn(authAPI, 'session').mockResolvedValue({ auth_enabled: true, authenticated: true, needs_bootstrap: false })
   vi.spyOn(userPreferencesAPI, 'get').mockResolvedValue({ locale: 'en-US', theme: 'system', timezone: 'system' })
-  return render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><I18nProvider><TimedEventTimeline items={[]} loading={false} retry={() => undefined} live={false} currentTime={0} hasMore={false} loadingMore={false} loadMore={() => undefined} onSeek={() => undefined} exportHref="/export" {...props} /></I18nProvider></QueryClientProvider>)
+  return render(<QueryClientProvider client={readyQueryClient()}><I18nProvider><TimedEventTimeline items={[]} loading={false} retry={() => undefined} live={false} currentTime={0} hasMore={false} loadingMore={false} loadMore={() => undefined} onSeek={() => undefined} exportHref="/export" {...props} /></I18nProvider></QueryClientProvider>)
 }
 
 afterEach(() => vi.restoreAllMocks())

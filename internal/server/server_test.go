@@ -430,6 +430,13 @@ func TestWorkflowAPIResourceChallengePersistenceAndEphemeralAnswers(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Both continuations start real workers. Wait for their terminal state
+	// before TempDir removes the recordings they are still writing.
+	defer func() {
+		if err := manager.Close(context.Background()); err != nil {
+			t.Errorf("close workflow recordings: %v", err)
+		}
+	}()
 	previews, err := preview.Open(root, store, manager.List, filepath.Join(root, "ffmpeg-unavailable"))
 	if err != nil {
 		t.Fatal(err)

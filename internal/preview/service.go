@@ -48,19 +48,34 @@ type taskKey struct {
 }
 
 type task struct {
+	position     int
 	key          taskKey
 	recording    *domain.Recording
 	segmentStart float64
 }
 
 type activeTask struct {
-	cancel context.CancelFunc
+	cancel     context.CancelFunc
+	projection *pendingProjection
+}
+
+// Retain at most one position per queued/active decoder. If the recording
+// falls out of the timeline LRU, pin just this segment's most recent timing.
+// This avoids either publishing obsolete data or starving queued work when
+// there are more recordings than resident timelines.
+type pendingProjection struct {
+	position int
+	segment  timelineFingerprint
+	trackID  string
+	start    float64
 }
 
 type timelineCache struct {
 	segments []timelineFingerprint
 	total    float64
 	starts   []float64
+	trackID  string
+	revision uint64
 }
 
 type timelineFingerprint struct {
@@ -102,7 +117,7 @@ type Service struct {
 	timelines      map[string]timelineCache
 	timelineAccess map[string]uint64
 	timelineClock  uint64
-	queued         map[taskKey]struct{}
+	queued         map[taskKey]*pendingProjection
 	active         map[taskKey]activeTask
 	deleted        map[string]bool
 	changed        chan struct{}
@@ -159,7 +174,7 @@ func OpenWithGet(root string, store *storage.Store, list RecordingList, get Reco
 		root: absRoot, previewRoot: previewRoot, policyRoot: policyRoot,
 		store: store, list: list, get: get, ffmpegPath: resolved,
 		queue: make(chan task, previewQueueCapacity), ctx: ctx, cancel: cancel,
-		policies: map[string]Policy{}, indexes: map[string]*Index{}, dirtyIndexes: map[string]int{}, indexAccess: map[string]uint64{}, indexChecked: map[string]bool{}, scanCursor: map[string]int{}, timelines: map[string]timelineCache{}, timelineAccess: map[string]uint64{}, queued: map[taskKey]struct{}{},
+		policies: map[string]Policy{}, indexes: map[string]*Index{}, dirtyIndexes: map[string]int{}, indexAccess: map[string]uint64{}, indexChecked: map[string]bool{}, scanCursor: map[string]int{}, timelines: map[string]timelineCache{}, timelineAccess: map[string]uint64{}, queued: map[taskKey]*pendingProjection{},
 		active: map[taskKey]activeTask{}, deleted: map[string]bool{}, changed: make(chan struct{}),
 	}
 	if err := s.loadPolicies(); err != nil {
@@ -634,7 +649,9 @@ func (s *Service) Reconcile() error {
 			s.mu.Unlock()
 			continue
 		}
-		starts, timelineChanged := s.timelineStartsAndRevisionLocked(id, segments)
+		firstIndexCheck := !s.indexChecked[id]
+		_, hadTimeline := s.timelines[id]
+		starts, timelineChanged := s.timelineStartsAtRevisionLocked(id, recording.TimelineRevision, track.ID, segments)
 		if timelineChanged {
 			// A previous cursor refers to the former order. Rescan from the
 			// beginning after a revision so repaired/prefixed segments are not
@@ -645,8 +662,10 @@ func (s *Service) Reconcile() error {
 		if !s.indexChecked[id] && s.recoverReadyFramesLocked(id, recording, track, segments) {
 			indexChanged = true
 		}
-		if s.refreshFrameTimingsLocked(id, segments, starts) {
-			indexChanged = true
+		if firstIndexCheck || !hadTimeline || timelineChanged {
+			if s.refreshFrameTimingsLocked(id, track.ID, segments, starts) {
+				indexChanged = true
+			}
 		}
 		if indexChanged {
 			if err := s.persistIndexLocked(id, idx); err != nil {
@@ -724,13 +743,13 @@ func (s *Service) enqueueLocked(id string, recording *domain.Recording, segments
 	}
 	// Each queue item retains only the bounded decoder window. A queue full of
 	// long-running recordings must not pin a full deep copy of every archive.
-	item := task{key: key, recording: boundedRecordingSnapshot(recording, segments, position, segmentStart), segmentStart: segmentStart}
+	item := task{key: key, position: position, recording: boundedRecordingSnapshot(recording, segments, position, segmentStart), segmentStart: segmentStart}
 	if item.recording == nil {
 		return false
 	}
 	select {
 	case s.queue <- item:
-		s.queued[key] = struct{}{}
+		s.queued[key] = &pendingProjection{position: position}
 		return true
 	default:
 		return false
@@ -738,7 +757,7 @@ func (s *Service) enqueueLocked(id string, recording *domain.Recording, segments
 }
 
 func boundedRecordingSnapshot(recording *domain.Recording, segments []domain.Segment, position int, segmentStart float64) *domain.Recording {
-	if recording == nil || position < 0 || position >= len(segments) {
+	if recording == nil || position < 0 || position >= len(segments) || segments[position].ArchiveOrdinal == 0 || math.IsNaN(segmentStart) || math.IsInf(segmentStart, 0) || segmentStart < 0 {
 		return nil
 	}
 	originalTrack := primaryTrack(recording)
@@ -746,7 +765,7 @@ func boundedRecordingSnapshot(recording *domain.Recording, segments []domain.Seg
 		return nil
 	}
 	target := segments[position]
-	attempts, err := buildContextAttemptsAtStart(recording, originalTrack, segments, target.ArchiveOrdinal, segmentStart)
+	attempts, err := buildContextAttemptsAtPosition(originalTrack, segments, position)
 	var window []domain.Segment
 	if err != nil || len(attempts) == 0 {
 		window = []domain.Segment{target}
@@ -786,6 +805,7 @@ func (s *Service) worker() {
 
 func (s *Service) runTask(item task) {
 	s.mu.Lock()
+	projection := s.queued[item.key]
 	delete(s.queued, item.key)
 	if s.closed || s.deleted[item.key.recordingID] || s.policies[item.key.recordingID].Mode != ModeSegment {
 		s.notifyLocked()
@@ -814,7 +834,7 @@ func (s *Service) runTask(item task) {
 		}
 	}
 	workCtx, cancel := context.WithTimeout(s.ctx, previewTimeout)
-	s.active[item.key] = activeTask{cancel: cancel}
+	s.active[item.key] = activeTask{cancel: cancel, projection: projection}
 	s.notifyLocked()
 	s.mu.Unlock()
 
@@ -822,10 +842,11 @@ func (s *Service) runTask(item task) {
 	cancel()
 
 	s.mu.Lock()
-	delete(s.active, item.key)
 	if !s.deleted[item.key.recordingID] && !s.closed && s.policies[item.key.recordingID].Mode == ModeSegment {
 		idx = s.indexLocked(item.key.recordingID)
-		if idx != nil && code == "" {
+		// A late prefix/repair can move a frame while the decoder is running.
+		// The steady-state pass no longer scans every frame, so align it now.
+		if idx != nil && code == "" && s.currentFrameLocked(item.key.recordingID, item.position, &frame) {
 			if err := s.publishFrameLocked(item.key.recordingID, frame); err == nil {
 				frame.imageData = nil
 				idx.Items = upsertFrame(idx.Items, frame)
@@ -843,6 +864,7 @@ func (s *Service) runTask(item task) {
 			_ = s.markIndexDirtyLocked(item.key.recordingID, failurePermanent)
 		}
 	}
+	delete(s.active, item.key)
 	if item.recording.State != domain.StateRecording && !s.recordingHasTasksLocked(item.key.recordingID) && s.dirtyIndexes[item.key.recordingID] > 0 {
 		_ = s.flushIndexLocked(item.key.recordingID)
 	}
@@ -886,6 +908,10 @@ func (s *Service) timelineStartsLocked(id string, segments []domain.Segment) []f
 // a middle repair, a changed duration, or a changed playback ordinal invalidates
 // the affected suffix (and insertion/reordering naturally invalidates it all).
 func (s *Service) timelineStartsAndRevisionLocked(id string, segments []domain.Segment) ([]float64, bool) {
+	return s.timelineStartsAtRevisionLocked(id, 0, "", segments)
+}
+
+func (s *Service) timelineStartsAtRevisionLocked(id string, revision uint64, trackID string, segments []domain.Segment) ([]float64, bool) {
 	cache, exists := s.timelines[id]
 	if exists {
 		s.touchTimelineLocked(id)
@@ -895,11 +921,18 @@ func (s *Service) timelineStartsAndRevisionLocked(id string, segments []domain.S
 		}
 		s.touchTimelineLocked(id)
 	}
+	// A nonzero timeline revision is the persisted identity of the complete
+	// playback projection. Reuse its immutable starts without rebuilding and
+	// comparing every segment on each periodic reconciliation. Legacy roots
+	// with revision zero continue through content comparison below.
+	if exists && revision != 0 && cache.revision == revision && cache.trackID == trackID && len(cache.starts) == len(segments) {
+		return cache.starts, false
+	}
 	fingerprints := make([]timelineFingerprint, len(segments))
 	for i, segment := range segments {
 		fingerprints[i] = fingerprintTimelineSegment(segment)
 	}
-	validPrefix := exists && len(cache.segments) <= len(fingerprints)
+	validPrefix := exists && cache.trackID == trackID && len(cache.segments) <= len(fingerprints)
 	if validPrefix {
 		for i := range cache.segments {
 			if cache.segments[i] != fingerprints[i] {
@@ -910,7 +943,7 @@ func (s *Service) timelineStartsAndRevisionLocked(id string, segments []domain.S
 	}
 	revised := exists && !validPrefix
 	if !validPrefix {
-		cache = timelineCache{starts: make([]float64, 0, len(segments))}
+		cache = timelineCache{starts: make([]float64, 0, len(segments)), trackID: trackID}
 		cache.segments = make([]timelineFingerprint, 0, len(segments))
 	}
 	for i := len(cache.segments); i < len(segments); i++ {
@@ -921,6 +954,8 @@ func (s *Service) timelineStartsAndRevisionLocked(id string, segments []domain.S
 			cache.total += segment.Duration
 		}
 	}
+	cache.trackID = trackID
+	cache.revision = revision
 	s.timelines[id] = cache
 	return cache.starts, revised
 }
@@ -938,43 +973,75 @@ func fingerprintTimelineSegment(segment domain.Segment) timelineFingerprint {
 	}
 }
 
+// A prefix repair may move the segment. The normal case needs only the
+// decoder's constant-time position hint.
+func (cache *timelineCache) positionOf(ordinal uint64, hint int) int {
+	if hint >= 0 && hint < len(cache.segments) && cache.segments[hint].archiveOrdinal == ordinal {
+		return hint
+	}
+	for i := range cache.segments {
+		if cache.segments[i].archiveOrdinal == ordinal {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *Service) currentFrameLocked(id string, position int, frame *Frame) bool {
+	if cache, ok := s.timelines[id]; ok {
+		pos := cache.positionOf(frame.ArchiveOrdinal, position)
+		if pos < 0 || cache.segments[pos].sha256 != frame.SegmentSHA256 {
+			return false
+		}
+		retimeFrame(frame, cache.trackID, cache.segments[pos], cache.starts[pos])
+		return true
+	}
+	pinned := s.active[taskKey{recordingID: id, ordinal: frame.ArchiveOrdinal}].projection
+	if pinned == nil || pinned.position < 0 || pinned.segment.archiveOrdinal != frame.ArchiveOrdinal || pinned.segment.sha256 != frame.SegmentSHA256 {
+		return false
+	}
+	retimeFrame(frame, pinned.trackID, pinned.segment, pinned.start)
+	return true
+}
+
+func retimeFrame(frame *Frame, track string, segment timelineFingerprint, start float64) bool {
+	offset := frame.FrameTimeSeconds - frame.SegmentStartSeconds
+	if offset < 0 || math.IsNaN(offset) || math.IsInf(offset, 0) {
+		offset = 0
+	}
+	frameTime := start + offset
+	duration := math.Float64frombits(segment.durationBits)
+	if frame.TrackID == track && frame.SegmentStartSeconds == start && frame.FrameTimeSeconds == frameTime &&
+		frame.SegmentDurationSeconds == duration && frame.SourceEpoch == segment.sourceEpoch && frame.Sequence == segment.sequence {
+		return false
+	}
+	frame.TrackID, frame.SegmentStartSeconds, frame.FrameTimeSeconds = track, start, frameTime
+	frame.SegmentDurationSeconds, frame.SourceEpoch, frame.Sequence = duration, segment.sourceEpoch, segment.sequence
+	return true
+}
+
 // refreshFrameTimingsLocked updates only disposable timeline metadata. Frame
 // JPEGs remain keyed by ArchiveOrdinal and are not regenerated merely because
 // an earlier segment was discovered or repaired.
-func (s *Service) refreshFrameTimingsLocked(id string, segments []domain.Segment, starts []float64) bool {
+func (s *Service) refreshFrameTimingsLocked(id, trackID string, segments []domain.Segment, starts []float64) bool {
 	idx := s.indexLocked(id)
 	if idx == nil {
 		return false
 	}
-	segmentByOrdinal := make(map[uint64]domain.Segment, len(segments))
-	startByOrdinal := make(map[uint64]float64, len(segments))
-	for index, segment := range segments {
-		if segment.ArchiveOrdinal != 0 {
-			segmentByOrdinal[segment.ArchiveOrdinal] = segment
-			if index < len(starts) {
-				startByOrdinal[segment.ArchiveOrdinal] = starts[index]
-			}
+	if len(idx.Items) == 0 {
+		return false
+	}
+	positions := make(map[uint64]int, len(segments))
+	for i := range segments {
+		if ordinal := segments[i].ArchiveOrdinal; ordinal != 0 && i < len(starts) {
+			positions[ordinal] = i
 		}
 	}
 	changed := false
 	for i := range idx.Items {
 		frame := &idx.Items[i]
-		segment, ok := segmentByOrdinal[frame.ArchiveOrdinal]
-		if !ok || segment.SHA256 != frame.SegmentSHA256 {
-			continue
-		}
-		start := startByOrdinal[frame.ArchiveOrdinal]
-		offset := frame.FrameTimeSeconds - frame.SegmentStartSeconds
-		if offset < 0 || math.IsNaN(offset) || math.IsInf(offset, 0) {
-			offset = 0
-		}
-		frameTime := start + offset
-		if frame.SegmentStartSeconds != start || frame.FrameTimeSeconds != frameTime || frame.SegmentDurationSeconds != segment.Duration || frame.SourceEpoch != segment.SourceEpoch || frame.Sequence != segment.Sequence {
-			frame.SegmentStartSeconds = start
-			frame.FrameTimeSeconds = frameTime
-			frame.SegmentDurationSeconds = segment.Duration
-			frame.SourceEpoch = segment.SourceEpoch
-			frame.Sequence = segment.Sequence
+		pos, ok := positions[frame.ArchiveOrdinal]
+		if ok && segments[pos].SHA256 == frame.SegmentSHA256 && retimeFrame(frame, trackID, fingerprintTimelineSegment(segments[pos]), starts[pos]) {
 			changed = true
 		}
 	}
@@ -1004,6 +1071,24 @@ func (s *Service) evictTimelineLocked() {
 	}
 	if victim == "" {
 		return
+	}
+	cache := s.timelines[victim]
+	pin := func(key taskKey, projection *pendingProjection) {
+		if key.recordingID != victim || projection == nil {
+			return
+		}
+		projection.position = cache.positionOf(key.ordinal, projection.position)
+		if projection.position >= 0 {
+			projection.segment = cache.segments[projection.position]
+			projection.trackID = cache.trackID
+			projection.start = cache.starts[projection.position]
+		}
+	}
+	for key, pending := range s.queued {
+		pin(key, pending)
+	}
+	for key, active := range s.active {
+		pin(key, active.projection)
 	}
 	delete(s.timelines, victim)
 	delete(s.timelineAccess, victim)

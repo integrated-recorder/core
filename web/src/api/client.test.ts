@@ -1,6 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api, invalidateCSRFToken, setCSRFToken } from './client'
+import { api, APIError, invalidateCSRFToken, retryQuery, setCSRFToken } from './client'
 import { peerArchivesAPI, recordingsAPI, replicaImportsAPI } from './index'
+
+describe('query retry policy', () => {
+  it.each([400, 401, 403, 404, 409, 422, 429, 501])('does not repeat an unchanged request on HTTP %i', status => {
+    expect(retryQuery(0, new APIError(status, 'fixture'))).toBe(false)
+  })
+  it.each([0, 408, 500, 502, 503, 504])('retries a transient error once (%i)', status => {
+    const failure = new APIError(status, 'fixture')
+    expect(retryQuery(0, failure)).toBe(true)
+    expect(retryQuery(1, failure)).toBe(false)
+  })
+})
 
 describe('API CSRF token scope', () => {
   afterEach(() => { invalidateCSRFToken(); vi.unstubAllGlobals() })

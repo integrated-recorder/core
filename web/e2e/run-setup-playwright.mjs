@@ -1,21 +1,23 @@
 /* global AbortSignal, console, fetch */
 import { createServer } from 'node:net'
 import { spawn, spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, renameSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { clearInterval, setInterval } from 'node:timers'
 import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
+import { cleanupBuildDir, copyWorkspaceForBuild, createBuildDir, isolatedViteBuildArgs } from './temp-build.mjs'
 
 const e2eDir = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(e2eDir, '..')
 const repositoryRoot = resolve(webDir, '..')
 const tempBase = existsSync('/private/tmp') ? '/private/tmp' : process.env.TMPDIR || '/tmp'
-const root = mkdtempSync(join(tempBase, `ir-setup-e2e-${process.pid}-`))
+const root = createBuildDir(tempBase)
 const dataDir = join(root, 'data')
 const binDir = join(root, 'bin')
 const bundleDir = join(root, 'initial')
+const sourceCopyDir = join(root, 'go-source')
 const adapterDir = join(root, 'adapters')
 const bundledAdapterDir = join(root, 'bundled-adapters')
 const bundledStorageDir = join(root, 'bundled-storage')
@@ -64,7 +66,11 @@ function run(command, args, options = {}) {
 }
 
 function build() {
-  run('npm', ['run', 'build'], { cwd: webDir, timeout: 3 * 60_000 })
+  run('npm', isolatedViteBuildArgs(bundleDir), { cwd: webDir, timeout: 3 * 60_000 })
+  copyWorkspaceForBuild(repositoryRoot, sourceCopyDir, root)
+  const privateUI = join(sourceCopyDir, 'internal', 'server', 'static', 'ui')
+  mkdirSync(privateUI, { recursive: true, mode: 0o700 })
+  cpSync(bundleDir, privateUI, { recursive: true, force: true })
   const moduleCache = join(root, 'go-module-cache')
   const moduleCacheSource = spawnSync('go', ['env', 'GOMODCACHE'], { cwd: repositoryRoot, encoding: 'utf8' }).stdout.trim()
   if (moduleCacheSource && existsSync(moduleCacheSource)) cpSync(moduleCacheSource, moduleCache, { recursive: true })
@@ -82,7 +88,7 @@ function build() {
   const output = (name, packagePath, extra = '') => {
     const path = join(binDir, name)
     const flags = [...infoFlags, extra].filter(Boolean).join(' ')
-    run('go', ['build', '-trimpath', '-o', path, '-ldflags', flags, packagePath], { env: goBuildEnv, timeout: 5 * 60_000 })
+    run('go', ['build', '-trimpath', '-o', path, '-ldflags', flags, packagePath], { cwd: sourceCopyDir, env: goBuildEnv, timeout: 5 * 60_000 })
     chmodSync(path, 0o700)
     return path
   }
@@ -326,7 +332,7 @@ async function cleanup() {
     console.error('Runtime Host left product child processes running after graceful shutdown; remaining processes were force-cleaned.')
     process.exitCode = 1
   }
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch { /* isolated temp cleanup is best effort */ }
+  cleanupBuildDir(root, tempBase)
 }
 
 process.on('SIGINT', () => { process.exitCode = 130; void cleanup().finally(() => process.exit()) })

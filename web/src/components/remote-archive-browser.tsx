@@ -838,12 +838,19 @@ export function RemoteArchiveBrowser() {
   }
 
   const restoredArchives = restoredCopiesQuery.data?.pages.flatMap(page => page.restored_archives) ?? []
-  const restoredCopiesSection = <Card className="mb-4">
+  const emptyRestores = restoredCopiesQuery.isSuccess && restoredArchives.length === 0 && !restoredCopiesQuery.hasNextPage
+  const restoredCopiesSection = emptyRestores
+    ? <details className="mb-4 rounded-lg border border-border bg-card px-4 py-3">
+        <summary className="cursor-pointer text-sm font-medium">
+          {t('identity.restoredArchivesTitle')} <span className="ml-1 text-xs font-normal text-muted-foreground">{t('identity.restoredArchivesEmpty')}</span>
+        </summary>
+        <p className="mt-2 text-xs text-muted-foreground">{t('identity.restoredArchivesHelp')}</p>
+      </details>
+    : <Card className="mb-4">
     <CardHeader><CardTitle>{t('identity.restoredArchivesTitle')}</CardTitle><p className="text-xs text-muted-foreground">{t('identity.restoredArchivesHelp')}</p></CardHeader>
     <CardContent className="space-y-3">
       {restoredCopiesQuery.isLoading && <p role="status" className="text-sm text-muted-foreground">{t('common.loading')}</p>}
       {restoredCopiesQuery.error && <p role="alert" className="text-sm text-destructive">{errorMessage(restoredCopiesQuery.error)}</p>}
-      {!restoredCopiesQuery.isLoading && !restoredCopiesQuery.error && restoredArchives.length === 0 && <p className="text-sm text-muted-foreground">{t('identity.restoredArchivesEmpty')}</p>}
       {restoredArchives.filter(copy => copy.read_only === true).map(copy => <div key={`${copy.archive_id}:${copy.snapshot_id}`} className="space-y-1 rounded-md border border-border p-3 text-xs">
         <p className="font-medium">{t('identity.restoredArchiveReadOnly')}</p>
         <p className="break-all">{t('identity.restoredArchiveID')}: <span className="font-mono">{copy.archive_id}</span></p>

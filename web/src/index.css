@@ -35,3 +35,24 @@ a { color: inherit; text-decoration: none; }
 .live-preview-fade-in { animation: live-preview-in 320ms ease-out both; }
 .live-preview-fade-out { animation: live-preview-out 320ms ease-out both; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }
+
+/* The dashboard archive shares a row with storage on wide screens. Size its
+   rows against the card so long titles remain usable in either layout. */
+.recent-recordings { container: recent / inline-size; }
+@container recent (max-width: 39rem) {
+  .recent-recordings table, .recent-recordings tbody { display: block; }
+  .recent-recordings thead { @apply sr-only; }
+  .recent-recordings tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+    gap: .5rem;
+    align-items: center;
+    padding: .75rem 0;
+  }
+  .recent-recordings td { @apply min-w-0 p-0 text-left text-xs; }
+  .recent-recordings .recent-title { grid-column: 1 / -1; grid-row: 1; }
+  .recent-recordings .recent-source { grid-column: 1; grid-row: 2; }
+  .recent-recordings .recent-state { grid-column: 2; grid-row: 2; }
+  .recent-recordings :is(.recent-state, td:last-child) { text-align: right; }
+  .recent-recordings .recent-count-label { @apply inline text-muted-foreground; }
+}

@@ -38,10 +38,12 @@ func primaryTrack(recording *domain.Recording) *domain.Track {
 	return nil
 }
 
+// orderedSegments returns a read-only view. Most snapshots are already in
+// playback order; only a reordered snapshot needs a private sorted copy.
 func orderedSegments(input []domain.Segment) []domain.Segment {
-	segments := append([]domain.Segment(nil), input...)
-	sort.SliceStable(segments, func(i, j int) bool {
-		a, b := segments[i], segments[j]
+	segments := input
+	less := func(i, j int) bool {
+		a, b := &segments[i], &segments[j]
 		if a.TimelineOrdinal != 0 || b.TimelineOrdinal != 0 {
 			aPosition := playbackPosition(a)
 			bPosition := playbackPosition(b)
@@ -69,7 +71,11 @@ func orderedSegments(input []domain.Segment) []domain.Segment {
 			return a.Sequence < b.Sequence
 		}
 		return a.ID < b.ID
-	})
+	}
+	if !sort.SliceIsSorted(segments, less) {
+		segments = append([]domain.Segment(nil), input...)
+		sort.SliceStable(segments, less)
+	}
 	return segments
 }
 
@@ -142,6 +148,12 @@ func buildContextAttemptsAtStart(recording *domain.Recording, track *domain.Trac
 	if targetIndex < 0 {
 		return nil, ErrNotFound
 	}
+	return buildContextAttemptsAtPosition(track, segments, targetIndex)
+}
+
+// The reconciliation cursor already identified the exact segment. Reuse it
+// instead of verifying the full archive order again for every queued frame.
+func buildContextAttemptsAtPosition(track *domain.Track, segments []domain.Segment, targetIndex int) ([]decodeAttempt, error) {
 	target := segments[targetIndex]
 	if !validDuration(target.Duration) || target.PayloadSize <= 0 || target.PayloadSize > maxContextBytes {
 		return nil, ErrInvalid
@@ -213,7 +225,7 @@ func segmentIndexByArchiveOrdinal(segments []domain.Segment, ordinal uint64) int
 	return -1
 }
 
-func playbackPosition(segment domain.Segment) uint64 {
+func playbackPosition(segment *domain.Segment) uint64 {
 	if segment.TimelineOrdinal != 0 {
 		return segment.TimelineOrdinal
 	}

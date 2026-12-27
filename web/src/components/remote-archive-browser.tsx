@@ -204,6 +204,11 @@ export function RemoteArchiveBrowser() {
   const peerRecoveryScopeRef = useRef<PlaybackBookmark | null>(null)
   const trackStartRef = useRef(0)
   const trackPlayerRef = useRef<((track: string, position: number) => void) | null>(null)
+  // Authorization reveals the player below the form. Bring it into view
+  // once per explicit unlock, never on capability polls or peer reconnects.
+  useEffect(() => {
+    if (playbackPlan) videoRef.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [playbackPlan])
   const headRequestRef = useRef(0)
   const queryClient = useQueryClient()
   const capabilities = useQuery({
@@ -654,12 +659,7 @@ export function RemoteArchiveBrowser() {
       bookmark.ownerSubjectID === scope.ownerSubjectID && bookmark.archiveID === scope.archiveID &&
       bookmark.grantHash === scope.grantHash && bookmark.snapshotID === scope.snapshotID &&
       bookmark.keyEpoch === scope.keyEpoch && plan.tracks.includes(bookmark.track) ? bookmark : null
-    const failPlayback = () => {
-      clearPlayback()
-      setPlaybackMessage('')
-      setPlaybackError(t('identity.remotePlaybackFailed'))
-    }
-    const playTrack = (track: string, position: number, primeFromStart = false) => {
+    const playTrack = (track: string, position: number) => {
       assertCurrentAttempt()
       if (playbackScopeRef.current !== scope || dekRef.current !== dek || !plan.tracks.includes(track)) return
       const previous = hlsRef.current
@@ -668,41 +668,18 @@ export function RemoteArchiveBrowser() {
       if (playlistURLRef.current) URL.revokeObjectURL(playlistURLRef.current)
       playlistURLRef.current = URL.createObjectURL(new Blob([plan.playlist(track)], { type: 'application/vnd.apple.mpegurl' }))
       const hls = new HlsModule({
-        enableWorker: true, lowLatencyMode: false, maxBufferLength: 20, startPosition: primeFromStart ? 0 : position,
+        enableWorker: true, lowLatencyMode: false, maxBufferLength: 20, startPosition: position,
         fLoader: createPeerArchiveFragmentLoader(loadObject),
       })
       hlsRef.current = hls
       trackStartRef.current = position
       setTrackID(track)
       hls.on(HlsModule.Events.ERROR, (_event, data) => {
-        if (data.fatal && hlsRef.current === hls) failPlayback()
+        if (!data.fatal || hlsRef.current !== hls) return
+        clearPlayback()
+        setPlaybackMessage('')
+        setPlaybackError(t('identity.remotePlaybackFailed'))
       })
-      if (position > 0) {
-        // WebKit can reject a fresh MediaSource containing only the tail of a
-        // VOD during its first seek. Prime once at zero, then seek normally.
-        const pending = new AbortController()
-        const finish = () => pending.abort()
-        const options = { signal: pending.signal }
-        hls.once(HlsModule.Events.DESTROYING, finish)
-        video.addEventListener('seeked', finish, options)
-        video.addEventListener('playing', finish, options)
-        video.addEventListener('error', () => {
-          if (hlsRef.current !== hls || video.error?.code !== 4 || !video.seeking ||
-              Math.abs(video.currentTime - position) > 0.05) return
-          finish()
-          if (primeFromStart) return failPlayback()
-          try { playTrack(track, position, true) } catch { failPlayback() }
-        }, options)
-        if (primeFromStart) {
-          video.addEventListener('loadeddata', () => {
-            if (hlsRef.current !== hls || video.seeking || video.currentTime !== 0) return
-            try {
-              assertCurrentAttempt()
-              video.currentTime = position
-            } catch { failPlayback() }
-          }, { ...options, once: true })
-        }
-      }
       hls.attachMedia(video)
       if (hlsRef.current === hls) hls.loadSource(playlistURLRef.current)
     }
@@ -966,7 +943,7 @@ export function RemoteArchiveBrowser() {
           </div>}
           {playbackMessage && <p role="status" className="text-xs text-muted-foreground">{playbackMessage}</p>}
           {playbackError && <p role="alert" className="text-sm text-destructive">{playbackError}</p>}
-      <video ref={videoRef} controls playsInline hidden={!playbackPlan} className="aspect-video w-full rounded-md bg-black" />
+      <video ref={videoRef} controls playsInline preload="auto" hidden={!playbackPlan} className="aspect-video w-full rounded-md bg-black" />
         </div>
       </>}
       {restoredCopy && <div className="rounded-md border border-border bg-muted/30 p-3 text-xs" role="status">

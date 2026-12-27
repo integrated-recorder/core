@@ -47,8 +47,7 @@ const players = vi.hoisted(() => [] as { startPosition?: number; fatal: () => vo
 
 vi.mock('hls.js', () => ({
   default: class MockHls {
-    static Events = { ERROR: 'error', DESTROYING: 'destroying' }
-    private cleanup?: () => void
+    static Events = { ERROR: 'error' }
     static isSupported() { return true }
     attachMedia() {}
     constructor(readonly options: { startPosition?: number }) {}
@@ -56,10 +55,7 @@ vi.mock('hls.js', () => ({
       players.push({ startPosition: this.options.startPosition, fatal: () => handler('error', { fatal: true }) })
     }
     loadSource() {}
-    once(name: string, handler: () => void) {
-      if (name === 'destroying') this.cleanup = handler
-    }
-    destroy() { this.cleanup?.() }
+    destroy() {}
   },
 }))
 
@@ -612,13 +608,18 @@ describe('remote archive browser', () => {
     const client = renderBrowser()
     fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
     await screen.findByText('스냅샷 5 · 객체 1개')
+    const video = document.querySelector('video')!
+    const reveal = vi.fn()
+    video.scrollIntoView = reveal
     const authenticate = async () => {
       fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
       fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
       await screen.findByText('확인된 키 Epoch: 7')
     }
+    expect(reveal).not.toHaveBeenCalled()
     await authenticate()
-    const video = document.querySelector('video')!
+    expect(video).toHaveAttribute('preload', 'auto')
+    expect(reveal).toHaveBeenCalledTimes(1)
     video.currentTime = 1.25
     fireEvent.change(screen.getByLabelText('트랙'), { target: { value: 'alternate' } })
     await waitFor(() => expect(players).toHaveLength(2))
@@ -632,63 +633,18 @@ describe('remote archive browser', () => {
     client.setQueryData(['peerArchives', 'capabilities'], capabilities())
     expect(await screen.findByRole('status')).toHaveTextContent('Recorder 연결이 복구됐습니다.')
     expect(players).toHaveLength(2)
+    expect(reveal).toHaveBeenCalledTimes(1)
     const fresh = new Uint8Array(32).fill(8)
     vi.mocked(openArchiveDEK).mockResolvedValueOnce(fresh)
     await authenticate()
     expect(screen.getByLabelText('트랙')).toHaveValue('alternate')
+    expect(reveal).toHaveBeenCalledTimes(2)
     expect(players[2]?.startPosition).toBe(expected)
     act(() => players[1]!.fatal())
     expect(fresh[0]).toBe(8)
     act(() => players[2]!.fatal())
     expect(fresh.every(byte => byte === 0)).toBe(true)
     expect(screen.queryByText('확인된 키 Epoch: 7')).not.toBeInTheDocument()
-  })
-
-  it.each(['retry', 'revoked', 'settled', 'revoked-before-seek'])('bounds WebKit initial seek recovery to the authorized track (%s)', async scenario => {
-    const dek = new Uint8Array(32).fill(7)
-    prepareRestoreBrowser(dek)
-    vi.mocked(createPeerPlaybackPlan).mockReturnValueOnce({ tracks: ['main', 'alternate'], objects: new Map(), playlist: () => '#EXTM3U' })
-    const client = renderBrowser()
-    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
-    await screen.findByText('스냅샷 5 · 객체 1개')
-    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
-    fireEvent.click(screen.getByRole('button', { name: '복호화 재생' }))
-    await screen.findByText('확인된 키 Epoch: 7')
-    const video = document.querySelector('video')!
-    video.currentTime = 2.25
-    fireEvent.change(screen.getByLabelText('트랙'), { target: { value: 'alternate' } })
-    expect(players[1]?.startPosition).toBe(2.25)
-    const revoke = () => client.setQueryData(['peerArchives', 'capabilities'], { ...capabilities(), capabilities: [] })
-    if (scenario === 'revoked') revoke()
-    if (scenario === 'settled') fireEvent.seeked(video)
-    Object.defineProperties(video, {
-      seeking: { configurable: true, value: true },
-      error: { configurable: true, value: { code: 4 } },
-    })
-    fireEvent.error(video)
-    if (scenario === 'settled' || scenario === 'revoked') {
-      expect(players).toHaveLength(2)
-      if (scenario === 'revoked') expect(dek.every(byte => byte === 0)).toBe(true)
-      return
-    }
-    expect(players).toHaveLength(3)
-    expect(players[2].startPosition).toBe(0)
-    expect(screen.getByLabelText('트랙')).toHaveValue('alternate')
-    if (scenario === 'revoked-before-seek') revoke()
-    Object.defineProperties(video, { seeking: { value: false }, error: { value: null } })
-    video.currentTime = 0
-    fireEvent.loadedData(video)
-    if (scenario === 'revoked-before-seek') {
-      expect(video.currentTime).toBe(0)
-      expect(dek.every(byte => byte === 0)).toBe(true)
-      return
-    }
-    expect(video.currentTime).toBe(2.25)
-    expect(dek[0]).toBe(7)
-    Object.defineProperties(video, { seeking: { value: true }, error: { value: { code: 4 } } })
-    fireEvent.error(video)
-    expect(players).toHaveLength(3)
-    expect(dek.every(byte => byte === 0)).toBe(true)
   })
 
   it('discards the position if a grant disappears while waiting for reauthorization', async () => {

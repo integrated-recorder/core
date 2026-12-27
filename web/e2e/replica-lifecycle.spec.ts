@@ -814,7 +814,9 @@ test(transferScenario ? 'real capture → replication → renewal → encrypted 
         const events: string[] = []
         const sample = (name: string) => {
           const ranges = Array.from({ length: v.buffered.length }, (_, i) => [v.buffered.start(i), v.buffered.end(i)])
-          events.push(`${name} t=${v.currentTime} ready=${v.readyState} seeking=${v.seeking} ended=${v.ended} paused=${v.paused} error=${v.error?.code ?? 0} buffered=${JSON.stringify(ranges)}`)
+          const rect = v.getBoundingClientRect()
+          const visible = Math.max(0, Math.min(innerHeight, rect.bottom) - Math.max(0, rect.top))
+          events.push(`${name} t=${v.currentTime} ready=${v.readyState} seeking=${v.seeking} ended=${v.ended} paused=${v.paused} error=${v.error?.code ?? 0} buffered=${JSON.stringify(ranges)} visible=${Math.round(visible)}/${Math.round(rect.height)}`)
           if (events.length > 32) events.shift()
         }
         const controller = new AbortController()
@@ -840,6 +842,7 @@ test(transferScenario ? 'real capture → replication → renewal → encrypted 
       expect(renewedEnvelope.status()).toBe(200)
       await expect(video).toBeVisible()
       try {
+        await expect(video).toBeInViewport({ ratio: 0.5 })
         await expect.poll(() => video.evaluate(element => {
           const media = element as HTMLVideoElement
           return !media.seeking && !media.error && media.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && Math.abs(media.currentTime - 2.25) < 0.15

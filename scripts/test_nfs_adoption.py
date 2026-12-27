@@ -191,14 +191,10 @@ class Adoption(unittest.TestCase):
                 os.environ.get("RUNNER_OS") == "Linux" and
                 os.environ.get("GITHUB_REPOSITORY") == "integrated-recorder/core" and
                 os.environ.get("GITHUB_REF") in ("refs/heads/feat/v0.2-nfs-adoption", "refs/heads/feat/v0.2-m0-foundation",
-                                                "refs/heads/main", "refs/tags/v0.2.4"),
+                                                "refs/heads/main", "refs/tags/v0.2.5"),
                 "requires disposable Linux acceptance workflow")
-        # Keep coverage of the older named volume on the development branch.
-        # The release and its published installer must upgrade the preceding stable Host.
-        if os.environ["GITHUB_REF"] == "refs/tags/v0.2.4":
-            prior, prior_sha = "v0.2.3", "6eb8a412bf5ed82f2af6745d8d757c1438351870"
-        else:
-            prior, prior_sha = "v0.2.2", "153673bc994c9b85e14c579391168bde4e2a505b"
+        # Both the candidate and published installer must upgrade the preceding stable Host.
+        prior, prior_sha = "v0.2.4", "f2cb82654360214e08b3b9279df22c5d41cfe4dc"
         sha = os.environ["GITHUB_SHA"]
         require(re.fullmatch(r"[0-9a-f]{40}", sha), "invalid candidate SHA")
         root = Path(os.environ["IR_NFS_ADOPTION_ROOT"])
@@ -272,16 +268,16 @@ class Adoption(unittest.TestCase):
                 print(f"Official Core {prior} archive on Docker NFSv3 volume, hashed files", len(original_hashes), flush=True)
                 image = "ir-nfs-adoption:" + sha
                 published = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
-                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.4")
+                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.5")
                 if published:
                     # After publication require real release resolution and the
                     # installer-produced image. Never fall back to a local tag.
                     fixtures.docker(["network", "disconnect", network, baseline])
                     install.install(install.cli_parser().parse_args([
-                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.4",
+                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.5",
                     ]))
                     current = install.load_metadata(app / "deployment.json")
-                    require(current["release"]["tag"] == "v0.2.4" and current["release"]["commit"] == sha
+                    require(current["release"]["tag"] == "v0.2.5" and current["release"]["commit"] == sha
                             and current["release"]["manifest_identity_checked"] is True
                             and current["recordings_volume"] == nfs_volume and current["state_volume"] == state_volume
                             and not (app / "deployment.pending.json").exists(), "published upgrade identity")
@@ -296,7 +292,7 @@ class Adoption(unittest.TestCase):
                     require(hashes(archive) == original_hashes, "published upgrade changed archive bytes")
                     verify_capture(port, viewer, captures[0])
                     fixtures.check_upgrade_vod(self, port, viewer)
-                    print(f"Official {prior} to published v0.2.4 installer PASS", sha, image, flush=True)
+                    print(f"Official {prior} to published v0.2.5 installer PASS", sha, image, flush=True)
                 # Use loopback in this disposable VM so the direct provider
                 # can reach the same kernel server without exposing it.
                 install.run(install.compose_command(app / "compose.yaml", "stop", "archiver"))
@@ -325,7 +321,7 @@ class Adoption(unittest.TestCase):
                     wait_ready(port)
                     env[:] = [v for v in env if not v.startswith(("IR_IMAGE_BUNDLE_UPGRADE_", "IR_UPGRADE_BUNDLED_"))]
                     host = api(port, owner, "/api/runtime/update")["host"]
-                    require(host["version"] == "0.2.4" and host["commit"] == sha, "candidate identity")
+                    require(host["version"] == "0.2.5" and host["commit"] == sha, "candidate identity")
                     fixtures.docker(["exec", container, "sh", "-ec",
                         "grep ' /data/recordings ' /proc/self/mountinfo | grep ' - nfs ' | grep 'vers=3'"])
 

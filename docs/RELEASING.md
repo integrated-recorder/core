@@ -172,3 +172,25 @@ commit trailer for the release candidate to exercise the transition
 from an installed, signed application to the new image and its restart.
 An unrecognized ref stops publication. The historical
 `prepare-stable-web.py` bridge remains specific to v0.2.0.
+
+## Signed patch upgrade and archive adoption gates for v0.2.5
+
+The development branch rehearses the signed browser update from published
+v0.2.3 to published v0.2.4. The release tag repeats the check with the
+v0.2.4 Host and the freshly signed v0.2.5 application. Both checks require
+the exact predecessor tag commits, the pinned public signing key, and an
+isolated Docker NFSv3 volume. The Host remains at its original identity
+while the Control Plane and Engine match the signed target after activation
+and restart. The restored archive, watch list and retention endpoints are
+checked after both steps.
+
+The NFS adoption job writes an archive using the official v0.2.4 installer,
+then checks the candidate image, adoption, restart, reverse adoption,
+file hashes and HLS playback. After publication, run
+`gh workflow run nfs-adoption.yml --ref v0.2.5` on the official repository
+to exercise the published v0.2.5 installer against v0.2.4 as well.
+
+For the optional development-branch signed web transition and image fixture,
+include the `Test-Stable-Web: 0.2.0` trailer in the candidate commit.
+The release workflow always runs the signed upgrade and NFS adoption gates
+before publication, independently of this trailer.

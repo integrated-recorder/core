@@ -5,13 +5,17 @@
 Integrated Recorder Core is the runtime that preserves original live-stream media segments and broadcast metadata, then serves browser playback.
 
 > [!NOTE]
-> [v0.2.4 release notes](docs/RELEASE_NOTES_v0.2.4.md) · [Latest stable release](https://github.com/integrated-recorder/core/releases/latest)
+> [v0.2.5 release notes](docs/RELEASE_NOTES_v0.2.5.md) · [Latest stable release](https://github.com/integrated-recorder/core/releases/latest)
 > For the official NFSv3 plugin and existing archive handoff, see the [v0.2.3 Host upgrade guide](docs/RELEASE_NOTES_v0.2.3.md).
 > Install or update CHZZK separately under **Plugins → Refresh Registry → CHZZK**.
 
 [v0.2 development builds and Discovery, Witness and TURN setup (Korean)](docs/v0.2.0/INSTALL.ko.md) require an explicit development SHA.
 
 ## Quick install
+
+1. Choose an absolute directory on the Docker host for recordings. Replace the example path below.
+2. After installation, open the printed **Open on this computer** URL in the Docker host’s browser.
+3. Create the first Owner account. Storage and sources are checked automatically. Select **Finish setup and open** to start.
 
 Supported targets are Linux `amd64`/`arm64`, Docker Desktop's local Linux engine on macOS, and WSL2 with Docker integration enabled. Install Docker Engine with Compose v2.20 or newer, Git, and Python 3.9 or newer. The Docker engine must be local to the host and able to access the recording directory.
 
@@ -21,7 +25,9 @@ cd core
 ./scripts/install.sh --recordings-dir /absolute/path/to/recordings
 ```
 
-The installer selects an official GitHub release, resolves its published tag to an exact commit SHA, and builds the image from that tag's source. It prints a notice when it selects a prerelease because no stable release is available. Pin a version with `--version v0.2.4`. An existing install keeps its recorded version unless you explicitly pass `--upgrade`.
+For a remote server, run `ssh -N -L 18080:127.0.0.1:8080 user@server` on the browser computer, then open `http://127.0.0.1:18080/setup`. Replace 8080 with the port printed by the installer. Keep the setup port off the public internet.
+
+The installer selects an official GitHub release, resolves its published tag to an exact commit SHA, and builds the image from that tag's source. It prints a notice when it selects a prerelease because no stable release is available. Pin a version with `--version v0.2.5`. An existing install keeps its recorded version unless you explicitly pass `--upgrade`.
 
 Application state, credentials, Runtime Host state, and plugin/generation metadata live in a dedicated Docker volume mounted at `/data`. Only the recording archive is bind-mounted from the requested host directory to `/data/recordings`. The application runs as container UID:GID `10001:10001`; the installer checks real file creation, read, rename, and deletion as that identity. It uses host port `8080` when free, otherwise selects and reports another loopback port. The default bind is `127.0.0.1`; LAN access requires an explicit `--bind 0.0.0.0` or a specific host interface address.
 

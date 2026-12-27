@@ -95,13 +95,50 @@ func TestImagePatch024RequiresExactSignedPredecessor(t *testing.T) {
 				t.Fatal("accepted non-stable target")
 			}
 			bad = target
-			bad.Version = "0.2.5"
+			bad.Version = "0.2.6"
 			if supportsImagePatch(prior, bad) {
 				t.Fatal("accepted an unreviewed target")
 			}
 			bad.Version = "0.2.1"
 			if prior.ReleaseChannel == "stable" && prior.Version != "0.2.0" && supportsImagePatch(prior, bad) {
 				t.Fatal("new predecessor pins must not widen the previous 0.2.1 transition")
+			}
+		})
+	}
+}
+
+func TestImagePatch025RequiresExactSignedPredecessor(t *testing.T) {
+	target := buildinfo.Info{Version: "0.2.5", ReleaseChannel: "stable", Commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	for _, prior := range []buildinfo.Info{
+		{Version: "0.2.0", Commit: "46f5f4b092755bfd9bcc08e7f8b45bb40376c866", ReleaseChannel: "stable"},
+		{Version: "0.2.1", Commit: "0b49929f5576b034ed3da9cb61a7d8ba6625159f", ReleaseChannel: "stable"},
+		{Version: "0.2.2", Commit: "153673bc994c9b85e14c579391168bde4e2a505b", ReleaseChannel: "stable"},
+		{Version: "0.2.3", Commit: "6eb8a412bf5ed82f2af6745d8d757c1438351870", ReleaseChannel: "stable"},
+		{Version: "0.2.4", Commit: "f2cb82654360214e08b3b9279df22c5d41cfe4dc", ReleaseChannel: "stable"},
+	} {
+		t.Run(prior.Version, func(t *testing.T) {
+			if !supportsImagePatch(prior, target) {
+				t.Fatal("rejected verified predecessor")
+			}
+			bad := prior
+			bad.Commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			if supportsImagePatch(bad, target) {
+				t.Fatal("accepted mismatched predecessor commit")
+			}
+			bad = prior
+			bad.ReleaseChannel = "prerelease"
+			if supportsImagePatch(bad, target) {
+				t.Fatal("accepted mismatched predecessor channel")
+			}
+			bad = prior
+			bad.Version = "0.2.5"
+			if supportsImagePatch(bad, target) {
+				t.Fatal("accepted unreviewed predecessor")
+			}
+			badTarget := target
+			badTarget.ReleaseChannel = "development"
+			if supportsImagePatch(prior, badTarget) {
+				t.Fatal("accepted non-stable target")
 			}
 		})
 	}

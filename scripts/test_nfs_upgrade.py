@@ -15,7 +15,7 @@ from unittest import mock
 
 import install
 import test_storage_provider_linux_acceptance as fixtures
-from ci_signed_nfs import SHA022, SHA023, upgrade_pair
+from ci_signed_nfs import SHA023, SHA024, upgrade_pair
 
 
 BASELINE = "fe54ae6d25c1c1b117930a0cc86965cb75a8d3ee"
@@ -24,10 +24,12 @@ BASELINE = "fe54ae6d25c1c1b117930a0cc86965cb75a8d3ee"
 class SignedUpgradePair(unittest.TestCase):
     def test_release_and_rehearsal_pairs(self):
         candidate = "a" * 40
+        self.assertEqual(upgrade_pair("refs/tags/v0.2.5", candidate),
+                         ("0.2.4", SHA024, "0.2.5", candidate))
         self.assertEqual(upgrade_pair("refs/tags/v0.2.4", candidate),
                          ("0.2.3", SHA023, "0.2.4", candidate))
         self.assertEqual(upgrade_pair("refs/heads/feat/v0.2-m0-foundation", candidate),
-                         ("0.2.2", SHA022, "0.2.3", SHA023))
+                         ("0.2.3", SHA023, "0.2.4", SHA024))
         with self.assertRaises(SystemExit):
             upgrade_pair("refs/heads/feat/v0.2-nfs-adoption", candidate)
         with self.assertRaises(SystemExit):
@@ -313,9 +315,9 @@ class NFSUpgrade(unittest.TestCase):
                         # The tag is not published during development. Substitute only
                         # publication discovery with this runner's verified checkout.
                         # All image, prior signature, mount and activation checks run.
-                        print("Testing local 0.2.4 image fixture (not a published release)", flush=True)
+                        print("Testing local 0.2.5 image fixture (not a published release)", flush=True)
                         src, stamp = install.development_source(app, candidate)
-                        selection = ({"tag_name": "v0.2.4"}, candidate, stamp,
+                        selection = ({"tag_name": "v0.2.5"}, candidate, stamp,
                                      {"channel": "stable", "manifest_identity_checked": False})
                         # Move only this disposable runner's development Docker tag.
                         image_tag = fixtures.docker(["inspect", "-f", "{{.Config.Image}}", restarted]).stdout.strip()
@@ -325,7 +327,7 @@ class NFSUpgrade(unittest.TestCase):
                         with self.assertRaisesRegex(install.InstallError, "tag has moved"):
                             install.live_rollback_image(app, json.loads((app / "deployment.json").read_text()))
                         patch_args = install.cli_parser().parse_args([
-                            "--install-dir", str(app), "--upgrade", "--version", "v0.2.4",
+                            "--install-dir", str(app), "--upgrade", "--version", "v0.2.5",
                             "--expected-running-image-id",
                             fixtures.docker(["inspect", "-f", "{{.Image}}", restarted]).stdout.strip(),
                         ])
@@ -346,7 +348,7 @@ class NFSUpgrade(unittest.TestCase):
                             status = fixtures.installed_api(port, owner, "/api/runtime/update")
                             for role in ("host", "application", "active_control", "default_engine"):
                                 self.assertEqual(status[role]["commit"], candidate)
-                                self.assertEqual(status[role]["version"], "0.2.4")
+                                self.assertEqual(status[role]["version"], "0.2.5")
                             current_state, active = fixtures.active_generation(patched)
                             self.assertEqual(current_state["active_generation_id"], patched_state["active_generation_id"])
                             self.assertEqual(fixtures.generation_pins(active)[1:], patched_pins[1:])

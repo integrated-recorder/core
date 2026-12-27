@@ -14,15 +14,15 @@ from test_storage_provider_linux_acceptance import bootstrap_and_capture_session
 from verify_stable_assets import verify, require, ROLES
 
 
-SHA021 = "0b49929f5576b034ed3da9cb61a7d8ba6625159f"
 SHA022 = "153673bc994c9b85e14c579391168bde4e2a505b"
+SHA023 = "6eb8a412bf5ed82f2af6745d8d757c1438351870"
 
 
 def upgrade_pair(ref, sha):
-    if ref == "refs/tags/v0.2.3":
-        return "0.2.2", SHA022, "0.2.3", sha
+    if ref == "refs/tags/v0.2.4":
+        return "0.2.3", SHA023, "0.2.4", sha
     require(ref == "refs/heads/feat/v0.2-m0-foundation", "unexpected signed upgrade ref")
-    return "0.2.1", SHA021, "0.2.2", SHA022
+    return "0.2.2", SHA022, "0.2.3", SHA023
 
 
 if __name__ == "__main__":
@@ -84,6 +84,13 @@ if __name__ == "__main__":
                 require(state["host"]["version"] == prior and state["host"]["commit"] == source, "Host changed")
                 for role in ("application", "active_control", "default_engine"):
                     require(state[role]["version"] == version and state[role]["commit"] == target, role)
+                if version == "0.2.4":
+                    require(installed_api(port, owner, "/api/restored-archives").get("restored_archives") == [],
+                            "restored archive list after the signed update")
+                    require(installed_api(port, owner, "/api/retention/candidates").get("enabled") is False,
+                            "retention must remain disabled after the signed update")
+                    require(installed_api(port, owner, "/api/watches").get("items") == [],
+                            "watch list after the signed update")
             print("Signed NFSv3 Chrome update and restart verified", prior, version, target)
         finally:
             docker(["rm", "-fv", name], check=False)

@@ -40,11 +40,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Exercise pre-publication gate with existing signed 0.2.2 assets
+      - name: Exercise pre-publication gate with existing signed 0.2.3 assets
         env:
           IR_RUNNER_KIND: ${{ runner.environment }}
           IR_SIGNED_ASSETS: dist
         run: |
-          GH_TOKEN="${{ github.token }}" gh release download v0.2.2 --dir dist
+          GH_TOKEN="${{ github.token }}" gh release download v0.2.3 --dir dist
           npm --prefix web ci
           bash scripts/ci_archive_nfs.sh

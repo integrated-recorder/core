@@ -191,8 +191,14 @@ class Adoption(unittest.TestCase):
                 os.environ.get("RUNNER_OS") == "Linux" and
                 os.environ.get("GITHUB_REPOSITORY") == "integrated-recorder/core" and
                 os.environ.get("GITHUB_REF") in ("refs/heads/feat/v0.2-nfs-adoption", "refs/heads/feat/v0.2-m0-foundation",
-                                                "refs/heads/main", "refs/tags/v0.2.3"),
+                                                "refs/heads/main", "refs/tags/v0.2.4"),
                 "requires disposable Linux acceptance workflow")
+        # Keep coverage of the older named volume on the development branch.
+        # The release and its published installer must upgrade the preceding stable Host.
+        if os.environ["GITHUB_REF"] == "refs/tags/v0.2.4":
+            prior, prior_sha = "v0.2.3", "6eb8a412bf5ed82f2af6745d8d757c1438351870"
+        else:
+            prior, prior_sha = "v0.2.2", "153673bc994c9b85e14c579391168bde4e2a505b"
         sha = os.environ["GITHUB_SHA"]
         require(re.fullmatch(r"[0-9a-f]{40}", sha), "invalid candidate SHA")
         root = Path(os.environ["IR_NFS_ADOPTION_ROOT"])
@@ -213,13 +219,13 @@ class Adoption(unittest.TestCase):
         with mock.patch.object(install, "COMPOSE_PROJECT", project), mock.patch.object(install, "STATE_VOLUME", state_volume):
             try:
                 args = install.cli_parser().parse_args([
-                    "--version", "v0.2.2", "--install-dir", str(app),
+                    "--version", prior, "--install-dir", str(app),
                     "--recordings-dir", str(initial_dir), "--disable-identity-network", "--disable-peer-ice",
                 ])
                 install.install(args)
                 meta = install.load_metadata(app / "deployment.json")
-                require(meta["release"]["tag"] == "v0.2.2" and meta["state_volume"] == state_volume and
-                        meta["release"]["commit"] == "153673bc994c9b85e14c579391168bde4e2a505b",
+                require(meta["release"]["tag"] == prior and meta["state_volume"] == state_volume and
+                        meta["release"]["commit"] == prior_sha,
                         "baseline is not the pinned official release")
                 # Reproduce the existing Docker named volume before writing
                 # the first recording. Inspect it through a separate mount.
@@ -263,19 +269,19 @@ class Adoption(unittest.TestCase):
                 fixtures.run_upgrade_archive_fixture(self, baseline, "create", original_set)
                 fixtures.check_upgrade_vod(self, port, viewer)
                 original_hashes = hashes(archive)
-                print("Official Core 0.2.2 archive on Docker NFSv3 volume, hashed files", len(original_hashes), flush=True)
+                print(f"Official Core {prior} archive on Docker NFSv3 volume, hashed files", len(original_hashes), flush=True)
                 image = "ir-nfs-adoption:" + sha
                 published = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
-                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.3")
+                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.4")
                 if published:
                     # After publication require real release resolution and the
                     # installer-produced image. Never fall back to a local tag.
                     fixtures.docker(["network", "disconnect", network, baseline])
                     install.install(install.cli_parser().parse_args([
-                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.3",
+                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.4",
                     ]))
                     current = install.load_metadata(app / "deployment.json")
-                    require(current["release"]["tag"] == "v0.2.3" and current["release"]["commit"] == sha
+                    require(current["release"]["tag"] == "v0.2.4" and current["release"]["commit"] == sha
                             and current["release"]["manifest_identity_checked"] is True
                             and current["recordings_volume"] == nfs_volume and current["state_volume"] == state_volume
                             and not (app / "deployment.pending.json").exists(), "published upgrade identity")
@@ -290,7 +296,7 @@ class Adoption(unittest.TestCase):
                     require(hashes(archive) == original_hashes, "published upgrade changed archive bytes")
                     verify_capture(port, viewer, captures[0])
                     fixtures.check_upgrade_vod(self, port, viewer)
-                    print("Official v0.2.2 to published v0.2.3 installer PASS", sha, image, flush=True)
+                    print(f"Official {prior} to published v0.2.4 installer PASS", sha, image, flush=True)
                 # Use loopback in this disposable VM so the direct provider
                 # can reach the same kernel server without exposing it.
                 install.run(install.compose_command(app / "compose.yaml", "stop", "archiver"))
@@ -319,7 +325,7 @@ class Adoption(unittest.TestCase):
                     wait_ready(port)
                     env[:] = [v for v in env if not v.startswith(("IR_IMAGE_BUNDLE_UPGRADE_", "IR_UPGRADE_BUNDLED_"))]
                     host = api(port, owner, "/api/runtime/update")["host"]
-                    require(host["version"] == "0.2.3" and host["commit"] == sha, "candidate identity")
+                    require(host["version"] == "0.2.4" and host["commit"] == sha, "candidate identity")
                     fixtures.docker(["exec", container, "sh", "-ec",
                         "grep ' /data/recordings ' /proc/self/mountinfo | grep ' - nfs ' | grep 'vers=3'"])
 
@@ -334,6 +340,11 @@ class Adoption(unittest.TestCase):
                     require(primary.get("provider_id") == expected_provider and primary["state"] == "ready",
                             "unexpected active storage provider")
                     require(active_set(container) == set_id, "active generation pin differs")
+                    require(api(port, owner, "/api/restored-archives").get("restored_archives") == [],
+                            "unexpected restored archive list without replication")
+                    require(api(port, owner, "/api/retention/candidates").get("enabled") is False,
+                            "retention must remain disabled")
+                    require(api(port, owner, "/api/watches").get("items") == [], "unexpected watch list")
                     if expected_provider == "nfs":
                         fs = os.statvfs(archive)
                         capacity = api(port, owner, "/api/system/storage")

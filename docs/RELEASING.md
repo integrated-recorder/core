@@ -133,19 +133,22 @@ stable for the active stable application. Do not run an older installer that
 would discard this configuration. If activation fails, inspect the active
 generation before retrying. Do not delete state or force a downgrade.
 
-## Signed patch upgrade and archive adoption gates for v0.2.3
+## Signed patch upgrade and archive adoption gates for v0.2.4
 
-The development workflow rehearses the signed browser update from v0.2.1
-to the published v0.2.2 bundle. Before publication the release job repeats
-the gate with the v0.2.2 Host and the freshly signed v0.2.3 application.
+The development workflow rehearses the signed browser update from v0.2.2
+to the published v0.2.3 bundle. Before publication the release job repeats
+the gate with the v0.2.3 Host and the freshly signed v0.2.4 application.
 Both checks require exact tag commits, the pinned public signing key and
 an isolated Docker NFSv3 volume. Chrome checks, stages and activates the
 application. After restart the Host remains at its original identity and
-both Control Plane and Engine must match the signed target.
+both Control Plane and Engine must match the signed target. The v0.2.4
+gate also reads the restored archives, watch list and retention candidates
+after activation and after restart, with automatic cleanup disabled.
 
 The separate `nfs-adoption.yml` job requires a new Host. It provisions a
 disposable loopback kernel NFSv3 export, writes an archive through the
-official v0.2.2 image on a Docker named volume, then uses the candidate
+official v0.2.2 image on development branches and v0.2.3 on the release
+tag. Both paths use a Docker named volume, then switch to the candidate
 image and the Registry's official NFS provider. Chrome configures and
 adopts the existing root. The job requires a wrong-root rejection, stale
 request rejection, an idempotent retry, a new write, restart, reverse
@@ -155,7 +158,7 @@ recorded through HLS before and after the switch. A Viewer checks the
 exact init and media bytes as well as Chrome playback and seeking.
 Publication requires both jobs. Never point the fixture at a live export.
 
-After the release is public, run `gh workflow run nfs-adoption.yml --ref v0.2.3`
+After the release is public, run `gh workflow run nfs-adoption.yml --ref v0.2.4`
 on the official repository. This tag dispatch requires the real installer
 to resolve both published versions, preserve the existing named volumes,
 and pass VOD and hash checks. Adoption then reuses that installed image by

@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feat/v0.2-m0-foundation
+      - feat/v0.2-nfs-adoption
 
 permissions:
   contents: read
@@ -14,6 +15,7 @@ concurrency:
 
 jobs:
   compare:
+    if: github.ref == 'refs/heads/feat/v0.2-m0-foundation'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -40,11 +42,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Exercise pre-publication gate with existing signed 0.2.1 assets
+      - name: Exercise pre-publication gate with existing signed 0.2.2 assets
         env:
           IR_RUNNER_KIND: ${{ runner.environment }}
           IR_SIGNED_ASSETS: dist
         run: |
-          GH_TOKEN="${{ github.token }}" gh release download v0.2.1 --dir dist
+          GH_TOKEN="${{ github.token }}" gh release download v0.2.2 --dir dist
           npm --prefix web ci
           bash scripts/ci_archive_nfs.sh

@@ -14,15 +14,16 @@ from test_storage_provider_linux_acceptance import bootstrap_and_capture_session
 from verify_stable_assets import verify, require, ROLES
 
 
-SHA020 = "46f5f4b092755bfd9bcc08e7f8b45bb40376c866"
 SHA021 = "0b49929f5576b034ed3da9cb61a7d8ba6625159f"
+SHA022 = "153673bc994c9b85e14c579391168bde4e2a505b"
 
 
 def upgrade_pair(ref, sha):
-    if ref == "refs/tags/v0.2.2":
-        return "0.2.1", SHA021, "0.2.2", sha
-    require(ref == "refs/heads/feat/v0.2-m0-foundation", "unexpected signed upgrade ref")
-    return "0.2.0", SHA020, "0.2.1", SHA021
+    if ref == "refs/tags/v0.2.3":
+        return "0.2.2", SHA022, "0.2.3", sha
+    require(ref in ("refs/heads/feat/v0.2-m0-foundation", "refs/heads/feat/v0.2-nfs-adoption"),
+            "unexpected signed upgrade ref")
+    return "0.2.1", SHA021, "0.2.2", SHA022
 
 
 if __name__ == "__main__":

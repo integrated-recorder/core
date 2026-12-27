@@ -6,6 +6,7 @@ on:
       - diagnostic/storage-provider-linux-acceptance
       - fix/docker-bundled-generation-migration
       - feat/v0.2-m0-foundation
+      - feat/v0.2-nfs-adoption
   workflow_run:
     workflows:
       - Release
@@ -111,7 +112,7 @@ jobs:
 
   archive-nfs:
     name: NFS archive and named-volume upgrade on an isolated runner
-    if: github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.2-m0-foundation'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/feat/v0.2-m0-foundation' || github.ref == 'refs/heads/feat/v0.2-nfs-adoption')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -132,6 +133,7 @@ jobs:
       - name: Verify NFSv4 archive checks and NFSv3 named-volume installer upgrade
         env:
           IR_RUNNER_KIND: ${{ runner.environment }}
+          IR_INSTALL_GITHUB_API_TOKEN: ${{ github.token }}
         run: bash scripts/ci_archive_nfs.sh
 
   rc12-to-v020-candidate-upgrade:

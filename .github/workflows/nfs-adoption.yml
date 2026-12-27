@@ -1,0 +1,33 @@
+name: NFS adoption acceptance
+
+on:
+  push:
+    branches: [feat/v0.2-nfs-adoption]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  adoption:
+    if: github.ref == 'refs/heads/feat/v0.2-nfs-adoption' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm --prefix web ci
+      - name: Exercise the official NFS provider on a disposable kernel export
+        env:
+          IR_RUNNER_KIND: ${{ runner.environment }}
+          IR_INSTALL_GITHUB_API_TOKEN: ${{ github.token }}
+        run: bash scripts/ci_nfs_adoption.sh

@@ -15,9 +15,23 @@ from unittest import mock
 
 import install
 import test_storage_provider_linux_acceptance as fixtures
+from ci_signed_nfs import SHA021, SHA022, upgrade_pair
 
 
 BASELINE = "fe54ae6d25c1c1b117930a0cc86965cb75a8d3ee"
+
+
+class SignedUpgradePair(unittest.TestCase):
+    def test_release_and_rehearsal_pairs(self):
+        candidate = "a" * 40
+        self.assertEqual(upgrade_pair("refs/tags/v0.2.3", candidate),
+                         ("0.2.2", SHA022, "0.2.3", candidate))
+        self.assertEqual(upgrade_pair("refs/heads/feat/v0.2-m0-foundation", candidate),
+                         ("0.2.1", SHA021, "0.2.2", SHA022))
+        self.assertEqual(upgrade_pair("refs/heads/feat/v0.2-nfs-adoption", candidate),
+                         ("0.2.1", SHA021, "0.2.2", SHA022))
+        with self.assertRaises(SystemExit):
+            upgrade_pair("refs/tags/v0.2.3-rc.1", candidate)
 
 
 @unittest.skipUnless(os.environ.get("IR_NFS_UPGRADE_VOLUME"), "requires the isolated NFS CI fixture")
@@ -28,7 +42,8 @@ class NFSUpgrade(unittest.TestCase):
         self.assertEqual(os.environ.get("IR_RUNNER_KIND"), "github-hosted")
         self.assertEqual(os.environ.get("RUNNER_OS"), "Linux")
         self.assertEqual(os.environ.get("GITHUB_REPOSITORY"), "integrated-recorder/core")
-        self.assertEqual(os.environ.get("GITHUB_REF"), "refs/heads/feat/v0.2-m0-foundation")
+        self.assertIn(os.environ.get("GITHUB_REF"), ("refs/heads/feat/v0.2-m0-foundation",
+                                                    "refs/heads/feat/v0.2-nfs-adoption"))
         volume = os.environ["IR_NFS_UPGRADE_VOLUME"]
         self.assertRegex(volume, r"^ir-archive-nfs\.[A-Za-z0-9]+-v3$")
         candidate = os.environ["GITHUB_SHA"]
@@ -297,9 +312,9 @@ class NFSUpgrade(unittest.TestCase):
                         # The tag is not published during development. Substitute only
                         # publication discovery with this runner's verified checkout.
                         # All image, prior signature, mount and activation checks run.
-                        print("Testing local 0.2.2 image fixture (not a published release)", flush=True)
+                        print("Testing local 0.2.3 image fixture (not a published release)", flush=True)
                         src, stamp = install.development_source(app, candidate)
-                        selection = ({"tag_name": "v0.2.2"}, candidate, stamp,
+                        selection = ({"tag_name": "v0.2.3"}, candidate, stamp,
                                      {"channel": "stable", "manifest_identity_checked": False})
                         # Move only this disposable runner's development Docker tag.
                         image_tag = fixtures.docker(["inspect", "-f", "{{.Config.Image}}", restarted]).stdout.strip()
@@ -309,7 +324,7 @@ class NFSUpgrade(unittest.TestCase):
                         with self.assertRaisesRegex(install.InstallError, "tag has moved"):
                             install.live_rollback_image(app, json.loads((app / "deployment.json").read_text()))
                         patch_args = install.cli_parser().parse_args([
-                            "--install-dir", str(app), "--upgrade", "--version", "v0.2.2",
+                            "--install-dir", str(app), "--upgrade", "--version", "v0.2.3",
                             "--expected-running-image-id",
                             fixtures.docker(["inspect", "-f", "{{.Image}}", restarted]).stdout.strip(),
                         ])
@@ -330,7 +345,7 @@ class NFSUpgrade(unittest.TestCase):
                             status = fixtures.installed_api(port, owner, "/api/runtime/update")
                             for role in ("host", "application", "active_control", "default_engine"):
                                 self.assertEqual(status[role]["commit"], candidate)
-                                self.assertEqual(status[role]["version"], "0.2.2")
+                                self.assertEqual(status[role]["version"], "0.2.3")
                             current_state, active = fixtures.active_generation(patched)
                             self.assertEqual(current_state["active_generation_id"], patched_state["active_generation_id"])
                             self.assertEqual(fixtures.generation_pins(active)[1:], patched_pins[1:])

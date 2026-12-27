@@ -143,8 +143,11 @@ jobs:
           npm --prefix web ci
           bash scripts/ci_archive_nfs.sh
 
+  nfs-adoption:
+    uses: ./.github/workflows/nfs-adoption.yml
+
   publish:
-    needs: [build, signed-upgrade]
+    needs: [build, signed-upgrade, nfs-adoption]
     runs-on: ubuntu-latest
     permissions:
       contents: write

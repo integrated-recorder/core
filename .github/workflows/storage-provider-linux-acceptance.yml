@@ -6,7 +6,6 @@ on:
       - diagnostic/storage-provider-linux-acceptance
       - fix/docker-bundled-generation-migration
       - feat/v0.2-m0-foundation
-      - feat/v0.2-nfs-adoption
   workflow_run:
     workflows:
       - Release
@@ -112,7 +111,7 @@ jobs:
 
   archive-nfs:
     name: NFS archive and named-volume upgrade on an isolated runner
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/feat/v0.2-m0-foundation' || github.ref == 'refs/heads/feat/v0.2-nfs-adoption')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.2-m0-foundation'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:

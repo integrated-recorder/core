@@ -12,9 +12,9 @@ let stage = 'validate environment'
 async function main() {
   assert.match(origin ?? '', /^http:\/\/127\.0\.0\.1:\d+$/)
   assert.match(exported ?? '', /^\/tmp\/ir-nfs-adoption\.[A-Za-z0-9]{8}\/export$/)
-  assert.ok(step === 'create' || step === 'adopt')
+  assert.ok(step === 'create' || step === 'adopt' || step === 'play')
   if (step === 'adopt') assert.match(process.env.IR_TEST_NFS_ID ?? '', /^si_[0-9a-f]{32}$/)
-  const cookies = (process.env.IR_TEST_OWNER_COOKIE ?? '').split(';').map(part => {
+  const cookies = (process.env.IR_TEST_COOKIE ?? '').split(';').map(part => {
     const index = part.indexOf('=')
     assert.ok(index > 0)
     const name = part.slice(0, index).trim()
@@ -29,6 +29,30 @@ async function main() {
     await context.addCookies(cookies)
     const page = await context.newPage()
     page.setDefaultTimeout(120_000)
+    if (step === 'play') {
+      stage = 'open recorded H.264 video as Viewer'
+      const id = process.env.IR_TEST_NFS_ID
+      assert.match(id, /^[0-9a-f]{32}$/)
+      await page.goto(origin + '/recordings/' + id, { waitUntil: 'domcontentloaded' })
+      const video = page.locator('#vod-player video')
+      await video.waitFor({ state: 'visible', timeout: 30_000 })
+      stage = 'decode original frames'
+      await page.waitForFunction(() => {
+        const player = document.querySelector('#vod-player video')
+        return player?.videoWidth === 160 && player.videoHeight === 90 && player.readyState >= 2
+      }, null, { timeout: 30_000 })
+      await video.evaluate(player => { player.muted = true })
+      await page.getByRole('button', { name: /^(재생|Play)$/ }).click({ timeout: 10_000 })
+      await page.waitForFunction(() => document.querySelector('#vod-player video')?.currentTime > 0.2, null, { timeout: 15_000 })
+      stage = 'seek into the last recorded segment'
+      await video.evaluate(player => { player.pause(); player.currentTime = 2.2 })
+      await page.waitForFunction(() => {
+        const player = document.querySelector('#vod-player video')
+        return player && !player.seeking && !player.error && player.readyState >= 2 && Math.abs(player.currentTime - 2.2) < 0.1
+      }, null, { timeout: 15_000 })
+      await context.close()
+      return
+    }
     const prefix = origin + '/api/runtime/storage/instances'
     const matches = (response, url, method) => response.url() === url && response.request().method() === method
     stage = 'open storage locations'

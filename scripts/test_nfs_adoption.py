@@ -1,10 +1,12 @@
 """Official NFS provider adoption on the disposable Linux acceptance runner."""
 
+import http.server
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 import time
 import unittest
 from unittest import mock
@@ -48,13 +50,86 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def browser(port, owner, exported, step, instance=""):
-    env = dict(os.environ, IR_TEST_ORIGIN=f"http://127.0.0.1:{port}", IR_TEST_OWNER_COOKIE=owner,
+def browser(port, session, exported, step, instance=""):
+    env = dict(os.environ, IR_TEST_ORIGIN=f"http://127.0.0.1:{port}", IR_TEST_COOKIE=session,
                IR_TEST_NFS_EXPORT=str(exported), IR_TEST_NFS_STEP=step, IR_TEST_NFS_ID=instance)
     env.pop("IR_INSTALL_GITHUB_API_TOKEN", None)
     raw = subprocess.check_output(["node", "scripts/test-nfs-adoption.mjs"], env=env, text=True, timeout=360)
     print(f"Chrome NFS {step} verified", flush=True)
     return json.loads(raw) if raw else None
+
+
+class TestStream(http.server.BaseHTTPRequestHandler):
+    # Existing three-second H.264 fixture. Serve only four known files and
+    # the playlist on the disposable, internal Docker link.
+    playlist = (b'#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n'
+                b'#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,\nsegment00.m4s\n#EXTINF:1,\nsegment01.m4s\n'
+                b'#EXTINF:1,\nsegment02.m4s\n#EXT-X-ENDLIST\n')
+    files = {"/" + name: (Path(__file__).resolve().parents[1] / "web/e2e/fixtures/peer-playback" / name).read_bytes()
+             for name in ("init.mp4", "segment00.m4s", "segment01.m4s", "segment02.m4s")}
+
+    def do_GET(self):
+        playlist = self.path == "/live.m3u8"
+        data = self.playlist if playlist else self.files.get(self.path)
+        if data is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.apple.mpegurl" if playlist else "video/mp4")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+def record(port, owner, network, title):
+    # Reuse the performance suite's internal-only source link. No production
+    # allowlist, URL guard or authentication setting is changed for this test.
+    link = json.loads(fixtures.docker(["network", "inspect", network]).stdout)[0]
+    gateway = "192.31.196.249"
+    require(link["Internal"] and link["IPAM"]["Config"][0]["Gateway"] == gateway, "unexpected source link")
+    with http.server.ThreadingHTTPServer((gateway, 0), TestStream) as source:
+        thread = threading.Thread(target=source.serve_forever, daemon=True)
+        thread.start()
+        try:
+            item = api(port, owner, "/api/recordings", "POST", {
+                "adapter_id": "hls", "title": title, "preview_mode": "disabled",
+                "input": {"manifest_url": f"http://{gateway}:{source.server_port}/live.m3u8"},
+            }, expected=201)
+            rid = item["id"]
+            require(re.fullmatch("[0-9a-f]{32}", rid), "unexpected recording ID")
+            for _ in range(180):
+                state = api(port, owner, "/api/recordings/" + rid)["state"]
+                if state == "completed":
+                    return rid
+                require(state == "recording", "HLS capture did not finish normally")
+                time.sleep(0.5)
+            raise AssertionError("HLS capture timed out")
+        finally:
+            source.shutdown()
+            thread.join(5)
+
+
+def verify_capture(port, viewer, rid):
+    base = f"/api/recordings/{rid}/play/"
+
+    def read(path):
+        require(path.startswith(base) and ".." not in path, "unexpected playback resource")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}" + path, headers={"Cookie": viewer})
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as response:
+            require(response.status == 200, "playback request failed")
+            return response.read(65536)
+
+    lines = read(base + "tracks/main/playlist.m3u8").decode().splitlines()
+    require(lines[-1] == "#EXT-X-ENDLIST", "missing terminal playlist")
+    init = [line.split('"')[1] for line in lines if line.startswith('#EXT-X-MAP:URI="')]
+    media = [line for line in lines if line and not line.startswith("#")]
+    require(len(init) == 1 and len(media) == 3, "missing init or media objects")
+    require([read(path) for path in init + media] == list(TestStream.files.values()),
+            "recorded media differs from the input stream")
+    print("Viewer VOD matched the original H.264 init and 3 ordered segments", flush=True)
 
 
 def api(port, cookie, path, method="GET", body=None, expected=200):
@@ -115,7 +190,8 @@ class Adoption(unittest.TestCase):
                 os.environ.get("IR_RUNNER_KIND") == "github-hosted" and
                 os.environ.get("RUNNER_OS") == "Linux" and
                 os.environ.get("GITHUB_REPOSITORY") == "integrated-recorder/core" and
-                os.environ.get("GITHUB_REF") in ("refs/heads/feat/v0.2-nfs-adoption", "refs/heads/main", "refs/tags/v0.2.3"),
+                os.environ.get("GITHUB_REF") in ("refs/heads/feat/v0.2-nfs-adoption", "refs/heads/feat/v0.2-m0-foundation",
+                                                "refs/heads/main", "refs/tags/v0.2.3"),
                 "requires disposable Linux acceptance workflow")
         sha = os.environ["GITHUB_SHA"]
         require(re.fullmatch(r"[0-9a-f]{40}", sha), "invalid candidate SHA")
@@ -129,9 +205,11 @@ class Adoption(unittest.TestCase):
         project = "ir-adoption-" + uuid.uuid4().hex[:12]
         state_volume = project + "-state"
         nfs_volume = project + "-nfs3"
+        # Let the installer create its own empty bind and set the UID. It
+        # deliberately never changes ownership on a pre-existing directory.
         initial_dir = root / "initial"
-        initial_dir.mkdir()
         container = project + "-candidate"
+        network = project + "-hls"
         with mock.patch.object(install, "COMPOSE_PROJECT", project), mock.patch.object(install, "STATE_VOLUME", state_volume):
             try:
                 args = install.cli_parser().parse_args([
@@ -175,6 +253,12 @@ class Adoption(unittest.TestCase):
                 viewer_data = {"login": "nfs-viewer", "password": uuid.uuid4().hex}
                 api(port, owner, "/api/users", "POST", {**viewer_data, "roles": ["viewer"]}, expected=201)
                 viewer = fixtures.login_upgrade_viewer(port, viewer_data)
+                fixtures.docker(["network", "create", "--internal", "--subnet", "192.31.196.248/29",
+                                 "--gateway", "192.31.196.249", network])
+                fixtures.docker(["network", "connect", network, baseline])
+                captures = [record(port, owner, network, "Legacy NFS capture")]
+                verify_capture(port, viewer, captures[0])
+                browser(port, viewer, exported, "play", captures[0])
                 original_set = active_set(baseline)
                 fixtures.run_upgrade_archive_fixture(self, baseline, "create", original_set)
                 fixtures.check_upgrade_vod(self, port, viewer)
@@ -227,6 +311,8 @@ class Adoption(unittest.TestCase):
                     require(hashes(archive) == original_hashes, "archive bytes or file inventory changed")
                     fixtures.run_upgrade_archive_fixture(self, container, "verify", set_id)
                     fixtures.check_upgrade_vod(self, port, viewer)
+                    for rid in captures:
+                        verify_capture(port, viewer, rid)
                     if new_written:
                         write_fixture(container, "verify", set_id)
 
@@ -278,6 +364,8 @@ class Adoption(unittest.TestCase):
                 require(fixtures.active_generation(container)[0]["active_generation_id"] == adopted_id,
                         "idempotent retry created a generation")
                 verify("nfs", target["desired_set_id"])
+                browser(port, viewer, exported, "play", captures[0])
+                captures.append(record(port, owner, network, "Direct NFS capture"))
                 write_fixture(container, "create", target["desired_set_id"])
                 after_write = hashes(archive)
                 require(all(after_write.get(path) == digest for path, digest in original_hashes.items()),
@@ -291,6 +379,7 @@ class Adoption(unittest.TestCase):
                 verify("nfs", target["desired_set_id"])
                 require(fixtures.active_generation(container)[0]["active_generation_id"] == adopted_id,
                         "restart changed the adopted generation")
+                browser(port, viewer, exported, "play", captures[1])
                 api(port, owner, prefix + "/" + local["id"] + "/adopt", "POST", {
                     "expected_set_id": local_set, "confirm_same_archive": True,
                 })
@@ -298,12 +387,15 @@ class Adoption(unittest.TestCase):
                 stop()
                 start()
                 verify("local", local_set)
+                for rid in captures:
+                    browser(port, viewer, exported, "play", rid)
                 print("Official NFSv3 adoption, restart, reverse adoption and VOD PASS", flush=True)
             finally:
                 fixtures.docker(["rm", "-f", container], check=False)
                 compose = app / "compose.yaml"
                 if compose.exists():
                     install.run(install.compose_command(compose, "down", "--remove-orphans"), check=False)
+                fixtures.docker(["network", "rm", network], check=False)
                 fixtures.docker(["volume", "rm", state_volume], check=False)
                 fixtures.docker(["volume", "rm", nfs_volume], check=False)
 

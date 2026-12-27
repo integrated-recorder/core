@@ -3,7 +3,8 @@
 set -euo pipefail
 if [[ ${GITHUB_ACTIONS:-} != true || ${IR_RUNNER_KIND:-} != github-hosted ||
       ${RUNNER_OS:-} != Linux || ${GITHUB_REPOSITORY:-} != integrated-recorder/core ||
-      ( ${GITHUB_REF:-} != refs/heads/feat/v0.2-nfs-adoption && ${GITHUB_REF:-} != refs/heads/main &&
+      ( ${GITHUB_REF:-} != refs/heads/feat/v0.2-nfs-adoption && ${GITHUB_REF:-} != refs/heads/feat/v0.2-m0-foundation &&
+        ${GITHUB_REF:-} != refs/heads/main &&
         ${GITHUB_REF:-} != refs/tags/v0.2.3 ) || $(uname -s) != Linux ]]; then
   echo 'Requires the disposable NFS adoption workflow' >&2
   exit 1

@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - feat/v0.2-m0-foundation
-      - feat/v0.2-nfs-adoption
 
 permissions:
   contents: read
@@ -15,7 +14,6 @@ concurrency:
 
 jobs:
   compare:
-    if: github.ref == 'refs/heads/feat/v0.2-m0-foundation'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

@@ -21,8 +21,7 @@ SHA022 = "153673bc994c9b85e14c579391168bde4e2a505b"
 def upgrade_pair(ref, sha):
     if ref == "refs/tags/v0.2.3":
         return "0.2.2", SHA022, "0.2.3", sha
-    require(ref in ("refs/heads/feat/v0.2-m0-foundation", "refs/heads/feat/v0.2-nfs-adoption"),
-            "unexpected signed upgrade ref")
+    require(ref == "refs/heads/feat/v0.2-m0-foundation", "unexpected signed upgrade ref")
     return "0.2.1", SHA021, "0.2.2", SHA022
 
 

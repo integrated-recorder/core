@@ -28,8 +28,8 @@ class SignedUpgradePair(unittest.TestCase):
                          ("0.2.2", SHA022, "0.2.3", candidate))
         self.assertEqual(upgrade_pair("refs/heads/feat/v0.2-m0-foundation", candidate),
                          ("0.2.1", SHA021, "0.2.2", SHA022))
-        self.assertEqual(upgrade_pair("refs/heads/feat/v0.2-nfs-adoption", candidate),
-                         ("0.2.1", SHA021, "0.2.2", SHA022))
+        with self.assertRaises(SystemExit):
+            upgrade_pair("refs/heads/feat/v0.2-nfs-adoption", candidate)
         with self.assertRaises(SystemExit):
             upgrade_pair("refs/tags/v0.2.3-rc.1", candidate)
 
@@ -42,8 +42,7 @@ class NFSUpgrade(unittest.TestCase):
         self.assertEqual(os.environ.get("IR_RUNNER_KIND"), "github-hosted")
         self.assertEqual(os.environ.get("RUNNER_OS"), "Linux")
         self.assertEqual(os.environ.get("GITHUB_REPOSITORY"), "integrated-recorder/core")
-        self.assertIn(os.environ.get("GITHUB_REF"), ("refs/heads/feat/v0.2-m0-foundation",
-                                                    "refs/heads/feat/v0.2-nfs-adoption"))
+        self.assertEqual(os.environ.get("GITHUB_REF"), "refs/heads/feat/v0.2-m0-foundation")
         volume = os.environ["IR_NFS_UPGRADE_VOLUME"]
         self.assertRegex(volume, r"^ir-archive-nfs\.[A-Za-z0-9]+-v3$")
         candidate = os.environ["GITHUB_SHA"]

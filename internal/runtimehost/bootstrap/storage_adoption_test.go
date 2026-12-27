@@ -1,16 +1,86 @@
 package bootstrap
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/integrated-recorder/core/internal/plugintrust"
 	"github.com/integrated-recorder/core/internal/runtimehost/generation"
 	"github.com/integrated-recorder/core/internal/runtimehost/storagecatalog"
+	"github.com/integrated-recorder/core/internal/runtimehost/supervisor"
 )
+
+type adoptionDeadlineSupervisor struct {
+	updateSupervisor
+	deadline time.Time
+}
+
+func (s *adoptionDeadlineSupervisor) StartEngine(ctx context.Context, _ supervisor.ProcessSpec) error {
+	s.deadline, _ = ctx.Deadline()
+	return errors.New("injected engine failure")
+}
+
+func TestAdoptionReservesConfiguredEngineReadinessBudget(t *testing.T) {
+	f := newControllerFixture(t, false)
+	c := f.controller
+	c.installation = readyInstallation(t, f.root)
+	c.operationTimeout = 2 * time.Minute
+	c.config.EngineReadyWait = 15 * time.Minute
+	s := &adoptionDeadlineSupervisor{updateSupervisor: c.supervisor}
+	c.supervisor = s
+	start := time.Now()
+	op, cancel, err := c.beginStorageActivation(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	defer c.releaseOperation()
+	active := f.registry.Snapshot().Generations[f.initialID]
+	err = c.commitStorageGeneration(op, active, strings.Repeat("b", 64), "si_"+strings.Repeat("a", 32), f.registry.Activate)
+	if err == nil || s.deadline.IsZero() {
+		t.Fatalf("did not reach the injected Engine failure: %v", err)
+	}
+	if s.deadline.Before(start.Add(c.config.EngineReadyWait)) || s.deadline.After(time.Now().Add(c.startupOperationTimeout())) {
+		t.Fatalf("storage handoff truncated or exceeded Engine readiness budget: %v", s.deadline.Sub(start))
+	}
+	if got := f.registry.Snapshot(); got.ActiveGenerationID != active.ID || got.StagedGenerationID != "" {
+		t.Fatal("failed Engine start changed the original storage generation")
+	}
+}
+
+func TestStorageActivationRespectsCallerAndKeepsProbeBudget(t *testing.T) {
+	f := newControllerFixture(t, false)
+	c := f.controller
+	c.installation = readyInstallation(t, f.root)
+	c.operationTimeout = 2 * time.Minute
+	limit := time.Now().Add(30 * time.Second)
+	parent, cancel := context.WithDeadline(t.Context(), limit)
+	defer cancel()
+	op, stop, err := c.beginStorageActivation(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if deadline, ok := op.Deadline(); !ok || !deadline.Equal(limit) {
+		t.Fatal("storage activation outlived caller deadline")
+	}
+	c.releaseOperation()
+	probe, done, err := c.beginStorageOperation(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	defer c.releaseOperation()
+	if deadline, ok := probe.Deadline(); !ok || time.Until(deadline) > c.operationTimeout {
+		t.Fatal("ordinary storage operation inherited Engine startup timeout")
+	}
+}
 
 func TestArchiveAdoptionRequiresPinnedOfficialPair(t *testing.T) {
 	bundle, official := plugintrust.NewBundled(), plugintrust.NewOfficialRegistry(plugintrust.FirstParty)

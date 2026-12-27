@@ -19,12 +19,14 @@
 ### 제한 및 복구
 
 - Linux 커널 NFSv3 서버를 기준으로 검증합니다. NFS-Ganesha의 메모리 전용 MEM 구성은 파일 교체 검사에 실패해 지원 대상에서 제외합니다.
-
+- 저장소 전환 시 Runtime Host의 엔진 준비 시간 설정(`IR_ENGINE_READY_TIMEOUT_SECONDS`, 기본 600초)을 작업 제한 시간에 더합니다. 설정 저장과 연결 검사의 제한은 그대로입니다. 요청이 끊겼다면 재시도하기 전에 현재 기본 저장소부터 확인하세요.
 - 믿을 수 있는 사설망 안에서만 사용하세요. Linux amd64·arm64에서 NFSv3 TCP와 AUTH_SYS를 사용합니다. 서버는 사설 IPv4 또는 해당 주소 하나로 해석되는 이름이어야 합니다. TCP 111, mountd, 2049 접근과 컨테이너 사용자(기본 UID/GID 10001)의 읽기·쓰기·이름 변경·삭제 권한을 확인하세요. [지원 조건](https://github.com/integrated-recorder/storage.nfs/tree/v0.1.0)을 확인하고 NAS를 인터넷에 공개하거나 컨테이너에 특권을 추가하지 마세요.
 - 인계는 신뢰된 두 경로가 같은 저장소에 연결되는지 검사합니다. 과거 녹화 전체의 무결성이나 별도 클라이언트의 쓰기 중단까지 증명하지 않습니다. 다른 경로 또는 복제한 디렉터리는 인계할 수 없습니다. 기존 마운트는 컨테이너 시작과 별도 읽기 전용 복원본에 계속 쓰입니다.
 - 실패하면 활성 저장소와 실행 세대를 먼저 확인하고 마운트와 권한, 미완료 작업을 점검하세요. 이미 인계된 동일 요청을 재시도해도 새 세대는 추가되지 않습니다. 활성화 여부가 불확실하면 이전 이미지를 강제로 기동하지 말고 보류 기록을 보존하세요.
 
 ## English
+
+Storage activation and adoption now reserve the configured Engine readiness time in addition to the normal operation timeout. Connection checks and configuration edits keep their original time limits.
 
 The [official NFSv3 provider](https://github.com/integrated-recorder/storage.nfs/tree/v0.1.0) is installed separately from the Registry. Back up the installation, state volume and complete archive. Keep the existing mount and stop all writers. Upgrade the **Runtime Host** with the installer command above. A web application update alone keeps the old Host.
 

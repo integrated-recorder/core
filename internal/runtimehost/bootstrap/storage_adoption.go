@@ -27,7 +27,7 @@ func (c *updateController) AdoptStorageInstance(ctx context.Context, id string, 
 	if !request.Valid() {
 		return empty, httpapi.NewControllerError("invalid_request")
 	}
-	op, cancel, err := c.beginStorageOperation(ctx)
+	op, cancel, err := c.beginStorageActivation(ctx)
 	if err != nil {
 		return empty, err
 	}

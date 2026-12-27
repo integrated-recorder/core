@@ -384,7 +384,7 @@ func (c *updateController) ProbeStorageInstance(ctx context.Context, id string) 
 }
 
 func (c *updateController) ActivateStorageInstance(ctx context.Context, id string) (httpapi.StorageProviderStatus, error) {
-	operationCtx, cancel, err := c.beginStorageOperation(ctx)
+	operationCtx, cancel, err := c.beginStorageActivation(ctx)
 	if err != nil {
 		return httpapi.StorageProviderStatus{}, err
 	}
@@ -572,7 +572,7 @@ func (c *updateController) ProbeStorage(ctx context.Context, id string) (httpapi
 }
 
 func (c *updateController) ActivateStorage(ctx context.Context, id string) (httpapi.StorageProviderStatus, error) {
-	operationCtx, cancel, err := c.beginStorageOperation(ctx)
+	operationCtx, cancel, err := c.beginStorageActivation(ctx)
 	if err != nil {
 		return httpapi.StorageProviderStatus{}, err
 	}
@@ -631,10 +631,20 @@ func (c *updateController) probeStorageProvider(ctx context.Context, setID strin
 }
 
 func (c *updateController) beginStorageOperation(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	return c.beginStorageOperationWithin(ctx, c.operationTimeout)
+}
+
+// Only switches start an Engine. Keep edits and probes on their shorter
+// budget, and honor an earlier cancellation from the caller for both.
+func (c *updateController) beginStorageActivation(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	return c.beginStorageOperationWithin(ctx, c.startupOperationTimeout())
+}
+
+func (c *updateController) beginStorageOperationWithin(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc, error) {
 	if ctx == nil {
 		return nil, nil, httpapi.NewControllerError("internal_error")
 	}
-	operationCtx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+	operationCtx, cancel := context.WithTimeout(ctx, timeout)
 	if c.installation == nil || c.installation.Snapshot().State != installation.StateReady {
 		cancel()
 		return nil, nil, httpapi.NewControllerError("installation_incomplete")
@@ -806,7 +816,7 @@ func (c *updateController) commitStorageGeneration(ctx context.Context, active g
 		c.failCandidate(ctx, id)
 		return err
 	}
-	operationCtx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+	operationCtx, cancel := context.WithTimeout(ctx, c.startupOperationTimeout())
 	defer cancel()
 	attachment, err := c.startEngine(operationCtx, id, directory, manifest, paths)
 	if err == nil {

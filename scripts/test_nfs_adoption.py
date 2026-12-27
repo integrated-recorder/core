@@ -264,6 +264,35 @@ class Adoption(unittest.TestCase):
                 fixtures.check_upgrade_vod(self, port, viewer)
                 original_hashes = hashes(archive)
                 print("Official Core 0.2.2 archive on Docker NFSv3 volume, hashed files", len(original_hashes), flush=True)
+                image = "ir-nfs-adoption:" + sha
+                published = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
+                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.3")
+                if published:
+                    # After publication require real release resolution and the
+                    # installer-produced image. Never fall back to a local tag.
+                    fixtures.docker(["network", "disconnect", network, baseline])
+                    install.install(install.cli_parser().parse_args([
+                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.3",
+                    ]))
+                    current = install.load_metadata(app / "deployment.json")
+                    require(current["release"]["tag"] == "v0.2.3" and current["release"]["commit"] == sha
+                            and current["release"]["manifest_identity_checked"] is True
+                            and current["recordings_volume"] == nfs_volume and current["state_volume"] == state_volume
+                            and not (app / "deployment.pending.json").exists(), "published upgrade identity")
+                    live = fixtures.compose_container(app)
+                    details = json.loads(fixtures.docker(["inspect", live]).stdout)[0]
+                    image = details["Image"]
+                    require(re.fullmatch("sha256:[0-9a-f]{64}", image), "expected immutable installed image ID")
+                    require(any(m["Destination"] == "/data/recordings" and m.get("Name") == nfs_volume
+                                for m in details["Mounts"]), "installer changed the named archive volume")
+                    require(api(port, owner, "/api/runtime/update")["host"]["commit"] == sha,
+                            "unexpected upgraded Host")
+                    require(hashes(archive) == original_hashes, "published upgrade changed archive bytes")
+                    verify_capture(port, viewer, captures[0])
+                    fixtures.check_upgrade_vod(self, port, viewer)
+                    print("Official v0.2.2 to published v0.2.3 installer PASS", sha, image, flush=True)
+                # Use loopback in this disposable VM so the direct provider
+                # can reach the same kernel server without exposing it.
                 install.run(install.compose_command(app / "compose.yaml", "stop", "archiver"))
 
                 env = [
@@ -271,10 +300,13 @@ class Adoption(unittest.TestCase):
                     "IR_HTTP_PUBLIC_PORT=" + str(port), "IR_HTTPS_LISTEN_ADDR=127.0.0.1:" + str(https_port),
                     "IR_HTTPS_PUBLIC_PORT=" + str(https_port), "COOKIE_SECURE=0",
                     "IR_ALLOW_OPERATOR_PLUGINS=0",
-                    "IR_IMAGE_BUNDLE_UPGRADE_FROM_VERSION=" + meta["release"]["version"],
-                    "IR_IMAGE_BUNDLE_UPGRADE_FROM_COMMIT=" + meta["release"]["commit"],
-                    "IR_UPGRADE_BUNDLED_LOCAL=1",
                 ]
+                if not published:
+                    env.extend([
+                        "IR_IMAGE_BUNDLE_UPGRADE_FROM_VERSION=" + meta["release"]["version"],
+                        "IR_IMAGE_BUNDLE_UPGRADE_FROM_COMMIT=" + meta["release"]["commit"],
+                        "IR_UPGRADE_BUNDLED_LOCAL=1",
+                    ])
 
                 def start():
                     command = ["run", "-d", "--name", container, "--network", "host",
@@ -282,7 +314,7 @@ class Adoption(unittest.TestCase):
                                "--mount", f"type=volume,src={nfs_volume},dst=/data/recordings,volume-nocopy"]
                     for item in env:
                         command.extend(["-e", item])
-                    command.append("ir-nfs-adoption:" + sha)
+                    command.append(image)
                     fixtures.docker(command)
                     wait_ready(port)
                     env[:] = [v for v in env if not v.startswith(("IR_IMAGE_BUNDLE_UPGRADE_", "IR_UPGRADE_BUNDLED_"))]
@@ -389,6 +421,7 @@ class Adoption(unittest.TestCase):
                 verify("local", local_set)
                 for rid in captures:
                     browser(port, viewer, exported, "play", rid)
+                print("Archive files verified before and after new writes:", len(after_write), flush=True)
                 print("Official NFSv3 adoption, restart, reverse adoption and VOD PASS", flush=True)
             finally:
                 fixtures.docker(["rm", "-f", container], check=False)

@@ -150,7 +150,17 @@ image and the Registry's official NFS provider. Chrome configures and
 adopts the existing root. The job requires a wrong-root rejection, stale
 request rejection, an idempotent retry, a new write, restart, reverse
 adoption, file inventory and SHA-256 comparisons, and authenticated VOD.
+The existing H.264 fixture is served on an isolated Docker network and
+recorded through HLS before and after the switch. A Viewer checks the
+exact init and media bytes as well as Chrome playback and seeking.
 Publication requires both jobs. Never point the fixture at a live export.
+
+After the release is public, run `gh workflow run nfs-adoption.yml --ref v0.2.3`
+on the official repository. This tag dispatch requires the real installer
+to resolve both published versions, preserve the existing named volumes,
+and pass VOD and hash checks. Adoption then reuses that installed image by
+immutable Docker ID on the runner's loopback network. A dispatch on a
+branch only tests a source build.
 
 For a later release update the explicit version pair and the runner ref
 allowlist together. An unrecognized ref stops publication. The historical

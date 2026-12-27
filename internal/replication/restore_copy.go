@@ -64,6 +64,38 @@ type RestoreCopyStore struct {
 	root            string
 	syncParent      func(string) error
 	linkPublication bool
+	readOnly        bool
+}
+
+// NewRestoreCopyReader exposes already published local copies when distributed
+// restoration is disabled. It never creates directories or reaps staging data.
+// Probe on read so an optional archive mount does not block local startup.
+func NewRestoreCopyReader(root string) (*RestoreCopyStore, error) {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		return nil, ErrInvalid
+	}
+	return &RestoreCopyStore{root: root, readOnly: true}, nil
+}
+
+// Only a missing, never-initialized copy root on a readable recordings
+// directory is empty. Missing children, unsafe permissions and I/O errors
+// are not evidence that an archive contains no restored recordings.
+func (s *RestoreCopyStore) checkReaderRoot() error {
+	if !s.readOnly {
+		return nil
+	}
+	parent, err := os.Lstat(filepath.Dir(s.root))
+	if err != nil || !parent.IsDir() {
+		return ErrObjectUnavailable
+	}
+	info, err := os.Lstat(s.root)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrSnapshotNotFound
+	}
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return ErrObjectUnavailable
+	}
+	return nil
 }
 
 // OpenRestoreCopyStore opens or creates a dedicated private copy root.
@@ -201,6 +233,9 @@ func discardPrivateStage(path string) error {
 // publishes it as an immutable local copy. An identical retry returns the
 // existing verified copy; a corrupt or conflicting destination is rejected.
 func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapshot archivesnapshot.Snapshot, bundle Bundle, dek *cryptoarchive.DEK, auth Authorization) (RestoreCopy, error) {
+	if s != nil && s.readOnly {
+		return RestoreCopy{}, ErrUnauthorized
+	}
 	if s == nil || encrypted == nil || ctx == nil || dek == nil || archivesnapshot.Verify(snapshot) != nil || validateBundle(snapshot, bundle) != nil || bundle.ArchiveID != snapshot.Content.ArchiveID || bundle.SnapshotID != snapshot.SnapshotID {
 		return RestoreCopy{}, ErrInvalid
 	}
@@ -407,6 +442,12 @@ func (s *RestoreCopyStore) pageIDs(ctx context.Context, after string, limit int)
 		return nil, "", err
 	}
 	// Directory order is unspecified. Retain only the smallest limit+1 names.
+	if err := s.checkReaderRoot(); err != nil {
+		if err == ErrSnapshotNotFound && after == "" {
+			return nil, "", nil
+		}
+		return nil, "", err
+	}
 	ids := make([]string, 0, limit+1)
 	err := s.walkNames(ctx, func(name string) error {
 		if strings.HasPrefix(name, ".") {
@@ -445,6 +486,9 @@ func (s *RestoreCopyStore) Get(ctx context.Context, recordingID string) (Restore
 		return RestoreCopy{}, ErrInvalid
 	}
 	if err := ctx.Err(); err != nil {
+		return RestoreCopy{}, err
+	}
+	if err := s.checkReaderRoot(); err != nil {
 		return RestoreCopy{}, err
 	}
 	return s.load(s.publishedPath(recordingID), recordingID, "", "", false)

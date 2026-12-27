@@ -376,18 +376,20 @@ func (s *Service) summaryLocked(id string, recording *domain.Recording) Summary 
 		result.State = StateUnavailable
 		return result
 	}
-	expected := 0
+	var expected uint64
 	if recording != nil {
 		if track := primaryTrack(recording); track != nil {
-			for _, segment := range track.Segments {
-				if segment.ArchiveOrdinal != 0 {
-					expected++
+			if recording.FormatVersion == storage.ShardedArchiveFormatVersion && len(track.Segments) == 0 {
+				// A management header has per-track counters and no media shards.
+				expected = track.MediaCount
+			} else {
+				for _, segment := range track.Segments {
+					if segment.ArchiveOrdinal != 0 {
+						expected++
+					}
 				}
 			}
 		}
-	}
-	if len(items) > expected && expected > 0 {
-		expected = len(items)
 	}
 	active := false
 	queued := false
@@ -406,7 +408,7 @@ func (s *Service) summaryLocked(id string, recording *domain.Recording) Summary 
 		}
 	}
 	switch {
-	case expected > 0 && len(items) >= expected:
+	case expected > 0 && uint64(len(items)) >= expected:
 		result.State = StateReady
 	case active:
 		result.State = StateProcessing
@@ -416,7 +418,7 @@ func (s *Service) summaryLocked(id string, recording *domain.Recording) Summary 
 		result.State = StatePartial
 	default:
 		failures := idx.Failures
-		if expected > 0 && len(failures) >= expected {
+		if expected > 0 && uint64(len(failures)) >= expected {
 			result.State = StateFailed
 		} else {
 			result.State = StateQueued
@@ -579,20 +581,11 @@ func (s *Service) Reconcile() error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	var byID map[string]*domain.Recording
-	if s.get == nil {
-		recordings := s.list()
-		byID = make(map[string]*domain.Recording, len(recordings))
-		for _, recording := range recordings {
-			if recording != nil && previewIDPattern.MatchString(recording.ID) {
-				byID[recording.ID] = recording
-			}
-		}
-	}
 	s.mu.Lock()
 	ids := make([]string, 0, len(s.policies))
-	for id := range s.policies {
-		if !s.deleted[id] {
+	// Disabled recordings must not consume a slot or trigger archive I/O.
+	for id, policy := range s.policies {
+		if !s.deleted[id] && policy.Mode == ModeSegment {
 			ids = append(ids, id)
 		}
 	}
@@ -604,7 +597,7 @@ func (s *Service) Reconcile() error {
 		}
 		ids = append(append([]string(nil), ids[start:]...), ids[:start]...)
 	}
-	if !s.Available() {
+	if len(ids) == 0 || !s.Available() {
 		s.mu.Unlock()
 		return nil
 	}
@@ -612,6 +605,16 @@ func (s *Service) Reconcile() error {
 		ids = ids[:reconcileRecordingsPerPass]
 	}
 	s.mu.Unlock()
+	var byID map[string]*domain.Recording
+	if s.get == nil {
+		recordings := s.list()
+		byID = make(map[string]*domain.Recording, len(recordings))
+		for _, recording := range recordings {
+			if recording != nil && previewIDPattern.MatchString(recording.ID) {
+				byID[recording.ID] = recording
+			}
+		}
+	}
 	for _, id := range ids {
 		recording := byID[id]
 		if s.get != nil {

@@ -646,13 +646,20 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 			_, setErr := previewService.SetMode(recordingID, preview.Mode(mode))
 			return setErr
 		},
-		CurrentPreview: func(recordingID string) *watch.PreviewSummary {
-			recording, getErr := manager.Get(recordingID)
+		CurrentPreview: func(ctx context.Context, recordingID string) *watch.PreviewSummary {
+			if previewService.Policy(recordingID).Mode != preview.ModeSegment {
+				return &watch.PreviewSummary{Mode: string(preview.ModeDisabled), State: string(preview.StateDisabled)}
+			}
+			recording, getErr := manager.GetManagementHeader(ctx, recordingID)
 			if getErr != nil {
 				return nil
 			}
 			summary := previewService.Summary(recording)
-			return &watch.PreviewSummary{Mode: string(summary.Mode), State: string(summary.State), Available: summary.Available, FrameCount: summary.FrameCount, ImageArchiveOrdinal: summary.ImageArchiveOrdinal, LatestArchiveOrdinal: summary.LatestArchiveOrdinal, UpdatedAt: summary.UpdatedAt}
+			return &watch.PreviewSummary{
+				Mode: string(summary.Mode), State: string(summary.State), Available: summary.Available,
+				FrameCount: summary.FrameCount, ImageArchiveOrdinal: summary.ImageArchiveOrdinal,
+				LatestArchiveOrdinal: summary.LatestArchiveOrdinal, UpdatedAt: summary.UpdatedAt,
+			}
 		},
 	})
 	if err != nil {
@@ -780,15 +787,20 @@ func openControlApplication(config processConfig, gate *controlplane.MutationGat
 			replicaCiphertexts = nil
 		}
 	}
+	copyRoot := filepath.Join(config.dataDir, "recordings", ".ir-restored-copies")
 	if replicaCiphertexts != nil {
 		// Restored plaintext media belongs on the dedicated recordings mount,
 		// never in the application configuration volume. It is isolated from
 		// canonical recording directories and exposed only through read-only VOD.
-		restoreCopies, err = replication.OpenRestoreCopyStore(filepath.Join(config.dataDir, "recordings", ".ir-restored-copies"))
-		if err != nil {
-			log.Printf("restored archive storage unavailable: private archive directory could not be validated")
-			restoreCopies = nil
-		}
+		restoreCopies, err = replication.OpenRestoreCopyStore(copyRoot)
+	} else {
+		// Local read access uses recording RBAC. Creating a new plaintext
+		// copy still requires a replica store, current authority and HTTPS.
+		restoreCopies, err = replication.NewRestoreCopyReader(copyRoot)
+	}
+	if err != nil {
+		log.Printf("restored archive storage unavailable: private archive directory could not be validated")
+		restoreCopies = nil
 	}
 	peerTURNAuth, peerTURNErr := loadPeerTURNAuthConfig()
 	if peerTURNErr != nil {

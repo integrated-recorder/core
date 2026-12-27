@@ -219,6 +219,71 @@ func (r *ManagerRouter) Get(id string) (*domain.Recording, error) {
 	return r.GetContext(context.Background(), id)
 }
 
+// liveReadOwner resolves a live recording during a handoff. Older Engines
+// do not always include an owner hint in a lifecycle snapshot.
+func (r *ManagerRouter) liveReadOwner(ctx context.Context, clients []attachedClient, id string) (string, error) {
+	if len(clients) < 2 {
+		return "", nil
+	}
+	inventories, err := r.inventoriesFor(ctx, clients)
+	if err != nil {
+		return "", err
+	}
+	owners, err := ownerMap(inventories)
+	if err != nil {
+		return "", err
+	}
+	return owners[id], nil
+}
+
+// GetManagementHeader avoids materializing V2 shards during watch recovery.
+func (r *ManagerRouter) GetManagementHeader(ctx context.Context, id string) (*domain.Recording, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mutation.RLock()
+	defer r.mutation.RUnlock()
+	clients, activeID := r.clientsAndActive()
+	ownerID, err := r.liveReadOwner(ctx, clients, id)
+	if err != nil {
+		return nil, err
+	}
+	if ownerID != "" {
+		activeID = ownerID
+	}
+	selected := findAttached(clients, activeID)
+	if selected == nil {
+		return nil, ErrGenerationNotAttached
+	}
+	read := func(client *ManagerClient) (*domain.Recording, error) {
+		header, err := client.GetManagementHeader(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if header == nil || header.ID != id {
+			return nil, errors.New("recording management header identity mismatch")
+		}
+		return header, nil
+	}
+	header, err := read(selected.client)
+	if !errors.Is(err, storage.ErrNotFound) {
+		return header, err
+	}
+	if ownerID != "" {
+		return nil, errors.New("live owner has no recording management header")
+	}
+	// A terminal recording can still be visible only to a draining Engine.
+	for _, other := range clients {
+		if other.generationID != activeID {
+			header, err = read(other.client)
+			if !errors.Is(err, storage.ErrNotFound) {
+				return header, err
+			}
+		}
+	}
+	return nil, storage.ErrNotFound
+}
+
 func (r *ManagerRouter) GetContext(ctx context.Context, id string) (*domain.Recording, error) {
 	r.mutation.RLock()
 	defer r.mutation.RUnlock()
@@ -282,26 +347,40 @@ func (r *ManagerRouter) LifecycleSnapshot(ctx context.Context, id string) (acqui
 	r.mutation.RLock()
 	defer r.mutation.RUnlock()
 	clients, activeID := r.clientsAndActive()
+	if len(clients) == 0 {
+		return acquire.LifecycleSnapshot{}, ErrGenerationNotAttached
+	}
+	ownerID, err := r.liveReadOwner(ctx, clients, id)
+	if err != nil {
+		return acquire.LifecycleSnapshot{}, err
+	}
+	if ownerID != "" {
+		selected := findAttached(clients, ownerID)
+		if selected == nil {
+			return acquire.LifecycleSnapshot{}, ErrGenerationNotAttached
+		}
+		snapshot, err := selected.client.LifecycleSnapshot(ctx, id)
+		if errors.Is(err, storage.ErrNotFound) {
+			return acquire.LifecycleSnapshot{}, errors.New("live owner has no recording lifecycle")
+		}
+		return snapshot, err
+	}
 	type snapshotResult struct {
 		client   attachedClient
 		snapshot acquire.LifecycleSnapshot
 	}
 	results := make([]snapshotResult, 0, len(clients))
-	var firstReadErr error
 	for _, attached := range clients {
 		snapshot, err := attached.client.LifecycleSnapshot(ctx, id)
 		if err != nil {
-			if !errors.Is(err, storage.ErrNotFound) && firstReadErr == nil {
-				firstReadErr = err
+			if !errors.Is(err, storage.ErrNotFound) {
+				return acquire.LifecycleSnapshot{}, err
 			}
 			continue
 		}
 		results = append(results, snapshotResult{client: attached, snapshot: snapshot})
 	}
 	if len(results) == 0 {
-		if firstReadErr != nil {
-			return acquire.LifecycleSnapshot{}, firstReadErr
-		}
 		return acquire.LifecycleSnapshot{}, storage.ErrNotFound
 	}
 	var owner *snapshotResult
@@ -325,9 +404,6 @@ func (r *ManagerRouter) LifecycleSnapshot(ctx context.Context, id string) (acqui
 		if candidate.client.generationID == activeID {
 			return candidate.snapshot, nil
 		}
-	}
-	if firstReadErr != nil {
-		return acquire.LifecycleSnapshot{}, firstReadErr
 	}
 	return results[0].snapshot, nil
 }

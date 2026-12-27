@@ -368,6 +368,18 @@ func (c *Client) Call(ctx context.Context, operation string, payload any, result
 // the generation-pinned client's default timeout. It is intended for bounded
 // bulk operations whose duration depends on archive size.
 func (c *Client) CallWithTimeout(ctx context.Context, timeout time.Duration, operation string, payload any, result any) error {
+	return c.call(ctx, timeout, operation, payload, result, nil)
+}
+
+// CallWithDispatch reports whether sending the request was attempted. Once
+// dispatched, a lost response cannot establish that a mutation did not run.
+func (c *Client) CallWithDispatch(ctx context.Context, operation string, payload any, result any) (bool, error) {
+	var dispatched bool
+	err := c.call(ctx, c.timeout, operation, payload, result, &dispatched)
+	return dispatched, err
+}
+
+func (c *Client) call(ctx context.Context, timeout time.Duration, operation string, payload any, result any, dispatched *bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -409,6 +421,9 @@ func (c *Client) CallWithTimeout(ctx context.Context, timeout time.Duration, ope
 	_ = conn.SetDeadline(deadline)
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
+	if dispatched != nil {
+		*dispatched = true
+	}
 	if err := writeFrame(conn, request); err != nil {
 		return err
 	}

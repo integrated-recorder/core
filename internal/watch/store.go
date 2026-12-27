@@ -255,7 +255,7 @@ func (s *Store) DueIDs(now time.Time) []string {
 			continue
 		}
 		runtime := s.document.Runtimes[id]
-		if runtime.ActiveRecordingID != "" || runtime.PendingRecordingID != "" {
+		if runtime.ActiveRecordingID != "" || runtime.PendingRecordingID != "" || runtime.ambiguousStart() {
 			continue
 		}
 		if runtime.NextCheckAt != nil && now.Before(*runtime.NextCheckAt) {
@@ -275,6 +275,17 @@ func (s *Store) SecretConfigured(id string) map[string]bool {
 		out[key] = configured
 	}
 	return out
+}
+
+// readView reads the redacted management state without opening a secret file.
+func (s *Store) readView(id string) (Definition, Runtime, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	def, ok := s.document.Definitions[id]
+	if !ok {
+		return Definition{}, Runtime{}, ErrNotFound
+	}
+	return cloneDefinition(def), cloneRuntime(s.document.Runtimes[id]), nil
 }
 
 func (s *Store) Get(id string) (Definition, Runtime, map[string]string, error) {

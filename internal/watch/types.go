@@ -90,6 +90,11 @@ type Runtime struct {
 	StartingAt              *time.Time `json:"starting_at,omitempty"`
 }
 
+func (r Runtime) ambiguousStart() bool {
+	return r.ActiveRecordingID == "" && r.PendingRecordingID == "" &&
+		(r.State == StateStarting || r.LastErrorCode == "start_recovery_ambiguous")
+}
+
 type Event struct {
 	ID          string    `json:"id"`
 	Type        string    `json:"type"`
@@ -169,7 +174,7 @@ type Options struct {
 	Jitter         func(time.Duration) time.Duration
 	CheckTimeout   time.Duration
 	Preview        PreviewSetter
-	CurrentPreview func(recordingID string) *PreviewSummary
+	CurrentPreview func(ctx context.Context, recordingID string) *PreviewSummary
 }
 
 type Update struct {

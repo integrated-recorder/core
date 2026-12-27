@@ -234,6 +234,7 @@ const (
 var errManagerClosed = errors.New("recording manager is closed")
 
 var (
+	ErrStartUnconfirmed                     = errors.New("recording start could not be confirmed")
 	ErrOwnershipRequired                    = errors.New("recording ownership token is required")
 	ErrCanonicalFenceRequired               = errors.New("canonical commit fence is not configured")
 	ErrCanonicalRecoveryFenceRequired       = errors.New("managed archive recovery requires an owner fence")

@@ -1,4 +1,4 @@
-import type { Adapter, WatchEvent } from '@/types/api'
+import type { Adapter, WatchEvent, WatchView } from '@/types/api'
 import type { QueryClient } from '@tanstack/react-query'
 import { dashboardQuery, qk } from '@/api/queries'
 import { translate, type ResolvedLocale, type TranslationKey } from '@/i18n/catalog'
@@ -14,7 +14,7 @@ const eventLabels: Record<string, TranslationKey> = {
 }
 
 export function watchEventLabel(event: WatchEvent, locale: ResolvedLocale = 'ko-KR'): string {
-  return translate(locale, eventLabels[event.type] ?? 'watch.event.changed')
+  return translate(locale, Object.prototype.hasOwnProperty.call(eventLabels, event.type) ? eventLabels[event.type] : 'watch.event.changed')
 }
 
 export function sourceHint(adapterId: string | undefined, code: string | undefined, locale: ResolvedLocale) {
@@ -27,15 +27,24 @@ export function sourceHint(adapterId: string | undefined, code: string | undefin
   }
 }
 
-export function watchErrorLabel(code?: string, locale: ResolvedLocale = 'ko-KR', adapterId?: string): string | undefined {
-  if (!code) return undefined
+// The stored link can outlive an Engine read. Never infer a live capture
+// from the presence of a recording ID alone.
+export function watchDisplayState(watch: Pick<WatchView, 'state' | 'current_recording_state'>) {
+  return watch.state === 'recording' ? watch.current_recording_state ?? 'unknown' : watch.state
+}
+
+export function watchErrorLabel(code?: string, locale: ResolvedLocale = 'ko-KR', adapterId?: string, state?: string): string | undefined {
+  if (!code) return state === 'attention_required' ? translate(locale, 'watch.error.attentionRequired') : undefined
   const labels: Record<string, TranslationKey> = {
     adapter_unavailable: 'watch.error.adapterUnavailable', adapter_disabled: 'watch.error.adapterDisabled',
     adapter_restarting: 'watch.error.adapterRestarting', adapter_timeout: 'watch.error.adapterTimeout',
     authentication_required: 'watch.error.authenticationRequired', interaction_required: 'watch.error.interactionRequired',
-    check_failed: 'watch.error.checkFailed', resolve_failed: 'watch.error.resolveFailed',
+    configuration_required: 'watch.error.configurationRequired',
+    check_failed: 'watch.error.checkFailed', invalid_response: 'watch.error.invalidResponse', resolve_failed: 'watch.error.resolveFailed',
+    resolve_unavailable: 'watch.error.resolveFailed', start_failed: 'watch.error.startFailed',
+    storage_failed: 'watch.error.storageFailed', start_recovery_ambiguous: 'watch.error.startRecoveryAmbiguous',
   }
-  return sourceHint(adapterId, code, locale) ?? translate(locale, labels[code] ?? 'watch.error.unknown')
+  return sourceHint(adapterId, code, locale) ?? translate(locale, Object.prototype.hasOwnProperty.call(labels, code) ? labels[code] : 'watch.error.unknown')
 }
 
 export async function invalidateWatchData(client: QueryClient, id?: string) {

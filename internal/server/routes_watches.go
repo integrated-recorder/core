@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/integrated-recorder/core/internal/domain"
+	"github.com/integrated-recorder/core/internal/storage"
 	"github.com/integrated-recorder/core/internal/watch"
 )
 
@@ -47,7 +49,7 @@ func (s *Server) watchList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "automatic recording is unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": s.watches.List()})
+	writeJSON(w, http.StatusOK, map[string]any{"items": s.watches.ListContext(r.Context())})
 }
 
 func (s *Server) watchGet(w http.ResponseWriter, r *http.Request) {
@@ -55,7 +57,7 @@ func (s *Server) watchGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "automatic recording is unavailable")
 		return
 	}
-	view, err := s.watches.Get(r.PathValue("id"))
+	view, err := s.watches.GetContext(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeWatchError(w, err)
 		return
@@ -130,7 +132,7 @@ func (s *Server) watchCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auditMutation(w, r, "manual_watch_check", id)
-	view, err := s.watches.Get(id)
+	view, err := s.watches.GetContext(r.Context(), id)
 	if err != nil {
 		writeWatchError(w, err)
 		return
@@ -154,10 +156,25 @@ func (s *Server) watchRecordings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := make([]recordingSummary, 0, len(relations))
+	headers, ok := s.manager.(interface {
+		GetManagementHeader(context.Context, string) (*domain.Recording, error)
+	})
 	for _, relation := range relations {
-		recording, getErr := s.recordingSnapshot(r.Context(), relation.RecordingID)
-		if getErr != nil {
+		var recording *domain.Recording
+		var getErr error
+		if ok && s.storage == nil {
+			recording, getErr = headers.GetManagementHeader(r.Context(), relation.RecordingID)
+		} else {
+			recording, getErr = s.recordingSnapshot(r.Context(), relation.RecordingID)
+		}
+		// A Watch can outlive a deliberately deleted recording. Other
+		// failures must not be presented as an empty or partial history.
+		if errors.Is(getErr, storage.ErrNotFound) {
 			continue
+		}
+		if getErr != nil {
+			writeStorageError(w, getErr)
+			return
 		}
 		items = append(items, s.recordingSummary(recording))
 	}

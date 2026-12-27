@@ -155,6 +155,7 @@ func (s *Server) retentionRunPost(w http.ResponseWriter, r *http.Request) {
 }
 
 var errRetentionDisabled = errors.New("retention cleanup is disabled")
+var errRetentionPolicyChanged = errors.New("retention policy changed during cleanup")
 
 func (s *Server) runRetentionPass(ctx context.Context) (retentionRunResult, error) {
 	return s.runRetentionPassAs(ctx, nil)
@@ -214,36 +215,32 @@ func (s *Server) scanRetentionCandidates(ctx context.Context, days int) (retenti
 	if days < 1 || days > 3650 {
 		return retentionScan{}, errors.New("retention policy is invalid")
 	}
-	recordings, err := s.manager.ListForManagement(ctx, retentionScanLimit)
-	if err != nil {
-		return retentionScan{}, err
-	}
 	cutoff := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
 	scan := retentionScan{Candidates: make([]retentionCandidate, 0)}
-	for _, listed := range recordings {
+	err := visitRetentionSummaries(ctx, s.manager, func(listed *domain.Recording) error {
 		if err := ctx.Err(); err != nil {
-			return retentionScan{}, err
+			return err
 		}
 		if listed == nil || !retentionAgeEligible(listed, cutoff) {
-			continue
+			return nil
 		}
 		lock := s.productLock(listed.ID)
 		lock.RLock()
 		recording, getErr := s.recordingSnapshot(ctx, listed.ID)
 		if errors.Is(getErr, storage.ErrNotFound) {
 			lock.RUnlock()
-			continue
+			return nil
 		}
 		if getErr != nil {
 			lock.RUnlock()
-			return retentionScan{}, getErr
+			return getErr
 		}
 		eligible := retentionAgeEligible(recording, cutoff)
 		if eligible {
 			tags, tagsErr := s.products.Tags(recording.ID)
 			if tagsErr != nil {
 				lock.RUnlock()
-				return retentionScan{}, tagsErr
+				return tagsErr
 			}
 			eligible = len(tags) == 0 && !s.recordingJobInProgress(recording.ID)
 		}
@@ -251,8 +248,9 @@ func (s *Server) scanRetentionCandidates(ctx context.Context, days int) (retenti
 		if eligible {
 			scan.Candidates = append(scan.Candidates, retentionCandidate{ID: recording.ID, StoppedAt: recording.StoppedAt.UTC()})
 		}
-	}
-	if err := ctx.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return retentionScan{}, err
 	}
 	sort.Slice(scan.Candidates, func(i, j int) bool {
@@ -262,6 +260,78 @@ func (s *Server) scanRetentionCandidates(ctx context.Context, days int) (retenti
 		return scan.Candidates[i].StoppedAt.Before(scan.Candidates[j].StoppedAt)
 	})
 	return scan, nil
+}
+
+// Drain bounded Engine pages before returning any candidates. A failed or
+// incomplete scan must never be used for deletion.
+func visitRetentionSummaries(ctx context.Context, manager recordingManager, visit func(*domain.Recording) error) error {
+	pager, ok := manager.(recordingManagementPager)
+	if !ok {
+		rows, err := manager.ListForManagement(ctx, retentionScanLimit)
+		if err != nil {
+			return err
+		}
+		if len(rows) > retentionScanLimit {
+			return acquire.ErrListLimit
+		}
+		seen := make(map[string]struct{}, len(rows))
+		for _, row := range rows {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if row == nil || row.ID == "" {
+				return errors.New("invalid retention summary")
+			}
+			if _, exists := seen[row.ID]; exists {
+				return errors.New("duplicate retention summary")
+			}
+			seen[row.ID] = struct{}{}
+			if err := visit(row); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	cursor, count := "", 0
+	// Each engine page advances over up to ManagementPageLimit roots.
+	// Bound even empty pages (which may occur during concurrent deletion).
+	for pages := 0; pages <= (retentionScanLimit+storage.ManagementPageLimit-1)/storage.ManagementPageLimit; pages++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rows, next, err := pager.ListForManagementPage(ctx, cursor, storage.ManagementPageLimit)
+		if err != nil {
+			return err
+		}
+		if len(rows) > storage.ManagementPageLimit {
+			return errors.New("retention summary page exceeds limit")
+		}
+		count += len(rows)
+		if count > retentionScanLimit || count == retentionScanLimit && next != "" {
+			return acquire.ErrListLimit
+		}
+		last := cursor
+		for _, row := range rows {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if row == nil || row.ID <= last {
+				return errors.New("invalid or unordered retention summary page")
+			}
+			last = row.ID
+			if err := visit(row); err != nil {
+				return err
+			}
+		}
+		if next == "" {
+			return ctx.Err()
+		}
+		if next <= cursor || next < last {
+			return errors.New("retention summary cursor did not advance")
+		}
+		cursor = next
+	}
+	return acquire.ErrListLimit
 }
 
 func retentionAgeEligible(recording *domain.Recording, cutoff time.Time) bool {
@@ -304,6 +374,13 @@ func (s *Server) deleteRetentionCandidateLockedAs(ctx context.Context, id string
 	}
 	if err := ctx.Err(); err != nil {
 		return false, false, err
+	}
+	policy := s.settings.Current().Retention
+	if !policy.Enabled {
+		return false, false, errRetentionDisabled
+	}
+	if policy.CompletedAfterDays != days {
+		return false, false, errRetentionPolicyChanged
 	}
 	if err := s.manager.Delete(id); err != nil {
 		if errors.Is(err, storage.ErrNotFound) || errors.Is(err, acquire.ErrActiveRecording) {

@@ -99,6 +99,9 @@ func playbackDuration(recording *domain.Recording) float64 {
 	if track == nil {
 		return 0
 	}
+	if recording.FormatVersion == storage.ShardedArchiveFormatVersion && len(track.Segments) == 0 && validDuration(track.DurationSeconds) {
+		return track.DurationSeconds
+	}
 	var duration float64
 	for _, segment := range orderedSegments(track.Segments) {
 		if validDuration(segment.Duration) && duration <= math.MaxFloat64-segment.Duration {

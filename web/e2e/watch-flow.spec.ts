@@ -77,6 +77,26 @@ test('actual Go backend: Watch detects live, records segments, and resumes monit
   await expect(page.getByRole('heading', { name: '자동 녹화' })).toBeVisible()
   await expect(page.getByText('Browser E2E automatic Watch')).toBeVisible()
   await expect(page.getByText('오프라인', { exact: true }).first()).toBeVisible()
+  const row = page.getByRole('article').filter({ hasText: 'Browser E2E automatic Watch' })
+  for (const width of [320, 390, 768, 1024, 1280, 1440]) {
+    await page.setViewportSize({ width, height: 900 })
+    await expect(row.getByText(/마지막 확인/).filter({ visible: true })).toHaveCount(1)
+    const layout = await row.evaluate(node => {
+      const bounds = node.getBoundingClientRect()
+      const controls = Array.from(node.querySelectorAll('button, a')).map(el => el.getBoundingClientRect())
+      const header = node.parentElement!.previousElementSibling!
+      const shifts = header.getBoundingClientRect().width
+        ? Array.from(header.children).map((label, index) =>
+          Math.abs(label.getBoundingClientRect().left - node.children[index].getBoundingClientRect().left))
+        : []
+      return {
+        clipped: controls.filter(r => r.left < bounds.left - 1 || r.right > bounds.right + 1).length,
+        shift: Math.max(0, ...shifts),
+      }
+    })
+    expect(layout.clipped, `clipped controls at ${width}px`).toBe(0)
+    expect(layout.shift, `header alignment at ${width}px`).toBeLessThanOrEqual(1)
+  }
   expect(consoleErrors).toEqual([])
   expect(pageErrors).toEqual([])
 })

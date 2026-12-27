@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/integrated-recorder/core/internal/acquire"
 	"github.com/integrated-recorder/core/internal/adapterhost"
 	"github.com/integrated-recorder/core/internal/adapterproto"
 	"github.com/integrated-recorder/core/internal/domain"
@@ -59,6 +60,7 @@ type Service struct {
 	runDone     chan struct{}
 	runStarted  chan struct{}
 	runCancel   context.CancelFunc
+	linkCancel  context.CancelFunc
 	closeOnce   sync.Once
 	workers     sync.WaitGroup
 	startGates  map[string]*recordingStartGate
@@ -130,11 +132,15 @@ func (s *Service) Create(request Update) (View, error) {
 	now := s.options.Now().UTC()
 	def := Definition{ID: id, AdapterID: request.AdapterID, Resource: cloneRef(request.Resource), Input: input, Enabled: true, Title: title, PreviewMode: mode, CheckIntervalSeconds: interval, CreatedAt: now, UpdatedAt: now}
 	runtime := Runtime{State: StateChecking, NextCheckAt: timePointer(now.Add(startupStagger(id, interval)))}
+	if request.Enabled != nil && !*request.Enabled {
+		def.Enabled = false
+		runtime = Runtime{State: StateDisabled}
+	}
 	if err := s.store.Create(def, request.InputSecrets, runtime); err != nil {
 		return View{}, err
 	}
 	_ = s.store.AddEvent(id, Event{Type: "watch_created", At: now})
-	return s.view(def, runtime, s.store.SecretConfigured(id), true), nil
+	return s.view(context.Background(), def, runtime, s.store.SecretConfigured(id), true), nil
 }
 
 func (s *Service) validateAdapterForWatch(adapterID string, input json.RawMessage, secrets map[string]string, resource *adapterproto.ResourceRef) error {
@@ -161,24 +167,71 @@ func (s *Service) validateAdapterForWatch(adapterID string, input json.RawMessag
 }
 
 func (s *Service) Get(id string) (View, error) {
-	def, runtime, _, err := s.store.Get(id)
+	return s.GetContext(context.Background(), id)
+}
+
+func (s *Service) GetContext(ctx context.Context, id string) (View, error) {
+	def, runtime, err := s.store.readView(id)
 	if err != nil {
 		return View{}, err
 	}
-	return s.view(def, runtime, s.store.SecretConfigured(id), true), nil
+	return s.view(ctx, def, runtime, s.store.SecretConfigured(id), true), nil
 }
 
 func (s *Service) List() []View {
+	return s.ListContext(context.Background())
+}
+
+func (s *Service) ListContext(ctx context.Context) []View {
+	// A slow Engine must not consume one timeout per Watch. The projection
+	// is optional; the persisted definition and current link stay visible.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	snapshots := s.store.Snapshots()
 	out := make([]View, 0, len(snapshots))
 	for _, snapshot := range snapshots {
-		view := s.view(snapshot.Definition, snapshot.Runtime, s.store.SecretConfigured(snapshot.Definition.ID), false)
+		view := s.view(ctx, snapshot.Definition, snapshot.Runtime, s.store.SecretConfigured(snapshot.Definition.ID), false)
 		out = append(out, view)
 	}
 	return out
 }
 
-func (s *Service) view(def Definition, runtime Runtime, configured map[string]bool, includeInput bool) View {
+func (s *Service) recordingState(ctx context.Context, id string) (domain.RecordingState, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if manager, ok := s.manager.(interface {
+		LifecycleSnapshot(context.Context, string) (acquire.LifecycleSnapshot, error)
+	}); ok {
+		snapshot, err := manager.LifecycleSnapshot(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if snapshot.RecordingID != id || !knownCaptureState(snapshot.CaptureState) {
+			return "", ErrInvalid
+		}
+		return snapshot.CaptureState, nil
+	}
+	recording, err := s.manager.Get(id)
+	if err != nil {
+		return "", err
+	}
+	if recording == nil || recording.ID != id || !knownCaptureState(recording.State) {
+		return "", ErrInvalid
+	}
+	return recording.State, nil
+}
+
+func knownCaptureState(state domain.RecordingState) bool {
+	switch state {
+	case domain.StateRecording, domain.StateCompleted, domain.StateStopped, domain.StateInterrupted:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) view(ctx context.Context, def Definition, runtime Runtime, configured map[string]bool, includeInput bool) View {
 	if !includeInput {
 		def.Input = nil
 	}
@@ -196,12 +249,14 @@ func (s *Service) view(def Definition, runtime Runtime, configured map[string]bo
 	if adapter, err := s.adapters.Get(def.AdapterID); err == nil && adapter.Descriptor != nil {
 		view.AdapterName = adapter.Descriptor.Name
 	}
-	if runtime.ActiveRecordingID != "" {
-		if recording, err := s.manager.Get(runtime.ActiveRecordingID); err == nil {
-			view.CurrentRecordingState = string(recording.State)
-		}
-		if s.options.CurrentPreview != nil {
-			view.CurrentRecordingPreview = s.options.CurrentPreview(runtime.ActiveRecordingID)
+	if runtime.ActiveRecordingID != "" && ctx.Err() == nil {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if state, err := s.recordingState(ctx, runtime.ActiveRecordingID); err == nil {
+			view.CurrentRecordingState = string(state)
+			if s.options.CurrentPreview != nil && ctx.Err() == nil {
+				view.CurrentRecordingPreview = s.options.CurrentPreview(ctx, runtime.ActiveRecordingID)
+			}
 		}
 	}
 	return view
@@ -217,7 +272,7 @@ func (s *Service) Update(id string, request Update) (View, error) {
 	if err != nil {
 		return View{}, err
 	}
-	if runtime.ActiveRecordingID != "" || runtime.State == StateStarting {
+	if runtime.ActiveRecordingID != "" || runtime.PendingRecordingID != "" || runtime.State == StateStarting {
 		return View{}, ErrConflict
 	}
 	if request.AdapterID == "" {
@@ -297,7 +352,11 @@ func (s *Service) Update(id string, request Update) (View, error) {
 	if !def.Enabled {
 		runtime.State = StateDisabled
 		runtime.NextCheckAt = nil
+	} else if runtime.ambiguousStart() && runtime.State != StateDisabled {
+		runtime.State = StateAttentionRequired
+		runtime.NextCheckAt = nil
 	} else if changedSource || runtime.State == StateDisabled {
+		runtime.LastErrorCode = ""
 		runtime.State = StateChecking
 		runtime.FailureCount = 0
 		runtime.NextCheckAt = timePointer(now.Add(startupStagger(id, interval)))
@@ -309,20 +368,40 @@ func (s *Service) Update(id string, request Update) (View, error) {
 		return View{}, err
 	}
 	_ = s.store.AddEvent(id, Event{Type: "watch_updated", At: now})
-	return s.view(def, runtime, s.store.SecretConfigured(id), true), nil
+	return s.view(context.Background(), def, runtime, s.store.SecretConfigured(id), true), nil
 }
 
 func (s *Service) SetEnabled(id string, enabled bool) (View, error) {
 	unlockGate := s.lockStartGate(id)
 	defer unlockGate()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	def, runtime, _, err := s.store.Get(id)
-	if err != nil {
+	if enabled {
+		// A deliberate disable/enable is the operator's reset. Look up the
+		// original ID once more before allowing a replacement, outside s.mu.
+		def, runtime, err := s.store.readView(id)
+		if err == nil && !def.Enabled && runtime.PendingRecordingID != "" {
+			s.reconcilePending(context.Background(), id, s.options.Now().UTC(), true)
+		}
+	}
+	if err := s.setEnabled(id, enabled); err != nil {
 		return View{}, err
 	}
+	// The optional current recording projection may need an Engine read.
+	// Never serialize other Watch jobs behind it.
+	return s.Get(id)
+}
+
+func (s *Service) setEnabled(id string, enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	def, runtime, err := s.store.readView(id)
+	if err != nil {
+		return err
+	}
 	if def.Enabled == enabled {
-		return s.view(def, runtime, s.store.SecretConfigured(id), true), nil
+		return nil
+	}
+	if enabled && runtime.PendingRecordingID != "" {
+		return ErrConflict
 	}
 	now := s.options.Now().UTC()
 	def.Enabled = enabled
@@ -331,6 +410,7 @@ func (s *Service) SetEnabled(id string, enabled bool) (View, error) {
 		runtime.State = StateRecording
 		runtime.NextCheckAt = nil
 	} else if enabled {
+		runtime.LastErrorCode = ""
 		runtime.State = StateChecking
 		runtime.FailureCount = 0
 		runtime.NextCheckAt = timePointer(now.Add(startupStagger(id, def.CheckIntervalSeconds)))
@@ -344,17 +424,17 @@ func (s *Service) SetEnabled(id string, enabled bool) (View, error) {
 		}
 	}
 	if err = s.store.Update(def, nil, false); err != nil {
-		return View{}, err
+		return err
 	}
 	if err = s.store.SaveRuntime(id, runtime); err != nil {
-		return View{}, err
+		return err
 	}
 	eventType := "watch_enabled"
 	if !enabled {
 		eventType = "watch_disabled"
 	}
 	_ = s.store.AddEvent(id, Event{Type: eventType, At: now})
-	return s.view(def, runtime, s.store.SecretConfigured(id), true), nil
+	return nil
 }
 
 func (s *Service) Delete(id string) error {
@@ -391,11 +471,11 @@ func (s *Service) RelationsPage(id string, limit int) ([]RecordingRelation, bool
 }
 
 func (s *Service) ManualCheck(ctx context.Context, id string) error {
-	def, _, _, err := s.store.Get(id)
+	def, runtime, err := s.store.readView(id)
 	if err != nil {
 		return err
 	}
-	if !def.Enabled {
+	if !def.Enabled || runtime.ambiguousStart() || runtime.PendingRecordingID != "" {
 		return ErrConflict
 	}
 	job, err := s.enqueue(id)
@@ -424,6 +504,9 @@ func (s *Service) Pause(ctx context.Context) error {
 		return ErrServiceClosed
 	}
 	s.paused = true
+	if s.linkCancel != nil {
+		s.linkCancel()
+	}
 	for _, job := range s.jobs {
 		if job.cancel != nil {
 			job.cancel()
@@ -509,14 +592,17 @@ func (s *Service) Run(ctx context.Context) error {
 	s.running = true
 	runCtx, cancel := context.WithCancel(ctx)
 	s.runCancel = cancel
+	s.prepareSchedule(runCtx)
 	s.mu.Unlock()
-	s.recoverLinks()
+	// Active and pending IDs are already excluded from DueIDs. A single
+	// bounded worker can recover them without blocking other channels.
+	s.workers.Add(1)
+	go func() { defer s.workers.Done(); s.linkWorker(runCtx) }()
 	for i := 0; i < workerCount; i++ {
 		s.workers.Add(1)
 		go func() { defer s.workers.Done(); s.worker(runCtx) }()
 	}
 	close(s.runStarted)
-	lastLinks := s.options.Now()
 	ticker := time.NewTicker(schedulerInterval)
 	defer ticker.Stop()
 	defer func() {
@@ -534,10 +620,6 @@ func (s *Service) Run(ctx context.Context) error {
 		case <-runCtx.Done():
 			return runCtx.Err()
 		case now := <-ticker.C:
-			if now.Sub(lastLinks) >= linkReconcileEvery {
-				s.reconcileLinks(now)
-				lastLinks = now
-			}
 			s.ScheduleDueAt(now)
 		}
 	}
@@ -637,9 +719,13 @@ func (s *Service) runCheck(parent context.Context, id string) error {
 		s.mu.Unlock()
 		return nil
 	}
+	if runtime.ambiguousStart() || runtime.PendingRecordingID != "" {
+		s.mu.Unlock()
+		return ErrConflict
+	}
 	if runtime.ActiveRecordingID != "" {
 		s.mu.Unlock()
-		s.reconcileOne(def, runtime, s.options.Now())
+		s.reconcileOne(parent, def, runtime, s.options.Now(), false)
 		return nil
 	}
 	now := s.options.Now().UTC()
@@ -854,16 +940,16 @@ func (s *Service) live(ctx context.Context, def Definition, runtime Runtime, sec
 	media := result.Media
 	if media == nil {
 		if !containsCapability(*descriptor, adapterproto.CapabilityResolve) {
-			runtime.State = StateAttentionRequired
-			runtime.NextCheckAt = timePointer(now.Add(intervalDelay(def, s.options.Jitter)))
-			_ = s.store.SaveRuntime(def.ID, runtime)
-			_ = s.store.AddEvent(def.ID, Event{Type: "attention_required", At: now, Code: "resolve_unavailable"})
 			s.mu.Unlock()
-			return nil
+			return s.failed(def, runtime, "resolve_unavailable", true)
 		}
 		s.mu.Unlock()
 		resolved, err := s.adapters.ResolveLegacyWithInputSecrets(ctx, def.AdapterID, def.Input, secrets, def.Resource)
 		if err != nil {
+			var protocolErr *adapterhost.SafeProtocolError
+			if errors.As(err, &protocolErr) && safeAttentionCode(protocolErr.Code) {
+				return s.failed(def, runtime, protocolErr.Code, true)
+			}
 			return s.failed(def, runtime, "resolve_unavailable", false)
 		}
 		media = &resolved
@@ -929,6 +1015,17 @@ func (s *Service) live(ctx context.Context, def Definition, runtime Runtime, sec
 	}
 	s.mu.Unlock()
 	recording, err := s.manager.StartResolvedWithID(ctx, pendingID, def.AdapterID, *media, def.Resource, title, &provenance)
+	if errors.Is(err, acquire.ErrStartUnconfirmed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		(err == nil && (recording == nil || recording.ID != pendingID)) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.starting, def.ID)
+		_, saved, readErr := s.store.readView(def.ID)
+		if readErr != nil || saved.PendingRecordingID != pendingID {
+			return readErr
+		}
+		return s.unconfirmedStart(def.ID, saved)
+	}
 	if err == nil && recording != nil && hasSource && s.options.RecordSource != nil {
 		session := ""
 		if media.SessionRef != "" {
@@ -1056,12 +1153,12 @@ func (s *Service) NotifyRecordingStopped(recordingID string) {
 	}
 	for _, snapshot := range s.store.Snapshots() {
 		def, runtime := snapshot.Definition, snapshot.Runtime
-		if runtime.ActiveRecordingID != recordingID {
+		if runtime.ActiveRecordingID != recordingID && runtime.PendingRecordingID != recordingID {
 			continue
 		}
 		s.mu.Lock()
-		def, runtime, _, err := s.store.Get(def.ID)
-		if err != nil || runtime.ActiveRecordingID != recordingID {
+		def, runtime, err := s.store.readView(def.ID)
+		if err != nil || (runtime.ActiveRecordingID != recordingID && runtime.PendingRecordingID != recordingID) {
 			s.mu.Unlock()
 			return
 		}
@@ -1076,6 +1173,7 @@ func (s *Service) NotifyRecordingStopped(recordingID string) {
 		runtime.Suppressed = true
 		runtime.SuppressedSessionDigest = runtime.SessionDigest
 		runtime.TerminalOutcome = "stopped"
+		runtime.LastErrorCode = ""
 		runtime.StartingAt = nil
 		runtime.PendingRecordingID = ""
 		_ = s.store.SaveRuntime(def.ID, runtime)
@@ -1085,183 +1183,193 @@ func (s *Service) NotifyRecordingStopped(recordingID string) {
 	}
 }
 
-func (s *Service) recoverLinks() {
+// prepareSchedule runs under s.mu before workers start. It performs no
+// recording, preview or adapter calls.
+func (s *Service) prepareSchedule(ctx context.Context) {
 	now := s.options.Now().UTC()
 	for _, snapshot := range s.store.Snapshots() {
-		def, runtime := snapshot.Definition, snapshot.Runtime
-		if runtime.ActiveRecordingID != "" {
-			rec, getErr := s.manager.Get(runtime.ActiveRecordingID)
-			if getErr == nil && rec.State == domain.StateRecording {
-				runtime.State = StateRecording
-				runtime.NextCheckAt = nil
-				_ = s.store.SaveRuntime(def.ID, runtime)
-				s.applyPreview(def, rec.ID)
-				continue
-			}
-			if getErr == nil {
-				s.markTerminal(def, &runtime, rec, now)
-				s.applyPreview(def, rec.ID)
-			} else if errors.Is(getErr, storage.ErrNotFound) {
-				_ = s.store.DeleteRelation(runtime.ActiveRecordingID)
-				runtime.ActiveRecordingID = ""
-				if def.Enabled {
-					runtime.State = StateChecking
-					runtime.NextCheckAt = timePointer(now)
-				} else {
-					runtime.State = StateDisabled
-					runtime.NextCheckAt = nil
-				}
-			} else {
-				runtime.State = StateAttentionRequired
-				runtime.LastErrorCode = "storage_failed"
-				runtime.NextCheckAt = nil
-				_ = s.store.SaveRuntime(def.ID, runtime)
-				continue
-			}
+		if ctx.Err() != nil {
+			return
 		}
-		if runtime.PendingRecordingID != "" {
-			pendingID := runtime.PendingRecordingID
-			recording, getErr := s.manager.Get(pendingID)
-			if getErr == nil {
-				s.applyPreview(def, recording.ID)
-				relation, relationErr := s.store.Relation(pendingID)
-				if errors.Is(relationErr, ErrNotFound) {
-					part := s.store.PartCount(def.ID, runtime.SessionDigest) + 1
-					_ = s.store.SaveRelation(RecordingRelation{RecordingID: pendingID, WatchID: def.ID, SessionDigest: runtime.SessionDigest, PartIndex: part, CreatedAt: recording.StartedAt})
-				} else if relationErr != nil || relation.WatchID != def.ID {
-					runtime.State = StateAttentionRequired
-					runtime.LastErrorCode = "storage_failed"
-					runtime.NextCheckAt = nil
-					_ = s.store.SaveRuntime(def.ID, runtime)
-					continue
-				}
-				if recording.State == domain.StateRecording {
-					runtime.ActiveRecordingID = pendingID
-					runtime.PendingRecordingID = ""
-					runtime.State = StateRecording
-					runtime.StartingAt = nil
-					runtime.NextCheckAt = nil
-				} else {
-					runtime.ActiveRecordingID = pendingID
-					runtime.PendingRecordingID = ""
-					s.markTerminal(def, &runtime, recording, now)
-				}
-			} else if errors.Is(getErr, storage.ErrNotFound) {
-				_ = s.store.DeleteRelation(pendingID)
-				runtime.PendingRecordingID = ""
-				runtime.StartingAt = nil
-				if def.Enabled {
-					runtime.State = StateChecking
-					runtime.NextCheckAt = timePointer(now)
-				} else {
-					runtime.State = StateDisabled
-					runtime.NextCheckAt = nil
-				}
-			} else {
-				runtime.State = StateAttentionRequired
-				runtime.LastErrorCode = "storage_failed"
-				runtime.NextCheckAt = nil
-				_ = s.store.SaveRuntime(def.ID, runtime)
-				continue
-			}
-		} else if runtime.State == StateStarting {
-			// A pre-upgrade or damaged claim has no exact correlation ID. Never
-			// guess by source or timestamp; stop until an operator resolves it.
+		def, runtime := snapshot.Definition, snapshot.Runtime
+		if runtime.ActiveRecordingID != "" || runtime.PendingRecordingID != "" {
+			continue
+		}
+		if runtime.State == StateStarting || runtime.ambiguousStart() {
+			// Without an exact ID an automatic check could start a duplicate.
+			// Only an explicit disable/enable resets the operator warning.
 			runtime.State = StateAttentionRequired
 			runtime.LastErrorCode = "start_recovery_ambiguous"
 			runtime.StartingAt = nil
 			runtime.NextCheckAt = nil
-		}
-		if def.Enabled && runtime.ActiveRecordingID == "" && (runtime.NextCheckAt == nil || runtime.NextCheckAt.Before(now)) {
+		} else if def.Enabled && (runtime.NextCheckAt == nil || runtime.NextCheckAt.Before(now)) {
 			runtime.NextCheckAt = timePointer(now.Add(startupStagger(def.ID, def.CheckIntervalSeconds)))
 			if runtime.State == StateOffline {
 				runtime.State = StateChecking
 			}
 		}
-		if !def.Enabled && runtime.ActiveRecordingID == "" {
+		if !def.Enabled {
 			runtime.State = StateDisabled
 			runtime.NextCheckAt = nil
 		}
-		_ = s.store.SaveRuntime(def.ID, runtime)
+		if runtime != snapshot.Runtime {
+			_ = s.store.SaveRuntime(def.ID, runtime)
+		}
 	}
 }
 
-func (s *Service) reconcileLinks(now time.Time) {
+func (s *Service) linkWorker(ctx context.Context) {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	restorePreview := true
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			s.mu.Lock()
+			if s.paused || s.closed {
+				s.mu.Unlock()
+			} else {
+				pass, cancel := context.WithCancel(ctx)
+				s.linkCancel = cancel
+				s.mu.Unlock()
+				s.reconcileLinks(pass, s.options.Now().UTC(), restorePreview)
+				s.mu.Lock()
+				if pass.Err() == nil {
+					restorePreview = false
+				}
+				s.linkCancel = nil
+				cancel()
+				s.mu.Unlock()
+			}
+			timer.Reset(linkReconcileEvery)
+		}
+	}
+}
+
+func (s *Service) reconcileLinks(ctx context.Context, now time.Time, restorePreview bool) {
 	for _, snapshot := range s.store.Snapshots() {
+		if ctx.Err() != nil {
+			return
+		}
 		def, runtime := snapshot.Definition, snapshot.Runtime
 		if runtime.PendingRecordingID != "" {
-			s.reconcilePending(def.ID, now)
-			continue
+			s.reconcilePending(ctx, def.ID, now, false)
+		} else if runtime.ActiveRecordingID != "" {
+			s.reconcileOne(ctx, def, runtime, now, restorePreview)
 		}
-		if runtime.ActiveRecordingID == "" {
-			continue
-		}
-		s.reconcileOne(def, runtime, now)
 	}
 }
 
-func (s *Service) reconcilePending(id string, now time.Time) {
+func (s *Service) reconcilePending(ctx context.Context, id string, now time.Time, explicitResume bool) {
+	s.mu.Lock()
+	_, previous, err := s.store.readView(id)
+	pendingID := previous.PendingRecordingID
+	busy := s.starting[id] == pendingID
+	s.mu.Unlock()
+	if err != nil || pendingID == "" || busy {
+		return
+	}
+	// Exact recovery needs a start timestamp, not the segment archive.
+	readCtx, cancel := context.WithTimeout(ctx, s.options.CheckTimeout)
+	defer cancel()
+	var recording *domain.Recording
+	var getErr error
+	if manager, ok := s.manager.(interface {
+		GetManagementHeader(context.Context, string) (*domain.Recording, error)
+	}); ok {
+		recording, getErr = manager.GetManagementHeader(readCtx, pendingID)
+	} else {
+		recording, getErr = s.manager.Get(pendingID)
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	def, runtime, _, err := s.store.Get(id)
-	if err != nil || runtime.PendingRecordingID == "" {
+	def, runtime, err := s.store.readView(id)
+	if ctx.Err() != nil || s.closed || s.paused || err != nil || runtime.PendingRecordingID != pendingID || s.starting[id] == pendingID || runtime.ActiveRecordingID != "" {
 		return
 	}
-	pendingID := runtime.PendingRecordingID
-	if s.starting[id] == pendingID {
-		return
-	}
-	recording, getErr := s.manager.Get(pendingID)
 	if errors.Is(getErr, storage.ErrNotFound) {
-		_ = s.store.DeleteRelation(pendingID)
-		runtime.PendingRecordingID = ""
-		runtime.StartingAt = nil
-		if def.Enabled {
-			runtime.State = StateChecking
-			runtime.NextCheckAt = timePointer(now)
+		// A dispatched start may be published after the first read. A
+		// missing snapshot alone must never authorize another start.
+		if explicitResume && !def.Enabled {
+			s.unlinkMissing(def, runtime, pendingID, now)
 		} else {
-			runtime.State = StateDisabled
-			runtime.NextCheckAt = nil
+			_ = s.unconfirmedStart(id, runtime)
 		}
-		_ = s.store.SaveRuntime(id, runtime)
 		return
 	}
-	if getErr != nil {
-		runtime.State = StateAttentionRequired
-		runtime.LastErrorCode = "storage_failed"
-		runtime.NextCheckAt = nil
-		_ = s.store.SaveRuntime(id, runtime)
+	if getErr != nil || recording == nil || recording.ID != pendingID || !knownCaptureState(recording.State) {
+		s.markLinkUnavailable(id, runtime)
 		return
 	}
 	relation, relationErr := s.store.Relation(pendingID)
 	if errors.Is(relationErr, ErrNotFound) {
 		part := s.store.PartCount(id, runtime.SessionDigest) + 1
-		relationErr = s.store.SaveRelation(RecordingRelation{RecordingID: pendingID, WatchID: id, SessionDigest: runtime.SessionDigest, PartIndex: part, CreatedAt: recording.StartedAt})
-		if relationErr == nil {
-			relation = RecordingRelation{RecordingID: pendingID, WatchID: id, SessionDigest: runtime.SessionDigest, PartIndex: part, CreatedAt: recording.StartedAt}
-		}
+		relation = RecordingRelation{RecordingID: pendingID, WatchID: id, SessionDigest: runtime.SessionDigest, PartIndex: part, CreatedAt: recording.StartedAt}
+		relationErr = s.store.SaveRelation(relation)
 	}
 	if relationErr != nil || relation.WatchID != id {
-		runtime.State = StateAttentionRequired
-		runtime.LastErrorCode = "storage_failed"
-		runtime.NextCheckAt = nil
-		_ = s.store.SaveRuntime(id, runtime)
-		return
-	}
-	if recording.State == domain.StateRecording {
-		runtime.ActiveRecordingID = pendingID
-		runtime.PendingRecordingID = ""
-		runtime.State = StateRecording
-		runtime.StartingAt = nil
-		runtime.NextCheckAt = nil
-		_ = s.store.SaveRuntime(id, runtime)
-		s.applyPreview(def, pendingID)
+		s.markLinkUnavailable(id, runtime)
 		return
 	}
 	runtime.ActiveRecordingID = pendingID
 	runtime.PendingRecordingID = ""
-	s.markTerminal(def, &runtime, recording, now)
+	runtime.StartingAt = nil
+	runtime.LastErrorCode = ""
+	if recording.State == domain.StateRecording {
+		runtime.State = StateRecording
+		runtime.NextCheckAt = nil
+		_ = s.store.SaveRuntime(id, runtime)
+	} else {
+		s.markTerminal(def, &runtime, recording.State, now)
+	}
 	s.applyPreview(def, pendingID)
+}
+
+// Caller holds s.mu. Preserve the exact ID and relation until the Engine
+// confirms the outcome or the operator explicitly resolves a missing start.
+func (s *Service) unconfirmedStart(id string, runtime Runtime) error {
+	if runtime.LastErrorCode == "start_recovery_ambiguous" && runtime.NextCheckAt == nil {
+		return nil
+	}
+	runtime.State = StateAttentionRequired
+	runtime.LastErrorCode = "start_recovery_ambiguous"
+	runtime.NextCheckAt = nil
+	if err := s.store.SaveRuntime(id, runtime); err != nil {
+		return err
+	}
+	_ = s.store.AddEvent(id, Event{Type: "attention_required", At: s.options.Now().UTC(), Code: runtime.LastErrorCode})
+	return nil
+}
+
+func (s *Service) markLinkUnavailable(id string, runtime Runtime) {
+	if runtime.State == StateAttentionRequired && runtime.LastErrorCode == "storage_failed" && runtime.NextCheckAt == nil {
+		return
+	}
+	runtime.State = StateAttentionRequired
+	runtime.LastErrorCode = "storage_failed"
+	runtime.NextCheckAt = nil
+	_ = s.store.SaveRuntime(id, runtime)
+}
+
+func (s *Service) unlinkMissing(def Definition, runtime Runtime, recordingID string, now time.Time) {
+	_ = s.store.DeleteRelation(recordingID)
+	runtime.ActiveRecordingID = ""
+	runtime.PendingRecordingID = ""
+	runtime.StartingAt = nil
+	runtime.LastErrorCode = ""
+	if def.Enabled {
+		runtime.State = StateChecking
+		runtime.NextCheckAt = timePointer(now)
+	} else {
+		runtime.State = StateDisabled
+		runtime.NextCheckAt = nil
+	}
+	_ = s.store.SaveRuntime(def.ID, runtime)
 }
 
 func (s *Service) applyPreview(def Definition, recordingID string) {
@@ -1270,44 +1378,55 @@ func (s *Service) applyPreview(def Definition, recordingID string) {
 	}
 }
 
-func (s *Service) reconcileOne(def Definition, runtime Runtime, now time.Time) {
-	recording, err := s.manager.Get(runtime.ActiveRecordingID)
+// A delayed read must not undo an intervening manual stop, deletion or relink.
+func (s *Service) reconcileOne(ctx context.Context, def Definition, runtime Runtime, now time.Time, restorePreview bool) {
+	id := runtime.ActiveRecordingID
+	readCtx, cancel := context.WithTimeout(ctx, s.options.CheckTimeout)
+	defer cancel()
+	state, err := s.recordingState(readCtx, id)
+	if ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	def, runtime, readErr := s.store.readView(def.ID)
+	if ctx.Err() != nil || s.closed || s.paused || readErr != nil || runtime.ActiveRecordingID != id {
+		return
+	}
 	if err != nil {
-		if !errors.Is(err, storage.ErrNotFound) {
-			runtime.State = StateAttentionRequired
-			runtime.LastErrorCode = "storage_failed"
-			runtime.NextCheckAt = nil
-			_ = s.store.SaveRuntime(def.ID, runtime)
-			return
-		}
-		_ = s.store.DeleteRelation(runtime.ActiveRecordingID)
-		runtime.ActiveRecordingID = ""
-		if def.Enabled {
-			runtime.State = StateChecking
-			runtime.NextCheckAt = timePointer(now)
+		if errors.Is(err, storage.ErrNotFound) {
+			s.unlinkMissing(def, runtime, id, now)
 		} else {
-			runtime.State = StateDisabled
-			runtime.NextCheckAt = nil
+			s.markLinkUnavailable(def.ID, runtime)
 		}
-		_ = s.store.SaveRuntime(def.ID, runtime)
 		return
 	}
-	if recording.State == domain.StateRecording {
-		runtime.State = StateRecording
-		runtime.NextCheckAt = nil
-		_ = s.store.SaveRuntime(def.ID, runtime)
-		return
+	if state == domain.StateRecording {
+		if runtime.State != StateRecording || runtime.NextCheckAt != nil || runtime.LastErrorCode != "" {
+			runtime.State = StateRecording
+			runtime.NextCheckAt = nil
+			runtime.LastErrorCode = ""
+			_ = s.store.SaveRuntime(def.ID, runtime)
+		}
+	} else {
+		s.markTerminal(def, &runtime, state, now)
 	}
-	s.markTerminal(def, &runtime, recording, now)
+	if restorePreview {
+		s.applyPreview(def, id)
+	}
 }
 
-func (s *Service) markTerminal(def Definition, runtime *Runtime, recording *domain.Recording, now time.Time) {
+func (s *Service) markTerminal(def Definition, runtime *Runtime, state domain.RecordingState, now time.Time) {
+	recordingID := runtime.ActiveRecordingID
 	runtime.ActiveRecordingID = ""
 	runtime.StartingAt = nil
-	runtime.TerminalOutcome = string(recording.State)
+	runtime.LastErrorCode = ""
+	runtime.TerminalOutcome = string(state)
 	delay := time.Duration(0)
-	if recording.State == domain.StateInterrupted {
-		runtime.FailureCount++
+	if state == domain.StateInterrupted {
+		if runtime.FailureCount < 16 {
+			runtime.FailureCount++
+		}
 		delay = backoffDelay(runtime.FailureCount, s.options.Jitter)
 	}
 	if def.Enabled {
@@ -1318,7 +1437,7 @@ func (s *Service) markTerminal(def Definition, runtime *Runtime, recording *doma
 		runtime.NextCheckAt = nil
 	}
 	_ = s.store.SaveRuntime(def.ID, *runtime)
-	_ = s.store.AddEvent(def.ID, Event{Type: "recording_ended", At: now, RecordingID: recording.ID})
+	_ = s.store.AddEvent(def.ID, Event{Type: "recording_ended", At: now, RecordingID: recordingID})
 }
 
 func (s *Service) Summary() map[string]int {

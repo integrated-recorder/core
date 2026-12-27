@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { sourceHint, watchCapableAdapters, watchEventLabel, watchErrorLabel } from './watches'
+import { sourceHint, watchCapableAdapters, watchDisplayState, watchEventLabel, watchErrorLabel } from './watches'
 import { watchStateLabel } from './labels'
 import { watchDetailPollInterval, watchListPollInterval } from '@/api/queries'
 import type { Adapter } from '@/types/api'
@@ -11,6 +11,13 @@ const adapters: Adapter[] = [
 ]
 
 describe('Watch presentation helpers', () => {
+  it('distinguishes a saved recording link from confirmed capture state', () => {
+    expect(watchDisplayState({ state: 'recording' })).toBe('unknown')
+    expect(watchDisplayState({ state: 'recording', current_recording_state: 'recording' })).toBe('recording')
+    expect(watchDisplayState({ state: 'recording', current_recording_state: 'stopped' })).toBe('stopped')
+    expect(watchDisplayState({ state: 'attention_required' })).toBe('attention_required')
+  })
+
   it('offers only ready adapters that declare the watch capability', () => {
     expect(watchCapableAdapters(adapters).map(adapter => adapter.status.id)).toEqual(['owncast'])
   })
@@ -41,4 +48,26 @@ it('distinguishes source access failures without exposing arbitrary adapter erro
   expect(watchErrorLabel('interaction_required', 'ko-KR', 'chzzk')).toContain('성인인증')
   expect(sourceHint('other', 'interaction_required', 'en-US')).toBeUndefined()
   expect(sourceHint('chzzk', 'unknown', 'ko-KR')).toBeUndefined()
+})
+
+it('explains emitted watch failures and attention in both locales', () => {
+  const codes = [
+    'adapter_unavailable', 'adapter_disabled', 'authentication_required', 'interaction_required',
+    'configuration_required', 'check_failed', 'resolve_unavailable', 'storage_failed',
+    'start_failed', 'start_recovery_ambiguous', 'invalid_response',
+  ]
+  for (const locale of ['ko-KR', 'en-US'] as const) {
+    const unknown = watchErrorLabel('unrecognized', locale)
+    for (const code of codes) {
+      expect(watchErrorLabel(code, locale, 'chzzk', 'attention_required')).not.toBe(unknown)
+    }
+    expect(watchErrorLabel(undefined, locale, 'chzzk', 'attention_required')).toBeTruthy()
+    expect(watchErrorLabel(undefined, locale, 'chzzk', 'offline')).toBeUndefined()
+    for (const unsafe of ['__proto__', 'constructor', 'toString', 'https://private.example/secret']) {
+      expect(watchErrorLabel(unsafe, locale, 'chzzk')).toBe(unknown)
+    }
+  }
+  expect(watchErrorLabel('storage_failed')).toContain('저장소')
+  expect(watchErrorLabel('start_failed', 'en-US')).toContain('start recording')
+  expect(watchErrorLabel('start_recovery_ambiguous')).toContain('녹화 목록')
 })

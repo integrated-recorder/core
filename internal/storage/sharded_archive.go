@@ -322,6 +322,13 @@ func (s *LocalFilesystemBackend) RecordingFormatVersion(ctx context.Context, id 
 	directory := s.recordingDir(id)
 	dirInfo, err := os.Lstat(directory)
 	if err != nil {
+		// A missing recording is distinct from an unavailable archive mount
+		// or an existing directory with an incomplete recording.json.
+		if errors.Is(err, os.ErrNotExist) {
+			if parent, parentErr := os.Lstat(filepath.Dir(directory)); parentErr == nil && parent.IsDir() {
+				return 0, ErrNotFound
+			}
+		}
 		return 0, err
 	}
 	if !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {

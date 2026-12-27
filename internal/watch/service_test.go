@@ -349,7 +349,7 @@ func TestCompletedSameSessionIsSuppressed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service.reconcileOne(def, runtime, time.Now().UTC())
+	service.reconcileOne(context.Background(), def, runtime, time.Now().UTC(), false)
 	if err := service.runCheck(context.Background(), view.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +375,7 @@ func TestInterruptedSameSessionStartsNewPart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service.reconcileOne(def, runtime, time.Now().UTC())
+	service.reconcileOne(context.Background(), def, runtime, time.Now().UTC(), false)
 	if err := service.runCheck(context.Background(), view.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -710,7 +710,7 @@ func TestRecoverExactPendingRecordingAndReapplyPreviewMode(t *testing.T) {
 	if err := service.store.SaveRuntime(view.ID, runtime); err != nil {
 		t.Fatal(err)
 	}
-	service.recoverLinks()
+	service.reconcileLinks(context.Background(), time.Now(), true)
 	runtime = getRuntime(t, service, view.ID)
 	if runtime.ActiveRecordingID != recording.ID || runtime.PendingRecordingID != "" || runtime.State != StateRecording {
 		t.Fatalf("recovered runtime = %#v", runtime)

@@ -55,8 +55,25 @@ func (m *ManagerClient) StartResolvedWithID(ctx context.Context, id, adapterID s
 
 func (m *ManagerClient) start(ctx context.Context, request StartResolvedRequest) (*domain.Recording, error) {
 	var recording domain.Recording
-	if err := m.client.Call(ctx, OperationStartResolved, request, &recording); err != nil {
+	dispatched, err := m.client.CallWithDispatch(ctx, OperationStartResolved, request, &recording)
+	if err != nil {
+		if dispatched && request.RecordingID != "" {
+			// Only an explicit rejection permits dropping the persisted start ID.
+			var remote *runtimeipc.RemoteError
+			if !errors.As(err, &remote) {
+				return nil, acquire.ErrStartUnconfirmed
+			}
+			switch remote.Code {
+			case "invalid_request", "invalid_deadline", "unauthorized", "generation_mismatch", "engine_draining", "recording_owner_unavailable", "start_failed":
+				// Rejected by the transport or the Engine.
+			default:
+				return nil, acquire.ErrStartUnconfirmed
+			}
+		}
 		return nil, normalizeEngineError(err)
+	}
+	if request.RecordingID != "" && recording.ID != request.RecordingID {
+		return nil, acquire.ErrStartUnconfirmed
 	}
 	return &recording, nil
 }

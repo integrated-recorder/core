@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -480,3 +481,159 @@ func createRetentionRecording(t *testing.T, store *storage.Store, id string, sta
 func timePointer(value time.Time) *time.Time { return &value }
 
 func retentionPtr[T any](value T) *T { return &value }
+
+// retentionPageManager models the production IPC limit and permits failures
+// between pages without requiring a running Engine.
+type retentionPageManager struct {
+	recordingManager
+	page    func(context.Context, string, int) ([]*domain.Recording, string, error)
+	deleted int
+}
+
+func (m *retentionPageManager) ListForManagement(_ context.Context, limit int) ([]*domain.Recording, error) {
+	if limit > 10000 {
+		return nil, acquire.ErrListLimit
+	}
+	return nil, errors.New("legacy list unexpectedly used")
+}
+func (m *retentionPageManager) ListForManagementPage(ctx context.Context, after string, limit int) ([]*domain.Recording, string, error) {
+	return m.page(ctx, after, limit)
+}
+func (m *retentionPageManager) Delete(id string) error {
+	m.deleted++
+	return m.recordingManager.Delete(id)
+}
+
+func TestRetentionPagedProductionLimitsAndReadOnlyPreview(t *testing.T) {
+	s, store, _, _ := newRetentionFixture(t, true)
+	id := strings.Repeat("a", 32)
+	createRetentionRecording(t, store, id, domain.StateCompleted, time.Now().UTC().Add(-60*24*time.Hour))
+	manager, err := acquire.NewManager(store, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &retentionPageManager{recordingManager: manager}
+	m.page = func(ctx context.Context, after string, limit int) ([]*domain.Recording, string, error) {
+		if limit != storage.ManagementPageLimit {
+			t.Fatalf("page limit %d", limit)
+		}
+		return manager.ListForManagementPage(ctx, after, limit)
+	}
+	s.manager = m
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/retention/candidates", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), id) || m.deleted != 0 {
+		t.Fatalf("preview status=%d body=%s deletes=%d", w.Code, w.Body.String(), m.deleted)
+	}
+	result, err := s.runRetentionPass(context.Background())
+	if err != nil || result.DeletedCount != 1 || m.deleted != 1 {
+		t.Fatalf("run=%+v error=%v deletes=%d", result, err, m.deleted)
+	}
+}
+
+func TestRetentionPagedFailuresNeverDelete(t *testing.T) {
+	for _, mode := range []string{"failure", "cancellation", "unordered", "stalled", "disabled", "policy_changed"} {
+		t.Run(mode, func(t *testing.T) {
+			s, store, _, settings := newRetentionFixture(t, true)
+			id := strings.Repeat("a", 32)
+			createRetentionRecording(t, store, id, domain.StateCompleted, time.Now().UTC().Add(-60*24*time.Hour))
+			manager, err := acquire.NewManager(store, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, err := manager.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := &retentionPageManager{recordingManager: manager}
+			m.page = func(_ context.Context, after string, _ int) ([]*domain.Recording, string, error) {
+				if after == "" {
+					return []*domain.Recording{row}, id, nil
+				}
+				switch mode {
+				case "failure":
+					return nil, "", errors.New("engine unavailable")
+				case "cancellation":
+					cancel()
+					return nil, "", nil
+				case "unordered":
+					return []*domain.Recording{row}, "", nil
+				case "stalled":
+					return nil, id, nil
+				case "disabled":
+					if _, err := settings.Update(systemsettings.Patch{RetentionEnabled: retentionPtr(false)}); err != nil {
+						t.Fatal(err)
+					}
+				case "policy_changed":
+					if _, err := settings.Update(systemsettings.Patch{RetentionAfterDays: retentionPtr(90)}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return nil, "", nil
+			}
+			s.manager = m
+			result, err := s.runRetentionPass(ctx)
+			if err == nil || m.deleted != 0 || result.DeletedCount != 0 {
+				t.Fatalf("run=%+v error=%v deletes=%d", result, err, m.deleted)
+			}
+			if _, err := manager.Get(id); err != nil {
+				t.Fatalf("recording removed: %v", err)
+			}
+		})
+	}
+}
+
+func TestRetentionPagedOverflowNeverReturnsPartialScan(t *testing.T) {
+	s, _, _, _ := newRetentionFixture(t, true)
+	m := &retentionPageManager{recordingManager: s.manager}
+	m.page = func(_ context.Context, after string, limit int) ([]*domain.Recording, string, error) {
+		start := 0
+		if after != "" {
+			if _, err := fmt.Sscanf(after, "%d", &start); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rows := make([]*domain.Recording, limit)
+		for i := range rows {
+			rows[i] = &domain.Recording{ID: fmt.Sprintf("%08d", start+i+1)}
+		}
+		return rows, rows[len(rows)-1].ID, nil
+	}
+	s.manager = m
+	scan, err := s.scanRetentionCandidates(context.Background(), 30)
+	if !errors.Is(err, acquire.ErrListLimit) || len(scan.Candidates) != 0 || m.deleted != 0 {
+		t.Fatalf("scan=%+v error=%v deletes=%d", scan, err, m.deleted)
+	}
+}
+
+func TestRetentionPagedAcceptsExactScanLimit(t *testing.T) {
+	s, _, _, _ := newRetentionFixture(t, false)
+	m := &retentionPageManager{recordingManager: s.manager}
+	m.page = func(_ context.Context, after string, limit int) ([]*domain.Recording, string, error) {
+		start := 0
+		if after != "" {
+			if _, err := fmt.Sscanf(after, "%d", &start); err != nil {
+				t.Fatal(err)
+			}
+		}
+		end := start + limit
+		if end > retentionScanLimit {
+			end = retentionScanLimit
+		}
+		rows := make([]*domain.Recording, end-start)
+		for i := range rows {
+			rows[i] = &domain.Recording{ID: fmt.Sprintf("%08d", start+i+1)}
+		}
+		next := ""
+		if end < retentionScanLimit {
+			next = rows[len(rows)-1].ID
+		}
+		return rows, next, nil
+	}
+	count := 0
+	if err := visitRetentionSummaries(context.Background(), m, func(*domain.Recording) error { count++; return nil }); err != nil || count != retentionScanLimit {
+		t.Fatalf("count=%d error=%v", count, err)
+	}
+}

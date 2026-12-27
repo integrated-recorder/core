@@ -154,8 +154,9 @@ func (s *Store) LoadAllReadOnlyLimitContext(ctx context.Context, max int) ([]*do
 	return rows, nil
 }
 
-// LoadManagementPageContext reads at most ManagementPageLimit bounded V2
-// recording roots. Cursor order is opaque recording ID order. Concurrent
+// LoadManagementPageContext reads up to ManagementPageLimit recording roots.
+// V2 shards stay unloaded. Legacy roots include their inline history.
+// Cursor order is opaque recording ID order. Concurrent
 // creates with IDs before the cursor may appear on the next request; deletes
 // disappear from later pages. Callers should start a new traversal for a
 // fresh view.
@@ -184,12 +185,25 @@ func (s *Store) LoadManagementPageContext(ctx context.Context, afterID string, l
 		if err := ctx.Err(); err != nil {
 			return ManagementRecordingPage{}, err
 		}
-		header, loadErr := s.LoadRecordingHeader(ctx, id)
+		// Read the canonical root once. V2 roots are bounded headers, while
+		// legacy roots retain their history in the document itself.
+		header, loadErr := s.loadRecordingContext(ctx, id)
+		if err := ctx.Err(); err != nil {
+			return ManagementRecordingPage{}, err
+		}
 		if errors.Is(loadErr, ErrNotFound) {
 			continue
 		}
 		if loadErr != nil {
 			return ManagementRecordingPage{}, errors.New("recording root summary is unavailable")
+		}
+		if header == nil || header.ID != id || validateRecordingFormat(header.FormatVersion) != nil {
+			return ManagementRecordingPage{}, errors.New("recording root summary is invalid")
+		}
+		if header.FormatVersion == ShardedArchiveFormatVersion {
+			if err := validateV2Header(header); err != nil {
+				return ManagementRecordingPage{}, errors.New("recording root summary is invalid")
+			}
 		}
 		page.Items = append(page.Items, header)
 	}

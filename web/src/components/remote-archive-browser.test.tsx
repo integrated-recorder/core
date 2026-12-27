@@ -1264,7 +1264,7 @@ describe('remote archive browser', () => {
     fireEvent.click(screen.getByLabelText('이 장치에 평문 복사본을 저장하는 것을 확인합니다.'))
     fireEvent.click(screen.getByRole('button', { name: '읽기 전용 복사본 복원' }))
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('서버가 요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요.')
+    expect(await screen.findByRole('alert')).toHaveTextContent('복원본 저장소')
     expect(requests.some(request => request.path === '/api/replica-restores')).toBe(true)
     expect(dek.every(byte => byte === 0)).toBe(true)
     expect(screen.queryByRole('link', { name: '복원된 복사본 재생목록 열기' })).not.toBeInTheDocument()

@@ -138,8 +138,11 @@ func run() error {
 			_, setErr := previewService.SetMode(recordingID, preview.Mode(mode))
 			return setErr
 		},
-		CurrentPreview: func(recordingID string) *watch.PreviewSummary {
-			recording, getErr := manager.Get(recordingID)
+		CurrentPreview: func(ctx context.Context, recordingID string) *watch.PreviewSummary {
+			if previewService.Policy(recordingID).Mode != preview.ModeSegment {
+				return &watch.PreviewSummary{Mode: string(preview.ModeDisabled), State: string(preview.StateDisabled)}
+			}
+			recording, getErr := manager.GetManagementHeader(ctx, recordingID)
 			if getErr != nil {
 				return nil
 			}

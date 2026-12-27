@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,6 +19,32 @@ import (
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/replication"
 )
+
+func TestRestoredCopiesListWithoutDistributedConfiguration(t *testing.T) {
+	root := filepath.Join(t.TempDir(), ".ir-restored-copies")
+	store, err := replication.NewRestoreCopyReader(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{restoreCopies: store}
+	list := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		s.restoredCopiesList(w, httptest.NewRequest(http.MethodGet, "/api/restored-archives", nil))
+		return w
+	}
+	if w := list(); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"restored_archives":[]`) {
+		t.Fatalf("unused copy root: %d %s", w.Code, w.Body.String())
+	}
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if w := list(); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "restored_archives_unavailable") || strings.Contains(w.Body.String(), root) {
+		t.Fatalf("unsafe copy root: %d %s", w.Code, w.Body.String())
+	}
+}
 
 func TestRestoreCopyRoutesAreClassifiedAndUnknownActionsFailClosed(t *testing.T) {
 	for _, item := range []struct {

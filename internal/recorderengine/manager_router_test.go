@@ -27,6 +27,8 @@ type operationCounter struct {
 	counts                     map[string]int
 	shadow                     bool
 	beforeInventory            func(context.Context) error
+	afterStart                 func(context.Context)
+	failLifecycle              bool
 	unsupportedManagementCache bool
 }
 
@@ -61,8 +63,13 @@ func (c *operationCounter) Handle(ctx context.Context, operation string, payload
 	c.mu.Lock()
 	c.counts[operation]++
 	beforeInventory := c.beforeInventory
+	afterStart := c.afterStart
+	failLifecycle := c.failLifecycle
 	unsupportedManagementCache := c.unsupportedManagementCache
 	c.mu.Unlock()
+	if operation == recorderengine.OperationLifecycleSnapshot && failLifecycle {
+		return nil, errors.New("lifecycle unavailable")
+	}
 	if operation == recorderengine.OperationInvalidateManagementRootCache && unsupportedManagementCache {
 		return nil, unsupportedRuntimeOperationError{}
 	}
@@ -72,6 +79,9 @@ func (c *operationCounter) Handle(ctx context.Context, operation string, payload
 		}
 	}
 	result, err := c.engine.Handle(ctx, operation, payload)
+	if err == nil && operation == recorderengine.OperationStartResolved && afterStart != nil {
+		afterStart(ctx)
+	}
 	if err == nil && c.shadow && operation == recorderengine.OperationGet {
 		if recording, ok := result.(*domain.Recording); ok {
 			copy := *recording
@@ -153,6 +163,72 @@ func startTestEngine(t *testing.T, root, generation string, store *storage.Store
 		}
 	})
 	return runningTestEngine{engine: engine, count: counter, client: managerClient, cancel: cancel, done: done}
+}
+
+func TestWatchStartInterruptedAfterEngineCommit(t *testing.T) {
+	root := shortTempRoot(t)
+	store, err := storage.New(filepath.Join(root, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := startTestEngine(t, filepath.Join(root, "ipc"), "active", store, false)
+	const id = "4523456789abcdef0123456789abcdef"
+	media := adapterproto.MediaSource{Type: "hls", ManifestURL: "https://fixture.example/live.m3u8"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	running.count.mu.Lock()
+	running.count.afterStart = func(serverCtx context.Context) {
+		cancel()
+		<-serverCtx.Done()
+	}
+	running.count.mu.Unlock()
+	if _, err := running.client.StartResolvedWithID(ctx, id, "fixture", media, nil, "", nil); !errors.Is(err, acquire.ErrStartUnconfirmed) {
+		t.Fatalf("lost start response was treated as a rejection: %v", err)
+	}
+	if header, err := running.client.GetManagementHeader(context.Background(), id); err != nil || header.ID != id {
+		t.Fatalf("engine did not retain the exact recording: %v", err)
+	}
+	if _, err := running.client.StartResolvedWithID(ctx, id, "fixture", media, nil, "", nil); err == nil || errors.Is(err, acquire.ErrStartUnconfirmed) {
+		t.Fatalf("cancellation before dispatch was treated as a possible commit: %v", err)
+	}
+}
+
+func TestWatchHeaderDuringGenerationHandoff(t *testing.T) {
+	root := shortTempRoot(t)
+	oldStore, err := storage.New(filepath.Join(root, "old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeStore, err := storage.New(filepath.Join(root, "active"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "3523456789abcdef0123456789abcdef"
+	if err := oldStore.CreateShardedRecording(&domain.Recording{
+		ID: id, FormatVersion: storage.ShardedArchiveFormatVersion, State: domain.StateStopped,
+		Tracks:         map[string]*domain.Track{"main": {ID: "main", MediaCount: 100_000, MediaHighWater: 100_000}},
+		ShardedArchive: &domain.ShardedArchiveSummary{MediaCount: 100_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old := startTestEngine(t, filepath.Join(root, "ipc"), "old", oldStore, false)
+	active := startTestEngine(t, filepath.Join(root, "ipc"), "active", activeStore, false)
+	router, err := recorderengine.NewManagerRouter("active", map[string]*recorderengine.ManagerClient{
+		"old": old.client, "active": active.client,
+	}, activeStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := router.GetManagementHeader(context.Background(), id)
+	if err != nil || got.State != domain.StateStopped || got.SegmentCount() != 100_000 || old.count.count(recorderengine.OperationGet) != 0 {
+		t.Errorf("terminal recording found only in draining generation: %+v %v", got, err)
+	}
+	active.count.mu.Lock()
+	active.count.failLifecycle = true
+	active.count.mu.Unlock()
+	if _, err := router.LifecycleSnapshot(context.Background(), id); err == nil || errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("incomplete lifecycle read accepted: %v", err)
+	}
 }
 
 func TestManagerRouterGenerationRoutingAndDetachAfterInventoryDrains(t *testing.T) {
@@ -258,6 +334,34 @@ func TestManagerRouterGenerationRoutingAndDetachAfterInventoryDrains(t *testing.
 	}
 	if gotA.Title != "owned by generation a" {
 		t.Fatalf("Get did not prefer live owner over read-only snapshot: title=%q", gotA.Title)
+	}
+	engineA.count.mu.Lock()
+	engineA.count.failLifecycle = true
+	engineA.count.mu.Unlock()
+	if _, err := router.LifecycleSnapshot(context.Background(), recordingAID); err == nil || errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("a non-owner was accepted while the owner's lifecycle read failed: %v", err)
+	}
+	engineA.count.mu.Lock()
+	engineA.count.failLifecycle = false
+	engineA.count.mu.Unlock()
+	headersA := engineA.count.count(recorderengine.OperationGetManagementHeader)
+	headersB := engineB.count.count(recorderengine.OperationGetManagementHeader)
+	fullA := engineA.count.count(recorderengine.OperationGet)
+	fullB := engineB.count.count(recorderengine.OperationGet)
+	inventoryA := engineA.count.count(recorderengine.OperationInventory)
+	inventoryB := engineB.count.count(recorderengine.OperationInventory)
+	header, err := router.GetManagementHeader(context.Background(), recordingAID)
+	if err != nil || header.Title != "owned by generation a" {
+		t.Fatalf("bounded owner header=%#v err=%v", header, err)
+	}
+	if engineA.count.count(recorderengine.OperationGetManagementHeader) != headersA+1 ||
+		engineB.count.count(recorderengine.OperationGetManagementHeader) != headersB ||
+		engineA.count.count(recorderengine.OperationGet) != fullA || engineB.count.count(recorderengine.OperationGet) != fullB ||
+		engineA.count.count(recorderengine.OperationInventory) != inventoryA+1 || engineB.count.count(recorderengine.OperationInventory) != inventoryB+1 {
+		t.Fatal("bounded header did not route exactly once to the owner without full reads")
+	}
+	if _, err := router.GetManagementHeader(canceled, recordingAID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled header read error=%v", err)
 	}
 	if err := router.DetachGenerationContext(context.Background(), "engine-a"); !errors.Is(err, recorderengine.ErrGenerationHasActiveRecords) {
 		t.Fatalf("active Engine detach error=%v", err)

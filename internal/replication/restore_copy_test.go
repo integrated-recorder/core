@@ -24,6 +24,65 @@ func TestRestoreCopyIsIdempotentDurableAndReadOnly(t *testing.T) {
 	checkRestoreCopy(t, t.TempDir(), nil)
 }
 
+func TestRestoreCopyReaderDoesNotInitializeOrRepairStorage(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, ".ir-restored-copies")
+	reader, err := NewRestoreCopyReader(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if rows, next, err := reader.ListPage(ctx, "", 32); err != nil || len(rows) != 0 || next != "" {
+		t.Fatalf("unused optional root: %v %q %v", rows, next, err)
+	}
+	id := restoredCopyRecordingID("archive", "snapshot")
+	if _, _, err := reader.ListPage(ctx, id, 32); err == nil {
+		t.Fatal("a missing root while paging was mistaken for the last page")
+	}
+	if _, err := reader.Get(ctx, id); !errors.Is(err, ErrSnapshotNotFound) {
+		t.Fatalf("missing copy: %v", err)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("read created storage: %v", err)
+	}
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.List(ctx); err == nil {
+		t.Fatal("incomplete storage was considered empty")
+	}
+	stage := filepath.Join(root, restoreCopiesDir, restoreStagePrefix+id)
+	if err := os.MkdirAll(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := reader.List(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("private stage exposed: %v %v", rows, err)
+	}
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatalf("read reaped staging data: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, restoreCopiesDir, id), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.List(ctx); err == nil {
+		t.Fatal("missing metadata was ignored")
+	}
+	for _, path := range []string{filepath.Join(parent, "link"), filepath.Join(parent, "missing", "private")} {
+		if filepath.Base(path) == "link" {
+			if err := os.Symlink(root, path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		unsafeReader, err := NewRestoreCopyReader(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := unsafeReader.List(ctx); !errors.Is(err, ErrObjectUnavailable) {
+			t.Fatalf("unsafe or missing mount did not fail closed: %v", err)
+		}
+	}
+}
+
 func checkRestoreCopy(t *testing.T, parent string, exhaust func() func()) {
 	t.Helper()
 	ctx := context.Background()
@@ -112,6 +171,26 @@ func checkRestoreCopy(t *testing.T, parent string, exhaust func() func()) {
 	}
 	if bytes.Contains(bytes.ToLower(metadata), []byte("dek")) {
 		t.Fatal("restore-copy metadata contains a DEK field")
+	}
+	local, err := NewRestoreCopyReader(copiesRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := local.List(ctx); err != nil || len(rows) != 1 || rows[0].RecordingID != copy.RecordingID {
+		t.Fatalf("local catalog after disabling recovery: %v %v", rows, err)
+	}
+	if body, err := local.ReadPlaylist(ctx, copy.RecordingID, copy.PlaybackPlaylist); err != nil || !bytes.Equal(body, playlist) {
+		t.Fatalf("local playlist changed: %v", err)
+	}
+	stream, _, err := local.OpenObject(ctx, copy.RecordingID, bundle.Objects[0].ObjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := ioReadAllAndClose(stream); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("local playback changed: %v", err)
+	}
+	if _, err := local.Restore(ctx, replica, snapshot, bundle, dek, testAuthorization(&testAuthorizer{})); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("local reader allowed publication: %v", err)
 	}
 }
 

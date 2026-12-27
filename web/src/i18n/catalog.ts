@@ -18,6 +18,8 @@ const ko = {
   'storage.adoptSuccess': '기존 보관 데이터를 인계하고 기본 저장소를 변경했습니다.',
   'storage.unsavedConfig': '변경한 설정을 먼저 저장하세요.',
   'errors.storageArchiveMismatch': '같은 기존 보관 데이터 루트인지 확인할 수 없습니다. 경로와 마운트를 확인하세요.',
+  'errors.restoreStorage': '복원본 저장소를 사용할 수 없습니다. 관리자에게 복원 설정과 녹화 볼륨의 접근 권한을 확인해 달라고 요청하세요.',
+  'errors.restoreList': '복원본 목록을 확인할 수 없습니다. 녹화 볼륨 연결과 복원 파일의 권한 및 무결성을 확인하세요.',
   'errors.storageAdoptionUnavailable': '이 저장소는 기존 보관 데이터 인계를 지원하지 않습니다.',
   'errors.storageBackendInUse': '저장소를 사용 중입니다. 녹화를 중지한 뒤 다시 시도하세요.',
   'errors.storageOperationConflict': '다른 저장소 작업이 진행 중입니다. 잠시 후 다시 시도하세요.',
@@ -375,6 +377,7 @@ const ko = {
   'source.naverLogin': '네이버 로그인이 필요합니다. CHZZK 설정에 본인 세션을 등록하세요.',
   'source.naverRenew': '네이버 세션이 만료되었거나 잘못되었습니다. CHZZK 설정에서 두 값을 다시 등록하세요.',
   'source.naverAge': '네이버에서 성인인증을 완료한 뒤 다시 시도하세요.',
+  'watch.error.invalidResponse': '방송 정보를 확인할 수 없습니다. 소스의 상태를 확인해 주세요.', 'watch.error.configurationRequired': '어댑터 설정을 확인해 주세요.', 'watch.error.attentionRequired': '자동 녹화 설정과 최근 이벤트를 확인해 주세요.', 'watch.error.startFailed': '녹화를 시작하지 못했습니다. 녹화 및 저장소 설정을 확인해 주세요.', 'watch.error.storageFailed': '녹화 상태를 확인하거나 저장하지 못했습니다. 녹화 목록과 저장소 연결을 확인하세요.', 'watch.error.startRecoveryAmbiguous': '이전 녹화가 시작됐는지 확인할 수 없어 자동 시작을 멈췄습니다. 녹화 목록에서 중복이 없음을 확인한 뒤 감시를 중지하고 다시 활성화하세요.',
   'watch.error.adapterUnavailable': '어댑터를 사용할 수 없습니다.', 'watch.error.adapterDisabled': '어댑터가 사용 중지되었습니다.', 'watch.error.adapterRestarting': '어댑터가 재시작 중입니다.', 'watch.error.adapterTimeout': '어댑터 응답 시간이 초과되었습니다.', 'watch.error.authenticationRequired': '어댑터 인증 설정이 필요합니다.', 'watch.error.interactionRequired': '어댑터 설정에서 추가 확인이 필요합니다.', 'watch.error.checkFailed': '방송 상태를 확인하지 못했습니다.', 'watch.error.resolveFailed': '방송 소스를 준비하지 못했습니다.', 'watch.error.unknown': '최근 확인에 문제가 있었습니다.',
   'metadata.unknown': '알 수 없음', 'metadata.empty': '— (비어 있음)', 'metadata.title': '방송 메타데이터',
   'metadata.description': '원본 방송에서 관측한 제목과 설명의 변경 기록입니다.', 'metadata.loading': '방송 메타데이터를 불러오는 중입니다.',
@@ -488,6 +491,8 @@ const en = {
   'storage.adoptSuccess': 'Existing archive adopted and default storage changed.',
   'storage.unsavedConfig': 'Save your changes first.',
   'errors.storageArchiveMismatch': 'The same existing archive root could not be verified. Check the paths and mounts.',
+  'errors.restoreStorage': 'Restored copy storage is unavailable. Ask an administrator to check the restore settings and recording volume permissions.',
+  'errors.restoreList': 'Could not verify the restored copies. Check the recordings mount, file permissions and integrity.',
   'errors.storageAdoptionUnavailable': 'This storage does not support archive adoption.',
   'errors.storageBackendInUse': 'Storage is in use. Stop recordings before retrying.',
   'errors.storageOperationConflict': 'Another storage operation is in progress. Try again later.',
@@ -748,6 +753,7 @@ const en = {
   'source.naverLogin': 'Sign in to Naver and set your session in CHZZK settings.',
   'source.naverRenew': 'Naver session expired or invalid. Replace both values in CHZZK settings.',
   'source.naverAge': 'Complete age verification on Naver and try again.',
+  'watch.error.invalidResponse': 'Could not verify the broadcast information. Check the source status.', 'watch.error.configurationRequired': 'Check the adapter configuration.', 'watch.error.attentionRequired': 'Check the automatic recording settings and recent events.', 'watch.error.startFailed': 'Could not start recording. Check recording and storage settings.', 'watch.error.storageFailed': 'Could not verify storage. Check the storage connection and status.', 'watch.error.startRecoveryAmbiguous': 'Automatic starts paused because the previous start could not be verified. Check for an existing recording, then stop and re-enable monitoring.',
   'watch.error.adapterUnavailable': 'The adapter is unavailable.', 'watch.error.adapterDisabled': 'The adapter is disabled.', 'watch.error.adapterRestarting': 'The adapter is restarting.', 'watch.error.adapterTimeout': 'The adapter timed out.', 'watch.error.authenticationRequired': 'Configure adapter authentication.', 'watch.error.interactionRequired': 'Complete the adapter setup.', 'watch.error.checkFailed': 'Could not check the broadcast status.', 'watch.error.resolveFailed': 'Could not prepare the broadcast source.', 'watch.error.unknown': 'The last check encountered a problem.',
   'metadata.unknown': 'Unknown', 'metadata.empty': '— (empty)', 'metadata.title': 'Broadcast metadata',
   'metadata.description': 'History of title and description changes observed from the source broadcast.', 'metadata.loading': 'Loading broadcast metadata.',
@@ -903,6 +909,7 @@ export function translate(locale: ResolvedLocale, key: TranslationKey, values: T
 }
 
 const errorKeys: Record<string, TranslationKey> = {
+  replica_restore_unavailable: 'errors.restoreStorage', restored_archives_unavailable: 'errors.restoreList',
   storage_archive_mismatch: 'errors.storageArchiveMismatch', storage_adoption_unavailable: 'errors.storageAdoptionUnavailable',
   storage_backend_in_use: 'errors.storageBackendInUse', storage_operation_conflict: 'errors.storageOperationConflict',
   storage_provider_probe_failed: 'errors.storageProbeFailed', storage_backend_switch_requires_empty_archive: 'errors.storageNeedsEmptyArchive',
@@ -924,7 +931,8 @@ const errorKeys: Record<string, TranslationKey> = {
 }
 
 export function localizedAPIError(locale: ResolvedLocale, code?: string, status?: number): string {
-  const known = code ? errorKeys[code.toLowerCase()] : undefined
+  const key = code?.toLowerCase()
+  const known = key && Object.hasOwn(errorKeys, key) ? errorKeys[key] : undefined
   if (known) return translate(locale, known)
   if (status === 0) return translate(locale, 'errors.network')
   if (status === 400 || status === 422) return translate(locale, 'errors.validation')

@@ -654,7 +654,12 @@ export function RemoteArchiveBrowser() {
       bookmark.ownerSubjectID === scope.ownerSubjectID && bookmark.archiveID === scope.archiveID &&
       bookmark.grantHash === scope.grantHash && bookmark.snapshotID === scope.snapshotID &&
       bookmark.keyEpoch === scope.keyEpoch && plan.tracks.includes(bookmark.track) ? bookmark : null
-    const playTrack = (track: string, position: number) => {
+    const failPlayback = () => {
+      clearPlayback()
+      setPlaybackMessage('')
+      setPlaybackError(t('identity.remotePlaybackFailed'))
+    }
+    const playTrack = (track: string, position: number, primeFromStart = false) => {
       assertCurrentAttempt()
       if (playbackScopeRef.current !== scope || dekRef.current !== dek || !plan.tracks.includes(track)) return
       const previous = hlsRef.current
@@ -663,18 +668,41 @@ export function RemoteArchiveBrowser() {
       if (playlistURLRef.current) URL.revokeObjectURL(playlistURLRef.current)
       playlistURLRef.current = URL.createObjectURL(new Blob([plan.playlist(track)], { type: 'application/vnd.apple.mpegurl' }))
       const hls = new HlsModule({
-        enableWorker: true, lowLatencyMode: false, maxBufferLength: 20, startPosition: position,
+        enableWorker: true, lowLatencyMode: false, maxBufferLength: 20, startPosition: primeFromStart ? 0 : position,
         fLoader: createPeerArchiveFragmentLoader(loadObject),
       })
       hlsRef.current = hls
       trackStartRef.current = position
       setTrackID(track)
       hls.on(HlsModule.Events.ERROR, (_event, data) => {
-        if (!data.fatal || hlsRef.current !== hls) return
-        clearPlayback()
-        setPlaybackMessage('')
-        setPlaybackError(t('identity.remotePlaybackFailed'))
+        if (data.fatal && hlsRef.current === hls) failPlayback()
       })
+      if (position > 0) {
+        // WebKit can reject a fresh MediaSource containing only the tail of a
+        // VOD during its first seek. Prime once at zero, then seek normally.
+        const pending = new AbortController()
+        const finish = () => pending.abort()
+        const options = { signal: pending.signal }
+        hls.once(HlsModule.Events.DESTROYING, finish)
+        video.addEventListener('seeked', finish, options)
+        video.addEventListener('playing', finish, options)
+        video.addEventListener('error', () => {
+          if (hlsRef.current !== hls || video.error?.code !== 4 || !video.seeking ||
+              Math.abs(video.currentTime - position) > 0.05) return
+          finish()
+          if (primeFromStart) return failPlayback()
+          try { playTrack(track, position, true) } catch { failPlayback() }
+        }, options)
+        if (primeFromStart) {
+          video.addEventListener('loadeddata', () => {
+            if (hlsRef.current !== hls || video.seeking || video.currentTime !== 0) return
+            try {
+              assertCurrentAttempt()
+              video.currentTime = position
+            } catch { failPlayback() }
+          }, { ...options, once: true })
+        }
+      }
       hls.attachMedia(video)
       if (hlsRef.current === hls) hls.loadSource(playlistURLRef.current)
     }

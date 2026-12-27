@@ -807,6 +807,23 @@ test(transferScenario ? 'real capture → replication → renewal → encrypted 
     if (!transferScenario) {
       // Close the actual WebRTC session from the source. The receiver must
       // observe transport loss independently, before a new handshake.
+      // A Playwright trace could retain the restore key. Keep only numeric
+      // media state across detach/reattach so failed seeks are diagnosable.
+      const transitions = await video.evaluateHandle(element => {
+        const v = element as HTMLVideoElement
+        const events: string[] = []
+        const sample = (name: string) => {
+          const ranges = Array.from({ length: v.buffered.length }, (_, i) => [v.buffered.start(i), v.buffered.end(i)])
+          events.push(`${name} t=${v.currentTime} ready=${v.readyState} seeking=${v.seeking} ended=${v.ended} paused=${v.paused} error=${v.error?.code ?? 0} buffered=${JSON.stringify(ranges)}`)
+          if (events.length > 32) events.shift()
+        }
+        const controller = new AbortController()
+        for (const name of ['emptied', 'loadedmetadata', 'loadeddata', 'canplay', 'seeking', 'seeked', 'ended', 'error']) {
+          v.addEventListener(name, () => sample(name), { signal: controller.signal })
+        }
+        sample('before-disconnect')
+        return { events, sample, controller }
+      })
       await disconnectSource()
       await expect(c.page.getByText('Recorder 연결이 끊겨', { exact: false })).toBeVisible({ timeout: 20_000 })
       await expect(video).toBeHidden()
@@ -822,10 +839,20 @@ test(transferScenario ? 'real capture → replication → renewal → encrypted 
       ])
       expect(renewedEnvelope.status()).toBe(200)
       await expect(video).toBeVisible()
-      await expect.poll(() => video.evaluate(element => {
-        const media = element as HTMLVideoElement
-        return !media.seeking && !media.error && media.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && Math.abs(media.currentTime - 2.25) < 0.15
-      }), { timeout: 20_000 }).toBe(true)
+      try {
+        await expect.poll(() => video.evaluate(element => {
+          const media = element as HTMLVideoElement
+          return !media.seeking && !media.error && media.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && Math.abs(media.currentTime - 2.25) < 0.15
+        }), { timeout: 20_000 }).toBe(true)
+      } finally {
+        const samples = await transitions.evaluate(({ events, sample, controller }) => {
+          controller.abort()
+          sample('after-reconnect')
+          return events
+        })
+        await transitions.dispose()
+        console.log('Replica playback states', samples)
+      }
       expect(encryptedObjects.length).toBeGreaterThan(beforeResume)
       expect(encryptedObjects.slice(beforeResume).every(item => item.status === 200 && item.url.startsWith('https://'))).toBe(true)
     }

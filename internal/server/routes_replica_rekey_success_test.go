@@ -26,11 +26,23 @@ import (
 	"github.com/integrated-recorder/core/internal/domain"
 	"github.com/integrated-recorder/core/internal/globalidentity"
 	"github.com/integrated-recorder/core/internal/identityprotocol"
+	"github.com/integrated-recorder/core/internal/identitywitness"
 	"github.com/integrated-recorder/core/internal/management"
 	"github.com/integrated-recorder/core/internal/nodeidentity"
 	"github.com/integrated-recorder/core/internal/recorderengine"
 	"github.com/integrated-recorder/core/internal/storage"
 )
+
+// Both resolutions must see the same checkpoint. Replay duration can move
+// independent Lookup calls across an RFC3339 second even with one VerifiedAt.
+type rekeyCheckpointWitness struct {
+	allowServerIdentityWitness
+	issuedAt time.Time
+}
+
+func (w rekeyCheckpointWitness) Lookup(ctx context.Context, kind identitywitness.SubjectKind, subject, sequence, head string, _ time.Time) (identitywitness.Checkpoint, []identitywitness.Status, error) {
+	return w.allowServerIdentityWitness.Lookup(ctx, kind, subject, sequence, head, w.issuedAt)
+}
 
 type archiveRekeyCaptureManager struct {
 	recordingManager
@@ -274,9 +286,10 @@ func TestArchiveReplicaRekeyResolvesFederatedRecipientAndAuditsSuccess(t *testin
 	}
 
 	manager := &archiveRekeyCaptureManager{recordingManager: baseManager}
+	witness := rekeyCheckpointWitness{issuedAt: time.Now().UTC().Truncate(time.Second)}
 	handler := NewWithOptions(manager, nil, nil, Options{
 		Auth: users, Management: products, GlobalIdentity: localIdentity,
-		GlobalIdentityRegistry: registry, IdentityFederation: federation, IdentityWitness: allowServerIdentityWitness{},
+		GlobalIdentityRegistry: registry, IdentityFederation: federation, IdentityWitness: witness,
 		OwnerAuthority: ownerAuthority, ArchiveCatalog: catalog, NodeIdentity: localNodeStore,
 	})
 	body, err := json.Marshal(archiveReplicaRekeyRequest{
@@ -302,12 +315,13 @@ func TestArchiveReplicaRekeyResolvesFederatedRecipientAndAuditsSuccess(t *testin
 		t.Fatalf("manager received incomplete rekey request: %+v", manager.request)
 	}
 	gotRecipient := manager.request.Recipient
-	wantRecipient, err := authority.NewFederatedIdentityResolver(registry, federation, allowServerIdentityWitness{}).Resolve(recipientIdentityID, "", gotRecipient.VerifiedAt)
+	wantRecipient, err := authority.NewFederatedIdentityResolver(registry, federation, witness).Resolve(recipientIdentityID, "", gotRecipient.VerifiedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(gotRecipient, wantRecipient) || gotRecipient.IdentityID != recipientIdentityID || gotRecipient.Frozen ||
 		!bytes.Equal(gotRecipient.RecoveryEncryptionPublicKey, wantRecipient.RecoveryEncryptionPublicKey) ||
+		!gotRecipient.FreshUntil.Equal(witness.issuedAt.Add(time.Minute)) ||
 		!gotRecipient.FreshUntil.After(gotRecipient.VerifiedAt) || time.Since(gotRecipient.VerifiedAt) > time.Minute {
 		t.Fatalf("manager recipient was not the current verified federated identity state: got=%+v want=%+v", gotRecipient, wantRecipient)
 	}

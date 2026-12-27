@@ -808,19 +808,22 @@ func buildStorageProviderVariant(t *testing.T, version, schemaVariant string, in
 	default:
 		t.Fatalf("unknown fixture schema variant %q", schemaVariant)
 	}
-	variantDir, err := os.MkdirTemp(".", "teststorageprovider-build-")
-	if err != nil {
+	// Keep generated packages out of the module tree. A concurrent go list
+	// ./... could otherwise discover a variant just before cleanup removed it.
+	variantDir := t.TempDir()
+	replacement := filepath.Join(variantDir, "main.go")
+	if err := os.WriteFile(replacement, []byte(text), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(variantDir) })
-	if err := os.WriteFile(filepath.Join(variantDir, "main.go"), []byte(text), 0600); err != nil {
+	overlay := filepath.Join(variantDir, "overlay.json")
+	if err := os.WriteFile(overlay, mustStorageJSON(t, map[string]map[string]string{"Replace": {sourcePath: replacement}}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	output := filepath.Join(t.TempDir(), "integrated-recorder-storage-fixture-storage")
+	output := filepath.Join(variantDir, "integrated-recorder-storage-fixture-storage")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, "go", "build", "-o", output, ".")
-	command.Dir = variantDir
+	command := exec.CommandContext(ctx, "go", "build", "-overlay", overlay, "-o", output, ".")
+	command.Dir = filepath.Dir(sourcePath)
 	combined, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("build %s storage provider fixture: %v\n%s", version, err, combined)

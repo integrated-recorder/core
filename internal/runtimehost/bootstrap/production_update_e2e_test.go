@@ -2164,6 +2164,12 @@ func runProductionUpdateScenario(t *testing.T, artifacts runtimeUpdateArtifacts,
 		releaseRefresh()
 		t.Fatal(err)
 	}
+	// Sample while BeforeTargetPrepare is still held. Once released, B may
+	// legitimately make its first refresh before the test removes the arm.
+	if refreshes := fixture.refreshesFor(streamR); len(refreshes) != 1 || refreshes[0].Token != "token-0" || refreshes[0].At.After(activateFinished) {
+		releaseRefresh()
+		t.Fatalf("expected one source refresh before target preparation, got %d", len(refreshes))
+	}
 	// Fail the target's post-drain source refresh once. This keeps the target
 	// Engine healthy and exercises the real prepare-failure/source-resume path
 	// without freezing a process or holding a stale IPC request open.
@@ -2175,10 +2181,6 @@ func runProductionUpdateScenario(t *testing.T, artifacts runtimeUpdateArtifacts,
 	if err := os.Remove(runtimehook.ArmPath(diagnosticDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		releaseRefresh()
 		t.Fatalf("remove one-shot target preparation arm: %v", err)
-	}
-	if refreshes := fixture.refreshesFor(streamR); len(refreshes) != 1 || refreshes[0].Token != "token-0" || refreshes[0].At.After(activateFinished) {
-		releaseRefresh()
-		t.Fatalf("target issued refresh before the source-drained boundary: %+v", refreshes)
 	}
 	releaseRefresh()
 	if err := waitHostHandoverLogEvent(process, "recording handover_source_drained", recordingR.ID, 1, 30*time.Second); err != nil {

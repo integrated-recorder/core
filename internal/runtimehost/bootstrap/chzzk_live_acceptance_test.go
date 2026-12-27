@@ -155,8 +155,8 @@ func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
 			version = p.AvailableVersion
 		}
 	}
-	if version != "0.1.1" {
-		t.Fatal("official Registry does not offer CHZZK 0.1.1")
+	if version != "0.1.2" {
+		t.Fatal("official Registry does not offer CHZZK 0.1.2")
 	}
 	code, err = requestRuntimeJSON(client, base, http.MethodPost, httpapi.PluginsEndpoint+"/chzzk/install", map[string]any{}, &plugins)
 	if err != nil || code != http.StatusOK || !pluginStatusHasVersion(plugins, "chzzk", version) {
@@ -211,12 +211,13 @@ func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
 			t.Fatal("expected unconfigured CHZZK secret field")
 		}
 	}
-	t.Log("CHZZK 0.1.1 session fields present and anonymous")
+	t.Log("CHZZK 0.1.2 session fields present and anonymous")
 	channel := discoverPublicCHZZKChannel(t, ctx)
 	var recording domain.Recording
+	channelURL := "https://chzzk.naver.com/" + channel + "/videos?videoType=&sortType=LATEST&page=1"
 	code, err = requestRuntimeJSON(client, base, http.MethodPost, "/api/recordings", map[string]any{
-		"adapter_id": "chzzk", "input": map[string]string{"channel": channel},
-		"title": "Public CHZZK acceptance", "preview_mode": "disabled",
+		"adapter_id": "chzzk", "input": map[string]string{"channel": channelURL},
+		"preview_mode": "disabled",
 	}, &recording)
 	if err != nil || code != http.StatusCreated || recording.ID == "" {
 		t.Fatalf("public CHZZK recording creation failed (HTTP %d)", code)
@@ -228,6 +229,10 @@ func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
 		var result domain.Recording
 		_, _ = requestRuntimeJSON(client, base, http.MethodPost, "/api/recordings/"+recording.ID+"/stop", map[string]any{}, &result)
 	}()
+	if strings.TrimSpace(recording.Title) == "" {
+		t.Fatal("recording did not receive a public title")
+	}
+	t.Log("Channel videos URL accepted and recording titled without a manual title")
 	// Subscribe through the public Runtime Host proxy while capture is active.
 	// Require a newly archived segment after the initial SSE snapshot.
 	verifyPublicCHZZKSegmentStream(t, ctx, client, base, recording.ID)
@@ -370,7 +375,8 @@ func discoverPublicCHZZKChannel(t *testing.T, ctx context.Context) string {
 	var listing struct {
 		Content struct {
 			Data []struct {
-				Adult     bool   `json:"adult"`
+				Adult     *bool  `json:"adult"`
+				LiveTitle string `json:"liveTitle"`
 				ChannelID string `json:"channelId"`
 				Channel   struct {
 					ID string `json:"channelId"`
@@ -383,7 +389,7 @@ func discoverPublicCHZZKChannel(t *testing.T, ctx context.Context) string {
 	}
 	valid := regexp.MustCompile("^[0-9a-fA-F]{32}$")
 	for _, item := range listing.Content.Data {
-		if item.Adult {
+		if item.Adult == nil || *item.Adult || strings.TrimSpace(item.LiveTitle) == "" {
 			continue
 		}
 		if valid.MatchString(item.ChannelID) {

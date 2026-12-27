@@ -132,3 +132,17 @@ Removing the local source override on a subsequent restart selects GitHub
 stable for the active stable application. Do not run an older installer that
 would discard this configuration. If activation fails, inspect the active
 generation before retrying. Do not delete state or force a downgrade.
+
+## Signed patch upgrade gate for v0.2.2
+
+The development workflow rehearses the signed browser update from v0.2.0
+to the published v0.2.1 bundle. Before publication the release job repeats
+the gate with the v0.2.1 Host and the freshly signed v0.2.2 application.
+Both checks require exact tag commits, the pinned public signing key and
+an isolated Docker NFSv3 volume. Chrome checks, stages and activates the
+application. After restart the Host remains at its original identity and
+both Control Plane and Engine must match the signed target.
+
+For a later release update the explicit version pair and the runner ref
+allowlist together. An unrecognized ref stops publication. The historical
+`prepare-stable-web.py` bridge remains specific to v0.2.0.

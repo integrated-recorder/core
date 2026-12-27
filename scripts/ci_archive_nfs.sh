@@ -3,7 +3,7 @@
 set -euo pipefail
 if [[ ${GITHUB_ACTIONS:-} != true || ${IR_RUNNER_KIND:-} != github-hosted ||
       ${RUNNER_OS:-} != Linux || ${GITHUB_REPOSITORY:-} != integrated-recorder/core ||
-      $(uname -s) != Linux || ( ${GITHUB_REF:-} != refs/heads/feat/v0.2-m0-foundation && ${GITHUB_REF:-} != refs/tags/v0.2.1 ) ]]; then
+      $(uname -s) != Linux || ( ${GITHUB_REF:-} != refs/heads/feat/v0.2-m0-foundation && ${GITHUB_REF:-} != refs/tags/v0.2.2 ) ]]; then
   echo 'Requires the disposable Linux acceptance workflow' >&2
   exit 1
 fi

@@ -13,6 +13,18 @@ from ci_archive_performance_metrics import wait
 from test_storage_provider_linux_acceptance import bootstrap_and_capture_session, installed_api, docker
 from verify_stable_assets import verify, require, ROLES
 
+
+SHA020 = "46f5f4b092755bfd9bcc08e7f8b45bb40376c866"
+SHA021 = "0b49929f5576b034ed3da9cb61a7d8ba6625159f"
+
+
+def upgrade_pair(ref, sha):
+    if ref == "refs/tags/v0.2.2":
+        return "0.2.1", SHA021, "0.2.2", sha
+    require(ref == "refs/heads/feat/v0.2-m0-foundation", "unexpected signed upgrade ref")
+    return "0.2.0", SHA020, "0.2.1", SHA021
+
+
 if __name__ == "__main__":
     require(os.environ.get("GITHUB_REPOSITORY") == "integrated-recorder/core"
             and os.environ.get("IR_RUNNER_KIND") == "github-hosted" and os.environ.get("GITHUB_ACTIONS") == "true",
@@ -22,11 +34,12 @@ if __name__ == "__main__":
     opts = json.loads(docker(["volume", "inspect", volume]).stdout)[0]["Options"]
     require(opts["type"] == "nfs" and "vers=3" in opts["o"].split(",") and "addr=127.0.0.1" in opts["o"].split(","),
             "expected isolated NFSv3 export")
-    release = os.environ["GITHUB_REF"] == "refs/tags/v0.2.1"
-    SHA020 = "46f5f4b092755bfd9bcc08e7f8b45bb40376c866"
-    target = os.environ["GITHUB_SHA"] if release else SHA020
-    version = "0.2.1" if release else "0.2.0"
-    source = SHA020 if release else "9d8d1bf48d35be48d8d0420f96937ef8d2794765"
+    # Before publishing, boot the previous stable Host. The rehearsal on the
+    # development branch exercises the same steps with two published versions.
+    prior, source, version, target = upgrade_pair(os.environ["GITHUB_REF"], os.environ["GITHUB_SHA"])
+    for tag, expected in ((prior, source), (version, target)):
+        commit = subprocess.check_output(["git", "rev-parse", "refs/tags/v" + tag + "^{commit}"], text=True).strip()
+        require(commit == expected, "unexpected release tag commit for " + tag)
     dist = Path(os.environ["IR_SIGNED_ASSETS"])
     verify(dist, version, target)
     name = "ir-signed-" + uuid.uuid4().hex
@@ -39,11 +52,9 @@ if __name__ == "__main__":
             subprocess.run(["git", "archive", source], stdout=f, check=True)
         subprocess.run(["tar", "xf", str(root / "src.tar"), "-C", str(code)], check=True)
         stamp = subprocess.check_output(["git", "show", "-s", "--format=%cI", source], text=True).strip()
-        prior = "0.2.0" if release else "0.2.0-dev.g" + source
-        channel = "stable" if release else "prerelease"
         subprocess.run(["docker", "build", "-q", "-t", name, "--build-arg", "VERSION=" + prior,
                         "--build-arg", "COMMIT=" + source, "--build-arg", "BUILD_TIME=" + stamp,
-                        "--build-arg", "RELEASE_CHANNEL=" + channel, str(code)], check=True)
+                        "--build-arg", "RELEASE_CHANNEL=stable", str(code)], check=True)
         for suffix in (".json", ".json.sig"):
             shutil.copyfile(dist / ("release-linux-amd64" + suffix), bundle / ("release" + suffix))
         for role in ROLES:
@@ -70,7 +81,7 @@ if __name__ == "__main__":
                     port = int(docker(["port", name, "8080/tcp"]).stdout.strip().split(":")[-1])
                     wait(port, time.monotonic(), 90, name)
                 state = installed_api(port, owner, "/api/runtime/update")
-                require(state["host"]["commit"] == source, "Host changed")
+                require(state["host"]["version"] == prior and state["host"]["commit"] == source, "Host changed")
                 for role in ("application", "active_control", "default_engine"):
                     require(state[role]["version"] == version and state[role]["commit"] == target, role)
             print("Signed NFSv3 Chrome update and restart verified", prior, version, target)

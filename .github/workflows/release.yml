@@ -136,7 +136,6 @@ jobs:
           name: signed-linux-release-assets
           path: dist
       - name: Verify signed patch and exercise NFSv3 browser activation before publication
-        if: github.ref == 'refs/tags/v0.2.1'
         env:
           IR_RUNNER_KIND: ${{ runner.environment }}
           IR_SIGNED_ASSETS: dist

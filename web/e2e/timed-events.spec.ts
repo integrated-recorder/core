@@ -25,9 +25,9 @@ test('actual adapter child streams, reconnects, archives, and replays generic ti
 
   await page.goto('/new')
   await page.getByRole('button', { name: /Timed Event Fixture/ }).click()
-  await page.getByRole('button', { name: /Next|다음/ }).click()
   await page.getByLabel(/Fixture source URL/).fill(sourceURL)
-  await page.getByRole('checkbox').uncheck()
+  await page.locator('summary').filter({ hasText: /녹화 세부 설정|Recording options/ }).click()
+  await page.getByRole('checkbox', { name: /장면 미리보기 생성|Generate scene previews/ }).uncheck()
   await page.getByRole('button', { name: /Next|다음/ }).click()
   await page.getByRole('button', { name: /Start recording|녹화 시작/ }).click()
   await expect(page).toHaveURL(/\/recordings\/[^/]+$/)
@@ -65,8 +65,8 @@ test('actual adapter child streams, reconnects, archives, and replays generic ti
   expect(afterProcessRestart.items.filter(item => item.event_type === 'source.sequence')).toHaveLength(1)
   expect(afterProcessRestart.items.filter(item => item.source_event_id === 'fixture-message-3')).toHaveLength(1)
 
-  await page.getByRole('button', { name: /Stop|중지/ }).first().click()
-  await page.getByRole('alertdialog').getByRole('button', { name: /Stop|중지/ }).click()
+  await page.getByRole('button', { name: /End current recording|현재 녹화 종료/ }).first().click()
+  await page.getByRole('alertdialog').getByRole('button', { name: /End current recording|현재 녹화 종료/ }).click()
   await expect.poll(async () => (await page.request.get(`/api/recordings/${encodeURIComponent(recordingID)}`)).json().then((body: { state: string }) => body.state)).toBe('stopped')
   await expect.poll(async () => page.locator('#vod-player video').evaluate(video => video.readyState)).toBeGreaterThan(0)
   const seekEvent = page.getByRole('button', { name: /fixture chat message/ })

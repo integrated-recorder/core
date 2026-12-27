@@ -1,4 +1,7 @@
+import { useContext } from 'react'
 import { Link } from '@tanstack/react-router'
+import { DraftContext } from '@/lib/source-draft'
+import { acceptsSource } from '@/lib/source-links'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, CircleAlert, Download, PackageOpen, RefreshCw, Trash2, Upload } from 'lucide-react'
 import { adaptersAPI, pluginsAPI } from '@/api'
@@ -55,6 +58,10 @@ function isUnreviewed(trust: Adapter['trust']): boolean {
 function PluginRegistrySection() {
   const { t } = useI18n()
   const query = useQuery(pluginsQuery)
+  const { draft } = useContext(DraftContext)
+  const adapters = useQuery({ ...adaptersQuery, enabled: Boolean(draft) })
+  const authorization = useQuery(accountAuthorizationQuery)
+  const canManageStorage = authorization.data?.permissions?.includes('storage.manage') ?? false
   const client = useQueryClient()
   const { toast } = useToast()
   const invalidate = async () => {
@@ -67,7 +74,15 @@ function PluginRegistrySection() {
   })
   const install = useMutation({
     mutationFn: ({ id }: { id: string; type: 'source' | 'storage' }) => pluginsAPI.install(id),
-    onSuccess: async (_result, plugin) => { await invalidate(); toast(plugin.type === 'storage' ? t('plugins.installStorageSuccess') : t('plugins.installSourceSuccess'), plugin.type === 'storage' ? t('plugins.configureAfterInstall') : undefined) },
+    onSuccess: async (result, plugin) => {
+      if (plugin.type === 'storage') await client.invalidateQueries({ queryKey: ['runtime-storage-provider'] })
+      await invalidate()
+      if (plugin.type === 'storage' && !result.plugins.some(item => item.type === 'storage' && item.id === plugin.id && item.installed)) {
+        toast(t('plugins.installFailed'), undefined, 'info')
+        return
+      }
+      toast(plugin.type === 'storage' ? t('plugins.installStorageSuccess') : t('plugins.installSourceSuccess'), plugin.type === 'storage' ? t('plugins.configureAfterInstall') : undefined)
+    },
     onError: error => toast(t('plugins.installFailed'), errorMessage(error), 'error'),
   })
   const update = useMutation({
@@ -85,7 +100,10 @@ function PluginRegistrySection() {
   const sourcePlugins = status?.plugins.filter(plugin => plugin.type !== 'storage') ?? []
   const storagePlugins = status?.plugins.filter(plugin => plugin.type === 'storage') ?? []
   const notConfigured = status?.state === 'not_configured'
+  const installed = sourcePlugins.find(p => p.id === draft?.choice.adapterId && p.installed)
+  const returnReady = draft && installed?.installed_version && adapters.data?.some(a => acceptsSource(a, draft.choice) && a.descriptor?.version === installed.installed_version)
   return <section aria-labelledby="plugin-registry-title" className="overflow-hidden rounded-lg border border-border bg-card">
+    {returnReady && draft && <Link to={draft.destination} className="block border-b border-border px-4 py-3 text-sm font-medium text-primary hover:underline">{t('quick.resume')}</Link>}
     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
       <div className="flex items-center gap-2"><PackageOpen className="h-4 w-4 text-primary" /><h2 id="plugin-registry-title" className="text-sm font-semibold">{t('plugins.registry.title')}</h2></div>
       <Button variant="outline" disabled={busy || notConfigured} onClick={() => refresh.mutate()}><RefreshCw className={`h-4 w-4 ${refresh.isPending ? 'animate-spin' : ''}`} />{t('plugins.registry.refresh')}</Button>
@@ -103,25 +121,24 @@ function PluginRegistrySection() {
       </div>}
       <PluginGroup title={t('plugins.group.sources')} plugins={sourcePlugins} busy={busy} onInstall={plugin => install.mutate(plugin)} onUpdate={plugin => update.mutate(plugin)} onUninstall={plugin => uninstall.mutate(plugin)} registryState={status?.state} />
       <div className="border-t border-border">
-        <PluginGroup title={t('plugins.group.storage')} description={t('plugins.group.storageHelp')} plugins={storagePlugins} busy={busy} onInstall={plugin => install.mutate(plugin)} onUpdate={plugin => update.mutate(plugin)} onUninstall={plugin => uninstall.mutate(plugin)} registryState={status?.state} storage />
-        <div className="px-4 pb-4"><Link to="/storage/locations" className="text-xs font-medium text-primary hover:underline">{t('plugins.storageSettings')} <ArrowRight className="inline h-3 w-3" /></Link></div>
+        <PluginGroup title={t('plugins.group.storage')} description={t('plugins.group.storageHelp')} plugins={storagePlugins} busy={busy} onInstall={plugin => install.mutate(plugin)} onUpdate={plugin => update.mutate(plugin)} onUninstall={plugin => uninstall.mutate(plugin)} registryState={status?.state} storage configureStorageID={canManageStorage && install.isSuccess && install.variables?.type === 'storage' && install.data?.plugins.some(plugin => plugin.type === 'storage' && plugin.id === install.variables?.id && plugin.installed) ? install.variables.id : undefined} />
       </div>
     </>}
   </section>
 }
 
 type RegistryPlugin = PluginRegistryStatus['plugins'][number]
-function PluginGroup({ title, description, plugins, busy, onInstall, onUpdate, onUninstall, registryState, storage = false }: {
+function PluginGroup({ title, description, plugins, busy, onInstall, onUpdate, onUninstall, registryState, storage = false, configureStorageID }: {
   title: string; description?: string; plugins: RegistryPlugin[]; busy: boolean;
   onInstall: (plugin: RegistryPlugin) => void; onUpdate: (plugin: RegistryPlugin) => void;
-  onUninstall: (plugin: RegistryPlugin) => void; registryState?: PluginRegistryStatus['state']; storage?: boolean
+  onUninstall: (plugin: RegistryPlugin) => void; registryState?: PluginRegistryStatus['state']; storage?: boolean; configureStorageID?: string
 }) {
   const { t } = useI18n()
   return <section aria-label={title}>
     <div className="px-4 pb-2 pt-4"><h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{title}</h3>{description && <p className="mt-1 text-xs text-muted-foreground">{description}</p>}</div>
     {plugins.length ? <div className="divide-y divide-border">{plugins.map(plugin => <div key={plugin.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
       <div className="min-w-0"><div className="flex items-center gap-2"><span className="truncate text-sm font-medium">{plugin.name}</span>{plugin.installed && <Badge tone="green">{t('plugins.installed')}</Badge>}</div><p className="mt-1 truncate font-mono text-[11px] text-muted-foreground">{plugin.id} · {plugin.installed ? `${t('plugins.installed')} ${plugin.installed_version ?? t('plugins.unknownVersion')}` : t('plugins.notInstalled')}{plugin.available_version ? ` · ${t('plugins.availableVersion', { version: plugin.available_version })}` : ''}</p>{plugin.type === 'storage' && plugin.storage_state === 'artifact_installed' && <p className="mt-1 text-xs text-muted-foreground">{t('plugins.autoUpdate.storageArtifactOnly')}</p>}{plugin.type === 'storage' && plugin.storage_state === 'configured' && <p className="mt-1 text-xs text-muted-foreground">{t('plugins.autoUpdate.storageConfigured')}</p>}{plugin.type === 'storage' && plugin.storage_state === 'active' && <p className="mt-1 text-xs text-muted-foreground">{t('plugins.autoUpdate.storageActive')}</p>}<div className="mt-1.5"><PluginTrustBadges trust={plugin.trust} compact /></div></div>
-      <div className="flex flex-wrap gap-2">{!plugin.installed && plugin.available_version && <Button size="sm" disabled={busy || registryState !== 'ready'} onClick={() => onInstall(plugin)}><Download className="h-3.5 w-3.5" />{t('plugins.install')}</Button>}{plugin.installed && plugin.update_available && <Button size="sm" variant="outline" disabled={busy || registryState !== 'ready'} onClick={() => onUpdate(plugin)}><Upload className="h-3.5 w-3.5" />{t('plugins.update')}</Button>}{plugin.installed && <Button size="sm" variant="ghost" disabled={busy} onClick={() => onUninstall(plugin)}><Trash2 className="h-3.5 w-3.5" />{t('plugins.uninstall')}</Button>}</div>
+      <div className="flex flex-wrap gap-2">{storage && plugin.installed && configureStorageID === plugin.id && <Link to="/storage/locations" search={{ provider: plugin.id }} className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">{t('plugins.storageSettings')} <ArrowRight className="h-3 w-3" /></Link>}{!plugin.installed && plugin.available_version && <Button size="sm" disabled={busy || registryState !== 'ready'} onClick={() => onInstall(plugin)}><Download className="h-3.5 w-3.5" />{t('plugins.install')}</Button>}{plugin.installed && plugin.update_available && <Button size="sm" variant="outline" disabled={busy || registryState !== 'ready'} onClick={() => onUpdate(plugin)}><Upload className="h-3.5 w-3.5" />{t('plugins.update')}</Button>}{plugin.installed && <Button size="sm" variant="ghost" disabled={busy} onClick={() => onUninstall(plugin)}><Trash2 className="h-3.5 w-3.5" />{t('plugins.uninstall')}</Button>}</div>
     </div>)}</div> : registryState === 'ready' ? <p className="px-4 pb-4 text-sm text-muted-foreground">{t('plugins.noCandidates', { kind: storage ? t('plugins.group.storage') : t('plugins.group.sources') })}</p> : null}
   </section>
 }

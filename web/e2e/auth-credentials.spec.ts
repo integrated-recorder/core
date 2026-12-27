@@ -83,13 +83,13 @@ test('WebKit bootstrap uses an editable username and native UTF-8 password const
       state = 'setup_in_progress'
       return route.fulfill({ json: { state, administrator_configured: true, recovery_required: false, auth_disabled: false, version: '1.2.3', release_channel: 'stable' } })
     }
+    if (path === '/api/setup/storage-test') return route.fulfill({ json: { status: 'ready', capacity_known: true, free_bytes: 4000000000, write_test: 'passed', durability_test: 'passed' } })
     if (path === '/api/system/info') return route.fulfill({ json: { version: '1.2.3', commit: 'test', go_version: 'go', goos: 'darwin', goarch: 'arm64', started_at: new Date().toISOString(), uptime_seconds: 1, export_available: true } })
     if (path === '/api/adapters') return route.fulfill({ json: [] })
     return route.fulfill({ json: [] })
   })
 
   await page.goto('/setup')
-  await page.getByRole('button', { name: '시작하기' }).click()
   const form = page.locator('form').filter({ has: page.getByRole('button', { name: '관리자 계정 만들기' }) })
   const username = form.locator('[name="username"]')
   const password = form.locator('[name="password"]')
@@ -106,7 +106,9 @@ test('WebKit bootstrap uses an editable username and native UTF-8 password const
   await setNativeValue(password, 'é'.repeat(6))
   await setNativeValue(confirmation, 'é'.repeat(6))
   await form.locator('button[type="submit"]').click()
-  await expect(page.getByRole('heading', { name: '저장소 확인' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '설정 확인' })).toBeVisible()
+  await expect(page.getByRole('status').filter({ hasText: '기본 저장소 진단' })).toContainText('정상')
+  await expect(page.getByRole('button', { name: '설정 완료하고 열기' })).toBeEnabled()
 })
 
 test('WebKit setup resume submits an editable username with current-password semantics', async ({ page }) => {
@@ -121,6 +123,7 @@ test('WebKit setup resume submits an editable username with current-password sem
       authenticated = true
       return route.fulfill({ json: { auth_enabled: true, authenticated: true, needs_bootstrap: false, csrf_token: 'session-csrf' } })
     }
+    if (path === '/api/setup/storage-test') return route.fulfill({ json: { status: 'ready', capacity_known: true, free_bytes: 4000000000, write_test: 'passed', durability_test: 'passed' } })
     if (path === '/api/system/info') return route.fulfill({ json: { version: '1.2.3', commit: 'test', go_version: 'go', goos: 'darwin', goarch: 'arm64', started_at: new Date().toISOString(), uptime_seconds: 1, export_available: true } })
     if (path === '/api/adapters') return route.fulfill({ json: [] })
     return route.fulfill({ json: [] })
@@ -136,7 +139,9 @@ test('WebKit setup resume submits an editable username with current-password sem
   await setNativeValue(username, 'chosen-admin')
   await setNativeValue(password, 'current-secret')
   await form.locator('button[type="submit"]').click()
-  await expect(page.getByRole('heading', { name: '저장소 확인' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '설정 확인' })).toBeVisible()
+  await expect(page.getByRole('status').filter({ hasText: '기본 저장소 진단' })).toContainText('정상')
+  await expect(page.getByRole('button', { name: '설정 완료하고 열기' })).toBeEnabled()
 })
 
 test('WebKit account credential forms preserve username context and submit browser-filled values', async ({ page }) => {

@@ -8,7 +8,7 @@ func isSPARoute(path string) bool {
 	switch path {
 	case "/", "/setup", "/login", "/recordings", "/new", "/adapters", "/workflows", "/settings", "/watches", "/watches/new", "/storage",
 		"/sources", "/plugins", "/account/preferences", "/account/security", "/account/sessions",
-		"/system", "/system/users", "/system/updates", "/system/diagnostics", "/system/audit",
+		"/system", "/system/https", "/system/users", "/system/updates", "/system/diagnostics", "/system/audit",
 		"/storage/locations", "/storage/retention", "/storage/advanced":
 		return true
 	}

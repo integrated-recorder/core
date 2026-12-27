@@ -13,6 +13,8 @@ import { Button } from '@/components/ui/button'
 import { buttonClasses } from '@/components/ui/button-classes'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Confirm } from '@/components/ui/confirm'
+import { WatchAuthAction } from '@/components/watch/watch-auth-action'
+import { watchDisplayName } from '@/lib/watch-identity'
 import { WatchForm } from '@/components/watch/watch-form'
 import { WatchDeleteAction } from '@/components/watch/watch-delete-action'
 import { WatchPreview } from '@/components/watch/watch-preview'
@@ -27,7 +29,7 @@ export function WatchDetailPage() {
   const { locale, t } = useI18n()
   const [editing, setEditing] = useState(false)
   const watchOptions = watchQuery(watchId)
-  const query = useQuery({ ...watchOptions, refetchInterval: editing ? false : watchOptions.refetchInterval })
+  const query = useQuery({ ...watchOptions, refetchInterval: editing ? false : watchOptions.refetchInterval, refetchOnWindowFocus: !editing })
   const watch = query.data
   const adapters = useQuery(adaptersQuery)
   const recordingsOptions = watchRecordingsQuery(watchId)
@@ -44,6 +46,7 @@ export function WatchDetailPage() {
   const action = useMutation({
     mutationFn: ({ kind }: { kind: 'enable' | 'disable' | 'check' }) => watchesAPI[kind](watchId),
     onSuccess: async (watch, variables) => {
+      client.setQueryData(qk.watch(watchId), watch)
       await invalidate(client, watchId)
       if (variables.kind === 'check' && (watch.state === 'attention_required' || watch.state === 'backoff')) {
         toast(watchErrorLabel(watch.last_error_code, locale, watch.adapter_id, watch.state) ?? t('watch.error.checkFailed'), undefined, 'error')
@@ -60,7 +63,7 @@ export function WatchDetailPage() {
       if (!body) throw new Error('Watch input is unavailable')
       return watchesAPI.update(watchId, body)
     },
-    onSuccess: async () => { setEditing(false); await invalidate(client, watchId); toast(t('watch.detail.updated')) },
+    onSuccess: async watch => { client.setQueryData(qk.watch(watchId), watch); setEditing(false); await invalidate(client, watchId); toast(t('watch.detail.updated')) },
     gcTime: 0,
     onError: () => toast(t('watch.detail.updateFailed'), t('watch.detail.updateHelp'), 'error'),
   })
@@ -76,7 +79,7 @@ export function WatchDetailPage() {
 
   if (query.isLoading) return <LoadingState label={t('watch.page.loading')} />
   if (query.error || !watch) return <ErrorState message={query.error ? errorMessage(query.error) : t('watch.detail.missing')} retry={() => void query.refetch()} />
-  const displayName = watch.title || watch.resource?.display_name || adapter?.descriptor?.name || watch.adapter_name || watch.adapter_id
+  const displayName = watchDisplayName(watch, adapter)
 
   const field = recognizedField(watch.adapter_id)
   const channel = field && !watch.input_secret_configured?.[field] && adapter?.descriptor?.input_schema?.fields?.some(item => item.key === field && item.control === 'text')
@@ -85,18 +88,21 @@ export function WatchDetailPage() {
   return <div className="page-enter">
     <PageHeading title={displayName} actions={<>
       <Link to="/watches" className={buttonClasses({ variant: 'outline' })}><ArrowLeft className="h-4 w-4" />{t('watch.page.title')}</Link>
-      <Button variant="ghost" size="icon" aria-label={t('watch.page.refresh')} onClick={() => void query.refetch()}><RefreshCw className="h-4 w-4" /></Button>
-      <Button variant="outline" onClick={() => setEditing(value => !value)}><Settings2 className="h-4 w-4" />{editing ? t('watch.detail.closeEdit') : t('watch.detail.edit')}</Button>
-      {watch.enabled ? <Confirm trigger={<Button variant="outline" disabled={action.isPending}><Pause className="h-4 w-4" />{t('watch.detail.pause')}</Button>} title={t('watch.detail.pauseTitle')} description={t('watch.detail.pauseDescription')} confirmLabel={t('watch.detail.pause')} onConfirm={() => action.mutate({ kind: 'disable' })} disabled={action.isPending} /> : <Button variant="outline" disabled={action.isPending} onClick={() => action.mutate({ kind: 'enable' })}><Play className="h-4 w-4" />{t('watch.detail.enable')}</Button>}
-      <Button variant="ghost" disabled={action.isPending || !watch.enabled || watch.last_error_code === 'start_recovery_ambiguous'} onClick={() => action.mutate({ kind: 'check' })}><RefreshCw className="h-4 w-4" />{t('watch.detail.checkNow')}</Button>
-      <WatchDeleteAction onDelete={() => remove.mutate()} disabled={remove.isPending} />
+      <Button variant="ghost" size="icon" aria-label={t('watch.page.refresh')} disabled={editing || action.isPending || update.isPending || remove.isPending} onClick={() => void query.refetch()}><RefreshCw className="h-4 w-4" /></Button>
+      <Button variant="outline" disabled={update.isPending || action.isPending || remove.isPending} onClick={() => setEditing(value => !value)}><Settings2 className="h-4 w-4" />{editing ? t('watch.detail.closeEdit') : t('watch.detail.edit')}</Button>
+      {watch.enabled ? <Confirm trigger={<Button variant="outline" disabled={editing || action.isPending || remove.isPending}><Pause className="h-4 w-4" />{t('watch.detail.pause')}</Button>} title={t('watch.detail.pauseTitle')} description={t('watch.detail.pauseDescription')} confirmLabel={t('watch.detail.pause')} onConfirm={() => action.mutate({ kind: 'disable' })} disabled={editing || action.isPending || remove.isPending} /> : <Button variant="outline" disabled={editing || action.isPending || remove.isPending} onClick={() => action.mutate({ kind: 'enable' })}><Play className="h-4 w-4" />{t('watch.detail.enable')}</Button>}
+      <Button variant="ghost" disabled={editing || action.isPending || remove.isPending || !watch.enabled || watch.last_error_code === 'start_recovery_ambiguous'} onClick={() => action.mutate({ kind: 'check' })}><RefreshCw className="h-4 w-4" />{t('watch.detail.checkNow')}</Button>
+      <WatchDeleteAction onDelete={() => remove.mutate()} disabled={editing || action.isPending || remove.isPending} />
     </>} />
     <div className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_330px]">
       <div className="min-w-0 space-y-4">
         <Card><CardHeader className="flex-row items-center gap-3"><AdapterMark adapter={adapter} adapterId={watch.adapter_id} size="md" /><div className="min-w-0 flex-1"><CardTitle className="truncate">{adapter?.descriptor?.name ?? watch.adapter_name ?? watch.adapter_id}</CardTitle><p className="mt-1 truncate text-xs text-muted-foreground">{!watch.resource && channelLabel ? channelLabel : resourceLabel(watch.resource)}</p></div><StatusBadge state={watch.enabled ? watchDisplayState(watch) : 'disabled'} /></CardHeader><CardContent>
           {watch.current_recording_id && <div className="mb-4 flex flex-wrap items-center gap-4 rounded-md bg-muted/30 p-3"><WatchPreview watch={watch} className="w-36" /><div className="min-w-0 flex-[1_1_9rem]"><p className="text-xs text-muted-foreground">{t('watch.detail.recording')}</p><p className="mt-1"><StatusBadge state={watch.current_recording_state} /></p><Link to="/recordings/$recordingId" params={{ recordingId: watch.current_recording_id }} className="mt-2 inline-block text-sm font-medium text-primary hover:underline">{t('watch.detail.openRecording')}</Link></div></div>}
           <div className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2 lg:grid-cols-3"><Info label={t('watch.detail.checkInterval')} value={t('watch.page.checkInterval', { seconds: watch.check_interval_seconds })} /><Info label={t('watch.detail.lastCheck')} value={formatDate(watch.last_checked_at)} /><Info label={t('watch.detail.nextCheck')} value={watch.enabled ? formatDate(watch.next_check_at) : t('watch.detail.stopped')} /><Info label={t('watch.detail.preview')} value={watch.preview_mode === 'segment' ? t('watch.detail.previewOn') : t('watch.detail.previewOff')} /><Info label={t('watch.detail.created')} value={formatDate(watch.created_at)} /><Info label={t('watch.detail.updatedAt')} value={formatDate(watch.updated_at)} /></div>
+          {watch.title && <p className="mt-3 text-sm">{t('watch.detail.fixedTitle')} · {watch.title}</p>}
+          <p className="mt-2 text-xs text-muted-foreground">{t('watch.detail.ruleId')} · {watch.id}</p>
           {(watch.last_error_code || watch.state === 'attention_required') && <p className="mt-4 rounded-md bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">{watchErrorLabel(watch.last_error_code, locale, watch.adapter_id, watch.state)}</p>}
+          <WatchAuthAction code={watch.last_error_code} adapterId={watch.adapter_id} />
         </CardContent></Card>
         {editing && <Card><CardHeader><CardTitle>{t('watch.detail.editTitle')}</CardTitle><p className="text-xs text-muted-foreground">{t('watch.detail.editSecretHelp')}</p></CardHeader><CardContent>{!adapter?.descriptor ? <EmptyState title={t('watch.detail.adapterUnavailable')} description={t('watch.detail.adapterReadyHelp')} /> : schema.isLoading ? <LoadingState /> : schema.error || !schema.data ? <ErrorState message={schema.error ? errorMessage(schema.error) : t('watch.detail.formUnavailable')} retry={() => void schema.refetch()} /> : <WatchForm key={watch.id} adapter={adapter} schema={schema.data.input_schema} watch={watch} submitLabel={update.isPending ? t('watch.detail.saving') : t('watch.detail.save')} busy={update.isPending} onSubmit={value => { pendingUpdateBody.current = value; update.mutate() }} />}</CardContent></Card>}
         <Card><CardHeader><CardTitle>{t('watch.detail.recentRecordings')}</CardTitle></CardHeader><CardContent>{recordings.isLoading ? <LoadingState /> : recordings.error ? <p role="alert" className="text-sm text-muted-foreground">{t('watch.detail.recordingsFailed')}</p> : recordings.data?.items.length ? <div className="divide-y divide-border">{recordings.data.items.map(recording => <Link key={recording.id} to="/recordings/$recordingId" params={{ recordingId: recording.id }} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 py-3 sm:flex"><StatusBadge state={recording.state} /><span className="col-span-2 row-start-1 min-w-0 flex-1"><span className="line-clamp-2 text-sm font-medium [overflow-wrap:anywhere] sm:line-clamp-1" title={recording.title || recording.id}>{recording.title || recording.id}</span><span className="mt-1 block text-xs text-muted-foreground">{formatDate(recording.started_at)} · {formatDuration(recording.duration_seconds)}</span></span><span className="shrink-0 text-xs text-muted-foreground">{t('watch.detail.segmentCount', { count: recording.segment_count ?? 0 })}</span></Link>)}</div> : <EmptyState title={t('watch.detail.noRecordings')} />}{recordings.data?.truncated && <p className="mt-3 text-xs text-muted-foreground">{t('watch.detail.truncatedHistory')}</p>}</CardContent></Card>

@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import type { RecordingChannel } from '@/types/api'
 
-export function ChannelLibrary({ activeKey, onSelect }: { activeKey?: string; onSelect: (channel?: RecordingChannel) => void }) {
+export function ChannelLibrary({ activeKey, onSelect, compact = false }: { compact?: boolean; activeKey?: string; onSelect: (channel?: RecordingChannel) => void }) {
   const { t } = useI18n()
   const [search, setSearch] = useState('')
   const [rememberedChannel, setRememberedChannel] = useState<RecordingChannel>()
@@ -25,6 +25,27 @@ export function ChannelLibrary({ activeKey, onSelect }: { activeKey?: string; on
     if (channel) setRememberedChannel(channel)
     onSelect(channel)
   }
+  if (compact) return <div className="mb-3 min-w-0">
+    <div className="flex items-center gap-2 overflow-x-auto pb-1" role="group" aria-label={t('recordings.channels.listLabel')}>
+      <button type="button" aria-pressed={!activeKey} onClick={() => selectChannel(undefined)} className={`shrink-0 rounded-full border px-3 py-1 text-xs ${!activeKey ? 'border-primary bg-primary/10 font-semibold' : 'border-border'}`}>{t('recordings.channels.allChannels')}</button>
+      {items.map(channel => <button key={channel.channel_key} type="button" aria-pressed={channel.channel_key === activeKey} onClick={() => selectChannel(channel)}
+        title={`${channel.channel_name || channel.channel_id} · ${channel.channel_id}`}
+        className={`shrink-0 rounded-full border px-3 py-1 text-xs ${channel.channel_key === activeKey ? 'border-primary bg-primary/10 font-semibold' : 'border-border'}`}>
+        {channel.channel_name || channel.channel_id} · {channels.isFetching && !channels.isFetchingNextPage ? t('recordings.aggregating') : t('recordings.channels.recordingMany', { count: channel.recording_count })}
+      </button>)}
+    </div>
+    {channels.isLoading && <p role="status" className="text-xs text-muted-foreground">{t('recordings.channels.loading')}</p>}
+    {channels.error && <p role="alert" className="text-xs text-destructive">{t('recordings.channels.unavailable')}</p>}
+    {summary?.total_is_partial && <p role="status" className="text-xs text-amber-700">{t('recordings.partialResults')}</p>}
+    <details className="mt-1 text-xs">
+      <summary className="cursor-pointer font-medium text-muted-foreground">{t('recordings.channels.title')}</summary>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <Input value={search} onChange={event => setSearch(event.target.value)} placeholder={t('recordings.channels.search')} aria-label={t('recordings.channels.search')} className="max-w-xs" />
+        {channels.hasNextPage && <Button variant="outline" size="sm" disabled={channels.isFetchingNextPage} onClick={() => void channels.fetchNextPage()}>{t('recordings.channels.loadMore')}</Button>}
+      </div>
+      {summary?.unclassified_count ? <p className="mt-2 text-muted-foreground">{t('recordings.channels.unclassified', { count: summary.unclassified_count })}</p> : null}
+    </details>
+  </div>
   return <Card className="mb-4 overflow-hidden">
     <div className="flex flex-col gap-3 border-b border-border px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
       <div className="flex items-start gap-3"><div className="rounded-xl bg-primary/10 p-2.5 text-primary"><Radio className="h-5 w-5" /></div><div><h2 className="text-sm font-semibold">{t('recordings.channels.title')}</h2><p className="mt-1 max-w-2xl text-xs text-muted-foreground">{t('recordings.channels.help')}</p></div></div>

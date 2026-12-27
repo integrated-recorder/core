@@ -6,6 +6,8 @@ import { derivativeAPI, integrityAPI, recordingsAPI } from '@/api'
 import { APIError } from '@/api/client'
 import { adaptersQuery, exportsQuery, integrityQuery, previewsQuery, qk, recordingLifecycleQuery, recordingQuery } from '@/api/queries'
 import { formatBytes, formatDate, formatDuration, resourceLabel } from '@/lib/utils'
+import { invalidateRecordingViews } from '@/lib/recording-queries'
+import { notePlayback, resumePlayback } from '@/lib/playback-position'
 import { formatNumber } from '@/lib/formatting'
 import { PageHeading } from '@/components/page-heading'
 import { RecordingPlayer } from '@/components/recording/player'
@@ -53,12 +55,34 @@ export function RecordingDetailPage() {
   const metadata = useQuery({ queryKey: qk.metadata(recordingId), queryFn: () => recordingsAPI.metadata(recordingId), enabled: Boolean(recording.data), refetchInterval: recording.data?.state === 'recording' ? 30_000 : false, refetchIntervalInBackground: false })
   const tagsQuery = useQuery({ queryKey: qk.tags(recordingId), queryFn: () => recordingsAPI.tags(recordingId), staleTime: 30_000 })
   const playerRef = useRef<HTMLVideoElement | null>(null)
-  const stop = useMutation({ mutationFn: () => recordingsAPI.stop(recordingId), onSuccess: () => { toast(t('detail.toast.stopped')); void client.invalidateQueries({ queryKey: qk.recording(recordingId) }); void client.invalidateQueries({ queryKey: qk.dashboard }) }, onError: error => toast(t('detail.toast.stopFailed'), localizedErrorMessage(error, locale), 'error') })
-  const complete = useMutation({ mutationFn: () => recordingsAPI.complete(recordingId), onSuccess: () => { toast(t('detail.toast.completed')); void client.invalidateQueries({ queryKey: qk.recording(recordingId) }); void client.invalidateQueries({ queryKey: qk.lifecycle(recordingId) }); void client.invalidateQueries({ queryKey: ['recordings'] }) }, onError: error => toast(t('detail.toast.completeFailed'), localizedErrorMessage(error, locale), 'error') })
+  const vodRevision = lifecycle.data?.timeline_revision ?? recording.data?.timeline_revision
+  useEffect(() => {
+    const video = playerRef.current
+    if (!video || !recording.data || recording.data.state === 'recording') return
+    const remember = () => notePlayback(client, recordingId, video, vodRevision)
+    const cleanup = window.location.hash === '#resume' ? resumePlayback(client, recordingId, video, vodRevision) : undefined
+    video.addEventListener('timeupdate', remember)
+    video.addEventListener('ended', remember)
+    return () => {
+      cleanup?.()
+      video.removeEventListener('timeupdate', remember)
+      video.removeEventListener('ended', remember)
+    }
+  }, [client, recordingId, recording.data, vodRevision])
+  const previousRecordingState = useRef<{ id: string; state: string } | undefined>(undefined)
+  useEffect(() => {
+    const state = recording.data?.state
+    if (!state) return
+    const previous = previousRecordingState.current
+    if (previous?.id === recordingId && previous.state !== state) void invalidateRecordingViews(client)
+    previousRecordingState.current = { id: recordingId, state }
+  }, [client, recordingId, recording.data?.state])
+  const stop = useMutation({ mutationFn: () => recordingsAPI.stop(recordingId), onSuccess: () => { toast(t('detail.toast.stopped')); void invalidateRecordingViews(client, recordingId) }, onError: error => toast(t('detail.toast.stopFailed'), localizedErrorMessage(error, locale), 'error') })
+  const complete = useMutation({ mutationFn: () => recordingsAPI.complete(recordingId), onSuccess: () => { toast(t('detail.toast.completed')); void invalidateRecordingViews(client, recordingId) }, onError: error => toast(t('detail.toast.completeFailed'), localizedErrorMessage(error, locale), 'error') })
   const refreshArchiveQueries = () => { void client.invalidateQueries({ queryKey: qk.recording(recordingId) }); void client.invalidateQueries({ queryKey: qk.lifecycle(recordingId) }); void client.invalidateQueries({ queryKey: snapshotIdentityKey }); void client.invalidateQueries({ queryKey: ['recordings'] }) }
   const seal = useMutation({ mutationFn: () => recordingsAPI.seal(recordingId), onSuccess: () => { toast(t('detail.toast.sealed')); refreshArchiveQueries() }, onError: error => toast(t('detail.toast.sealFailed'), localizedErrorMessage(error, locale), 'error') })
   const retrySnapshot = useMutation({ mutationFn: () => recordingsAPI.seal(recordingId), onSuccess: () => { toast(t('detail.toast.snapshotPublished')); refreshArchiveQueries() }, onError: error => toast(t('detail.toast.snapshotPublishFailed'), localizedErrorMessage(error, locale), 'error') })
-  const remove = useMutation({ mutationFn: () => recordingsAPI.remove(recordingId), onSuccess: async () => { toast(t('detail.toast.deleted')); await client.invalidateQueries({ queryKey: ['recordings'] }); await navigate({ to: '/recordings' }) }, onError: error => toast(t('detail.toast.deleteFailed'), localizedErrorMessage(error, locale), 'error') })
+  const remove = useMutation({ mutationFn: () => recordingsAPI.remove(recordingId), onSuccess: async () => { toast(t('detail.toast.deleted')); await invalidateRecordingViews(client); await navigate({ to: '/recordings' }) }, onError: error => toast(t('detail.toast.deleteFailed'), localizedErrorMessage(error, locale), 'error') })
   const saveTags = useMutation({ mutationFn: () => recordingsAPI.setTags(recordingId, tagInput.split(',').map(x => x.trim()).filter(Boolean)), onSuccess: result => { setTags(result.tags); setTagInput(result.tags.join(', ')); setTagEditing(false); toast(t('detail.toast.tagsSaved')); void client.invalidateQueries({ queryKey: ['recordings'] }); void client.invalidateQueries({ queryKey: qk.tags(recordingId) }) }, onError: error => toast(t('detail.toast.tagsFailed'), localizedErrorMessage(error, locale), 'error') })
   const verify = useMutation({ mutationFn: () => integrityAPI.start(recordingId), onSuccess: job => { setJobId(job.id); toast(t('detail.toast.verifyStarted')); void client.invalidateQueries({ queryKey: qk.integrity(recordingId) }) }, onError: error => toast(t('detail.toast.verifyFailed'), localizedErrorMessage(error, locale), 'error') })
   const exportStart = useMutation({ mutationFn: () => derivativeAPI.create(recordingId), onSuccess: () => { toast(t('detail.toast.exportStarted')); void client.invalidateQueries({ queryKey: qk.exports(recordingId) }) }, onError: error => toast(t('detail.toast.exportFailed'), localizedErrorMessage(error, locale), 'error') })
@@ -99,11 +123,35 @@ export function RecordingDetailPage() {
       }
     })
   }
+  const playRecent = () => {
+    const video = playerRef.current
+    if (!video) return
+    const seek = () => {
+      if (Number.isFinite(video.duration)) video.currentTime = Math.max(0, video.duration - 30)
+    }
+    if (video.readyState >= 1) seek()
+    else video.addEventListener('loadedmetadata', seek, { once: true })
+    playRecording()
+  }
   const archiveSealed = Boolean(item.archive_sealed || lifecycle.data?.archive_sealed)
   const snapshotPending = snapshotIdentity.error instanceof APIError && snapshotIdentity.error.errorCode === 'archive_snapshot_pending'
-  return <div className="page-enter"><PageHeading title={item.title || t('detail.titleFallback')} actions={<><Link to="/recordings" className={buttonClasses({ variant: 'outline', size: 'sm' })}><ArrowDownToLine className="h-4 w-4 rotate-180" />{t('detail.back')}</Link>{item.state === 'recording' && can('recording.stop') && <Confirm trigger={<Button size="sm" variant="outline"><XCircle className="h-4 w-4" />{t('detail.stop')}</Button>} title={t('detail.stopTitle')} description={t('detail.stopDescription')} confirmLabel={t('detail.stop')} onConfirm={() => stop.mutate()} disabled={stop.isPending} />}{item.state === 'stopped' && can('recording.stop') && <Button size="sm" variant="outline" onClick={() => complete.mutate()} disabled={complete.isPending}>{t('detail.complete')}</Button>}{can('recording.stop') && item.state !== 'recording' && !archiveSealed && <Confirm trigger={<Button size="sm" variant="outline">{t('detail.seal')}</Button>} title={t('detail.sealTitle')} description={t('detail.sealDescription')} confirmLabel={t('detail.sealAction')} destructive onConfirm={() => seal.mutate()} disabled={seal.isPending} />}<ArchiveSnapshotRetryAction visible={can('recording.stop') && item.state !== 'recording' && archiveSealed && snapshotPending} pending={retrySnapshot.isPending} label={t('detail.snapshotRetry')} onRetry={() => retrySnapshot.mutate()} /><Button size="sm" variant="outline" onClick={playRecording} disabled={!showingPreview && item.state === 'recording' && !hasCommittedMedia}><Play className="h-4 w-4" />{t(showingPreview ? 'detail.player.openLive' : 'detail.play')}</Button>{can('recording.delete') && <Confirm trigger={<Button size="sm" variant="destructive" disabled={remove.isPending || item.state === 'recording'}><Trash2 className="h-4 w-4" />{t('detail.delete')}</Button>} title={t('detail.deleteTitle')} description={t('detail.deleteDescription')} confirmLabel={t('detail.deleteAction')} destructive onConfirm={() => remove.mutate()} disabled={remove.isPending || item.state === 'recording'} />}</>} />
-    <div className="mb-5 flex flex-wrap items-center gap-2"><AdapterMark adapter={currentAdapter} adapterId={item.adapter_id} name={item.adapter?.name} showName size="sm" /><StatusBadge state={item.state} /><Badge tone={item.archive_sealed || lifecycle.data?.archive_sealed ? 'neutral' : 'green'}>{item.archive_sealed || lifecycle.data?.archive_sealed ? t('detail.archiveSealed') : t('detail.repairable')}</Badge><Badge tone="neutral">{formatDate(item.started_at)}</Badge>{item.stopped_at && <Badge tone="neutral">{t('detail.ended', { date: formatDate(item.stopped_at) })}</Badge>}<Badge tone={item.source_uri_classification === 'sensitive' ? 'amber' : 'neutral'}>{t('detail.originalURI')} · {item.source_uri_classification === 'sensitive' ? t('detail.sensitiveURI') : item.source_uri_classification ?? t('detail.unclassified')}</Badge></div>
-    <SegmentAcquisitionFlow recordingId={recordingId} active={item.state === 'recording' || ['running', 'scheduled', 'backoff'].includes(lifecycle.data?.recovery_state ?? '')} />
+  return <div className="page-enter"><PageHeading title={item.title || t('detail.titleFallback')} actions={<>
+    <Link to="/recordings" className={buttonClasses({ variant: 'outline', size: 'sm' })}><ArrowDownToLine className="h-4 w-4 rotate-180" />{t('detail.back')}</Link>
+    <Button size="sm" onClick={playRecording} disabled={!showingPreview && item.state === 'recording' && !hasCommittedMedia}><Play className="h-4 w-4" />{t(showingPreview ? 'detail.player.openLive' : 'detail.play')}</Button>
+    {item.state !== 'recording' && hasCommittedMedia && <Button size="sm" variant="outline" onClick={playRecent}>{t('detail.playRecent')}</Button>}
+    {item.state === 'recording' && can('recording.stop') && <Confirm trigger={<Button size="sm" variant="outline"><XCircle className="h-4 w-4" />{t('detail.stop')}</Button>} title={t('detail.stopTitle')} description={t('detail.stopDescription')} confirmLabel={t('detail.stop')} onConfirm={() => stop.mutate()} disabled={stop.isPending} />}
+    {(item.state !== 'recording' && can('recording.stop') || can('recording.delete')) && <details className="relative text-sm">
+      <summary className="cursor-pointer rounded-md border border-border px-3 py-1.5">{t('detail.archiveManagement')}</summary>
+      <div className="absolute right-0 z-10 mt-1 flex min-w-44 flex-col items-start gap-2 rounded-md border border-border bg-card p-2 shadow-lg">
+        {item.state === 'stopped' && can('recording.stop') && <Button size="sm" variant="outline" onClick={() => complete.mutate()} disabled={complete.isPending}>{t('detail.complete')}</Button>}
+        {can('recording.stop') && item.state !== 'recording' && !archiveSealed && <Confirm trigger={<Button size="sm" variant="outline">{t('detail.seal')}</Button>} title={t('detail.sealTitle')} description={t('detail.sealDescription')} confirmLabel={t('detail.sealAction')} destructive onConfirm={() => seal.mutate()} disabled={seal.isPending} />}
+        <ArchiveSnapshotRetryAction visible={can('recording.stop') && item.state !== 'recording' && archiveSealed && snapshotPending} pending={retrySnapshot.isPending} label={t('detail.snapshotRetry')} onRetry={() => retrySnapshot.mutate()} />
+        {can('recording.delete') && <Confirm trigger={<Button size="sm" variant="destructive" disabled={remove.isPending || item.state === 'recording'}><Trash2 className="h-4 w-4" />{t('detail.delete')}</Button>} title={t('detail.deleteTitle')} description={`${item.title || item.id} (${item.id}) · ${t('detail.deleteDescription')}`} confirmLabel={t('detail.deleteAction')} destructive onConfirm={() => remove.mutate()} disabled={remove.isPending || item.state === 'recording'} />}
+      </div>
+    </details>}
+  </>} />
+    <div className="mb-5 flex flex-wrap items-center gap-2"><AdapterMark adapter={currentAdapter} adapterId={item.adapter_id} name={item.adapter?.name} showName size="sm" /><StatusBadge state={item.state} />{!can('recording.stop') && !can('recording.delete') && <Badge tone="neutral">{t('detail.readOnly')}</Badge>}<Badge tone={item.archive_sealed || lifecycle.data?.archive_sealed ? 'neutral' : 'green'}>{item.archive_sealed || lifecycle.data?.archive_sealed ? t('detail.archiveSealed') : t('detail.repairable')}</Badge><Badge tone="neutral">{formatDate(item.started_at)}</Badge>{item.stopped_at && <Badge tone="neutral">{t('detail.ended', { date: formatDate(item.stopped_at) })}</Badge>}<Badge tone={item.source_uri_classification === 'sensitive' ? 'amber' : 'neutral'}>{t('detail.originalURI')} · {item.source_uri_classification === 'sensitive' ? t('detail.sensitiveURI') : item.source_uri_classification ?? t('detail.unclassified')}</Badge></div>
+    {item.state === 'recording' && <SegmentAcquisitionFlow recordingId={recordingId} active />}
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(300px,.8fr)]">
       <div id="vod-player">
         <Card>
@@ -165,6 +213,10 @@ export function RecordingDetailPage() {
         </CardContent>
       </Card>
     </div>
+    {item.state !== 'recording' && (gapCount > 0 || ['running', 'scheduled', 'backoff'].includes(lifecycle.data?.recovery_state ?? '')) && <details open className="mt-4 rounded-lg border border-border px-4">
+      <summary className="cursor-pointer py-3 text-sm font-medium" role="status">{t('detail.flow.gapsNotice', { count: formatNumber(gapCount) })}</summary>
+      <SegmentAcquisitionFlow recordingId={recordingId} active={['running', 'scheduled', 'backoff'].includes(lifecycle.data?.recovery_state ?? '')} />
+    </details>}
     <section className="mt-4" aria-labelledby="source-metadata-heading"><MetadataTimeline data={metadata.data} loading={metadata.isLoading} error={metadata.error} retry={() => void metadata.refetch()} /></section>
     {item.state !== 'recording' && <section className="mt-4" aria-labelledby="preview-heading"><Card><CardHeader className="flex-row items-center justify-between gap-3"><CardTitle id="preview-heading">{t('detail.preview.title')}</CardTitle>{can('recording.preview.manage') && item.preview?.mode !== 'segment' && item.preview?.state !== 'unavailable' && <Button size="sm" onClick={() => enablePreviews.mutate()} disabled={enablePreviews.isPending}><Film className="h-4 w-4" />{enablePreviews.isPending ? t('detail.requestPending') : t('detail.enablePreview')}</Button>}</CardHeader><CardContent className="space-y-4">{item.preview?.state === 'unavailable' ? <PreviewStateMessage state="unavailable" /> : item.preview?.mode !== 'segment' ? <div className="space-y-2"><PreviewStateMessage state={item.preview?.state ?? 'disabled'} /></div> : <><div className="flex flex-wrap items-center justify-between gap-2"><PreviewStateMessage state={preview.data?.state ?? item.preview.state} /><span className="text-xs tabular-nums text-muted-foreground">{t('detail.preview.frameCount', { count: formatNumber(preview.data?.items.length ?? 0) })}</span></div>{preview.error ? <p role="status" className="text-xs text-muted-foreground">{t('detail.preview.loadFailed')}</p> : preview.isLoading ? <p role="status" className="text-xs text-muted-foreground">{t('detail.preview.loading')}</p> : preview.data?.items.length ? <PreviewFrameGrid items={preview.data.items} recordingId={recordingId} onSeek={seconds => { seekToPreview(playerRef.current, seconds) }} /> : <p className="text-xs text-muted-foreground">{t('detail.preview.empty')}</p>}</>}</CardContent></Card></section>}
     <details className="mt-4 rounded-lg border border-border px-4">

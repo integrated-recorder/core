@@ -66,7 +66,7 @@ describe('first-run setup flow', () => {
   it('resolves unauthenticated setup to en-US from browser locale', async () => {
     setBrowserLocale('en-US')
     renderSetup()
-    expect(await screen.findByRole('heading', { name: 'Get started with Integrated Recorder' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Create administrator account' })).toBeInTheDocument()
     expect(screen.queryByText('Complete a few setup steps to get started.')).not.toBeInTheDocument()
     await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
     expect(document.body.textContent).not.toMatch(/[\uac00-\ud7a3]/)
@@ -74,29 +74,15 @@ describe('first-run setup flow', () => {
 
   it('resolves unauthenticated setup to ko-KR from browser locale', async () => {
     renderSetup()
-    expect(await screen.findByRole('heading', { name: 'Integrated Recorder 시작하기' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '관리자 계정 만들기' })).toBeInTheDocument()
     expect(screen.queryByText('처음 몇 가지만 설정하면 바로 시작할 수 있습니다.')).not.toBeInTheDocument()
     await waitFor(() => expect(document.documentElement.lang).toBe('ko-KR'))
   })
 
-  it('renders the setup progress as an accessible horizontal stepper above the form', async () => {
+  it('opens directly on the editable Owner form', async () => {
     renderSetup()
-    fireEvent.click(await screen.findByRole('button', { name: '시작하기' }))
-
-    const navigation = screen.getByRole('navigation', { name: '설치 단계' })
-    const steps = Array.from(navigation.querySelectorAll('li'))
-    expect(steps).toHaveLength(5)
-    expect(steps.map(step => step.querySelector('[data-step-indicator] > span:last-child')?.textContent)).toEqual(['시작', '관리자', '저장소', '어댑터', '완료 확인'])
-    expect(steps[0]).toHaveAttribute('data-step-state', 'complete')
-    expect(steps[1]).toHaveAttribute('aria-current', 'step')
-    expect(steps[1]).toHaveAttribute('data-step-state', 'current')
-    expect(steps[4]).toHaveAttribute('data-step-state', 'upcoming')
-    expect(navigation.querySelectorAll('[data-step-connector="true"]')).toHaveLength(4)
-    expect(navigation.querySelector('ol')).toHaveClass('flex')
-
-    const form = screen.getByLabelText('계정').closest('form')!
-    expect(navigation.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(form).toHaveClass('w-full', 'max-w-3xl')
+    expect(await screen.findByLabelText('계정')).toBeEnabled()
+    expect(screen.queryByRole('button', { name: '시작하기' })).not.toBeInTheDocument()
   })
 
   it('keeps setup UI text in translation keys', () => {
@@ -113,8 +99,7 @@ describe('first-run setup flow', () => {
 
   it('lets the user choose the first Owner login and bootstraps from native form values without a setup code', async () => {
     renderSetup()
-    fireEvent.click(await screen.findByRole('button', { name: '시작하기' }))
-    const username = screen.getByLabelText('계정') as HTMLInputElement
+    const username = await screen.findByLabelText('계정') as HTMLInputElement
     const password = screen.getByLabelText('관리자 비밀번호') as HTMLInputElement
     const confirmation = screen.getByLabelText('비밀번호 확인') as HTMLInputElement
     expect(username).toHaveAttribute('type', 'text')
@@ -158,15 +143,14 @@ describe('first-run setup flow', () => {
     fireEvent.submit(form)
     await waitFor(() => expect(mocks.bootstrap).toHaveBeenCalledWith('sangwook', generatedPassword))
     await waitFor(() => expect(mocks.begin).toHaveBeenCalledTimes(1))
-    expect(await screen.findByRole('heading', { name: '저장소 확인' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '설정 확인' })).toBeInTheDocument()
   })
 
   it('keeps native AutoFill values mounted until the bootstrap and setup transition succeeds', async () => {
     let finishBegin: (() => void) | undefined
     mocks.begin.mockReturnValueOnce(new Promise(resolve => { finishBegin = () => resolve(status('setup_in_progress')) }))
     renderSetup()
-    fireEvent.click(await screen.findByRole('button', { name: '시작하기' }))
-    const username = screen.getByLabelText('계정') as HTMLInputElement
+    const username = await screen.findByLabelText('계정') as HTMLInputElement
     const password = screen.getByLabelText('관리자 비밀번호') as HTMLInputElement
     const confirmation = screen.getByLabelText('비밀번호 확인') as HTMLInputElement
     const form = username.closest('form')!
@@ -182,14 +166,13 @@ describe('first-run setup flow', () => {
     expect(confirmation).toHaveValue('A7bc-defghijk-lmnopq')
 
     finishBegin?.()
-    expect(await screen.findByRole('heading', { name: '저장소 확인' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '설정 확인' })).toBeInTheDocument()
     expect(form.isConnected).toBe(false)
   })
 
   it('rejects password mismatch before submitting the bootstrap request', async () => {
     renderSetup()
-    fireEvent.click(await screen.findByRole('button', { name: '시작하기' }))
-    fireEvent.change(screen.getByLabelText('계정'), { target: { value: 'setup-user' } })
+    fireEvent.change(await screen.findByLabelText('계정'), { target: { value: 'setup-user' } })
     fireEvent.change(screen.getByLabelText('관리자 비밀번호'), { target: { value: 'a-strong-passphrase' } })
     fireEvent.change(screen.getByLabelText('비밀번호 확인'), { target: { value: 'different-passphrase' } })
     fireEvent.click(screen.getByRole('button', { name: '관리자 계정 만들기' }))
@@ -200,8 +183,7 @@ describe('first-run setup flow', () => {
   it('shows a bootstrap error without leaving setup or exposing a filesystem path', async () => {
     mocks.bootstrap.mockRejectedValueOnce(new Error('Bootstrap was rejected'))
     renderSetup()
-    fireEvent.click(await screen.findByRole('button', { name: '시작하기' }))
-    fireEvent.change(screen.getByLabelText('계정'), { target: { value: 'setup-user' } })
+    fireEvent.change(await screen.findByLabelText('계정'), { target: { value: 'setup-user' } })
     fireEvent.change(screen.getByLabelText('관리자 비밀번호'), { target: { value: 'a-strong-passphrase' } })
     fireEvent.change(screen.getByLabelText('비밀번호 확인'), { target: { value: 'a-strong-passphrase' } })
     fireEvent.click(screen.getByRole('button', { name: '관리자 계정 만들기' }))
@@ -215,7 +197,7 @@ describe('first-run setup flow', () => {
     mocks.status.mockResolvedValue(status('setup_in_progress'))
     mocks.session.mockResolvedValue(session(true))
     renderSetup()
-    expect(await screen.findByRole('heading', { name: '저장소 확인' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '설정 확인' })).toBeInTheDocument()
     expect(screen.queryByLabelText('설치 코드')).not.toBeInTheDocument()
     expect(mocks.bootstrap).not.toHaveBeenCalled()
   })
@@ -241,70 +223,53 @@ describe('first-run setup flow', () => {
     await waitFor(() => expect(mocks.login).toHaveBeenCalledWith('sangwook', 'owner-current-password'))
   })
 
-  it('lets the user retry a failed storage test', async () => {
+  it('automatically checks storage and allows retry after a failed request', async () => {
     mocks.status.mockResolvedValue(status('setup_in_progress'))
     mocks.session.mockResolvedValue(session(true))
     mocks.storageTest.mockRejectedValueOnce(new Error('storage probe unavailable')).mockResolvedValueOnce(storagePassed)
     renderSetup()
-    fireEvent.click(await screen.findByRole('button', { name: '저장소 검사 실행' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('저장소 검사를 완료하지 못했습니다. 저장소 설정을 확인한 뒤 다시 시도하세요.')
-    fireEvent.click(screen.getByRole('button', { name: '저장소 검사 실행' }))
-    expect(await screen.findByText('기본 저장소 진단')).toBeInTheDocument()
-    expect(screen.getAllByText('정상').length).toBeGreaterThan(0)
+    expect(await screen.findByRole('alert')).toHaveTextContent('저장소 검사를 완료하지 못했습니다.')
+    expect(screen.getByRole('button', { name: '설정 완료하고 열기' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: '다시 검사' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '설정 완료하고 열기' })).toBeEnabled())
+    expect(mocks.bootstrap).not.toHaveBeenCalled()
   })
 
-  it('shows reported total, used and available filesystem capacity during setup', async () => {
+  it('blocks completion when write or durability checks fail', async () => {
     mocks.status.mockResolvedValue(status('setup_in_progress'))
     mocks.session.mockResolvedValue(session(true))
-    mocks.storageTest.mockResolvedValue({ ...storagePassed, total_bytes: 1024, used_bytes: 512, free_bytes: 400 })
+    mocks.storageTest.mockResolvedValueOnce({ ...storagePassed, status: 'warning', durability_test: 'failed' })
     renderSetup()
-    fireEvent.click(await screen.findByRole('button', { name: '저장소 검사 실행' }))
-    expect(await screen.findByText('1.00 KB')).toBeInTheDocument()
-    expect(screen.getByText('512 B')).toBeInTheDocument()
-    expect(screen.getByText('400 B')).toBeInTheDocument()
+    expect(await screen.findByText('쓰기 테스트')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '설정 완료하고 열기' })).toBeDisabled()
+    expect(mocks.complete).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '다시 검사' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '설정 완료하고 열기' })).toBeEnabled())
   })
 
-  it('shows unknown provider capacity as a warning and still permits setup completion', async () => {
+  it('permits unknown capacity and unavailable sources when storage operations pass', async () => {
     mocks.status.mockResolvedValue(status('setup_in_progress'))
     mocks.session.mockResolvedValue(session(true))
     mocks.storageTest.mockResolvedValue(storageCapacityUnknown)
+    mocks.adapters.mockResolvedValue([])
     renderSetup()
-    fireEvent.click(await screen.findByRole('button', { name: '저장소 검사 실행' }))
-    await waitFor(() => expect(mocks.storageTest).toHaveBeenCalledTimes(1))
     expect(await screen.findByText(/저장소가 사용 가능 용량을 제공하지 않아 용량은 알 수 없습니다/)).toBeInTheDocument()
-    expect(screen.getAllByText('용량 알 수 없음').length).toBeGreaterThan(0)
-    fireEvent.click(screen.getByRole('button', { name: '계속' }))
-    fireEvent.click(await screen.findByRole('button', { name: '계속' }))
-    fireEvent.click(await screen.findByRole('button', { name: '설치 완료' }))
-    await waitFor(() => expect(mocks.complete).toHaveBeenCalledTimes(1))
+    expect(await screen.findByText(/사용 가능한 어댑터가 없습니다/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '설정 완료하고 열기' }))
+    await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith({ to: '/' }))
   })
 
-  it('shows adapter warnings while allowing installation to continue', async () => {
-    mocks.status.mockResolvedValue(status('setup_in_progress'))
-    mocks.session.mockResolvedValue(session(true))
-    mocks.adapters.mockResolvedValue([{ status: { id: 'owncast', name: 'Owncast', state: 'failed' } }])
-    renderSetup()
-    fireEvent.click(await screen.findByRole('button', { name: '저장소 검사 실행' }))
-    expect(await screen.findByText('기본 저장소 진단')).toBeInTheDocument()
-    fireEvent.click(await screen.findByRole('button', { name: '계속' }))
-    expect(await screen.findByText(/일부 어댑터에 설정이나 확인이 필요합니다/)).toBeInTheDocument()
-    expect(screen.getByText('Owncast')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '계속' })).toBeEnabled()
-  })
-
-  it('completes installation and opens the dashboard without restarting', async () => {
+  it('completes the healthy flow with one explicit action after automatic checks', async () => {
     mocks.status.mockResolvedValue(status('setup_in_progress'))
     mocks.session.mockResolvedValue(session(true))
     renderSetup()
-    fireEvent.click(await screen.findByRole('button', { name: '저장소 검사 실행' }))
-    expect(await screen.findByText('기본 저장소 진단')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '계속' }))
-    fireEvent.click(await screen.findByRole('button', { name: '계속' }))
-    fireEvent.click(await screen.findByRole('button', { name: '설치 완료' }))
-    expect(await screen.findByRole('heading', { name: 'Integrated Recorder가 준비되었습니다' })).toBeInTheDocument()
+    const finish = await screen.findByRole('button', { name: '설정 완료하고 열기' })
+    await waitFor(() => expect(finish).toBeEnabled())
+    expect(mocks.storageTest).toHaveBeenCalled()
+    expect(mocks.complete).not.toHaveBeenCalled()
+    fireEvent.click(finish)
+    await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith({ to: '/' }))
     expect(mocks.complete).toHaveBeenCalledTimes(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Recorder 열기' }))
-    expect(mocks.navigate).toHaveBeenCalledWith({ to: '/' })
   })
 
   it('shows a fail-closed recovery screen with only a safe diagnostic code', async () => {

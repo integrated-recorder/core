@@ -36,13 +36,7 @@ async function requestHostRestart(baseURL: string | undefined) {
   }, { timeout: 30_000 }).toBe(true)
 }
 
-test('setup stepper geometry adapts to locale, color scheme, and viewport', async ({ browser, baseURL }, testInfo) => {
-  const viewports = [
-    { name: 'desktop', width: 1440, height: 900 },
-    { name: 'mobile', width: 390, height: 844 },
-    { name: 'compact-mobile', width: 320, height: 720 },
-  ]
-
+test('setup form adapts to locale, color scheme, and viewport', async ({ browser, baseURL }, testInfo) => {
   for (const locale of ['en-US', 'ko-KR'] as const) {
     for (const colorScheme of ['light', 'dark'] as const) {
       const context = await browser.newContext({ baseURL, locale, colorScheme })
@@ -51,59 +45,13 @@ test('setup stepper geometry adapts to locale, color scheme, and viewport', asyn
       await expect(page).toHaveURL(/\/setup$/)
       await expect(page.locator('html')).toHaveAttribute('lang', locale)
       await expect.poll(() => page.locator('html').evaluate(element => element.classList.contains('dark'))).toBe(colorScheme === 'dark')
-      if (locale === 'en-US') {
-        await expect(page.getByRole('heading', { name: 'Get started with Integrated Recorder' })).toBeVisible()
-        await expect(page.getByText('Complete a few checks before starting archive operations.')).toHaveCount(0)
-        expect(await page.locator('body').innerText()).not.toMatch(/[\uac00-\ud7a3]/)
-      } else {
-        await expect(page.getByRole('heading', { name: 'Integrated Recorder 시작하기' })).toBeVisible()
-        await expect(page.getByText('몇 가지 확인을 마치면 보관 작업을 시작할 수 있습니다.')).toHaveCount(0)
-        expect(await page.locator('body').innerText()).toMatch(/[\uac00-\ud7a3]/)
-      }
-
-      await page.getByRole('button', { name: locale === 'en-US' ? 'Get started' : '시작하기' }).click()
-      const stepper = page.getByRole('navigation', { name: locale === 'en-US' ? 'Setup steps' : '설치 단계' })
-      await expect(stepper.locator('[aria-current="step"] [data-step-indicator] > span:last-child')).toHaveText(locale === 'en-US' ? 'Administrator' : '관리자')
-      await expect(stepper.locator('li[data-step-state="complete"]')).toHaveCount(1)
-      await expect(stepper.locator('[data-step-connector="true"]')).toHaveCount(4)
-
-      for (const viewport of viewports) {
-        await page.setViewportSize({ width: viewport.width, height: viewport.height })
-        const geometry = await stepper.evaluate(element => {
-          const markers = Array.from(element.querySelectorAll<HTMLElement>('[data-step-marker="true"]'))
-          const connectors = Array.from(element.querySelectorAll<HTMLElement>('[data-step-connector="true"]'))
-          return {
-            nav: element.getBoundingClientRect().toJSON(),
-            markers: markers.map(marker => {
-              const rect = marker.getBoundingClientRect()
-              return { left: rect.left, right: rect.right, centerY: rect.top + rect.height / 2, zIndex: getComputedStyle(marker).zIndex, background: getComputedStyle(marker).backgroundColor }
-            }),
-            connectors: connectors.map(connector => {
-              const rect = connector.getBoundingClientRect()
-              return { left: rect.left, right: rect.right, centerY: rect.top + rect.height / 2, height: rect.height, zIndex: getComputedStyle(connector).zIndex }
-            }),
-          }
-        })
-        expect(geometry.markers).toHaveLength(5)
-        expect(geometry.connectors).toHaveLength(4)
-        expect(geometry.nav.left).toBeGreaterThanOrEqual(0)
-        expect(geometry.nav.right).toBeLessThanOrEqual(viewport.width)
-        for (let index = 0; index < geometry.connectors.length; index += 1) {
-          const marker = geometry.markers[index]
-          const nextMarker = geometry.markers[index + 1]
-          const connector = geometry.connectors[index]
-          expect(connector.left).toBeCloseTo(marker.right, 0)
-          expect(connector.right).toBeCloseTo(nextMarker.left, 0)
-          expect(Math.abs(connector.centerY - marker.centerY)).toBeLessThanOrEqual(0.5)
-          expect(connector.height).toBe(1)
-          expect(Number(connector.zIndex)).toBeLessThan(Number(marker.zIndex))
-          expect(marker.background).not.toBe('rgba(0, 0, 0, 0)')
-          expect(marker.background).not.toBe('transparent')
-        }
-        expect(geometry.markers.every((marker, index) => index === 0 || marker.left > geometry.markers[index - 1].left)).toBe(true)
-        const dimensions = await page.evaluate(() => ({ body: document.body.scrollWidth, viewport: window.innerWidth }))
-        expect(dimensions.body).toBeLessThanOrEqual(dimensions.viewport)
-        await page.screenshot({ path: testInfo.outputPath(`setup-${locale}-${colorScheme}-${viewport.name}.png`) })
+      await expect(page.getByRole('heading', { name: locale === 'en-US' ? 'Create administrator account' : '관리자 계정 만들기' })).toBeVisible()
+      for (const width of [1440, 390, 320]) {
+        await page.setViewportSize({ width, height: 844 })
+        await expect(page.locator('#setup-username')).toBeVisible()
+        await expect(page.getByRole('button', { name: locale === 'en-US' ? 'Create administrator account' : '관리자 계정 만들기' })).toBeVisible()
+        await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBe(0)
+        await page.screenshot({ path: testInfo.outputPath(`setup-${locale}-${colorScheme}-${width}.png`) })
       }
       await context.close()
     }
@@ -160,9 +108,7 @@ test('fresh installation completes through product APIs and remains ready after 
 
   await page.goto('/')
   await expect(page).toHaveURL(/\/setup$/)
-  await expect(page.getByRole('heading', { name: 'Integrated Recorder 시작하기' })).toBeVisible()
 
-  await page.getByRole('button', { name: '시작하기' }).click()
   const setupUsername = page.getByLabel('계정')
   const setupPassword = page.getByLabel('관리자 비밀번호')
   const setupConfirmation = page.getByLabel('비밀번호 확인')
@@ -198,13 +144,13 @@ test('fresh installation completes through product APIs and remains ready after 
   await expect.poll(() => bootstrapResponseStatus).not.toBe(0)
   await Promise.all([...requestChecks, ...responseChecks])
   expect(bootstrapResponseStatus, `bootstrap API response ${bootstrapResponseStatus}: ${bootstrapResponseBody}; origin=${bootstrapRequestOrigin}; host=${bootstrapRequestHost}`).toBe(200)
-  await expect(page.getByRole('heading', { name: '저장소 확인' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '설정 확인' })).toBeVisible()
   const setupInProgress = persistedInstallation()
   expect(setupInProgress.state).toBe('setup_in_progress')
   expect(setupInProgress.installation_id).toBe(installationID)
   await requestHostRestart(baseURL)
   await page.reload()
-  await expect(page.getByRole('heading', { name: '저장소 확인' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '설정 확인' })).toBeVisible()
   const resumedStatusResponse = await page.request.get('/api/setup/status')
   expect(resumedStatusResponse.ok()).toBeTruthy()
   const resumedStatusBody = await resumedStatusResponse.text()
@@ -218,23 +164,13 @@ test('fresh installation completes through product APIs and remains ready after 
   const resumedSessionBody = await resumedSessionResponse.text()
   expect(JSON.parse(resumedSessionBody).authenticated).toBe(true)
 
-  await page.getByRole('button', { name: '저장소 검사 실행' }).click()
-  await expect(page.getByText('기본 저장소 진단')).toBeVisible()
-  await expect(page.getByText('쓰기 테스트')).toBeVisible()
-  await expect(page.getByText('내구성 테스트')).toBeVisible()
-  await page.getByRole('button', { name: '계속' }).click()
-
-  await expect(page.getByRole('heading', { name: '어댑터 확인' })).toBeVisible()
+  await expect(page.getByRole('status').filter({ hasText: '기본 저장소 진단' })).toContainText('정상')
+  await expect(page.getByRole('button', { name: '설정 완료하고 열기' })).toBeEnabled()
   const adapterResponse = await page.request.get('/api/adapters')
   expect(adapterResponse.ok()).toBeTruthy()
   const adapters = await adapterResponse.json() as Array<{ descriptor?: { id?: string }; status?: { id?: string } }>
   expect(adapters.some(adapter => adapter.descriptor?.id === 'hls' || adapter.status?.id === 'hls')).toBe(true)
-  await page.getByRole('button', { name: '계속' }).click()
-
-  await expect(page.getByRole('heading', { name: '마지막으로 확인' })).toBeVisible()
-  await page.getByRole('button', { name: '설치 완료' }).click()
-  await expect(page.getByRole('heading', { name: 'Integrated Recorder가 준비되었습니다' })).toBeVisible()
-  await page.getByRole('button', { name: 'Recorder 열기' }).click()
+  await page.getByRole('button', { name: '설정 완료하고 열기' }).click()
   await expect(page).toHaveURL(`${baseURL}/`)
   await expect(page.getByRole('heading', { name: '대시보드' })).toBeVisible()
   const initialOwner = await page.request.get('/api/user').then(response => response.json()) as { user_id: string; login: string; roles: string[] }

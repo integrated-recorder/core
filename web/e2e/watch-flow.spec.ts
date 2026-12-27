@@ -30,20 +30,24 @@ test('actual Go backend: Watch detects live, records segments, and resumes monit
 
   await login(page)
   await page.goto('/watches/new')
-  await expect(page.getByRole('heading', { name: 'Watch 등록' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '자동 녹화 추가' })).toBeVisible()
   await page.getByRole('button', { name: /Workflow Fixture/ }).click()
   await page.getByLabel('Fixture source URL').fill(sourceURL)
+  await page.getByText('세부 설정', { exact: true }).click()
+  await page.getByRole('checkbox', { name: '매번 같은 제목 사용' }).check()
   await page.getByLabel('녹화 제목').fill('Browser E2E automatic Watch')
   await page.getByLabel('방송 확인 주기 (초)').fill('2')
   const previewToggle = page.getByRole('checkbox', { name: '장면 미리보기 생성' })
   await expect(previewToggle).toBeChecked()
-  await page.getByRole('button', { name: '자동 녹화 등록' }).click()
+  await page.getByRole('button', { name: '자동 녹화 켜기' }).click()
   await expect.poll(() => watchCreateFailures.length > 0 || /\/watches\/[a-f0-9]{32}$/.test(page.url()), { timeout: 10_000 }).toBe(true)
   if (watchCreateFailures.length) throw new Error(`Watch creation failed: ${watchCreateFailures.join('; ')}`)
   expect(watchCreateBody).toMatchObject({ preview_mode: 'segment' })
   await expect(page).toHaveURL(/\/watches\/[a-f0-9]{32}$/)
   const watchID = page.url().split('/').at(-1)!
-  await expect(page.getByRole('heading', { name: 'Browser E2E automatic Watch' })).toBeVisible()
+  const ruleLabel = `Workflow Fixture · #${watchID.slice(0, 8)}`
+  await expect(page.getByRole('heading', { name: ruleLabel, exact: true })).toBeVisible()
+  await expect(page.getByText(/고정 녹화 제목.*Browser E2E automatic Watch/)).toBeVisible()
 
   await expect.poll(async () => (await getJSON<WatchWire>(page, `/api/watches/${watchID}`)).state, { timeout: 15_000 }).toBe('offline')
   expect((await getJSON<WatchWire>(page, `/api/watches/${watchID}`)).input_secret_configured).toEqual({})
@@ -75,9 +79,9 @@ test('actual Go backend: Watch detects live, records segments, and resumes monit
 
   await page.goto('/watches')
   await expect(page.getByRole('heading', { name: '자동 녹화' })).toBeVisible()
-  await expect(page.getByText('Browser E2E automatic Watch')).toBeVisible()
-  await expect(page.getByText('오프라인', { exact: true }).first()).toBeVisible()
-  const row = page.getByRole('article').filter({ hasText: 'Browser E2E automatic Watch' })
+  const row = page.getByRole('article').filter({ has: page.locator(`a[href="/watches/${watchID}"]`) })
+  await expect(row).toContainText(ruleLabel)
+  await expect(row.getByText('오프라인', { exact: true })).toBeVisible()
   for (const width of [320, 390, 768, 1024, 1280, 1440]) {
     await page.setViewportSize({ width, height: 900 })
     await expect(row.getByText(/마지막 확인/).filter({ visible: true })).toHaveCount(1)

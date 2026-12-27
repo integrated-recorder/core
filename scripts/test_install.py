@@ -1,4 +1,6 @@
 import base64
+import contextlib
+import io
 import json
 import ipaddress
 import os
@@ -82,6 +84,41 @@ def deployment_config(recordings_dir="/mnt/archive with spaces/recordings", vers
         "port": 18080,
         "image": "localhost/integrated-recorder-core:" + COMMIT,
     }
+
+
+class InstallOnboardingTests(unittest.TestCase):
+    def test_help_starts_with_recording_path_and_local_browser(self):
+        help_text = install.cli_parser().format_help()
+        self.assertIn("--recordings-dir /absolute/path/to/recordings", help_text)
+        self.assertLess(help_text.index("--recordings-dir", help_text.index("options:")), help_text.index("--dev-update-dir", help_text.index("advanced options:")))
+        self.assertIn("first Owner account", help_text)
+
+    def test_invalid_recording_paths_explain_the_fix(self):
+        with self.assertRaisesRegex(install.InstallError, "absolute path.*Docker host"):
+            install.absolute_path("relative/recordings", "recording directory")
+        with tempfile.TemporaryDirectory() as temporary:
+            file_path = Path(temporary) / "not-a-directory"
+            file_path.write_text("preserve", encoding="utf-8")
+            with self.assertRaisesRegex(install.InstallError, "not a directory.*--recordings-dir"):
+                install.ensure_archive_dir(file_path)
+            self.assertEqual(file_path.read_text(encoding="utf-8"), "preserve")
+
+    def test_result_uses_selected_port_and_preserves_existing_owner(self):
+        metadata = {
+            "release": {"tag": "v0.2.5", "channel": "stable", "commit": COMMIT},
+            "image": "test", "state_volume": "state", "recordings_dir": "/archive",
+            "container_uid": 10001, "container_gid": 10001, "bind": "127.0.0.1",
+            "port": 19080, "owner_setup_required": False,
+        }
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            install.print_install_result(Path("/tmp/install"), metadata)
+        result = output.getvalue()
+        self.assertIn("Open on this computer: http://127.0.0.1:19080/setup", result)
+        self.assertIn("Selected HTTP port: 19080", result)
+        self.assertIn("ssh -N -L 19080:127.0.0.1:19080 user@server", result)
+        self.assertIn("Existing account state was preserved", result)
+        self.assertNotIn("Create the first Owner", result)
 
 
 class ReleaseSelectionTests(unittest.TestCase):

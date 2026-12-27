@@ -10,6 +10,7 @@ import { Badge } from '@/components/ui/badge'
 import { useI18n } from '@/i18n/provider'
 
 type Props = {
+  beforeSubmit?: React.ReactNode
   schema: Schema
   initialValues?: Record<string, unknown>
   onTextChange?: (key: string, value: string) => void
@@ -23,9 +24,10 @@ type Props = {
   submitLabel?: string
   onSubmit: (result: { values: Record<string, unknown>; secrets: Record<string, string>; clearValues: string[]; clearSecrets: string[]; persistFields: string[] }) => void | Promise<void>
   busy?: boolean
+  submitDisabled?: boolean
   allowPersistence?: boolean
 }
-export function SchemaForm({ schema, initialValues, onTextChange, onDirtyChange, normalizeText, storedValues, initialSecrets, valueSources, secretSources, mode = 'input', submitLabel, onSubmit, busy, allowPersistence = true }: Props) {
+export function SchemaForm({ schema, initialValues, onTextChange, onDirtyChange, normalizeText, storedValues, initialSecrets, valueSources, secretSources, mode = 'input', submitLabel, onSubmit, busy, submitDisabled, allowPersistence = true, beforeSubmit }: Props) {
   const { t } = useI18n()
   const initial = useMemo(() => ({ ...defaultValues(schema), ...(initialValues ?? {}) }), [schema, initialValues])
   const [values, setValues] = useState<Record<string, unknown>>(initial)
@@ -46,6 +48,7 @@ export function SchemaForm({ schema, initialValues, onTextChange, onDirtyChange,
   const optionalPersistence = (field: SchemaField) => field.persistence?.mode === 'optional'
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
+    if (busy || submitDisabled) return
     const normalized = { ...values }
     if (normalizeText) {
       for (const field of schema.fields) {
@@ -111,7 +114,8 @@ export function SchemaForm({ schema, initialValues, onTextChange, onDirtyChange,
       </div>
     })}
     {formError && <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{formError}</p>}
-    <Button type="submit" disabled={busy}>{busy ? t('common.processing') : submitLabel ?? t('common.save')}</Button>
+    {beforeSubmit}
+    <Button type="submit" disabled={busy || submitDisabled}>{busy ? t('common.processing') : submitLabel ?? t('common.save')}</Button>
   </form>
 }
 

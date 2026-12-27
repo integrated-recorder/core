@@ -24,6 +24,7 @@ describe('Watch form', () => {
     const user = userEvent.setup()
     const onSubmit = vi.fn()
     render(wrapper(<WatchForm adapter={adapter} schema={schema} submitLabel="Watch 등록" onSubmit={onSubmit} />))
+    await user.click(screen.getByText('세부 설정'))
     expect(screen.getByLabelText('방송 확인 주기 (초)')).toHaveValue(10)
     expect(screen.getByRole('checkbox', { name: /장면 미리보기 생성/ })).toBeChecked()
     await user.type(screen.getByLabelText(/방송 주소/), 'https://stream.example/live')
@@ -40,11 +41,25 @@ describe('Watch form', () => {
     expect(screen.queryByText('private-token-value')).not.toBeInTheDocument()
   })
 
+  it('keeps recording titles automatic unless explicitly fixed', async () => {
+    const user = userEvent.setup()
+    const onSubmit = vi.fn()
+    render(wrapper(<WatchForm adapter={adapter} schema={schema} submitLabel="자동 녹화 켜기" onSubmit={onSubmit} />))
+    await user.type(screen.getByLabelText(/방송 주소/), 'https://stream.example/live')
+    await user.click(screen.getByText('세부 설정'))
+    expect(screen.queryByLabelText('녹화 제목')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('checkbox', { name: '매번 같은 제목 사용' }))
+    await user.type(screen.getByLabelText(/녹화 제목/), 'My title')
+    await user.click(screen.getByRole('button', { name: '자동 녹화 켜기' }))
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ title: 'My title' })))
+  })
+
   it('rejects intervals outside 2–3600 seconds before calling the API handler', async () => {
     const user = userEvent.setup()
     const onSubmit = vi.fn()
     render(wrapper(<WatchForm adapter={adapter} schema={schema} submitLabel="저장" onSubmit={onSubmit} />))
     await user.type(screen.getByLabelText(/방송 주소/), 'https://stream.example/live')
+    await user.click(screen.getByText('세부 설정'))
     await user.clear(screen.getByLabelText('방송 확인 주기 (초)'))
     await user.type(screen.getByLabelText('방송 확인 주기 (초)'), '1')
     await user.click(screen.getByRole('button', { name: '저장' }))
@@ -77,6 +92,7 @@ describe('Watch form', () => {
       created_at: '2026-09-28T00:00:00Z', updated_at: '2026-09-28T00:00:00Z', input_secret_configured: {},
     }
     render(wrapper(<WatchForm adapter={adapter} schema={schema} watch={watch} submitLabel="저장" onSubmit={onSubmit} />))
+    await user.click(screen.getByText('세부 설정'))
     expect(screen.getByRole('checkbox', { name: /장면 미리보기 생성/ })).not.toBeChecked()
     await user.click(screen.getByRole('button', { name: '저장' }))
     await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ preview_mode: 'disabled' })))

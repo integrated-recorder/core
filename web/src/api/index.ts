@@ -142,7 +142,7 @@ export const recordingsAPI = {
   get: (id: string) => api<RecordingDetail>(`/api/recordings/${encodeURIComponent(id)}`),
   acquisitionFlow: (id: string, start = 0, limit = 96) => api<import('@/types/api').AcquisitionFlowSnapshot>(`/api/recordings/${encodeURIComponent(id)}/acquisition-flow${queryString({ start: start || undefined, limit })}`),
   lifecycle: (id: string) => api<import('@/types/api').RecordingLifecycle>(`/api/recordings/${encodeURIComponent(id)}/lifecycle`),
-  start: (body: { adapter_id: string; input: Record<string, unknown>; resource?: ResourceRef; title?: string; preview_mode: 'disabled' | 'segment' }) => api<RecordingDetail | WorkflowProgress>('/api/recordings', { method: 'POST', body }),
+  start: (body: { adapter_id: string; input: Record<string, unknown>; resource?: ResourceRef; title?: string; check_active?: boolean; preview_mode: 'disabled' | 'segment' }) => api<RecordingDetail | WorkflowProgress>('/api/recordings', { method: 'POST', body }),
   stop: (id: string) => api<RecordingDetail>(`/api/recordings/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   complete: (id: string) => api<RecordingDetail>(`/api/recordings/${encodeURIComponent(id)}/complete`, { method: 'POST' }),
   seal: (id: string) => api<import('@/types/api').RecordingLifecycle>(`/api/recordings/${encodeURIComponent(id)}/seal`, { method: 'POST' }),

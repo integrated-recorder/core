@@ -29,7 +29,7 @@ export type PluginRegistryStatus = {
 }
 export type WatchState = 'disabled' | 'offline' | 'checking' | 'starting' | 'recording' | 'backoff' | 'attention_required' | 'suppressed'
 export type WatchView = {
-  id: string; adapter_id: string; adapter_name?: string; resource?: ResourceRef & { display_name?: string };
+  id: string; adapter_id: string; adapter_name?: string; channel_name?: string; resource?: ResourceRef & { display_name?: string };
   input?: Record<string, unknown> | null; title?: string; enabled: boolean; preview_mode: PreviewMode;
   check_interval_seconds: number; state: WatchState; created_at: string; updated_at: string;
   last_checked_at?: string; next_check_at?: string; current_recording_id?: string;
@@ -74,6 +74,7 @@ export type GapCoverageSummary = {
 }
 export type Track = { id?: string; name?: string; type?: string; segments?: Segment[]; init_segments?: Segment[]; [key: string]: unknown }
 export type RecordingSummary = {
+  watch_id?: string
   source?: RecordingSource
   id: string; title?: string; adapter_id?: string; adapter?: { id: string; name?: string; version?: string; protocol_version?: number; fingerprint?: string };
   resource?: ResourceRef & { display_name?: string }; state: RecordingState; created_at: string; started_at: string; stopped_at?: string | null;

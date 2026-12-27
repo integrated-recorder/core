@@ -1,17 +1,23 @@
-import { Suspense, useState } from 'react'
-import { DraftContext, type SourceDraft } from '@/lib/source-draft'
+import { Suspense } from 'react'
+import { DraftContext, useDraftStore } from '@/lib/source-draft'
 import { Navigate, Outlet, useRouterState } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
-import { sessionQuery } from '@/api/queries'
+import { accountAuthorizationQuery, sessionQuery } from '@/api/queries'
 import { AppShell } from '@/components/layout/app-shell'
 import { Button } from '@/components/ui/button'
 import { useI18n } from '@/i18n/provider'
 
 function RecorderShell() {
-  const [draft, setDraft] = useState<SourceDraft>()
   const { data: session } = useQuery(sessionQuery)
+  const { data: account } = useQuery({ ...accountAuthorizationQuery, enabled: Boolean(session?.authenticated && session.auth_enabled) })
   if (session?.auth_enabled && !session.authenticated) return <Navigate to="/login" />
-  return <DraftContext.Provider value={{ draft, setDraft }}><AppShell /></DraftContext.Provider>
+  const scope = account ? JSON.stringify([account.user_id, [...account.permissions].sort(), [...account.roles].sort()]) : ''
+  return <PrivateShell key={scope} />
+}
+
+function PrivateShell() {
+  const store = useDraftStore()
+  return <DraftContext.Provider value={store}><AppShell /></DraftContext.Provider>
 }
 
 export function RootComponent() {

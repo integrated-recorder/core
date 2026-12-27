@@ -111,7 +111,7 @@ test('actual Go backend: direct HLS capture, VOD, management, and delete', async
   expect(await create.evaluate(link => link.contains(document.activeElement))).toBe(false)
 
   const screenshotRoutes = new Set(['/', '/recordings', '/sources', '/account/preferences', '/storage', '/plugins'])
-  for (const route of ['/', '/recordings', '/new', '/sources', '/sources/hls', '/workflows', '/account/preferences', '/account/security', '/account/sessions', '/system', '/system/users', '/system/updates', '/system/diagnostics', '/system/audit', '/storage', '/storage/locations', '/storage/retention', '/storage/advanced', '/storage/local-primary', '/plugins']) {
+  for (const route of ['/', '/recordings', '/new', '/sources', '/sources/hls', '/workflows', '/account/preferences', '/account/security', '/account/sessions', '/system', '/system/https', '/system/users', '/system/updates', '/system/diagnostics', '/system/audit', '/storage', '/storage/locations', '/storage/retention', '/storage/advanced', '/storage/local-primary', '/plugins']) {
     await page.goto(route)
     await assertResponsive(page)
     await expect(page.locator('#main-content a button, #main-content button a')).toHaveCount(0)
@@ -150,6 +150,7 @@ test('actual Go backend: direct HLS capture, VOD, management, and delete', async
   await expect(page).toHaveURL('/account/preferences')
   await page.goto('/storage')
   await expect(page.getByRole('heading', { name: '저장소', exact: true })).toBeVisible()
+  await page.getByText('저장소 운영 상세', { exact: true }).click()
   await expect(page.getByText('local-primary', { exact: false }).first()).toBeVisible()
   await page.goto('/storage/local-primary')
   await expect(page.getByRole('heading', { name: '기본 보관 저장소' })).toBeVisible()
@@ -159,6 +160,7 @@ test('actual Go backend: direct HLS capture, VOD, management, and delete', async
   if (await noMetricHistory.count()) await expect(noMetricHistory).toBeVisible()
   else await expect(throughputChart.locator('svg')).toBeVisible()
   await page.goto('/recordings')
+  await page.getByRole('button', { name: '필터', exact: true }).click()
   const recordingState = page.getByRole('combobox', { name: '상태 필터' })
   const recordingAdapter = page.getByRole('combobox', { name: '소스 플러그인 필터' })
   await exerciseNativeSelect(recordingState)
@@ -217,9 +219,10 @@ test('actual Go backend: direct HLS capture, VOD, management, and delete', async
   await setLocaleForCurrentUser(page, 'ko-KR')
   await page.goto('/new')
   await page.getByRole('button', { name: /HLS/ }).click()
-  await page.getByRole('button', { name: /입력 설정|Next|다음/ }).click()
   await page.getByLabel('HLS manifest URL').fill(manifestURL)
+  await page.getByRole('button', {name: /제목 직접 지정|Set a custom title/}).click()
   await page.getByLabel(/Recording title|녹화 제목/).fill('Browser E2E HLS capture')
+  await page.locator('summary').filter({ hasText: /녹화 세부 설정|Recording options/ }).click()
   const previewToggle = page.getByRole('checkbox', { name: /장면 미리보기 생성|Generate scene previews/ })
   await expect(previewToggle).toBeChecked()
   await previewToggle.uncheck()
@@ -299,8 +302,8 @@ test('actual Go backend: direct HLS capture, VOD, management, and delete', async
   const livePlaylist = await page.request.get(`/api/recordings/${encodeURIComponent(recordingID)}/play/live/tracks/main/playlist.m3u8`)
   expect(livePlaylist.status()).toBe(200)
   expect(await livePlaylist.text()).not.toContain('#EXT-X-ENDLIST')
-  await page.getByRole('button', { name: '중지', exact: true }).click()
-  await page.getByRole('alertdialog').getByRole('button', { name: '중지', exact: true }).click()
+  await page.getByRole('button', { name: '현재 녹화 종료', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: '현재 녹화 종료', exact: true }).click()
   await expect.poll(async () => (await getJSON<RecordingWire>(page, `/api/recordings/${encodeURIComponent(recordingID)}`)).state).toBe('stopped')
 
   await expect.poll(() => requests.some(path => path === `/api/recordings/${recordingID}/play/master.m3u8`)).toBe(true)
@@ -369,8 +372,23 @@ test('actual Go backend: direct HLS capture, VOD, management, and delete', async
   await expect(
     page.getByRole('row').filter({ hasText: 'Browser E2E HLS capture' }).getByText('HLS', { exact: true }),
   ).toBeVisible()
-  await page.getByRole('link', { name: /Browser E2E HLS capture/ }).click()
+  await page.getByRole('link', { name: /^Browser E2E HLS capture(?:,|$)/ }).click()
   await expect(page).toHaveURL(new RegExp(`/recordings/${recordingID}$`))
+
+  for (const viewport of [{ width: 320, height: 640 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport)
+    await page.goto('/recordings?state=stopped')
+    await expect(page.getByRole('link', { name: /^Browser E2E HLS capture(?:,|$)/ })).toBeInViewport()
+    await expect(page.getByRole('link', { name: '재생: Browser E2E HLS capture', exact: true })).toBeInViewport()
+  }
+  const globalSearch = page.getByRole('combobox', { name: '전체 검색' })
+  await globalSearch.fill('Browser E2E HLS capture')
+  const searchResult = page.getByRole('option').filter({ hasText: 'Browser E2E HLS capture' })
+  await expect(searchResult).toContainText('녹화')
+  await globalSearch.press('ArrowDown')
+  await globalSearch.press('Enter')
+  await expect(page).toHaveURL(new RegExp(`/recordings/${recordingID}$`))
+  await page.setViewportSize({ width: 1440, height: 900 })
 
   await page.goto('/storage/local-primary')
   await expect.poll(async () => {
@@ -391,7 +409,8 @@ test('actual Go backend: direct HLS capture, VOD, management, and delete', async
   await page.screenshot({ path: testInfo.outputPath('recording-detail-ko-mobile.png'), fullPage: true })
   await page.setViewportSize({ width: 1440, height: 900 })
 
-  await page.getByRole('button', { name: '삭제' }).click()
+  await page.getByText('보관 관리', { exact: true }).click()
+  await page.getByRole('button', { name: '삭제', exact: true }).click()
   await expect(page.getByRole('alertdialog')).toContainText('되돌릴 수 없습니다')
   await assertNoCSPViolations(cspViolations)
   expect(consoleErrors).toEqual([])
@@ -404,7 +423,7 @@ test('actual Go backend: direct HLS capture, VOD, management, and delete', async
   await expect(page.getByText('Browser E2E HLS capture')).toHaveCount(0)
   expect((await page.request.get(`/api/recordings/${recordingID}`)).status()).toBe(404)
 
-  for (const path of ['/login', '/', '/recordings', '/recordings/demo', '/new', '/sources', '/sources/hls', '/workflows', '/workflows/demo', '/account/preferences', '/account/security', '/account/sessions', '/settings', '/storage', '/storage/locations', '/storage/retention', '/storage/advanced', '/storage/local-primary', '/system', '/system/users', '/system/updates', '/system/diagnostics', '/system/audit', '/plugins']) {
+  for (const path of ['/login', '/', '/recordings', '/recordings/demo', '/new', '/sources', '/sources/hls', '/workflows', '/workflows/demo', '/account/preferences', '/account/security', '/account/sessions', '/settings', '/storage', '/storage/locations', '/storage/retention', '/storage/advanced', '/storage/local-primary', '/system', '/system/https', '/system/users', '/system/updates', '/system/diagnostics', '/system/audit', '/plugins']) {
     const response = await page.request.get(path, { headers: { accept: 'text/html' } })
     expect(response.status(), `${path} should be served as an SPA route`).toBe(200)
     expect(response.headers()['content-type']).toContain('text/html')
@@ -448,9 +467,10 @@ test('actual browser HLS decode: active live playback and terminal VOD seeks', a
   await login(page)
   await page.goto('/new')
   await page.getByRole('button', { name: /HLS/ }).click()
-  await page.getByRole('button', { name: /입력 설정|Next|다음/ }).click()
   await page.getByLabel('HLS manifest URL').fill(manifestURL)
+  await page.getByRole('button', {name: /제목 직접 지정|Set a custom title/}).click()
   await page.getByLabel('녹화 제목').fill('Browser HLS decode E2E')
+  await page.locator('summary').filter({ hasText: /녹화 세부 설정|Recording options/ }).click()
   const previewToggle = page.getByRole('checkbox', { name: /장면 미리보기 생성|Generate scene previews/ })
   await expect(previewToggle).toBeChecked()
   await previewToggle.uncheck()
@@ -501,8 +521,8 @@ test('actual browser HLS decode: active live playback and terminal VOD seeks', a
   expect((await getJSON<RecordingWire>(page, recordingPath)).state).toBe('recording')
   expect(fatalPlaybackErrors).toEqual([])
 
-  await page.getByRole('button', { name: /중지|Stop recording/, exact: true }).click()
-  await page.getByRole('alertdialog').getByRole('button', { name: /중지|Stop recording/, exact: true }).click()
+  await page.getByRole('button', { name: /현재 녹화 종료|End current recording/ }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: /현재 녹화 종료|End current recording/ }).click()
   await expect.poll(async () => (await getJSON<RecordingWire>(page, recordingPath)).state).toBe('stopped')
 
   const vodMasterPath = `/api/recordings/${encodeURIComponent(recordingID)}/play/master.m3u8`
@@ -563,8 +583,8 @@ test('actual Go backend: metadata fixture changes are archived and rendered as a
   const sourceURL = readFileSync(join(dataDir, 'e2e-source-url'), 'utf8').trim()
   await page.goto('/new')
   await page.getByRole('button', { name: /Metadata Fixture/ }).click()
-  await page.getByRole('button', { name: /입력 설정|Next|다음/ }).click()
   await page.getByLabel('Fixture source URL').fill(sourceURL)
+  await page.getByRole('button', {name: /제목 직접 지정|Set a custom title/}).click()
   await page.getByLabel('녹화 제목').fill('Metadata timeline E2E')
   await page.getByRole('button', { name: /입력 확인|Next|다음/ }).click()
   await page.getByRole('button', { name: /녹화 시작|Start recording/ }).click()
@@ -581,8 +601,8 @@ test('actual Go backend: metadata fixture changes are archived and rendered as a
   await page.reload()
   await expect(page.getByRole('heading', { name: '방송 메타데이터' })).toBeVisible()
   await expect(page.getByRole('list').getByText('Updated fixture description', { exact: true })).toBeVisible()
-  await page.getByRole('button', { name: '중지', exact: true }).click()
-  await page.getByRole('alertdialog').getByRole('button', { name: '중지', exact: true }).click()
+  await page.getByRole('button', { name: '현재 녹화 종료', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: '현재 녹화 종료', exact: true }).click()
   await expect.poll(async () => (await getJSON<RecordingWire>(page, `/api/recordings/${encodeURIComponent(recordingID)}`)).state).toBe('stopped')
 })
 
@@ -699,9 +719,10 @@ test('actual Go backend: opt-in segment previews, live/recent frames, storyboard
   await login(page)
   await page.goto('/new')
   await page.getByRole('button', { name: /HLS/ }).click()
-  await page.getByRole('button', { name: /입력 설정|Next|다음/ }).click()
   await page.getByLabel('HLS manifest URL').fill(manifestURL)
+  await page.getByRole('button', {name: /제목 직접 지정|Set a custom title/}).click()
   await page.getByLabel('녹화 제목').fill('Preview Frame Index E2E')
+  await page.locator('summary').filter({ hasText: /녹화 세부 설정|Recording options/ }).click()
   const previewToggle = page.getByRole('checkbox', { name: /장면 미리보기 생성|Generate scene previews/ })
   await expect(previewToggle).toBeVisible()
   await expect(previewToggle).toBeChecked()
@@ -749,7 +770,7 @@ test('actual Go backend: opt-in segment previews, live/recent frames, storyboard
   await page.screenshot({ path: join(screenshots, '01-live-recording-detail.png') })
 
   await page.goto('/recordings')
-  await expect(page.getByRole('link', { name: 'Preview Frame Index E2E' })).toBeVisible()
+  await expect(page.getByRole('link', { name: /^Preview Frame Index E2E(?:,|$)/ })).toBeVisible()
   await expectPreviewImage(page, recordingID)
   await page.screenshot({ path: join(screenshots, '03-recordings-list.png') })
   await page.goto('/')
@@ -757,8 +778,8 @@ test('actual Go backend: opt-in segment previews, live/recent frames, storyboard
   await expectPreviewImage(page, recordingID)
   await page.screenshot({ path: join(screenshots, '04-dashboard.png') })
   await page.goto(`/recordings/${recordingID}`)
-  await page.getByRole('button', { name: '중지', exact: true }).click()
-  await page.getByRole('alertdialog').getByRole('button', { name: '중지', exact: true }).click()
+  await page.getByRole('button', { name: '현재 녹화 종료', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: '현재 녹화 종료', exact: true }).click()
   await expect.poll(async () => (await getJSON<{ state: string }>(page, `/api/recordings/${encodeURIComponent(recordingID)}`)).state).toBe('stopped')
   const uniformResponse = await page.request.get(`/api/recordings/${encodeURIComponent(recordingID)}/previews?sampling=uniform&limit=48`)
   expect(uniformResponse.status()).toBe(200)
@@ -785,7 +806,8 @@ test('actual Go backend: opt-in segment previews, live/recent frames, storyboard
   const frameImage = page.locator(`section[aria-labelledby="preview-heading"] img[src^="/api/recordings/${recordingID}/previews/"]`).first()
   await expect.poll(() => frameImage.evaluate(image => ({ complete: (image as HTMLImageElement).complete, width: (image as HTMLImageElement).naturalWidth }))).toMatchObject({ complete: true })
   await expect.poll(() => frameImage.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
-  await page.getByRole('button', { name: '삭제' }).click()
+  await page.getByText('보관 관리', { exact: true }).click()
+  await page.getByRole('button', { name: '삭제', exact: true }).click()
   await page.getByRole('alertdialog').getByRole('button', { name: '보관 데이터 삭제' }).click()
   const expectedUnavailableConsoleErrors = consoleErrors.filter(message => message.includes('status of 501 (Not Implemented)'))
   const unexpectedConsoleErrors = consoleErrors.filter(message => !message.includes('status of 501 (Not Implemented)'))
@@ -820,7 +842,6 @@ test('actual workflow adapter: challenge, secret, action URL, continue, cancel, 
   await login(page)
   await page.goto('/new')
   await page.getByRole('button', { name: /Workflow Fixture/ }).click()
-  await page.getByRole('button', { name: /입력 설정|Next|다음/ }).click()
   await page.getByLabel('Fixture source URL').fill(manifestURL)
   await page.getByRole('button', { name: /입력 확인|Next|다음/ }).click()
   await page.getByRole('button', { name: /녹화 시작|Start recording/ }).click()
@@ -851,8 +872,8 @@ test('actual workflow adapter: challenge, secret, action URL, continue, cancel, 
   await expect.poll(async () => segmentCount(await getJSON<RecordingWire>(page, `/api/recordings/${recordingID}`))).toBeGreaterThan(0)
   expect(JSON.stringify(await getJSON(page, '/api/workflow-history'))).not.toContain(ephemeralSecret)
   expect(JSON.stringify(await getJSON(page, '/api/logs?limit=100'))).not.toContain(ephemeralSecret)
-  await page.getByRole('button', { name: '중지', exact: true }).click()
-  await page.getByRole('alertdialog').getByRole('button', { name: '중지', exact: true }).click()
+  await page.getByRole('button', { name: '현재 녹화 종료', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: '현재 녹화 종료', exact: true }).click()
   await expect.poll(async () => (await getJSON<RecordingWire>(page, `/api/recordings/${recordingID}`)).state).toBe('stopped')
   await page.goto('/sources/workflow-fixture?tab=configuration')
   await expect(page.getByLabel('Stored fixture secret')).toBeVisible()
@@ -863,7 +884,6 @@ test('actual workflow adapter: challenge, secret, action URL, continue, cancel, 
 
   await page.goto('/new')
   await page.getByRole('button', { name: /Workflow Fixture/ }).click()
-  await page.getByRole('button', { name: /입력 설정|Next|다음/ }).click()
   await page.getByLabel('Fixture source URL').fill(manifestURL)
   await page.getByRole('button', { name: /입력 확인|Next|다음/ }).click()
   await page.getByRole('button', { name: /녹화 시작|Start recording/ }).click()
@@ -1049,7 +1069,6 @@ test('actual Go backend: member login, recording permissions, and owner isolatio
   await expect(memberPage.getByLabel('Stored fixture secret')).toHaveCount(0)
   await memberPage.getByRole('button', { name: /Workflow Fixture/ }).click()
   await expect(memberPage.getByLabel('Stored fixture secret')).toHaveCount(0)
-  await memberPage.getByRole('button', { name: /Input settings|입력 설정|Next|다음/ }).click()
   await memberPage.getByLabel('Fixture source URL').fill(`${sourceURL}/hls/stream.m3u8`)
   await memberPage.getByRole('button', { name: /Confirm inputs|입력 확인|Next|다음/ }).click()
   await memberPage.getByRole('button', { name: /Start recording|녹화 시작/ }).click()
@@ -1068,8 +1087,8 @@ test('actual Go backend: member login, recording permissions, and owner isolatio
   await expect(memberPage).toHaveURL(/\/recordings\/[^/]+$/)
   const workflowRecordingID = memberPage.url().split('/').at(-1)!
   await expect.poll(async () => segmentCount(await getJSON<RecordingWire>(memberPage, `/api/recordings/${workflowRecordingID}`))).toBeGreaterThan(0)
-  await memberPage.getByRole('button', { name: /Stop|중지/, exact: true }).click()
-  await memberPage.getByRole('alertdialog').getByRole('button', { name: /Stop|중지/, exact: true }).click()
+  await memberPage.getByRole('button', { name: /End current recording|현재 녹화 종료/ }).click()
+  await memberPage.getByRole('alertdialog').getByRole('button', { name: /End current recording|현재 녹화 종료/ }).click()
   await expect.poll(async () => (await getJSON<RecordingWire>(memberPage, `/api/recordings/${workflowRecordingID}`)).state).toBe('stopped')
 
   const recordingsRead = await memberPage.request.get('/api/v2/recordings?limit=10')
@@ -1086,9 +1105,10 @@ test('actual Go backend: member login, recording permissions, and owner isolatio
   // Exercise recording control through the browser, not only an authorization probe.
   await memberPage.goto('/new')
   await memberPage.getByRole('button', { name: /HLS/ }).click()
-  await memberPage.getByRole('button', { name: /Input settings|입력 설정|Next|다음/ }).click()
   await memberPage.getByLabel('HLS manifest URL').fill(`${sourceURL}/hls/stream.m3u8`)
+  await memberPage.getByRole('button', {name: /제목 직접 지정|Set a custom title/}).click()
   await memberPage.getByLabel(/Recording title|녹화 제목/).fill('Member controlled recording')
+  await memberPage.locator('summary').filter({ hasText: /녹화 세부 설정|Recording options/ }).click()
   const previewToggle = memberPage.getByRole('checkbox', { name: /Generate scene previews|장면 미리보기 생성/ })
   if (await previewToggle.isVisible() && await previewToggle.isChecked()) await previewToggle.uncheck()
   await memberPage.getByRole('button', { name: /Confirm inputs|입력 확인|Next|다음/ }).click()
@@ -1096,8 +1116,8 @@ test('actual Go backend: member login, recording permissions, and owner isolatio
   await expect(memberPage).toHaveURL(/\/recordings\/[^/]+$/)
   const memberRecordingID = memberPage.url().split('/').at(-1)!
   await expect.poll(async () => segmentCount(await getJSON<RecordingWire>(memberPage, `/api/recordings/${memberRecordingID}`))).toBeGreaterThan(0)
-  await memberPage.getByRole('button', { name: /Stop|중지/, exact: true }).click()
-  await memberPage.getByRole('alertdialog').getByRole('button', { name: /Stop|중지/, exact: true }).click()
+  await memberPage.getByRole('button', { name: /End current recording|현재 녹화 종료/ }).click()
+  await memberPage.getByRole('alertdialog').getByRole('button', { name: /End current recording|현재 녹화 종료/ }).click()
   await expect.poll(async () => (await getJSON<RecordingWire>(memberPage, `/api/recordings/${memberRecordingID}`)).state).toBe('stopped')
 
   const session = await getJSON<{ csrf_token: string }>(memberPage, '/api/auth/session')
@@ -1134,7 +1154,7 @@ test('actual Go backend: member login, recording permissions, and owner isolatio
   })
   expect(recordingDelete.status()).toBe(403)
 
-  for (const route of ['/storage', '/storage/locations', '/storage/retention', '/storage/advanced', '/system', '/system/users', '/system/updates', '/system/diagnostics', '/system/audit', '/plugins', '/watches']) {
+  for (const route of ['/storage', '/storage/locations', '/storage/retention', '/storage/advanced', '/system', '/system/https', '/system/users', '/system/updates', '/system/diagnostics', '/system/audit', '/plugins', '/watches']) {
     await memberPage.goto(route)
     await expect(memberPage).toHaveURL('/account/security', { timeout: 10_000 })
   }

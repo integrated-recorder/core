@@ -166,7 +166,7 @@ async function resolvePeerArchiveSnapshot(
   return { ...first.response, peerIdentityID: first.session.identity_id, providers: snapshots.map(item => item.session), unavailableReplicaCount: results.length - snapshots.length }
 }
 
-export function RemoteArchiveBrowser() {
+export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyRestores?: boolean } = {}) {
   const { t } = useI18n()
   const [nodeID, setNodeID] = useState('')
   const [loadedSnapshot, setSelectedSnapshot] = useState<ResolvedArchiveHead | null>(null)
@@ -844,7 +844,7 @@ export function RemoteArchiveBrowser() {
 
   const restoredArchives = restoredCopiesQuery.data?.pages.flatMap(page => page.restored_archives) ?? []
   const emptyRestores = restoredCopiesQuery.isSuccess && restoredArchives.length === 0 && !restoredCopiesQuery.hasNextPage
-  const restoredCopiesSection = emptyRestores
+  const restoredCopiesSection = emptyRestores && hideEmptyRestores ? null : emptyRestores
     ? <details className="mb-4 rounded-lg border border-border bg-card px-4 py-3">
         <summary className="cursor-pointer text-sm font-medium">
           {t('identity.restoredArchivesTitle')} <span className="ml-1 text-xs font-normal text-muted-foreground">{t('identity.restoredArchivesEmpty')}</span>

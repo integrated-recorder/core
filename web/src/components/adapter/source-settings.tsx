@@ -36,7 +36,7 @@ function NaverAccess({ adapter, config }: { adapter: Adapter; config: AdapterCon
   </section>
 }
 
-export function SourceSettings({ adapter, config, resource, canManage }: { adapter: Adapter; config: AdapterConfig; resource?: ResourceRef; canManage: boolean }) {
+export function SourceSettings({ adapter, config, resource, canManage, onSaved }: { adapter: Adapter; config: AdapterConfig; resource?: ResourceRef; canManage: boolean; onSaved?: () => void }) {
   const { t } = useI18n()
   const client = useQueryClient()
   const { toast } = useToast()
@@ -71,6 +71,7 @@ export function SourceSettings({ adapter, config, resource, canManage }: { adapt
           setSaved(epoch => epoch + 1)
           toast(t('adapter.detail.toastSaved'))
           void client.invalidateQueries({ queryKey: qk.adapter(id) })
+          onSaved?.()
         } catch {
           toast(t('adapter.detail.toastSaveFailed'), t('link.saveFailed'), 'error')
         } finally {

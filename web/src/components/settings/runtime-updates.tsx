@@ -91,11 +91,12 @@ export function RuntimeUpdates() {
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" onClick={() => perform('check')} disabled={!canSelect || pending}><Search className="h-3.5 w-3.5" />{t('runtime.check')}</Button>
             <Button variant="outline" size="sm" onClick={() => perform('stage')} disabled={!canStage || pending}><Download className="h-3.5 w-3.5" />{t('runtime.stage')}</Button>
-            <Button size="sm" onClick={() => perform('activate')} disabled={!canActivate || pending}><Check className="h-3.5 w-3.5" />{t('runtime.activate')}</Button>
+            <Button size="sm" onClick={() => perform('activate')} disabled={!canActivate || pending}><Check className="h-3.5 w-3.5" />{t('runtime.activateApplication')}</Button>
             {!developmentMode && <Button variant="outline" size="sm" onClick={() => perform('rollback')} disabled={!canUpdate || !value.previous_release || pending}><RotateCcw className="h-3.5 w-3.5" />{t('runtime.rollback')}</Button>}
           </div>
           {pending && <p role="status" className="text-xs text-muted-foreground">{t('runtime.pending')}</p>}
           <p className="text-xs leading-5 text-muted-foreground">{t('runtime.continuity')}</p>
+          <p className="text-xs leading-5 text-muted-foreground">{t('runtime.hostUpdateHelp')}</p>
           <details className="border-t border-border pt-3">
             <summary className="cursor-pointer text-xs font-medium">{t('runtime.technicalDetails')}</summary>
             <div className="mt-3 space-y-4">

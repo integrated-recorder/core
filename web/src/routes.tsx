@@ -53,6 +53,7 @@ const rootRoute = createRootRouteWithContext<RouterContext>()({
                 : path === '/storage/retention' ? [['recording.delete', 'system.settings.manage']]
                   : path === '/storage' || path.startsWith('/storage/') ? [['storage.read', 'storage.manage']]
                 : path === '/system/users' ? [['user.read', 'user.create', 'user.manage', 'role.read', 'role.manage']]
+                  : path === '/system/https' ? [['system.settings.manage']]
                   : path === '/system/updates' ? [['system.update.manage']]
                     : path === '/system/diagnostics' ? [['system.diagnostics.read']]
                       : path === '/system/audit' ? [['audit.read']]
@@ -100,6 +101,7 @@ const accountRoute = createRoute({ getParentRoute: () => rootRoute, path: '/acco
 const sessionsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/account/sessions', component: () => <SettingsPage section="sessions" /> })
 const systemRoute = createRoute({ getParentRoute: () => rootRoute, path: '/system', component: () => <SettingsPage section="runtime" /> })
 const systemUsersRoute = createRoute({ getParentRoute: () => rootRoute, path: '/system/users', component: () => <SettingsPage section="users" /> })
+const systemHTTPSRoute = createRoute({ getParentRoute: () => rootRoute, path: '/system/https', component: () => <SettingsPage section="https" /> })
 const systemUpdatesRoute = createRoute({ getParentRoute: () => rootRoute, path: '/system/updates', component: () => <SettingsPage section="updates" /> })
 const systemDiagnosticsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/system/diagnostics', component: () => <SettingsPage section="diagnostics" /> })
 const systemAuditRoute = createRoute({ getParentRoute: () => rootRoute, path: '/system/audit', component: () => <SettingsPage section="audit" /> })
@@ -107,11 +109,11 @@ const watchesRoute = createRoute({ getParentRoute: () => rootRoute, path: '/watc
 const watchNewRoute = createRoute({ getParentRoute: () => rootRoute, path: '/watches/new', component: WatchNewPage })
 const watchDetailRoute = createRoute({ getParentRoute: () => rootRoute, path: '/watches/$watchId', component: WatchDetailPage })
 const storageRoute = createRoute({ getParentRoute: () => rootRoute, path: '/storage', component: StoragePage })
-const storageLocationsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/storage/locations', component: StorageLocationsPage })
+const storageLocationsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/storage/locations', validateSearch: (search: Record<string, unknown>): { provider?: string } => ({ provider: typeof search.provider === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(search.provider) ? search.provider : undefined }), component: StorageLocationsPage })
 const storageRetentionRoute = createRoute({ getParentRoute: () => rootRoute, path: '/storage/retention', component: () => <SettingsPage section="retention" /> })
 const storageAdvancedRoute = createRoute({ getParentRoute: () => rootRoute, path: '/storage/advanced', component: () => <SettingsPage section="advanced-storage" /> })
 const storagePoolRoute = createRoute({ getParentRoute: () => rootRoute, path: '/storage/$poolId', component: StoragePoolDetailPage })
 
-const routeTree = rootRoute.addChildren([loginRoute, setupRoute, dashboardRoute, recordingsRoute, recordingRoute, newRoute, adaptersRoute, legacyAdapterRoute, sourcesRoute, adapterRoute, pluginsRoute, workflowsRoute, workflowRoute, watchesRoute, watchNewRoute, watchDetailRoute, storageRoute, storageLocationsRoute, storageRetentionRoute, storageAdvancedRoute, storagePoolRoute, settingsRoute, preferencesRoute, accountRoute, sessionsRoute, systemRoute, systemUsersRoute, systemUpdatesRoute, systemDiagnosticsRoute, systemAuditRoute])
+const routeTree = rootRoute.addChildren([loginRoute, setupRoute, dashboardRoute, recordingsRoute, recordingRoute, newRoute, adaptersRoute, legacyAdapterRoute, sourcesRoute, adapterRoute, pluginsRoute, workflowsRoute, workflowRoute, watchesRoute, watchNewRoute, watchDetailRoute, storageRoute, storageLocationsRoute, storageRetentionRoute, storageAdvancedRoute, storagePoolRoute, settingsRoute, preferencesRoute, accountRoute, sessionsRoute, systemRoute, systemUsersRoute, systemHTTPSRoute, systemUpdatesRoute, systemDiagnosticsRoute, systemAuditRoute])
 export const router = createRouter({ routeTree, context: { queryClient: undefined! }, defaultPreload: 'intent', defaultPreloadStaleTime: 0 })
 declare module '@tanstack/react-router' { interface Register { router: typeof router } }

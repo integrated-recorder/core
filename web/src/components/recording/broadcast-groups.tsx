@@ -92,6 +92,7 @@ export function BroadcastGroups({ channelKey, activeKey, adapters, onSelect, onC
         <Link className="inline-block break-all py-2 text-primary hover:underline" to="/watches/$watchId" params={{ watchId: id }}>{formatDate(date)} · {id}</Link>
       </li>)}</ul>
     </details>}
+    {records.isFetching && !records.isFetchingNextPage && records.data && <p role="status" className="mt-2 text-xs text-muted-foreground">{t('recordings.aggregating')}</p>}
     {partial && <p role="status" className="mt-3 text-xs text-amber-600 dark:text-amber-400">{t('recordings.partialResults')}</p>}
     {records.isLoading ? <p className="mt-3 text-xs text-muted-foreground">{t('recordings.channels.loading')}</p>
       : records.isError && !records.data ? <p role="status" className="mt-3 text-xs text-muted-foreground">{t('recordings.channels.broadcastsUnavailable')}</p>

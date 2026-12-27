@@ -42,7 +42,7 @@ const updateStatus: RuntimeUpdateStatus = {
 
 function settingsRouter(section: SettingsSection) {
   const root = createRootRoute({ component: Outlet })
-  const paths = ['/test-settings', '/account/preferences', '/account/security', '/account/sessions', '/system', '/system/users', '/system/updates', '/system/diagnostics', '/system/audit', '/storage', '/storage/locations', '/storage/retention', '/storage/advanced'] as const
+  const paths = ['/test-settings', '/account/preferences', '/account/security', '/account/sessions', '/system', '/system/https', '/system/users', '/system/updates', '/system/diagnostics', '/system/audit', '/storage', '/storage/locations', '/storage/retention', '/storage/advanced'] as const
   const routes = paths.map(path => createRoute({ getParentRoute: () => root, path, component: path === '/test-settings' ? () => <SettingsPage section={section} /> : () => null }))
   return createRouter({ routeTree: root.addChildren(routes), history: createMemoryHistory({ initialEntries: ['/test-settings'] }) })
 }
@@ -82,6 +82,16 @@ beforeEach(() => {
   vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); document.documentElement.lang = 'ko-KR'; configureFormatPreferences('ko-KR', 'system') })
+
+describe('system destinations', () => {
+  it('links to HTTPS and updates separately from runtime diagnostics', async () => {
+    vi.mocked(accountAPI.authorization).mockResolvedValue({ user_id: 'owner', login: 'owner', roles: ['owner'], permissions: ['system.read', 'system.settings.manage', 'system.update.manage'] })
+    renderSettings('runtime')
+    expect(await screen.findByRole('link', { name: 'HTTPS 연결' })).toHaveAttribute('href', '/system/https')
+    expect(screen.getByRole('link', { name: '업데이트' })).toHaveAttribute('href', '/system/updates')
+    expect(screen.queryByRole('button', { name: 'HTTPS 끄기' })).not.toBeInTheDocument()
+  })
+})
 
 describe('storage ingest settings UI', () => {
   it('saves provider replica capacity as an exact decimal string and trusts restart status from the API', async () => {
@@ -231,7 +241,7 @@ describe('runtime update settings UI', () => {
     expect(await screen.findByText('검증 상태 · 검증 완료')).toBeInTheDocument()
     await waitFor(() => expect(runtimeUpdateAPI.stage).toHaveBeenCalledTimes(1))
 
-    const activate = screen.getByRole('button', { name: '활성화' })
+    const activate = screen.getByRole('button', { name: '앱 업데이트 활성화' })
     expect(activate).toBeEnabled()
     fireEvent.click(activate)
     await waitFor(() => expect(runtimeUpdateAPI.activate).toHaveBeenCalledTimes(1))
@@ -253,7 +263,7 @@ describe('runtime update settings UI', () => {
     const input = await screen.findByLabelText('개발 커밋 SHA')
     const check = screen.getByRole('button', { name: '업데이트 확인' })
     const stage = screen.getByRole('button', { name: '다운로드 및 검증' })
-    const activate = screen.getByRole('button', { name: '활성화' })
+    const activate = screen.getByRole('button', { name: '앱 업데이트 활성화' })
     expect(check).toBeDisabled()
     expect(screen.queryByRole('button', { name: '이전 버전으로 롤백' })).not.toBeInTheDocument()
     fireEvent.change(input, { target: { value: 'A'.repeat(40) } })
@@ -362,7 +372,7 @@ describe('runtime update settings UI', () => {
     expect(await screen.findByText('개발 빌드에서는 애플리케이션 업데이트를 사용할 수 없습니다.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '업데이트 확인' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '다운로드 및 검증' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '활성화' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '앱 업데이트 활성화' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '이전 버전으로 롤백' })).toBeDisabled()
   })
 })

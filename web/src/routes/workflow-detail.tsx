@@ -3,6 +3,9 @@ import { Link, useNavigate, useParams } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft } from 'lucide-react'
 import { workflowsAPI } from '@/api'
+import { APIError } from '@/api/client'
+import { ExistingRecording } from '@/components/adapter/recording-actions'
+import { invalidateRecordingViews } from '@/lib/recording-queries'
 import { accountAuthorizationQuery, adaptersQuery, qk } from '@/api/queries'
 import { SchemaForm } from '@/components/schema-form'
 import { PageHeading } from '@/components/page-heading'
@@ -32,9 +35,15 @@ export function WorkflowDetailPage() {
   const [errorText, setErrorText] = useState('')
   const cancel = useMutation({ mutationFn: () => workflowsAPI.cancel(workflowId), onSuccess: async () => { toast(t('workflow.detail.cancelled')); await client.invalidateQueries({ queryKey: qk.workflows }); await client.invalidateQueries({ queryKey: qk.workflowHistory }); await navigate({ to: '/workflows' }) }, onError: error => toast(t('workflow.detail.cancelFailed'), errorMessage(error), 'error') })
   const proceed = useMutation({ mutationFn: (body: { values: Record<string, unknown>; secrets: Record<string, string>; persist_fields: string[] }) => workflowsAPI.continue(workflowId, body), onSuccess: async (result: WorkflowProgress | RecordingDetail) => {
-    if ('id' in result) { toast(t('workflow.detail.startedRecording')); await client.invalidateQueries({ queryKey: qk.dashboard }); await client.invalidateQueries({ queryKey: ['recordings'] }); await navigate({ to: '/recordings/$recordingId', params: { recordingId: result.id } }); return }
+    if ('id' in result) { toast(t('workflow.detail.startedRecording')); void invalidateRecordingViews(client, result.id); await navigate({ to: '/recordings/$recordingId', params: { recordingId: result.id } }); return }
     setErrorText(''); client.setQueryData(qk.workflow(workflowId), result); await client.invalidateQueries({ queryKey: qk.workflows }); await client.invalidateQueries({ queryKey: qk.workflowHistory }); toast(t('workflow.detail.updated'))
-  }, onError: error => setErrorText(errorMessage(error)) })
+  }, gcTime: 0, retry: false, onError: error => setErrorText(errorMessage(error)) })
+  const conflict = proceed.error instanceof APIError && proceed.error.recordingID
+  if (conflict) return <div className="space-y-3">
+    <ExistingRecording match={{ id: conflict, confidence: 'broadcast' }} />
+    <p className="text-sm text-muted-foreground">{t('quick.challengeConflict')}</p>
+    <Link to="/new" className={buttonClasses({ variant: 'outline' })}>{t('nav.newRecording')}</Link>
+  </div>
   if (workflow.isLoading) return <LoadingState />
   if (workflow.error || !workflow.data) return <div className="page-enter"><ErrorState message={workflow.error ? errorMessage(workflow.error) : t('workflow.detail.missing')} retry={() => void workflow.refetch()} /><Link to="/workflows" className={buttonClasses({ variant: 'outline', className: 'mt-3' })}><ArrowLeft className="h-4 w-4" />{t('workflow.detail.back')}</Link></div>
   const item = workflow.data

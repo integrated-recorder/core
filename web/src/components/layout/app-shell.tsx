@@ -12,9 +12,10 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { useToast } from '@/components/ui/use-toast'
 import { errorMessage } from '@/lib/errors'
 import { AppBrand } from '@/components/layout/app-brand'
+import { searchResultHref, searchResultTypeKey } from '@/lib/search-results'
 import { statusLabel } from '@/lib/labels'
 import { AdapterMark } from '@/components/adapter/adapter-mark'
-import type { Notification } from '@/types/api'
+import type { Notification, SearchResult } from '@/types/api'
 import { useI18n } from '@/i18n/provider'
 import type { UserPreferences } from '@/types/api'
 
@@ -38,6 +39,7 @@ export function AppShell() {
   const [search, setSearch] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
+  const [activeSearchIndex, setActiveSearchIndex] = useState(-1)
   const searchInput = useRef<HTMLInputElement>(null)
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null)
   const mobileCloseButton = useRef<HTMLButtonElement>(null)
@@ -113,7 +115,48 @@ export function AppShell() {
     <div className="lg:pl-[248px]">
       <header className="sticky top-0 z-20 flex h-[4.4rem] items-center gap-3 border-b border-border bg-background/95 px-4 backdrop-blur md:px-7">
         <Button ref={mobileMenuTrigger} variant="ghost" size="icon" className="lg:hidden" aria-label={t('shell.openMenu')} aria-expanded={mobileOpen} aria-controls="primary-navigation" onClick={() => setMobileOpen(true)}><Menu className="h-5 w-5" /></Button>
-        {can('recording.read') && <div className="relative w-full max-w-[560px]"><Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><input ref={searchInput} value={search} onChange={event => setSearch(event.target.value)} onFocus={() => setSearchOpen(true)} onBlur={() => window.setTimeout(() => setSearchOpen(false), 150)} onKeyDown={event => { if (event.key === 'Escape') { setSearch(''); setSearchTerm(''); setSearchOpen(false) } }} placeholder={t('shell.search')} aria-label={t('shell.searchLabel')} className="focus-ring h-9 w-full rounded-md border border-border bg-card pl-9 pr-2 text-sm placeholder:text-muted-foreground sm:pr-16" /><kbd aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 hidden sm:block -translate-y-1/2 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground"><Command className="inline h-3 w-3" /> K</kbd>{searchOpen && search.trim().length >= 2 && <div className="absolute -left-10 top-11 z-50 max-h-[min(70vh,28rem)] w-[calc(100vw-2rem)] sm:left-0 sm:w-full overflow-auto rounded-lg border border-border bg-popover p-1 shadow-xl">{searchTerm !== search.trim() || searchQuery.isLoading ? <p className="p-3 text-sm text-muted-foreground">{t('shell.searching')}</p> : searchQuery.error ? <p className="p-3 text-sm text-destructive">{t('shell.searchFailed')}</p> : resultItems.length ? resultItems.map((item, index) => { const href = item.type === 'recording' ? `/recordings/${item.id ?? ''}` : item.type === 'adapter' ? `/sources/${item.id ?? item.adapter_id ?? ''}` : item.type === 'workflow' ? `/workflows/${item.workflow_id ?? item.id ?? ''}` : item.adapter_id ? `/sources/${item.adapter_id}?tab=resources` : '/sources'; return <Link key={`${item.type}-${item.id ?? item.workflow_id ?? item.resource_id}-${index}`} to={href} onClick={() => { setSearch(''); setSearchTerm('') }} className="flex items-center gap-3 rounded-md px-3 py-2.5 hover:bg-accent">{item.type === 'adapter' || item.adapter_id ? <><AdapterMark adapter={adapters.data?.find(adapter => adapter.status.id === (item.adapter_id ?? item.id))} adapterId={item.adapter_id ?? item.id} size="xs" /><Badge tone="neutral">{item.type === 'adapter' ? t('shell.searchType.source') : item.type === 'resource' ? t('shell.searchType.resource') : t('shell.searchType.workflow')}</Badge></> : <Badge tone="neutral">{item.type === 'recording' ? t('shell.searchType.recording') : humanize(item.type)}</Badge>}<span className="min-w-0 flex-1 truncate text-sm">{item.title ?? item.name ?? item.display_name ?? item.id ?? item.workflow_id ?? item.resource_id}</span><span className="shrink-0 text-xs text-muted-foreground">{item.state ? statusLabel(item.state) : ''}</span></Link> }) : <p className="p-3 text-sm text-muted-foreground">{t('shell.searchEmpty')}</p>}</div>}</div>}
+        {can('recording.read') && <div className="relative min-w-0 w-full max-w-[560px]">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <input ref={searchInput} value={search} onChange={event => { setSearch(event.target.value); setSearchOpen(true); setActiveSearchIndex(-1) }}
+            onFocus={() => setSearchOpen(true)} onBlur={() => window.setTimeout(() => setSearchOpen(false), 150)}
+            onKeyDown={event => {
+              if (event.key === 'Escape') { setSearch(''); setSearchTerm(''); setSearchOpen(false); setActiveSearchIndex(-1) }
+              if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && resultItems.length && searchTerm === search.trim()) {
+                event.preventDefault()
+                setSearchOpen(true)
+                const next = event.key === 'ArrowDown' ? (activeSearchIndex + 1) % resultItems.length : (activeSearchIndex <= 0 ? resultItems.length - 1 : activeSearchIndex - 1)
+                setActiveSearchIndex(next)
+                document.getElementById(`global-search-result-${next}`)?.scrollIntoView?.({ block: 'nearest' })
+              }
+              if (event.key === 'Enter' && searchOpen && activeSearchIndex >= 0) {
+                event.preventDefault()
+                document.getElementById(`global-search-result-${activeSearchIndex}`)?.click()
+              }
+            }}
+            role="combobox" aria-autocomplete="list" aria-expanded={searchOpen && search.trim().length >= 2}
+            aria-controls="global-search-results" aria-activedescendant={searchOpen && activeSearchIndex >= 0 ? `global-search-result-${activeSearchIndex}` : undefined}
+            placeholder={t('shell.search')} aria-label={t('shell.searchLabel')}
+            className="focus-ring h-9 w-full rounded-md border border-border bg-card pl-9 pr-2 text-sm placeholder:text-muted-foreground sm:pr-16" />
+          <kbd aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 hidden sm:block -translate-y-1/2 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground"><Command className="inline h-3 w-3" /> K</kbd>
+          {searchOpen && search.trim().length >= 2 && <div id="global-search-results" role="listbox" aria-label={t('shell.searchLabel')} className="absolute -left-10 top-11 z-50 max-h-[min(70vh,28rem)] w-[calc(100vw-2rem)] sm:left-0 sm:w-full overflow-auto rounded-lg border border-border bg-popover p-1 shadow-xl">
+            {searchTerm !== search.trim() || searchQuery.isLoading ? <p role="status" className="p-3 text-sm text-muted-foreground">{t('shell.searching')}</p> : searchQuery.error ? <p role="alert" className="p-3 text-sm text-destructive">{t('shell.searchFailed')}</p> : resultItems.length ? resultItems.map((item, index) => {
+              const href = searchResultHref(item)
+              const typeLabel = t(searchResultTypeKey(item.type))
+              const recording = item as SearchResult & { channel_name?: string; started_at?: string }
+              const name = item.title?.trim() || item.name?.trim() || item.display_name?.trim() || (item.type === 'recording' ? t('recordings.noTitle') : item.id || item.workflow_id || item.resource_id || typeLabel)
+              return <Link key={`${item.type}-${item.id ?? item.workflow_id ?? item.resource_id}-${index}`} id={`global-search-result-${index}`} role="option" aria-selected={activeSearchIndex === index} tabIndex={-1} to={href}
+                onMouseDown={event => event.preventDefault()} onClick={() => { setSearch(''); setSearchTerm(''); setSearchOpen(false); setActiveSearchIndex(-1) }}
+                className={`flex min-w-0 items-start gap-2 rounded-md px-3 py-2.5 hover:bg-accent ${activeSearchIndex === index ? 'bg-accent' : ''}`}>
+                {item.adapter_id || item.type === 'adapter' ? <AdapterMark adapter={adapters.data?.find(adapter => adapter.status.id === (item.adapter_id ?? item.id))} adapterId={item.adapter_id ?? item.id} size="xs" /> : null}
+                <span className="min-w-0 flex-1"><span className="block break-words text-sm">{name}</span>
+                  {item.type === 'recording' && <span className="block break-words text-xs text-muted-foreground">{[recording.channel_name, recording.started_at ? formatDate(recording.started_at) : undefined, item.id?.slice(0, 8)].filter(Boolean).join(' · ')}</span>}
+                </span>
+                <Badge tone="neutral" className="shrink-0">{typeLabel}</Badge>
+                {item.state && <span className="shrink-0 text-xs text-muted-foreground">{statusLabel(item.state)}</span>}
+              </Link>
+            }) : <p role="status" className="p-3 text-sm text-muted-foreground">{t('shell.searchEmpty')}</p>}
+          </div>}
+        </div>}
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {can('recording.read') && <div className="hidden items-center gap-2 rounded-full border border-border px-2.5 py-1.5 text-xs text-muted-foreground sm:flex"><span className={`h-1.5 w-1.5 rounded-full ${dashboardQueryResult.isError ? 'bg-destructive' : dashboardQueryResult.isLoading ? 'bg-amber-500' : 'bg-emerald-500'}`} />{dashboardQueryResult.isError ? t('shell.apiError') : dashboardQueryResult.isLoading ? t('shell.apiChecking') : t('shell.apiConnected')}</div>}
           {can('system.diagnostics.read') && <Popover><PopoverTrigger asChild><Button variant="ghost" size="icon" className="relative" aria-label={`${t('shell.notifications')}${unread ? ` ${t('shell.unread', { count: unread })}` : ''}`}><Bell className="h-[18px] w-[18px]" />{unread > 0 && <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-primary ring-2 ring-background" />}</Button></PopoverTrigger><PopoverContent align="end" className="w-[min(22rem,calc(100vw-2rem))] p-0"><div className="flex items-center justify-between border-b border-border px-4 py-3"><div><p className="text-sm font-semibold">{t('shell.notifications')}</p><p className="text-xs text-muted-foreground">{t('shell.unread', { count: unread })}</p></div><Button variant="ghost" size="sm" onClick={() => markAll.mutate()} disabled={!unread || markAll.isPending}>{t('shell.markAllRead')}</Button></div><div className="max-h-80 overflow-auto">{notificationItems.length ? notificationItems.slice(0, 12).map(item => <button key={item.id} onClick={() => !item.read && markOne.mutate(item.id)} disabled={markOne.isPending && markOne.variables === item.id} className="flex w-full gap-3 border-b border-border/70 px-4 py-3 text-left hover:bg-muted/60 disabled:opacity-70"><span className={`mt-1 h-2 w-2 shrink-0 rounded-full ${item.read ? 'bg-muted-foreground/30' : 'bg-primary'}`} /><span className="min-w-0"><span className="block text-sm">{humanize(item.type)}</span><span className="mt-1 block text-xs text-muted-foreground">{formatDate(item.at)}</span></span></button>) : <p className="p-5 text-center text-sm text-muted-foreground">{t('shell.noNotifications')}</p>}</div></PopoverContent></Popover>}

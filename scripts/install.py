@@ -69,13 +69,16 @@ def default_install_dir() -> Path:
 
 
 def absolute_path(value: str | Path, label: str) -> Path:
-    path = Path(value).expanduser()
+    try:
+        path = Path(value).expanduser()
+    except (RuntimeError, ValueError):
+        raise InstallError(f"Cannot expand {label}; provide an absolute path on the Docker host.") from None
     if not path.is_absolute():
-        raise InstallError(f"{label} must be an absolute path: {value}")
+        raise InstallError(f"{label} must be an absolute path beginning with / on the Docker host: {value}")
     try:
         return path.resolve(strict=False)
-    except OSError as exc:
-        raise InstallError(f"Cannot resolve {label}: {exc.strerror or 'path error'}") from None
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise InstallError(f"Cannot resolve {label}; check the absolute path and its permissions ({getattr(exc, 'strerror', None) or 'path error'}).") from None
 
 
 def validate_release_tag(tag: str) -> None:
@@ -1273,12 +1276,15 @@ def ensure_archive_dir(path: Path) -> bool:
         if created:
             path.mkdir(parents=True, mode=0o750)
         if not path.is_dir():
-            raise InstallError("Recording storage path is not a directory.")
+            raise InstallError(f"Recording path is not a directory: {path}. Choose a dedicated directory with --recordings-dir.")
         return created
     except InstallError:
         raise
     except OSError as exc:
-        raise InstallError(f"Cannot create recording directory ({exc.strerror or 'permission denied'}): {path}") from None
+        raise InstallError(
+            f"Cannot create recording directory {path} ({exc.strerror or 'permission denied'}). "
+            "Choose an absolute directory on the Docker host and check its parent directory permissions."
+        ) from None
 
 
 def render_permission_probe(image: str, path: Path, uid: int, gid: int, volume: str | None = None) -> str:
@@ -1621,29 +1627,31 @@ def validate_existing_recording_path(metadata: dict[str, Any], requested: Path |
 
 def cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Install a published release or explicitly pinned development build in local Docker Compose."
+        usage="%(prog)s --recordings-dir /absolute/path/to/recordings [options]",
+        description="Install Integrated Recorder in local Docker Compose. Choose a dedicated recording directory on the Docker host. After installation, open the printed URL on this computer and create the first Owner account.",
     )
-    parser.add_argument("--dev-update-dir", help="dedicated read-only signed application inbox")
-    parser.add_argument("--dev-trust-file", help="dedicated development Ed25519 public trust JSON")
-    parser.add_argument("--recordings-dir", help="absolute host directory for canonical recording archives")
+    parser.add_argument("--recordings-dir", help="absolute host directory for recordings (required for a fresh installation)")
+    parser.add_argument("--port", type=int, help="browser HTTP port (default: 8080 if free, otherwise an available port)")
+    parser.add_argument("--bind", help="host interface address (default: 127.0.0.1, local access only)")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--dev-commit", metavar="SHA", help="explicit unsigned v0.2 development build from the official development branch (full SHA)")
-    selection.add_argument("--version", help="pin a published official release tag, for example v0.1.0-rc.8")
-    parser.add_argument("--port", type=int, help="application host port (default: 8080 if free, otherwise an available port)")
-    parser.add_argument("--bind", help="explicit host interface IPv4/IPv6 address (default: 127.0.0.1)")
-    parser.add_argument("--https-port", type=int, help="host port mapped to Runtime Host HTTPS (default: 8443 if free)")
-    parser.add_argument("--peer-stun-urls", help="optional comma-separated STUN ICE URLs")
-    parser.add_argument("--peer-turn-urls", help="optional comma-separated TURN ICE URLs")
-    network = parser.add_mutually_exclusive_group()
+    selection.add_argument("--version", help="pin a published official release tag")
+    advanced = parser.add_argument_group("advanced options")
+    advanced.add_argument("--dev-update-dir", help="dedicated read-only signed application inbox")
+    advanced.add_argument("--dev-trust-file", help="dedicated development Ed25519 public trust JSON")
+    selection.add_argument("--dev-commit", metavar="SHA", help="explicit unsigned development build from the official development branch (full SHA)")
+    advanced.add_argument("--https-port", type=int, help="host port mapped to Runtime Host HTTPS (default: 8443 if free)")
+    advanced.add_argument("--peer-stun-urls", help="optional comma-separated STUN ICE URLs")
+    advanced.add_argument("--peer-turn-urls", help="optional comma-separated TURN ICE URLs")
+    network = advanced.add_mutually_exclusive_group()
     network.add_argument("--identity-network-config", help="pin public Discovery origins and independent Witness keys from JSON")
     network.add_argument("--disable-identity-network", action="store_true", help="remove optional Discovery/Witness configuration, keeping local recordings")
-    parser.add_argument("--peer-turn-secret-file", help="private coturn REST shared-secret file mounted read-only for Control Plane")
-    parser.add_argument("--peer-turn-credential-ttl", help="short-lived coturn credential TTL from 1m through 10m (default: 5m)")
-    parser.add_argument("--peer-ice-relay-only", action=argparse.BooleanOptionalAction, default=None, help="require TURN relay candidates for peer sessions")
-    parser.add_argument("--disable-peer-ice", action="store_true", help="remove persisted optional STUN/TURN settings")
-    parser.add_argument("--install-dir", help="deployment metadata and exact release source (platform-specific user-data default)")
-    parser.add_argument("--upgrade", action="store_true", help="explicitly select/build another release for an existing installation")
-    parser.add_argument("--expected-running-image-id", metavar="SHA256", help="verify an explicitly identified live image when its tag moved")
+    advanced.add_argument("--peer-turn-secret-file", help="private coturn REST shared-secret file mounted read-only for Control Plane")
+    advanced.add_argument("--peer-turn-credential-ttl", help="short-lived coturn credential TTL from 1m through 10m (default: 5m)")
+    advanced.add_argument("--peer-ice-relay-only", action=argparse.BooleanOptionalAction, default=None, help="require TURN relay candidates for peer sessions")
+    advanced.add_argument("--disable-peer-ice", action="store_true", help="remove persisted optional STUN/TURN settings")
+    advanced.add_argument("--install-dir", help="deployment metadata and exact release source (platform-specific user-data default)")
+    advanced.add_argument("--upgrade", action="store_true", help="explicitly select/build another release for an existing installation")
+    advanced.add_argument("--expected-running-image-id", metavar="SHA256", help="verify an explicitly identified live image when its tag moved")
     return parser
 
 
@@ -1971,6 +1979,10 @@ def print_install_result(install_dir: Path, metadata: dict[str, Any]) -> None:
     if ":" in display_host and not display_host.startswith("["):
         display_host = f"[{display_host}]"
     url = f"http://{display_host}:{metadata['port']}/"
+    local_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(bind, bind)
+    if ":" in local_host:
+        local_host = f"[{local_host}]"
+    local_url = f"http://{local_host}:{metadata['port']}/setup"
     https_url = f"https://{display_host}:{metadata.get('https_port', CONTAINER_HTTPS_PORT)}/"
     bind_description = f"{bind}:{metadata['port']} (HTTP), {bind}:{metadata.get('https_port', CONTAINER_HTTPS_PORT)} (HTTPS; enable in Web UI)"
     print("Integrated Recorder is running.")
@@ -1984,7 +1996,14 @@ def print_install_result(install_dir: Path, metadata: dict[str, Any]) -> None:
     print(f"Recording archives: {metadata.get('recordings_volume') or metadata['recordings_dir']} mounted at /data/recordings")
     print(f"Container identity: {metadata['container_uid']}:{metadata['container_gid']}")
     print(f"Network exposure: {bind_description}")
-    print(f"First-run browser URL: {url.rstrip('/')}/setup")
+    print(f"Open on this computer: {local_url}")
+    print("For a remote Docker host, use an SSH tunnel from your browser computer:")
+    print(f"  ssh -N -L {metadata['port']}:{local_host}:{metadata['port']} user@server")
+    print(f"  Then open http://127.0.0.1:{metadata['port']}/setup locally. Replace user@server with your SSH destination.")
+    if metadata["port"] != 8080:
+        print(f"Selected HTTP port: {metadata['port']} (use the URL above).")
+    if bind not in ("127.0.0.1", "::1"):
+        print(f"Network address: {url.rstrip('/')}/setup")
     print(f"HTTPS URL after enabling it in Web UI: {https_url}")
     if metadata.get("owner_setup_required"):
         print("Create the first Owner account in the browser. Choose its login and password; the installer does not create credentials.")

@@ -30,16 +30,17 @@ function status(probeReady = false, active = false) {
   }
 }
 
-async function renderStorage(fetchMock: ReturnType<typeof vi.fn>, Component: React.ComponentType = StorageLocationsPage, permissions = ['storage.read', 'storage.manage', 'plugin.read']) {
+async function renderStorage(fetchMock: ReturnType<typeof vi.fn>, Component: React.ComponentType = StorageLocationsPage, permissions = ['storage.read', 'storage.manage', 'plugin.read'], initialEntry = '/', cachedLocalOnly = false) {
   vi.stubGlobal('fetch', fetchMock)
   vi.stubGlobal('scrollTo', vi.fn())
   vi.spyOn(accountAPI, 'authorization').mockResolvedValue({ user_id: 'usr-00000000000000000000000000000001', login: 'admin-test', roles: ['administrator'], permissions })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  if (cachedLocalOnly) client.setQueryData(['runtime-storage-provider'], { ...status(), providers: [localProvider] }, { updatedAt: 1 })
   client.setQueryData(qk.session, { auth_enabled: true, authenticated: true, needs_bootstrap: false, csrf_token: 'test-csrf' })
   const root = createRootRoute()
   const pageRoute = createRoute({ getParentRoute: () => root, path: '/', component: () => <Component /> })
   const pluginsRoute = createRoute({ getParentRoute: () => root, path: '/plugins', component: () => null })
-  const router = createRouter({ routeTree: root.addChildren([pageRoute, pluginsRoute]), history: createMemoryHistory({ initialEntries: ['/'] }), scrollRestoration: false })
+  const router = createRouter({ routeTree: root.addChildren([pageRoute, pluginsRoute]), history: createMemoryHistory({ initialEntries: [initialEntry] }), scrollRestoration: false })
   await router.load()
   return render(<QueryClientProvider client={client}><ToastProvider><RouterProvider router={router} /></ToastProvider></QueryClientProvider>)
 }
@@ -57,16 +58,37 @@ describe('storage information architecture', () => {
 
     await renderStorage(fetchMock, StoragePage)
     expect(await screen.findByRole('heading', { name: '저장소' })).toBeInTheDocument()
+    fireEvent.click(await screen.findByText('저장소 운영 상세'))
     expect(await screen.findByText('Local Storage')).toBeInTheDocument()
     expect(screen.getByText('Fixture Storage')).toBeInTheDocument()
-    expect(await screen.findByText('IR 정규 페이로드 크기')).toBeInTheDocument()
+    expect(await screen.findByText('녹화 미디어')).toBeInTheDocument()
     expect(screen.getByText('1.00 KB')).toBeInTheDocument()
+    expect(screen.getByText(/이전 형식의 미디어/)).toBeInTheDocument()
     expect(screen.queryByText('녹화 보관 데이터')).not.toBeInTheDocument()
     expect(screen.getByRole('link', { name: /저장소 인스턴스/ })).toHaveAttribute('href', '/storage/locations')
     expect(screen.getByRole('link', { name: /플러그인/ })).toHaveAttribute('href', '/plugins')
     expect(screen.queryByLabelText('Endpoint')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /연결 검사|기본 저장소로 활성화/ })).not.toBeInTheDocument()
     expect(calls.some(call => /\/api\/runtime\/storage\/providers\/[^/]+\/(?:config|probe|activate)$/.test(call.url))).toBe(false)
+  })
+
+  it.each([false, true])('opens the requested installed provider without creating it (cached local only: %s)', async cachedLocalOnly => {
+    const nfs = { ...provider, id: 'nfs', name: 'NFS', configuration_schema: { fields: [
+      { key: 'server', control: 'text', label: 'Server', required: true },
+      { key: 'export', control: 'text', label: 'Export', required: true },
+    ] } }
+    const calls: string[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      calls.push(init?.method ?? 'GET')
+      const data = url === '/api/runtime/storage/provider' ? { ...status(), providers: [localProvider, nfs] } : []
+      return new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } })
+    })
+    await renderStorage(fetchMock, StorageLocationsPage, ['storage.manage'], '/?provider=nfs', cachedLocalOnly)
+    expect(await screen.findByLabelText(/NFS 서버/)).toBeInTheDocument()
+    expect(screen.getByLabelText(/내보낸 경로/)).toBeInTheDocument()
+    expect(screen.getByLabelText('Storage Provider')).toHaveValue('nfs')
+    expect(calls.every(method => method === 'GET')).toBe(true)
   })
 
   it('creates two local instances, updates one immutable config, probes and activates only the selected instance', async () => {

@@ -41,7 +41,7 @@ func TestSPARoutesAreRestrictedAndDirectLoadsWork(t *testing.T) {
 	for _, path := range []string{
 		"/", "/setup", "/login", "/recordings", "/recordings/abc123", "/adapters/example", "/sources", "/sources/example",
 		"/plugins", "/workflows/id", "/settings", "/account/preferences", "/account/security", "/account/sessions",
-		"/system", "/system/users", "/system/updates", "/system/diagnostics", "/system/audit",
+		"/system", "/system/https", "/system/users", "/system/updates", "/system/diagnostics", "/system/audit",
 		"/storage", "/storage/locations", "/storage/retention", "/storage/advanced", "/storage/local-primary",
 	} {
 		response := httptest.NewRecorder()
@@ -79,7 +79,7 @@ func TestAuthPublicRoutesExposeOnlySPAAndStaticGetRequests(t *testing.T) {
 	for _, path := range []string{
 		"/", "/setup", "/login", "/recordings", "/recordings/id", "/adapters/id", "/sources", "/sources/id", "/plugins",
 		"/workflows/id", "/settings", "/account/preferences", "/account/security", "/account/sessions",
-		"/system", "/system/users", "/system/updates", "/system/diagnostics", "/system/audit",
+		"/system", "/system/https", "/system/users", "/system/updates", "/system/diagnostics", "/system/audit",
 		"/storage", "/storage/locations", "/storage/retention", "/storage/advanced", "/storage/local-primary", "/static/ui/assets/app.js",
 	} {
 		if !authRoutePublic(httptest.NewRequest(http.MethodGet, path, nil)) {

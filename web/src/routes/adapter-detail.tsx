@@ -1,5 +1,6 @@
 import { publicSampleLimit } from '@/lib/source-links'
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
+import { DraftContext } from '@/lib/source-draft'
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Cable, CircleAlert, KeyRound, RefreshCw, Search, Settings2, Workflow } from 'lucide-react'
@@ -41,6 +42,8 @@ export function AdapterDetailPage() {
   const routeTab: Tab = routeSearch.tab === 'configuration' || routeSearch.tab === 'settings' ? 'settings' : routeSearch.tab === 'resources' || routeSearch.tab === 'workflows' ? routeSearch.tab : 'overview'
   const [tab, setTab] = useState<Tab>(routeTab)
   const [resource, setResource] = useState<ResourceRef>()
+  const { draft } = useContext(DraftContext)
+  const resume = !resource && draft?.choice.adapterId === adapterId ? draft.destination : undefined
   const [q, setQ] = useState('')
   const [resourceType, setResourceType] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
@@ -76,6 +79,7 @@ export function AdapterDetailPage() {
     { key: 'workflows', label: t('adapter.detail.tab.workflows'), icon: Workflow },
   ]
   return <div className="page-enter">
+    {resume && <Link className="mb-3 inline-flex text-sm font-medium text-primary hover:underline" to={resume}>{t('quick.resume')}</Link>}
     <PageHeading title={<span className="flex min-w-0 items-center gap-3"><AdapterMark adapter={current} size="lg" /><span className="min-w-0 truncate">{descriptor?.name ?? current.status.name ?? adapterId}</span></span>} actions={<>
       <Link to="/sources" className={buttonClasses({ variant: 'outline', size: 'sm' })}><ArrowLeft className="h-4 w-4" />{t('adapter.detail.back')}</Link>
       {canManage && descriptor && <>
@@ -104,7 +108,7 @@ export function AdapterDetailPage() {
       </CardContent></Card>
       <Card><CardHeader><CardTitle>{t('adapter.detail.runtime')}</CardTitle></CardHeader><CardContent><StatusBadge state={current.status.state} />{current.status.error && <p className="mt-3 flex items-start gap-2 rounded-md bg-amber-500/10 p-3 text-xs leading-5 text-amber-800 dark:text-amber-200"><CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />{current.status.error}</p>}{(canManage || canConfigure) && <p className="mt-3 text-xs text-muted-foreground">{t('adapter.detail.runtimeSecurity')}</p>}</CardContent></Card>
     </div>}
-    {tab === 'settings' && <div role="tabpanel" id="adapter-panel-settings" aria-labelledby="adapter-tab-settings" tabIndex={0} className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_320px]"><Card><CardHeader><CardTitle>{t('adapter.detail.settings')}</CardTitle><p className="text-xs text-muted-foreground">{t('adapter.detail.secretHelp')}</p></CardHeader><CardContent>{config.isLoading ? <LoadingState /> : config.error || !config.data ? <ErrorState message={config.error ? errorMessage(config.error) : t('adapter.detail.settingsUnavailable')} retry={() => void config.refetch()} /> : current && config.data.schema.fields.length ? <SourceSettings canManage={canManage} key={JSON.stringify([adapterId, resource])} adapter={current} config={config.data} resource={resource} /> : <EmptyState title={t('adapter.detail.noSettings')} />}</CardContent></Card><ConfigScopeSelector adapterId={adapterId} resource={resource} onSelect={setResource} canBrowse={canBrowse && !sample} /></div>}
+    {tab === 'settings' && <div role="tabpanel" id="adapter-panel-settings" aria-labelledby="adapter-tab-settings" tabIndex={0} className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_320px]"><Card><CardHeader><CardTitle>{t('adapter.detail.settings')}</CardTitle><p className="text-xs text-muted-foreground">{t('adapter.detail.secretHelp')}</p></CardHeader><CardContent>{config.isLoading ? <LoadingState /> : config.error || !config.data ? <ErrorState message={config.error ? errorMessage(config.error) : t('adapter.detail.settingsUnavailable')} retry={() => void config.refetch()} /> : current && config.data.schema.fields.length ? <SourceSettings onSaved={resume ? () => { void navigate({ to: resume, replace: true }) } : undefined} canManage={canManage} key={JSON.stringify([adapterId, resource])} adapter={current} config={config.data} resource={resource} /> : <EmptyState title={t('adapter.detail.noSettings')} />}</CardContent></Card><ConfigScopeSelector adapterId={adapterId} resource={resource} onSelect={setResource} canBrowse={canBrowse && !sample} /></div>}
     {tab === 'resources' && sample && current && <Card role="tabpanel" id="adapter-panel-resources" aria-labelledby="adapter-tab-resources" tabIndex={0}>
       <CardContent className="pt-5"><PublicChannels adapter={current} limit={sample} /></CardContent>
     </Card>}

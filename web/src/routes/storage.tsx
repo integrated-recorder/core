@@ -1,7 +1,7 @@
 import { archiveUsage } from '@/lib/archive-usage'
 import { FilesystemCapacity } from '@/components/storage/filesystem-capacity'
 import { useMemo, useState, type ReactNode } from 'react'
-import { Link, useParams } from '@tanstack/react-router'
+import { Link, useParams, useSearch } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ArrowRight, Check, Database, Gauge, HardDrive, Layers3, Server, ShieldCheck, Timer, TriangleAlert, Waves } from 'lucide-react'
 import { dashboardAPI, storageProvidersAPI, type StorageMetricWindow } from '@/api'
@@ -34,20 +34,27 @@ export function StoragePage() {
   const archive = archiveUsage({ bytes: usage.data?.recordings_bytes, known: usage.data?.recordings_bytes_known, canonical: usage.data?.canonical_payload_bytes, unavailable: usage.data?.unavailable_fields })
   return <div className="page-enter space-y-5">
     <PageHeading title={t('storage.pageTitle')} actions={can('storage.manage') && <Link to="/storage/locations" className={buttonClasses()}><HardDrive className="h-4 w-4" />{t('storage.instances')}</Link>} />
+    {usage.isLoading ? <LoadingState /> : usage.error ? <ErrorState message={errorMessage(usage.error)} retry={() => void usage.refetch()} /> : usage.data && <Card><CardContent className="space-y-4 pt-4"><div><p className="text-xs font-medium text-muted-foreground">{t('settings.recordingMedia')}</p><p className="mt-1 text-2xl font-semibold tabular-nums">{archive.value}</p>{archive.kind === 'canonical' && <p className="mt-1 text-xs text-muted-foreground">{t('settings.canonicalMediaHelp')}</p>}</div><FilesystemCapacity daily known={usage.data.capacity_known} total={usage.data.filesystem_total_bytes} used={usage.data.filesystem_used_bytes} available={usage.data.filesystem_available_bytes} /><dl className="grid grid-cols-1 gap-4 border-t border-border pt-3"><div><dt className="text-xs text-muted-foreground">{t('settings.recordingCount')}</dt><dd className="mt-1 text-lg font-semibold tabular-nums">{usage.data.recording_count}</dd></div></dl></CardContent></Card>}
+    <details className="space-y-4 rounded-lg border border-border p-4"><summary className="cursor-pointer text-sm font-semibold">{t('settings.storageDetails')}</summary>
     {status.isLoading ? <LoadingState label={t('storage.primaryLoading')} /> : status.error ? <ErrorState message={errorMessage(status.error)} retry={() => void status.refetch()} /> : status.data && <>
       <Card><CardHeader><CardTitle>{t('storage.primary')}</CardTitle></CardHeader><CardContent className="space-y-4"><PrimaryStorageSummary status={status.data} /><div className="flex flex-wrap gap-2 border-t border-border pt-3">{(can('recording.delete') || can('system.settings.manage')) && <Link to="/storage/retention" className="text-sm font-medium text-primary hover:underline">{t('settings.retentionTitle')} <ArrowRight className="inline h-3.5 w-3.5" /></Link>}{can('system.settings.manage') && <Link to="/storage/advanced" className="ml-4 text-sm font-medium text-primary hover:underline">{t('settings.advancedStorageTitle')} <ArrowRight className="inline h-3.5 w-3.5" /></Link>}</div></CardContent></Card>
       <section aria-labelledby="storage-drivers-title"><div className="flex items-center justify-between gap-3"><h2 id="storage-drivers-title" className="text-sm font-semibold">{t('storage.providers')}</h2><Link to="/plugins" className="text-xs font-medium text-primary hover:underline">{t('nav.plugins')}</Link></div>{status.data.providers.length ? <ul className="mt-2 divide-y divide-border border-y border-border">{status.data.providers.map(provider => <li key={provider.id} className="flex items-center justify-between gap-3 py-3"><span className="min-w-0"><span className="block truncate text-sm font-medium">{provider.id === 'local' ? 'Local Storage' : provider.name}</span><span className="mt-1 block truncate font-mono text-[11px] text-muted-foreground">{provider.id} · {provider.version}</span></span><Badge tone={provider.distribution === 'bundled' ? 'green' : 'neutral'}>{provider.distribution === 'bundled' ? t('plugins.trust.bundled') : t('storage.providerInstalled')}</Badge></li>)}</ul> : <EmptyState title={t('storage.noProviders')} />}</section>
     </>}
-    {usage.isLoading ? <LoadingState /> : usage.error ? <ErrorState message={errorMessage(usage.error)} retry={() => void usage.refetch()} /> : usage.data && <Card><CardContent className="space-y-4 pt-4"><FilesystemCapacity known={usage.data.capacity_known} total={usage.data.filesystem_total_bytes} used={usage.data.filesystem_used_bytes} available={usage.data.filesystem_available_bytes} /><dl className="grid grid-cols-2 gap-4 border-t border-border pt-3"><div><dt className="text-xs text-muted-foreground">{archive.kind === 'canonical' ? t('settings.canonicalPayload') : t('settings.archiveBytes')}</dt><dd className="mt-1 text-lg font-semibold tabular-nums">{archive.value}</dd></div><div><dt className="text-xs text-muted-foreground">{t('settings.recordingCount')}</dt><dd className="mt-1 text-lg font-semibold tabular-nums">{usage.data.recording_count}</dd></div></dl></CardContent></Card>}
+
     {pools.isLoading ? <LoadingState label={t('storage.loading')} /> : pools.error ? <ErrorState message={errorMessage(pools.error)} retry={() => void pools.refetch()} /> : <StoragePoolList pools={pools.data?.items ?? []} />}
+    </details>
   </div>
 }
 
 export function StorageLocationsPage() {
   const { t } = useI18n()
   const { can } = usePermissions()
+  const search = useSearch({ strict: false }) as { provider?: string }
   const status = useQuery({ queryKey: ['runtime-storage-provider'], queryFn: storageProvidersAPI.status, staleTime: 5_000 })
-  return <div className="page-enter space-y-4"><PageHeading title={t('storage.instances')} actions={<Link to="/plugins" className={buttonClasses({ variant: 'outline' })}>{t('nav.plugins')} <ArrowRight className="h-4 w-4" /></Link>} />{status.isLoading ? <LoadingState /> : status.error ? <ErrorState message={errorMessage(status.error)} retry={() => void status.refetch()} /> : status.data?.providers.length ? <StorageInstanceManagement providers={status.data.providers} canManage={can('storage.manage')} /> : <EmptyState title={t('storage.noProviders')} description={t('storage.noProvidersHelp')} />}</div>
+  const canManage = can('storage.manage')
+  // A cached list can predate the installation. Initialize the form when its provider actually appears.
+  const selectedProvider = canManage && status.data?.providers.some(item => item.id === search.provider) ? search.provider : undefined
+  return <div className="page-enter space-y-4"><PageHeading title={t('storage.instances')} actions={<Link to="/plugins" className={buttonClasses({ variant: 'outline' })}>{t('nav.plugins')} <ArrowRight className="h-4 w-4" /></Link>} />{status.isLoading ? <LoadingState /> : status.error ? <ErrorState message={errorMessage(status.error)} retry={() => void status.refetch()} /> : status.data?.providers.length ? <StorageInstanceManagement key={selectedProvider} providers={status.data.providers} canManage={canManage} selectedProvider={selectedProvider} /> : <EmptyState title={t('storage.noProviders')} description={t('storage.noProvidersHelp')} />}</div>
 }
 
 function localInstanceSchema(t: ReturnType<typeof useI18n>['t']): Schema { return { fields: [{ key: 'root', control: 'text', label: t('storage.localRoot'), required: true, constraints: { max_length: 4096 } }] } }
@@ -61,15 +68,15 @@ function instanceSchema(providerID: string | undefined, schema: Schema | undefin
   } : field) }
 }
 
-function StorageInstanceManagement({ providers, canManage }: { providers: StorageProviderSummary[]; canManage: boolean }) {
+function StorageInstanceManagement({ providers, canManage, selectedProvider }: { providers: StorageProviderSummary[]; canManage: boolean; selectedProvider?: string }) {
   const { t } = useI18n()
   const client = useQueryClient()
   const { toast } = useToast()
   const queryKey = ['storage-instances'] as const
   const instances = useQuery({ queryKey, queryFn: storageProvidersAPI.instances, staleTime: 5_000 })
-  const [creating, setCreating] = useState(false)
+  const [creating, setCreating] = useState(Boolean(selectedProvider))
   const [displayName, setDisplayName] = useState('')
-  const [providerID, setProviderID] = useState(providers[0]?.id ?? '')
+  const [providerID, setProviderID] = useState(selectedProvider ?? providers[0]?.id ?? '')
   const provider = providers.find(item => item.id === providerID)
   const schema = useMemo(() => instanceSchema(provider?.id, provider?.configuration_schema, t), [provider?.id, provider?.configuration_schema, t])
   const invalidate = async () => Promise.all([

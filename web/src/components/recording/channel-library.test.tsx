@@ -52,3 +52,15 @@ describe('channel library compact browsing', () => {
     expect(screen.getByRole('button', { name: /Active streamer/ })).toHaveAttribute('aria-pressed', 'true')
   })
 })
+
+it('shows compact selectable channel chips with searchable navigation', async () => {
+  const first = channel('a', 'Streamer')
+  list.mockResolvedValue({ items: [first], total: 1, unclassified_count: 0 })
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const onSelect = vi.fn()
+  render(<QueryClientProvider client={client}><ChannelLibrary compact onSelect={onSelect} /></QueryClientProvider>)
+  const chip = await screen.findByRole('button', { name: /Streamer/ })
+  fireEvent.click(chip)
+  expect(onSelect).toHaveBeenCalledWith(first)
+  expect(screen.getByText('스트리머 채널')).toBeTruthy()
+})

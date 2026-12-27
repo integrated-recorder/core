@@ -31,7 +31,8 @@ try {
   for (const [operation, label, role] of [
     ['check', /^(Check for updates|업데이트 확인)$/, 'available_release'],
     ['stage', /^(Download and verify|다운로드 및 검증)$/, 'staged_release'],
-    ['activate', /^(Activate|활성화)$/, 'application'],
+    // The page is served by the prior installed generation until activation.
+    ['activate', /^(Activate|활성화|Activate application update|앱 업데이트 활성화)$/, 'application'],
   ]) {
     const button = page.getByRole('button', { name: label })
     await button.waitFor({ state: 'visible' })

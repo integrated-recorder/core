@@ -2,8 +2,10 @@ export class APIError extends Error {
   readonly status: number
   readonly requestID?: string
   readonly errorCode?: string
-  constructor(status: number, message: string, requestID?: string, errorCode?: string) {
+  readonly recordingID?: string
+  constructor(status: number, message: string, requestID?: string, errorCode?: string, recordingID?: string) {
     super(message); this.name = 'APIError'; this.status = status; this.requestID = requestID; this.errorCode = errorCode
+    this.recordingID = recordingID
   }
 }
 
@@ -51,7 +53,10 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
       : undefined
     const payloadMessage = typeof data === 'object' && data !== null && 'message' in data ? (data as { message: unknown }).message : undefined
     const detail = typeof payloadMessage === 'string' && payloadMessage.trim() ? payloadMessage : typeof payloadError === 'string' && payloadError.trim() ? payloadError : `요청 실패 (${response.status})`
-    throw new APIError(response.status, detail, response.headers.get('X-Request-ID') ?? undefined, typeof payloadCode === 'string' ? payloadCode : undefined)
+    const conflict = response.status === 409 && payloadCode === 'source_already_recording' &&
+      data && typeof data === 'object' && 'recording_id' in data ? data.recording_id : undefined
+    throw new APIError(response.status, detail, response.headers.get('X-Request-ID') ?? undefined, typeof payloadCode === 'string' ? payloadCode : undefined,
+      typeof conflict === 'string' && /^[0-9a-f]{32}$/.test(conflict) ? conflict : undefined)
   }
   if (requestToken === csrfToken && typeof data === 'object' && data !== null && 'csrf_token' in data) {
     const token = (data as { csrf_token?: unknown }).csrf_token

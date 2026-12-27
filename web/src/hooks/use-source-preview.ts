@@ -5,6 +5,8 @@ import type { Adapter } from '@/types/api'
 
 export type SourceObservation = {
   state: 'offline' | 'live'
+  active_recording?: { id: string; confidence: 'broadcast' | 'channel' }
+  active_check_unavailable?: boolean
   channel_id?: string
   channel_name?: string
   category?: string
@@ -58,5 +60,5 @@ export function useSourcePreview(adapter: Adapter | undefined, value: unknown, m
     return () => { controller.abort(); clearTimeout(timer); clearTimeout(retry) }
   }, [channel, field, id, active, sequence, automatic])
   const current = result && result.target === active && result.sequence === sequence ? result : undefined
-  return { enabled, request, loading: Boolean(active && !current), observation: current?.observation, error: current?.error, adapterId: id }
+  return { enabled, request, loading: Boolean(active && !current), observation: current?.observation, error: current?.error, adapterId: id, channel }
 }

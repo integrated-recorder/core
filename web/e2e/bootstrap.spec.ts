@@ -47,7 +47,7 @@ test('first-run setup claims the installation, runs diagnostics, and completes w
       installationState = 'setup_in_progress'
       await route.fulfill({ json: { state: installationState, administrator_configured: true, recovery_required: false, auth_disabled: false, version: '1.2.3', release_channel: 'stable' } })
     } else if (path === '/api/setup/storage-test') {
-      await route.fulfill({ json: { status: 'ready', free_bytes: 4000000000, write_test: 'passed', durability_test: 'passed' } })
+      await route.fulfill({ json: { status: 'ready', capacity_known: true, free_bytes: 4000000000, write_test: 'passed', durability_test: 'passed' } })
     } else if (path === '/api/system/storage') {
       await route.fulfill({ json: { filesystem_total_bytes: 5000000000, filesystem_used_bytes: 1000000000, filesystem_available_bytes: 4000000000, recordings_bytes: 0, recording_count: 0, segment_count: 0, init_segment_count: 0, manifest_count: 0 } })
     } else if (path === '/api/system/info') {
@@ -74,8 +74,6 @@ test('first-run setup claims the installation, runs diagnostics, and completes w
   await page.goto('/')
   await expect(page).toHaveURL('/setup')
   await expect(page.locator('html')).toHaveAttribute('lang', 'ko-KR')
-  await expect(page.getByRole('heading', { name: 'Integrated Recorder 시작하기' })).toBeVisible()
-  await page.getByRole('button', { name: '시작하기' }).click()
   const setupForm = page.locator('form').filter({ has: page.getByRole('button', { name: '관리자 계정 만들기' }) })
   const setupUsername = setupForm.locator('input[name="username"]')
   await expect(setupUsername).toHaveAttribute('type', 'text')
@@ -89,17 +87,11 @@ test('first-run setup claims the installation, runs diagnostics, and completes w
   await page.getByLabel('관리자 비밀번호').fill('a-strong-passphrase')
   await page.getByLabel('비밀번호 확인').fill('a-strong-passphrase')
   await page.getByRole('button', { name: '관리자 계정 만들기' }).click()
-  await expect(page.getByRole('heading', { name: '저장소 확인' })).toBeVisible()
-  await page.getByRole('button', { name: '저장소 검사 실행' }).click()
-  await expect(page.getByText('기본 저장소 진단')).toBeVisible()
-  await page.getByRole('button', { name: '계속' }).click()
-  await expect(page.getByRole('heading', { name: '어댑터 확인' })).toBeVisible()
-  await expect(page.getByText('HLS', { exact: false }).first()).toBeVisible()
-  await page.getByRole('button', { name: '계속' }).click()
-  await expect(page.getByRole('heading', { name: '마지막으로 확인' })).toBeVisible()
-  await page.getByRole('button', { name: '설치 완료' }).click()
-  await expect(page.getByRole('heading', { name: 'Integrated Recorder가 준비되었습니다' })).toBeVisible()
-  await page.getByRole('button', { name: 'Recorder 열기' }).click()
+  await expect(page.getByRole('heading', { name: '설정 확인' })).toBeVisible()
+  await expect(page.getByRole('status').filter({ hasText: '기본 저장소 진단' })).toContainText('정상')
+  const finish = page.getByRole('button', { name: '설정 완료하고 열기' })
+  await expect(finish).toBeEnabled()
+  await finish.click()
   await expect(page).toHaveURL('/')
   await expect(page.getByRole('heading', { name: '대시보드' })).toBeVisible()
   expect(bootstrapCSRF).toBe('csrf-before-bootstrap')
@@ -214,6 +206,10 @@ test('setup resume exposes an editable account credential pair', async ({ page }
       expect(request.postDataJSON()).toEqual({ login: 'sangwook', password: 'owner-current-password' })
       authenticated = true
       await route.fulfill({ json: { auth_enabled: true, authenticated: true, needs_bootstrap: false, csrf_token: 'session-csrf' } })
+    } else if (path === '/api/setup/storage-test') {
+      await route.fulfill({ json: { status: 'ready', capacity_known: true, free_bytes: 4000000000, write_test: 'passed', durability_test: 'passed' } })
+    } else if (path === '/api/adapters') {
+      await route.fulfill({ json: [] })
     } else {
       await route.fulfill({ status: 404, json: { error: 'unexpected test request' } })
     }
@@ -230,7 +226,9 @@ test('setup resume exposes an editable account credential pair', async ({ page }
   await username.fill('sangwook')
   await page.getByLabel('관리자 비밀번호').fill('owner-current-password')
   await page.getByRole('button', { name: '로그인하고 이어하기' }).click()
-  await expect(page.getByRole('heading', { name: '저장소 확인' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '설정 확인' })).toBeVisible()
+  await expect(page.getByRole('status').filter({ hasText: '기본 저장소 진단' })).toContainText('정상')
+  await expect(page.getByRole('button', { name: '설정 완료하고 열기' })).toBeEnabled()
 })
 
 test('login stays compact at desktop and mobile widths in both locales', async ({ browser }, testInfo) => {

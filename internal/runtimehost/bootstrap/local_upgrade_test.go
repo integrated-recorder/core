@@ -2,9 +2,9 @@ package bootstrap
 
 import (
 	"encoding/json"
-	"github.com/integrated-recorder/core/internal/buildinfo"
 	"testing"
 
+	"github.com/integrated-recorder/core/internal/buildinfo"
 	"github.com/integrated-recorder/core/internal/plugintrust"
 	"github.com/integrated-recorder/core/internal/runtimehost/storagecatalog"
 )
@@ -52,5 +52,57 @@ func TestImagePatchOnlyForKnownSignedPredecessors(t *testing.T) {
 	target.ReleaseChannel = "development"
 	if supportsImagePatch(prior, target) {
 		t.Fatal("development target accepted")
+	}
+}
+
+func TestImagePatch024RequiresExactSignedPredecessor(t *testing.T) {
+	target := buildinfo.Info{Version: "0.2.4", ReleaseChannel: "stable", Commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	for _, prior := range []buildinfo.Info{
+		{Version: "0.2.0", Commit: "46f5f4b092755bfd9bcc08e7f8b45bb40376c866", ReleaseChannel: "stable"},
+		{Version: "0.2.1", Commit: "0b49929f5576b034ed3da9cb61a7d8ba6625159f", ReleaseChannel: "stable"},
+		{Version: "0.2.2", Commit: "153673bc994c9b85e14c579391168bde4e2a505b", ReleaseChannel: "stable"},
+		{Version: "0.2.3", Commit: "6eb8a412bf5ed82f2af6745d8d757c1438351870", ReleaseChannel: "stable"},
+		{Version: "0.2.0-dev.g1111111111111111111111111111111111111111", Commit: "1111111111111111111111111111111111111111", ReleaseChannel: "prerelease"},
+	} {
+		t.Run(prior.Version, func(t *testing.T) {
+			if !supportsImagePatch(prior, target) {
+				t.Fatal("rejected verified predecessor during explicit 0.2.4 image upgrade")
+			}
+			bad := prior
+			bad.Commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			if supportsImagePatch(bad, target) {
+				t.Fatal("accepted mismatched predecessor commit")
+			}
+			bad = prior
+			if prior.ReleaseChannel == "stable" {
+				bad.ReleaseChannel = "prerelease"
+			} else {
+				bad.ReleaseChannel = "stable"
+			}
+			if supportsImagePatch(bad, target) {
+				t.Fatal("accepted mismatched predecessor channel")
+			}
+			for _, version := range []string{"0.2.4", "0.2.5", "0.2.3-local"} {
+				bad = prior
+				bad.Version = version
+				if supportsImagePatch(bad, target) {
+					t.Fatalf("accepted unexpected predecessor %s", version)
+				}
+			}
+			bad = target
+			bad.ReleaseChannel = "prerelease"
+			if supportsImagePatch(prior, bad) {
+				t.Fatal("accepted non-stable target")
+			}
+			bad = target
+			bad.Version = "0.2.5"
+			if supportsImagePatch(prior, bad) {
+				t.Fatal("accepted an unreviewed target")
+			}
+			bad.Version = "0.2.1"
+			if prior.ReleaseChannel == "stable" && prior.Version != "0.2.0" && supportsImagePatch(prior, bad) {
+				t.Fatal("new predecessor pins must not widen the previous 0.2.1 transition")
+			}
+		})
 	}
 }

@@ -189,12 +189,29 @@ func currentHostCompatibility() release.HostCompatibility {
 	}
 }
 
-// supportsImagePatch only applies to a verified signed predecessor of this
-// maintenance release. Other signed selections must never be displaced.
+// supportsImagePatch runs only after verifying the installed release during
+// explicit image maintenance. Match the application, which may have advanced
+// independently of the old Host. Never infer its identity from version order.
 func supportsImagePatch(prior, target buildinfo.Info) bool {
-	if target.Version != "0.2.1" || target.ReleaseChannel != "stable" {
+	if target.ReleaseChannel != "stable" || (target.Version != "0.2.1" && target.Version != "0.2.4") {
 		return false
 	}
-	return prior.ReleaseChannel == "stable" && prior.Version == "0.2.0" && prior.Commit == "46f5f4b092755bfd9bcc08e7f8b45bb40376c866" ||
-		prior.ReleaseChannel == "prerelease" && imageBundleUpgradeCommitPattern.MatchString(prior.Commit) && prior.Version == "0.2.0-dev.g"+prior.Commit
+	if prior.ReleaseChannel == "prerelease" {
+		return imageBundleUpgradeCommitPattern.MatchString(prior.Commit) && prior.Version == "0.2.0-dev.g"+prior.Commit
+	}
+	if prior.ReleaseChannel != "stable" {
+		return false
+	}
+	switch prior.Version {
+	case "0.2.0":
+		return prior.Commit == "46f5f4b092755bfd9bcc08e7f8b45bb40376c866"
+	case "0.2.1":
+		return target.Version == "0.2.4" && prior.Commit == "0b49929f5576b034ed3da9cb61a7d8ba6625159f"
+	case "0.2.2":
+		return target.Version == "0.2.4" && prior.Commit == "153673bc994c9b85e14c579391168bde4e2a505b"
+	case "0.2.3":
+		return target.Version == "0.2.4" && prior.Commit == "6eb8a412bf5ed82f2af6745d8d757c1438351870"
+	default:
+		return false
+	}
 }

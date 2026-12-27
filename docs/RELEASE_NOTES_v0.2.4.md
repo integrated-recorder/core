@@ -13,6 +13,7 @@
 - 녹화 시작 응답을 잃으면 기존 요청과 녹화를 대조합니다. 시작 여부가 불확실한 동안 중복 시작을 보류합니다. 경고에 따라 녹화 목록과 저장소, 방송 상태 또는 인증 설정을 확인하세요.
 - 좁은 화면에서 자동 녹화 버튼이 잘리거나 확인 시각이 중복되던 문제를 수정했습니다.
 - 자동 정리 대상을 여러 페이지로 나누어 읽습니다. 전체 조회가 실패하면 정리를 시작하지 않으며 삭제 직전에 정책과 보호 조건을 다시 확인합니다.
+- 웹에서 서명된 앱을 먼저 설치한 뒤 이미지로 업그레이드할 때 이전 버전 검사 때문에 새 Host가 시작되지 않던 문제를 수정했습니다. 설치된 앱의 서명과 파일을 먼저 검증하고, 공식 v0.2.0~v0.2.3은 버전과 커밋이 모두 일치해야 전환합니다.
 
 ## 기존 설치 업데이트
 
@@ -33,5 +34,7 @@ Runtime Host와 이미지까지 교체하려면 녹화와 자동 녹화, 다른 
 **Review retention before upgrading.** Automatic cleanup can resume deleting older completed recordings under an existing policy once candidate listing works again. If in doubt, turn cleanup off first and review candidates before enabling it again. It remains disabled by default. Back up the installation, state volume and archive.
 
 This patch fixes restored snapshot listing without replication, reduces repeated archive reads for watches and previews, and reconciles uncertain recording starts before retrying. Watch warnings now give more specific guidance, and controls fit smaller screens. Cleanup requires a complete inventory and rechecks eligibility before deletion.
+
+The installer can now move a previously web-updated application to the v0.2.4 image. The Host verifies the installed signature and artifacts first and checks the exact version and commit of each supported stable predecessor from v0.2.0 through v0.2.3.
 
 With a trusted signing key on v0.2.3, use **Check for updates → Download and verify → Activate**. This updates Control Plane and Engine. To replace the Host and bundled storage executable too, stop writers and use the installer command above from v0.2.4 with the existing installation directory. Check playback, watch status and cleanup candidates. Keep pending state and the original volumes if activation is interrupted. CHZZK remains a separate plugin and channel access still depends on the account and platform.

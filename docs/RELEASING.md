@@ -165,6 +165,10 @@ and pass VOD and hash checks. Adoption then reuses that installed image by
 immutable Docker ID on the runner's loopback network. A dispatch on a
 branch only tests a source build.
 
-For a later release update the explicit version pair and the runner ref
-allowlist together. An unrecognized ref stops publication. The historical
+For a later release update the explicit version pair, the runner ref
+allowlist and the exact signed predecessor pins in `supportsImagePatch`
+together. On the development branch, keep the `Test-Stable-Web: 0.2.0`
+commit trailer for the release candidate to exercise the transition
+from an installed, signed application to the new image and its restart.
+An unrecognized ref stops publication. The historical
 `prepare-stable-web.py` bridge remains specific to v0.2.0.

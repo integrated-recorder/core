@@ -632,7 +632,7 @@ func (s *Server) recordingQueryBaseItem(ctx context.Context, recording *domain.R
 		return recordquery.Item{}, err
 	}
 	item := recordquery.Item{
-		ID: recording.ID, Title: recording.Title, AdapterID: recording.AdapterID,
+		ID: recording.ID, Title: recordingDisplayTitle(recording, nil), AdapterID: recording.AdapterID,
 		State: string(recording.State), StartedAt: recording.StartedAt, CreatedAt: recording.CreatedAt,
 		DurationSeconds: statistics.DurationSeconds, ArchiveSizeBytes: statistics.ArchiveSizeBytes,
 		MediaPayloadSizeBytes: statistics.MediaPayloadSizeBytes, ManifestSizeBytes: statistics.ManifestSizeBytes,
@@ -918,6 +918,9 @@ func (s *Server) recordingDetail(ctx context.Context, recording *domain.Recordin
 		return recordingDetail{}, err
 	}
 	response := detail(recording)
+	var source recordquery.Item
+	s.recordingSource(recording, &source)
+	response.Recording.Title = recordingDisplayTitle(recording, source.Source)
 	response.Statistics = &statistics
 	if recording.FormatVersion == storage.ShardedArchiveFormatVersion {
 		gapCoverage := s.projectShardedGapCoverage(ctx, recording.ID, recording)
@@ -985,7 +988,7 @@ func (s *Server) recordingsQuery(w http.ResponseWriter, r *http.Request) {
 			scanErr = itemErr
 			return
 		}
-		if sourceFilter && !s.recordingSource(listed, &item) {
+		if (sourceFilter || strings.TrimSpace(listed.Title) == "") && !s.recordingSource(listed, &item) {
 			sourcePartial = true
 		}
 		if includeSearchMetadata {
@@ -1176,8 +1179,8 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	// summaries and unclassified recordings keep their previous representation.
 	dashboardItem := func(recording *domain.Recording) recordingSummary {
 		item := s.recordingSummary(recording)
-		if s.products != nil && recording.AdapterID != "" {
-			item.Source, _ = s.products.RecordingSource(recording.ID, recording.AdapterID)
+		if s.watches != nil && authenticated && authn.HasPermission(principal, authn.PermissionWatchRead) {
+			item.WatchID = s.watches.OriginID(recording.ID)
 		}
 		return item
 	}
@@ -1812,13 +1815,17 @@ func (s *Server) globalSearch(w http.ResponseWriter, r *http.Request) {
 		if !s.recordingSource(recording, &public) {
 			sourcePartial = true
 		}
-		fields := []string{recording.ID, recording.Title, recording.AdapterID, adapterName, resourceID}
+		fields := []string{recording.ID, public.Title, recording.AdapterID, adapterName, resourceID}
 		if src := public.Source; src != nil {
 			fields = append(fields, src.ChannelID, src.ChannelName, src.Title, src.Category)
 		}
 		blob := strings.ToLower(strings.Join(append(fields, tags...), " "))
 		if strings.Contains(blob, lower) {
-			if !add(map[string]any{"type": "recording", "id": recording.ID, "title": recording.Title, "state": recording.State, "adapter_id": recording.AdapterID, "resource_type": resourceType, "resource_id": resourceID}) {
+			result := map[string]any{"type": "recording", "id": recording.ID, "title": public.Title, "started_at": recording.StartedAt, "state": recording.State, "adapter_id": recording.AdapterID, "resource_type": resourceType, "resource_id": resourceID}
+			if public.Source != nil && public.Source.ChannelName != "" {
+				result["channel_name"] = public.Source.ChannelName
+			}
+			if !add(result) {
 				break
 			}
 		}

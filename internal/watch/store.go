@@ -668,6 +668,26 @@ func (s *Store) markRelationHistoryTruncated(watchID string) error {
 	return nil
 }
 
+func (s *Store) latestRecordingRelations(ids map[string]bool) map[string]RecordingRelation {
+	latest := make(map[string]RecordingRelation, len(ids))
+	if len(ids) == 0 {
+		return latest
+	}
+	// Keep memory proportional to visible watches, not all historical captures.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, relation := range s.document.Relations {
+		if !ids[relation.WatchID] {
+			continue
+		}
+		old, ok := latest[relation.WatchID]
+		if !ok || relation.CreatedAt.After(old.CreatedAt) || (relation.CreatedAt.Equal(old.CreatedAt) && relation.RecordingID > old.RecordingID) {
+			latest[relation.WatchID] = relation
+		}
+	}
+	return latest
+}
+
 func (s *Store) Relations() []RecordingRelation {
 	s.mu.Lock()
 	defer s.mu.Unlock()

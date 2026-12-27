@@ -120,6 +120,7 @@ type RecordingRelation struct {
 type View struct {
 	Definition
 	AdapterName             string          `json:"adapter_name,omitempty"`
+	ChannelName             string          `json:"channel_name,omitempty"`
 	State                   State           `json:"state"`
 	LastCheckAt             *time.Time      `json:"last_checked_at,omitempty"`
 	NextCheckAt             *time.Time      `json:"next_check_at,omitempty"`

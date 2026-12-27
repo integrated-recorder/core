@@ -195,6 +195,20 @@ func (r *ManagerRouter) Inventory(ctx context.Context) ([]GenerationInventory, e
 	return result, nil
 }
 
+// ActiveRecordingIDs includes draining generations. A source check must not
+// enumerate historical recordings or select a winner among conflicting owners.
+func (r *ManagerRouter) ActiveRecordingIDs(ctx context.Context) ([]string, error) {
+	inventories, err := r.Inventory(ctx)
+	if err != nil {
+		return nil, err
+	}
+	owners, err := ownerMap(inventories)
+	if err != nil {
+		return nil, err
+	}
+	return sortedOwnerIDs(owners), nil
+}
+
 func (r *ManagerRouter) StartResolved(ctx context.Context, adapterID string, media adapterproto.MediaSource, resource *adapterproto.ResourceRef, title string, provenance *adapterproto.AdapterProvenance) (*domain.Recording, error) {
 	r.mutation.RLock()
 	defer r.mutation.RUnlock()

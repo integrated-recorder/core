@@ -12,6 +12,7 @@ import (
 const sourceDirectory = "sources-v1"
 
 var errSource = errors.New("recording source projection unavailable")
+var errDifferentAdapter = errors.New("recording source belongs to another adapter")
 
 type sourceDocument struct {
 	RecordingID string            `json:"recording_id"`
@@ -54,7 +55,7 @@ func (s *Store) sourceLocked(id, adapterID string) (*sourceinfo.Source, error) {
 		s.sources[id] = d
 	}
 	if d.AdapterID != adapterID {
-		return nil, errSource
+		return nil, errDifferentAdapter
 	}
 	src := d.Source
 	if src.StartedAt != nil {
@@ -75,6 +76,17 @@ func (s *Store) RecordingSource(id, adapterID string) (*sourceinfo.Source, error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sourceLocked(id, adapterID)
+}
+
+// FindRecordingSource only considers validated projections for this adapter.
+// A different adapter is an ordinary miss during a cross-adapter search.
+// Missing legacy metadata is also a miss, but unreadable data is an error.
+func (s *Store) FindRecordingSource(id, adapterID string) (*sourceinfo.Source, error) {
+	source, err := s.RecordingSource(id, adapterID)
+	if errors.Is(err, errDifferentAdapter) {
+		return nil, nil
+	}
+	return source, err
 }
 
 // RecordSource never writes source URLs, raw adapter state or archive files.

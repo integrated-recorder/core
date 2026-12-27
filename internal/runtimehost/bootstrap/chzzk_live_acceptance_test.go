@@ -217,7 +217,7 @@ func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
 	channelURL := "https://chzzk.naver.com/" + channel + "/videos?videoType=&sortType=LATEST&page=1"
 	code, err = requestRuntimeJSON(client, base, http.MethodPost, "/api/recordings", map[string]any{
 		"adapter_id": "chzzk", "input": map[string]string{"channel": channelURL},
-		"preview_mode": "disabled",
+		"preview_mode": "disabled", "check_active": true,
 	}, &recording)
 	if err != nil || code != http.StatusCreated || recording.ID == "" {
 		t.Fatalf("public CHZZK recording creation failed (HTTP %d)", code)
@@ -233,6 +233,22 @@ func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
 		t.Fatal("recording did not receive a public title")
 	}
 	t.Log("Channel videos URL accepted and recording titled without a manual title")
+	// Pasting the public channel again must identify this broadcast, without
+	// creating another recording or publishing a channel/session URL in CI.
+	var preview struct {
+		State  string `json:"state"`
+		Active *struct {
+			ID         string `json:"id"`
+			Confidence string `json:"confidence"`
+		} `json:"active_recording"`
+	}
+	code, err = requestRuntimeJSON(client, base, http.MethodPost, "/api/adapters/chzzk/preview",
+		map[string]any{"input": map[string]string{"channel": channel}}, &preview)
+	if err != nil || code != http.StatusOK || preview.State != "live" || preview.Active == nil ||
+		preview.Active.ID != recording.ID || preview.Active.Confidence != "broadcast" {
+		t.Fatalf("public CHZZK preview did not identify the active broadcast (HTTP %d)", code)
+	}
+	t.Log("Public CHZZK preview identified the existing recording by broadcast")
 	// Subscribe through the public Runtime Host proxy while capture is active.
 	// Require a newly archived segment after the initial SSE snapshot.
 	verifyPublicCHZZKSegmentStream(t, ctx, client, base, recording.ID)

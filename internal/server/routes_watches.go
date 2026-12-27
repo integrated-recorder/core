@@ -41,7 +41,9 @@ func (s *Server) watchCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auditMutation(w, r, "watch_created", view.ID)
-	writeJSON(w, http.StatusCreated, view)
+	items := []watch.View{view}
+	s.projectWatchChannels(r.Context(), items)
+	writeJSON(w, http.StatusCreated, items[0])
 }
 
 func (s *Server) watchList(w http.ResponseWriter, r *http.Request) {
@@ -49,7 +51,9 @@ func (s *Server) watchList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "automatic recording is unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": s.watches.ListContext(r.Context())})
+	items := s.watches.ListContext(r.Context())
+	s.projectWatchChannels(r.Context(), items)
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) watchGet(w http.ResponseWriter, r *http.Request) {
@@ -62,7 +66,70 @@ func (s *Server) watchGet(w http.ResponseWriter, r *http.Request) {
 		writeWatchError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, view)
+	items := []watch.View{view}
+	s.projectWatchChannels(r.Context(), items)
+	writeJSON(w, http.StatusOK, items[0])
+}
+
+// Channel labels come only from the validated public source projection of a
+// recording linked to this watch. Never derive labels from watch input.
+func (s *Server) projectWatchChannels(ctx context.Context, items []watch.View) {
+	if s.products == nil || s.watches == nil || !s.canReadRecordings(ctx) {
+		return
+	}
+	ids := make(map[string]bool, len(items))
+	for _, item := range items {
+		ids[item.ID] = true
+	}
+	latest := s.watches.LatestRecordingRelations(ids)
+	for i := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		relation, ok := latest[items[i].ID]
+		if !ok {
+			continue
+		}
+		if items[i].UpdatedAt.After(relation.CreatedAt) {
+			// Enabling and disabling also update the definition timestamp.
+			// Require a complete event trail back to the recording, and reject
+			// labels after any edit that could have changed the target.
+			events, err := s.watches.Events(items[i].ID, watch.MaxEventsPerWatch)
+			if err != nil || !watchChannelUnchanged(events, items[i].UpdatedAt, relation.CreatedAt) {
+				continue
+			}
+		}
+		src, err := s.products.RecordingSource(relation.RecordingID, items[i].AdapterID)
+		if err == nil && src != nil {
+			items[i].ChannelName = src.ChannelName
+		}
+	}
+}
+
+func watchChannelUnchanged(events []watch.Event, updatedAt, recordedAt time.Time) bool {
+	var latestMutation, anchored bool
+	for _, event := range events {
+		if !event.At.After(recordedAt) {
+			anchored = true
+		}
+		switch event.Type {
+		case "watch_updated":
+			if event.At.After(recordedAt) {
+				return false
+			}
+		case "watch_created", "watch_enabled", "watch_disabled":
+			if event.At.Equal(updatedAt) {
+				latestMutation = true
+			}
+		}
+	}
+	return anchored && latestMutation
+}
+
+func (s *Server) writeProjectedWatch(w http.ResponseWriter, r *http.Request, view watch.View) {
+	items := []watch.View{view}
+	s.projectWatchChannels(r.Context(), items)
+	writeJSON(w, http.StatusOK, items[0])
 }
 
 func (s *Server) watchUpdate(w http.ResponseWriter, r *http.Request) {
@@ -81,7 +148,7 @@ func (s *Server) watchUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auditMutation(w, r, "watch_updated", view.ID)
-	writeJSON(w, http.StatusOK, view)
+	s.writeProjectedWatch(w, r, view)
 }
 
 func (s *Server) watchDelete(w http.ResponseWriter, r *http.Request) {
@@ -116,7 +183,7 @@ func (s *Server) watchSetEnabled(w http.ResponseWriter, r *http.Request, enabled
 		kind = "watch_disabled"
 	}
 	s.auditMutation(w, r, kind, view.ID)
-	writeJSON(w, http.StatusOK, view)
+	s.writeProjectedWatch(w, r, view)
 }
 
 func (s *Server) watchCheck(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +204,7 @@ func (s *Server) watchCheck(w http.ResponseWriter, r *http.Request) {
 		writeWatchError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, view)
+	s.writeProjectedWatch(w, r, view)
 }
 
 func (s *Server) watchRecordings(w http.ResponseWriter, r *http.Request) {

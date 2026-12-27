@@ -40,6 +40,7 @@ import (
 	"github.com/integrated-recorder/core/internal/pluginconfig"
 	"github.com/integrated-recorder/core/internal/plugintrust"
 	"github.com/integrated-recorder/core/internal/preview"
+	"github.com/integrated-recorder/core/internal/recordquery"
 	"github.com/integrated-recorder/core/internal/replication"
 	"github.com/integrated-recorder/core/internal/sourceinfo"
 	"github.com/integrated-recorder/core/internal/storage"
@@ -89,6 +90,7 @@ type Server struct {
 	buildInfo                   buildinfo.Info
 	mux                         *http.ServeMux
 	mu                          sync.Mutex
+	pendingManualStarts         sync.Map
 	workflowTitles              map[string]workflowTitle
 	startedAt                   time.Time
 	productLocks                [64]sync.RWMutex
@@ -251,6 +253,7 @@ type replicaLeaseStore interface {
 }
 
 type workflowTitle struct {
+	checkActive bool
 	title       string
 	previewMode preview.Mode
 	updatedAt   time.Time
@@ -433,6 +436,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 }
 
 type createRequest struct {
+	CheckActive bool                      `json:"check_active,omitempty"`
 	AdapterID   string                    `json:"adapter_id"`
 	Input       json.RawMessage           `json:"input"`
 	Resource    *adapterproto.ResourceRef `json:"resource,omitempty"`
@@ -471,10 +475,11 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "adapter could not resolve the input")
 		return
 	}
+	options := workflowTitle{title: strings.TrimSpace(request.Title), previewMode: previewMode, checkActive: request.CheckActive}
 	if progress.State != "resolved" || progress.Media == nil {
 		s.appendWorkflowHistory(progress, "started")
 		s.appendWorkflowHistory(progress, "challenge_required")
-		if !s.storeWorkflowTitle(progress.WorkflowID, strings.TrimSpace(request.Title), previewMode) {
+		if !s.storeWorkflowTitle(progress.WorkflowID, options) {
 			_ = s.adapters.CancelWorkflow(progress.WorkflowID)
 			writeError(w, http.StatusServiceUnavailable, "too many active workflows")
 			return
@@ -484,12 +489,25 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	s.appendWorkflowHistory(progress, "started")
 	s.appendWorkflowHistory(progress, "resolved")
-	recording, err := s.startResolved(r.Context(), progress, strings.TrimSpace(request.Title))
+	s.startManualRecording(w, r, progress, options)
+}
+
+// Both direct resolution and a completed adapter challenge must apply the
+// caller's original duplicate policy to the actual resolved broadcast.
+func (s *Server) startManualRecording(w http.ResponseWriter, r *http.Request, progress adapterhost.WorkflowProgress, options workflowTitle) {
+	if options.checkActive {
+		release, ok := s.checkManualStart(w, r.Context(), progress)
+		if !ok {
+			return
+		}
+		defer release()
+	}
+	recording, err := s.startResolved(r.Context(), progress, options.title)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "recording could not be started")
 		return
 	}
-	s.applyPreviewPolicy(recording.ID, previewMode)
+	s.applyPreviewPolicy(recording.ID, options.previewMode)
 	s.appendRecordingEvent(recording.ID, "recording_started", recording.StartedAt, 0, "")
 	response, responseErr := s.recordingDetail(r.Context(), recording)
 	if responseErr != nil {
@@ -501,8 +519,8 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) startResolved(ctx context.Context, progress adapterhost.WorkflowProgress, title string) (*domain.Recording, error) {
 	public, _ := sourceinfo.Read(progress.Media.Metadata)
-	if title == "" {
-		title = public.Title
+	if strings.TrimSpace(title) == "" {
+		title = sourceinfo.RecordingTitle("", public.Title, public.ChannelName, progress.AdapterID, time.Now())
 	}
 	recording, err := s.manager.StartResolved(ctx, progress.AdapterID, *progress.Media, progress.Resource, title, &progress.Provenance)
 	if err == nil {
@@ -540,14 +558,15 @@ func (s *Server) workflowCancel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) storeWorkflowTitle(id, title string, mode preview.Mode) bool {
+func (s *Server) storeWorkflowTitle(id string, options workflowTitle) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupWorkflowTitlesLocked(time.Now())
 	if _, exists := s.workflowTitles[id]; !exists && len(s.workflowTitles) >= maxWorkflowTitles {
 		return false
 	}
-	s.workflowTitles[id] = workflowTitle{title: title, previewMode: mode, updatedAt: time.Now()}
+	options.updatedAt = time.Now()
+	s.workflowTitles[id] = options
 	return true
 }
 
@@ -629,20 +648,12 @@ func (s *Server) workflowContinue(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, progress)
 		return
 	}
-	workflow := s.takeWorkflowTitle(progress.WorkflowID)
-	recording, err := s.startResolved(r.Context(), progress, workflow.title)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "recording could not be started")
+	options := s.takeWorkflowTitle(progress.WorkflowID)
+	if options.updatedAt.IsZero() {
+		writeCodedError(w, http.StatusConflict, "source_workflow_expired", "Start a new resolution")
 		return
 	}
-	s.applyPreviewPolicy(recording.ID, workflow.previewMode)
-	s.appendRecordingEvent(recording.ID, "recording_started", recording.StartedAt, 0, "")
-	response, responseErr := s.recordingDetail(r.Context(), recording)
-	if responseErr != nil {
-		writeJSON(w, http.StatusCreated, detail(recording))
-		return
-	}
-	writeJSON(w, http.StatusCreated, response)
+	s.startManualRecording(w, r, progress, options)
 }
 
 func normalizePreviewMode(mode preview.Mode) (preview.Mode, error) {
@@ -901,6 +912,7 @@ func resourceQuery(r *http.Request) (*adapterproto.ResourceRef, error) {
 }
 
 type recordingSummary struct {
+	WatchID                 string                    `json:"watch_id,omitempty"`
 	ID                      string                    `json:"id"`
 	Title                   string                    `json:"title,omitempty"`
 	Source                  *sourceinfo.Source        `json:"source,omitempty"`
@@ -931,6 +943,10 @@ func summary(r *domain.Recording) recordingSummary {
 
 func (s *Server) recordingSummary(r *domain.Recording) recordingSummary {
 	item := summary(r)
+	var source recordquery.Item
+	s.recordingSource(r, &source)
+	item.Source = source.Source
+	item.Title = recordingDisplayTitle(r, source.Source)
 	if s.previews != nil {
 		value := s.previews.Summary(r)
 		item.Preview = &value
@@ -978,6 +994,7 @@ type recordingStatistics struct {
 
 func detail(r *domain.Recording) recordingDetail {
 	projected := *r
+	projected.Title = recordingDisplayTitle(r, nil)
 	// Source metadata history is served through its dedicated bounded endpoint.
 	projected.MetadataTimeline = nil
 	projected.MetadataTimelineTruncated = false

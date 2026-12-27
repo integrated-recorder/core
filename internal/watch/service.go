@@ -466,6 +466,13 @@ func (s *Service) OriginID(recordingID string) string {
 func (s *Service) Relations(id string, limit int) ([]RecordingRelation, error) {
 	return s.store.RelationsForWatch(id, limit)
 }
+
+// LatestRecordingRelations returns one most recent recording per requested
+// watch. The caller can use the relation to look up public source metadata.
+func (s *Service) LatestRecordingRelations(ids map[string]bool) map[string]RecordingRelation {
+	return s.store.latestRecordingRelations(ids)
+}
+
 func (s *Service) RelationsPage(id string, limit int) ([]RecordingRelation, bool, error) {
 	return s.store.RelationsForWatchPage(id, limit)
 }
@@ -965,13 +972,11 @@ func (s *Service) live(ctx context.Context, def Definition, runtime Runtime, sec
 		return s.failed(def, runtime, "adapter_unavailable", false)
 	}
 	public, hasSource := sourceinfo.Read(media.Metadata)
-	title := def.Title
-	if title == "" {
-		title = result.Title
+	broadcastTitle := public.Title
+	if broadcastTitle == "" {
+		broadcastTitle = result.Title
 	}
-	if title == "" {
-		title = public.Title
-	}
+	title := sourceinfo.RecordingTitle(def.Title, broadcastTitle, public.ChannelName, def.AdapterID, now)
 	if err := ctx.Err(); err != nil {
 		s.clearPendingStart(def.ID, pendingID)
 		return err

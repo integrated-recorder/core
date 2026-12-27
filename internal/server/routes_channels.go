@@ -34,6 +34,7 @@ type channelPage struct {
 }
 
 func (s *Server) recordingSource(r *domain.Recording, item *recordquery.Item) bool {
+	item.Title = recordingDisplayTitle(r, nil)
 	if s.products == nil || r.AdapterID == "" {
 		return true
 	}
@@ -44,6 +45,7 @@ func (s *Server) recordingSource(r *domain.Recording, item *recordquery.Item) bo
 		return false
 	}
 	item.Source = src
+	item.Title = recordingDisplayTitle(r, src)
 	return true
 }
 

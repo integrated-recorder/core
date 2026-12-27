@@ -25,13 +25,15 @@ func writeSourceError(w http.ResponseWriter, err error) bool {
 }
 
 type sourcePreviewView struct {
-	State       string     `json:"state"`
-	Title       string     `json:"title,omitempty"`
-	StartedAt   *time.Time `json:"started_at,omitempty"`
-	ChannelID   string     `json:"channel_id,omitempty"`
-	ChannelName string     `json:"channel_name,omitempty"`
-	Category    string     `json:"category,omitempty"`
-	Access      string     `json:"access,omitempty"`
+	ActiveRecording  *activeSourceMatch `json:"active_recording,omitempty"`
+	CheckUnavailable bool               `json:"active_check_unavailable,omitempty"`
+	State            string             `json:"state"`
+	Title            string             `json:"title,omitempty"`
+	StartedAt        *time.Time         `json:"started_at,omitempty"`
+	ChannelID        string             `json:"channel_id,omitempty"`
+	ChannelName      string             `json:"channel_name,omitempty"`
+	Category         string             `json:"category,omitempty"`
+	Access           string             `json:"access,omitempty"`
 }
 
 func previewView(result adapterproto.WatchCheckResult) sourcePreviewView {
@@ -82,5 +84,12 @@ func (s *Server) sourcePreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "source preview unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, previewView(result))
+	view := previewView(result)
+	if view.State == "live" && result.Media != nil && s.canReadRecordings(r.Context()) {
+		if src, ok := sourceIdentity(r.PathValue("id"), result.Media, body.Resource); ok {
+			view.ActiveRecording, err = s.matchActiveSource(r.Context(), r.PathValue("id"), src)
+			view.CheckUnavailable = err != nil
+		}
+	}
+	writeJSON(w, http.StatusOK, view)
 }

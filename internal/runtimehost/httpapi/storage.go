@@ -65,6 +65,17 @@ type StorageConfigRequest struct {
 	Secrets map[string]string          `json:"secrets"`
 }
 
+// StorageAdoptionRequest binds explicit confirmation to the immutable
+// configuration that was displayed. A concurrent edit invalidates it.
+type StorageAdoptionRequest struct {
+	ExpectedSetID      string `json:"expected_set_id"`
+	ConfirmSameArchive bool   `json:"confirm_same_archive"`
+}
+
+func (r StorageAdoptionRequest) Valid() bool {
+	return r.ConfirmSameArchive && storageSetIDPattern.MatchString(r.ExpectedSetID)
+}
+
 // StorageConfigView intentionally returns only non-secret values and names of
 // secret fields that have a stored value. Secret values are write-only.
 type StorageConfigView struct {
@@ -79,13 +90,14 @@ type StorageProbeResult struct {
 // StorageInstanceSummary exposes stable instance identity and selected
 // immutable configuration identity. It never includes provider credentials.
 type StorageInstanceSummary struct {
-	ID           string `json:"id"`
-	DisplayName  string `json:"display_name"`
-	ProviderID   string `json:"provider_id"`
-	ProviderName string `json:"provider_name"`
-	DesiredSetID string `json:"desired_set_id"`
-	Active       bool   `json:"active"`
-	Health       string `json:"health"`
+	ID                string `json:"id"`
+	DisplayName       string `json:"display_name"`
+	ProviderID        string `json:"provider_id"`
+	ProviderName      string `json:"provider_name"`
+	DesiredSetID      string `json:"desired_set_id"`
+	Active            bool   `json:"active"`
+	Health            string `json:"health"`
+	AdoptionAvailable bool   `json:"adoption_available,omitempty"`
 }
 
 type StorageInstanceCreateRequest struct {
@@ -207,6 +219,7 @@ type StorageInstanceController interface {
 	ConfigureStorageInstance(context.Context, string, StorageConfigRequest) (StorageConfigView, error)
 	ProbeStorageInstance(context.Context, string) (StorageProbeResult, error)
 	ActivateStorageInstance(context.Context, string) (StorageProviderStatus, error)
+	AdoptStorageInstance(context.Context, string, StorageAdoptionRequest) (StorageProviderStatus, error)
 }
 
 type storageOperation uint8
@@ -253,6 +266,7 @@ const (
 	storageInstanceConfigWrite
 	storageInstanceProbe
 	storageInstanceActivate
+	storageInstanceAdopt
 )
 
 func routeStorageInstanceOperation(method, path string) (storageInstanceOperation, string, bool) {
@@ -278,6 +292,8 @@ func routeStorageInstanceOperation(method, path string) (storageInstanceOperatio
 		return storageInstanceProbe, parts[0], true
 	case parts[1] == "activate" && method == http.MethodPost:
 		return storageInstanceActivate, parts[0], true
+	case parts[1] == "adopt" && method == http.MethodPost:
+		return storageInstanceAdopt, parts[0], true
 	default:
 		return 0, "", false
 	}
@@ -332,6 +348,13 @@ func (h *handler) serveStorageInstanceOperation(w http.ResponseWriter, r *http.R
 			return
 		}
 		value, err = controller.ActivateStorageInstance(r.Context(), id)
+	case storageInstanceAdopt:
+		var request StorageAdoptionRequest
+		if err = decodeStorageConfig(w, r, &request); err != nil || !request.Valid() {
+			writeAPIError(w, http.StatusBadRequest, "invalid_request", safeControllerErrors["invalid_request"].message)
+			return
+		}
+		value, err = controller.AdoptStorageInstance(r.Context(), id, request)
 	}
 	if err != nil {
 		writeControllerError(w, err)
@@ -474,7 +497,7 @@ func storageInstanceAudit(operation storageInstanceOperation, id string, value a
 		return controlplane.AuditStorageInstanceConfigured, id
 	case storageInstanceProbe:
 		return controlplane.AuditStorageInstanceProbed, id
-	case storageInstanceActivate:
+	case storageInstanceActivate, storageInstanceAdopt:
 		return controlplane.AuditStorageInstanceActivated, id
 	}
 	return "", ""

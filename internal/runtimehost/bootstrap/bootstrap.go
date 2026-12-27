@@ -468,7 +468,7 @@ func Run(ctx context.Context, config Config) error {
 	// The installer explicitly requested the image patch. Do not activate it
 	// until selection has authenticated any existing signed application.
 	if config.UpgradeBundledLocal && selected.manifest != nil && (selected.appBuild.Commit != build.Commit || selected.appBuild.Version != build.Version) {
-		if registrySnapshot.ActivationPreviousGenerationID != "" || !supportsImagePatch(selected.appBuild, build) ||
+		if registrySnapshot.ActivationPending() || !supportsImagePatch(selected.appBuild, build) ||
 			(selected.manifest.Channel == "stable" && strings.HasPrefix(selected.manifest.KeyID, "dev-")) {
 			return errors.New("finish or reconcile the active signed application before image migration")
 		}
@@ -544,7 +544,7 @@ func Run(ctx context.Context, config Config) error {
 	// A Host crash during an application activation leaves a durable journal.
 	// First complete recovery using the journal's active tuple; a changed source
 	// set is picked up by the normal periodic reconciliation after readiness.
-	if registrySnapshot.ActivationPreviousGenerationID != "" && activeExists && adapterSet.ID != activeGeneration.AdapterSetID {
+	if registrySnapshot.ActivationPending() && activeExists && adapterSet.ID != activeGeneration.AdapterSetID {
 		adapterSet, err = adapterCatalog.Load(activeGeneration.AdapterSetID)
 		if err != nil {
 			return errors.New("active Runtime Host adapter set is unavailable")
@@ -568,7 +568,7 @@ func Run(ctx context.Context, config Config) error {
 	if err != nil {
 		return err
 	}
-	if selected.preserveActivePins && activeExists {
+	if (selected.preserveActivePins || registrySnapshot.ActivationPending()) && activeExists {
 		if activeGeneration.StorageProviderSetID != "" {
 			storageSetID = activeGeneration.StorageProviderSetID
 		}
@@ -578,7 +578,7 @@ func Run(ctx context.Context, config Config) error {
 	}
 	// Explicit image maintenance may advance the bundled local executable,
 	// never a custom provider, location, instance or unresolved activation.
-	if config.UpgradeBundledLocal && activeExists && registrySnapshot.ActivationPreviousGenerationID == "" && storageSetID != localStorageSet.ID {
+	if config.UpgradeBundledLocal && activeExists && !registrySnapshot.ActivationPending() && storageSetID != localStorageSet.ID {
 		prior, loadErr := storageCatalog.LoadSet(storageSetID)
 		if loadErr != nil {
 			return errors.New("active storage set unavailable during local update")
@@ -787,7 +787,7 @@ func Run(ctx context.Context, config Config) error {
 	if err != nil {
 		return fmt.Errorf("activate bundled Control Plane: %w", err)
 	}
-	if registry.Snapshot().ActivationPreviousGenerationID != "" {
+	if registry.Snapshot().ActivationPending() {
 		if err := registry.FinalizeActivation(generationID); err != nil {
 			return fmt.Errorf("finalize recovered generation activation: %w", err)
 		}
@@ -1377,6 +1377,13 @@ func resolveStartupStoragePin(catalog startupStorageCatalog, state generation.Sn
 		desiredSet, err := catalog.LoadSet(instance.DesiredSetID)
 		if err != nil || desiredSet.Artifact.ID != instance.ProviderID {
 			return "", "", errors.New("active Runtime Host storage instance set is unavailable")
+		}
+		// Saving a different export or local root only prepares a new
+		// configuration, including after a reverse handoff. A restart must
+		// never stand in for the explicit archive switch checks.
+		if (activeSet.Artifact.ID == "nfs" || activeSet.Artifact.ID == "local") && activeSet.ID != desiredSet.ID &&
+			!sameStorageConfiguration(activeSet, desiredSet) {
+			return activeSet.ID, instance.ID, nil
 		}
 		return desiredSet.ID, instance.ID, nil
 	}

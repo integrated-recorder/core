@@ -101,6 +101,14 @@ func (s Set) EffectiveAttestation() plugintrust.Attestation {
 	return *s.Attestation
 }
 
+// OfficialNFS requires the attestation pinned with the exact executable.
+// A matching descriptor ID from a custom catalog does not qualify.
+func (s Set) OfficialNFS() bool {
+	return s.Artifact.ID == "nfs" && s.Artifact.ProtocolVersion == storageproto.Version &&
+		s.EffectiveAttestation() == plugintrust.NewOfficialRegistry(plugintrust.FirstParty) &&
+		len(s.Config.Secrets) == 0
+}
+
 type setManifest struct {
 	SchemaVersion int                      `json:"schema_version"`
 	Artifact      Artifact                 `json:"artifact"`

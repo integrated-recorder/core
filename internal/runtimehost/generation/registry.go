@@ -150,10 +150,17 @@ type Snapshot struct {
 	// target until the Host confirms that routing and candidate admission both
 	// succeeded. It is empty for settled registry state and is additive for old
 	// state files.
-	ActivationPreviousGenerationID string                `json:"activation_previous_generation_id,omitempty"`
-	StagedGenerationID             string                `json:"staged_generation_id,omitempty"`
-	Generations                    map[string]Generation `json:"generations"`
-	Leases                         map[string]Lease      `json:"leases"`
+	ActivationPreviousGenerationID string `json:"activation_previous_generation_id,omitempty"`
+	// On the first archive handoff there may not yet be an older rollback
+	// target to journal. Keep that case distinct from a settled activation.
+	FirstHandoffPending bool                  `json:"first_handoff_pending,omitempty"`
+	StagedGenerationID  string                `json:"staged_generation_id,omitempty"`
+	Generations         map[string]Generation `json:"generations"`
+	Leases              map[string]Lease      `json:"leases"`
+}
+
+func (s Snapshot) ActivationPending() bool {
+	return s.FirstHandoffPending || s.ActivationPreviousGenerationID != ""
 }
 
 // Registry serializes host-generation transitions and only publishes a
@@ -264,6 +271,9 @@ func (r *Registry) Stage(g Generation) error {
 		if _, exists := next.Generations[g.ID]; exists {
 			return ErrGenerationExists
 		}
+		if next.FirstHandoffPending {
+			return transition("archive activation is still in progress")
+		}
 		if next.StagedGenerationID != "" {
 			return transition("another candidate is already staged")
 		}
@@ -307,10 +317,32 @@ func (r *Registry) Fail(id string) error {
 // Activate makes a ready staged generation the default. The previous active
 // generation becomes draining and its existing recording leases do not move.
 func (r *Registry) Activate(id string) error {
+	return r.activate(id, "")
+}
+
+// ActivateQuiescent fences an archive handoff against the last admission
+// from the old generation. Check and publication share the registry lock
+// and the same durable write as PinRecording.
+func (r *Registry) ActivateQuiescent(id, expectedActiveID string) error {
+	if !validID(expectedActiveID) {
+		return invalid("expected active generation is invalid")
+	}
+	return r.activate(id, expectedActiveID)
+}
+
+func (r *Registry) activate(id, expectedActiveID string) error {
 	if !validID(id) {
 		return invalid("generation identifier is invalid")
 	}
 	return r.change(func(next *Snapshot) error {
+		if expectedActiveID != "" {
+			if next.ActiveGenerationID != expectedActiveID || next.ActivationPending() {
+				return transition("archive handoff ownership changed")
+			}
+			if len(next.Leases) != 0 {
+				return ErrLeaseExists
+			}
+		}
 		candidate, ok := next.Generations[id]
 		if !ok {
 			return ErrGenerationNotFound
@@ -336,6 +368,7 @@ func (r *Registry) Activate(id string) error {
 			}
 		}
 		next.ActivationPreviousGenerationID = next.PreviousGenerationID
+		next.FirstHandoffPending = expectedActiveID != "" && next.PreviousGenerationID == ""
 		if oldID := next.ActiveGenerationID; oldID != "" {
 			old := next.Generations[oldID]
 			old.State = StateDraining
@@ -364,6 +397,7 @@ func (r *Registry) FinalizeActivation(id string) error {
 			return transition("generation does not have a pending activation")
 		}
 		next.ActivationPreviousGenerationID = ""
+		next.FirstHandoffPending = false
 		return nil
 	})
 }
@@ -376,7 +410,7 @@ func (r *Registry) AbortActivation(candidateID, previousID string) error {
 		return invalid("generation identifier is invalid")
 	}
 	return r.change(func(next *Snapshot) error {
-		if next.ActiveGenerationID != candidateID || next.PreviousGenerationID != previousID || next.ActivationPreviousGenerationID == "" {
+		if next.ActiveGenerationID != candidateID || next.PreviousGenerationID != previousID || !next.ActivationPending() {
 			return transition("activation rollback does not match current generations")
 		}
 		candidate, candidateOK := next.Generations[candidateID]
@@ -400,6 +434,7 @@ func (r *Registry) AbortActivation(candidateID, previousID string) error {
 		next.ActiveGenerationID = previousID
 		next.PreviousGenerationID = next.ActivationPreviousGenerationID
 		next.ActivationPreviousGenerationID = ""
+		next.FirstHandoffPending = false
 		return nil
 	})
 }
@@ -408,7 +443,7 @@ func (r *Registry) AbortActivation(candidateID, previousID string) error {
 // both generations remain pinned where they were created.
 func (r *Registry) Rollback() error {
 	return r.change(func(next *Snapshot) error {
-		if next.ActivationPreviousGenerationID != "" {
+		if next.ActivationPending() {
 			return transition("generation activation is still in progress")
 		}
 		previousID := next.PreviousGenerationID
@@ -956,6 +991,10 @@ func validateSnapshot(state Snapshot) error {
 		if !validID(state.PreviousGenerationID) || !ok || g.State != StateDraining || state.PreviousGenerationID == state.ActiveGenerationID {
 			return invalid("previous generation pointer is inconsistent")
 		}
+	}
+	if state.FirstHandoffPending && (state.ActiveGenerationID == "" || state.PreviousGenerationID == "" ||
+		state.ActivationPreviousGenerationID != "" || state.StagedGenerationID != "") {
+		return invalid("first archive handoff journal is inconsistent")
 	}
 	if state.ActivationPreviousGenerationID != "" {
 		g, ok := state.Generations[state.ActivationPreviousGenerationID]

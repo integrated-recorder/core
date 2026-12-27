@@ -91,6 +91,11 @@ func (c *storageSecurityController) ActivateStorageInstance(context.Context, str
 	return StorageProviderStatus{Primary: PrimaryStorageStatus{Kind: "local", State: "ready"}, Providers: []StorageProviderSummary{}}, nil
 }
 
+func (c *storageSecurityController) AdoptStorageInstance(_ context.Context, _ string, request StorageAdoptionRequest) (StorageProviderStatus, error) {
+	c.storageCall("instance_adopt")
+	return StorageProviderStatus{Primary: PrimaryStorageStatus{Kind: "local", State: "ready"}, Providers: []StorageProviderSummary{}}, nil
+}
+
 func (c *storageSecurityController) configView() StorageConfigView {
 	return StorageConfigView{
 		Values: map[string]json.RawMessage{
@@ -173,6 +178,7 @@ func TestStorageMutationsRequireAuthenticationAndCSRF(t *testing.T) {
 		{http.MethodPut, StorageInstancesPrefix + storageTestInstanceID + "/config", configBody, "instance_config_write"},
 		{http.MethodPost, StorageInstancesPrefix + storageTestInstanceID + "/probe", `{}`, "instance_probe"},
 		{http.MethodPost, StorageInstancesPrefix + storageTestInstanceID + "/activate", `{}`, "instance_activate"},
+		{http.MethodPost, StorageInstancesPrefix + storageTestInstanceID + "/adopt", `{"expected_set_id":"` + strings.Repeat("a", 64) + `","confirm_same_archive":true}`, "instance_adopt"},
 	} {
 		if response := storageSecurityRequest(api, fixture, tc.method, tc.path, tc.body, false, false); response.Code != http.StatusUnauthorized {
 			t.Errorf("anonymous %s %s status=%d, want %d", tc.method, tc.path, response.Code, http.StatusUnauthorized)
@@ -228,5 +234,20 @@ func TestStorageConfigResponseAndErrorsDoNotExposeSecretsOrEndpointDetails(t *te
 		if strings.Contains(errorBody, forbidden) {
 			t.Fatalf("storage API error exposed %q: %s", forbidden, errorBody)
 		}
+	}
+}
+
+func TestStorageAdoptionRejectsImplicitOrAmbiguousConfirmation(t *testing.T) {
+	c := &storageSecurityController{}
+	api, auth := newStorageSecurityAPI(t, c)
+	path := StorageInstancesPrefix + storageTestInstanceID + "/adopt"
+	digest := strings.Repeat("b", 64)
+	for _, body := range []string{`{}`, `{"confirm_same_archive":true}`, `{"expected_set_id":"` + digest + `"}`, `{"expected_set_id":"other","confirm_same_archive":true}`, `{"expected_set_id":"` + digest + `","confirm_same_archive":false}`, `{"expected_set_id":"` + digest + `","confirm_same_archive":true,"force":true}`} {
+		if w := storageSecurityRequest(api, auth, http.MethodPost, path, body, true, true); w.Code != http.StatusBadRequest {
+			t.Fatalf("confirmation status %d", w.Code)
+		}
+	}
+	if c.storageCalls["instance_adopt"] != 0 {
+		t.Fatal("invalid confirmation reached controller")
 	}
 }

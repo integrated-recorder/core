@@ -80,6 +80,8 @@ var safeControllerErrors = map[string]safeErrorDefinition{
 	"storage_provider_identity_mismatch":            {http.StatusUnprocessableEntity, "스토리지 제공자 식별 정보가 일치하지 않습니다."},
 	"storage_provider_protocol_unsupported":         {http.StatusUnprocessableEntity, "지원하지 않는 스토리지 프로토콜입니다."},
 	"storage_backend_in_use":                        {http.StatusConflict, "현재 보관소가 사용 중입니다."},
+	"storage_archive_mismatch":                      {http.StatusConflict, "같은 보관소인지 확인할 수 없습니다. 경로와 권한을 확인하세요."},
+	"storage_adoption_unavailable":                  {http.StatusConflict, "이 저장소 조합에서는 기존 보관소 전환을 지원하지 않습니다."},
 	"storage_backend_switch_requires_empty_archive": {http.StatusConflict, "기존 보관 데이터가 없는 경우에만 기본 스토리지를 변경할 수 있습니다."},
 	"storage_operation_conflict":                    {http.StatusConflict, "다른 Runtime 변경 작업이 진행 중입니다."},
 	"storage_activation_failed":                     {http.StatusBadGateway, "기본 스토리지를 활성화하지 못했습니다."},

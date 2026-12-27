@@ -269,6 +269,19 @@ func StartSet(ctx context.Context, catalogRoot, setID string) (*Runtime, error) 
 			}
 		}
 		provider.objects.capacityRoot = bytes.Clone(set.Config.Values["root"])
+	} else if err == nil && set.OfficialNFS() {
+		// Keep the optional FSSTAT query outside the active writer. Send only
+		// the connection coordinates, through stdin, to this pinned binary.
+		values := make(map[string]json.RawMessage, 3)
+		for _, key := range []string{"server", "export", "directory"} {
+			if v, ok := set.Config.Values[key]; ok {
+				values[key] = v
+			}
+		}
+		if raw, e := json.Marshal(storageproto.Config{Values: values}); e == nil {
+			provider.objects.capacityBinary = binary
+			provider.objects.capacityRoot = raw
+		}
 	}
 	return provider, err
 }

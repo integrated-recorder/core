@@ -202,6 +202,16 @@ func (c *updateController) ListStorageInstances(ctx context.Context) ([]httpapi.
 	}
 	snapshot := c.registry.Snapshot()
 	active, activeOK := snapshot.Generations[snapshot.ActiveGenerationID]
+	// Advertise this operation only on Hosts that implement it and only
+	// for a pinned, trusted pair. The mutation rechecks both identities.
+	var source storagecatalog.Set
+	if activeOK && active.State == generation.StateActive && active.StorageProviderSetID != "" {
+		set, err := c.storageCatalog.LoadSet(active.StorageProviderSetID)
+		if err != nil {
+			return nil, httpapi.NewControllerError("storage_provider_unavailable")
+		}
+		source = set
+	}
 	instances, err := c.storageCatalog.ListStorageInstances()
 	if err != nil {
 		return nil, httpapi.NewControllerError("storage_provider_unavailable")
@@ -240,6 +250,7 @@ func (c *updateController) ListStorageInstances(ctx context.Context) ([]httpapi.
 			ID: instance.ID, DisplayName: instance.DisplayName, ProviderID: instance.ProviderID,
 			ProviderName: descriptor.Name, DesiredSetID: instance.DesiredSetID,
 			Active: isActive, Health: health,
+			AdoptionAvailable: !isActive && health != "unavailable" && adoptionPair(source, set),
 		})
 	}
 	return result, nil
@@ -712,6 +723,13 @@ func samePhysicalStorageIdentity(catalog *storagecatalog.Catalog, activeSetID st
 	if err != nil || active.Artifact.ID != candidate.Artifact.ID {
 		return false
 	}
+	return sameStorageConfiguration(active, candidate)
+}
+
+func sameStorageConfiguration(active, candidate storagecatalog.Set) bool {
+	if active.Artifact.ID != candidate.Artifact.ID || (active.Artifact.ID == "nfs" && active.EffectiveAttestation() != candidate.EffectiveAttestation()) {
+		return false
+	}
 	return reflect.DeepEqual(active.Config.Values, candidate.Config.Values) && reflect.DeepEqual(active.Config.Secrets, candidate.Config.Secrets)
 }
 
@@ -758,6 +776,10 @@ func readDirIfPresent(path string) ([]os.DirEntry, error) {
 }
 
 func (c *updateController) activateStorageGeneration(ctx context.Context, active generation.Generation, storageSetID, storageInstanceID string) error {
+	return c.commitStorageGeneration(ctx, active, storageSetID, storageInstanceID, c.registry.Activate)
+}
+
+func (c *updateController) commitStorageGeneration(ctx context.Context, active generation.Generation, storageSetID, storageInstanceID string, commit func(string) error) error {
 	if ctx == nil || !validStorageProviderSetIdentity(storageSetID) {
 		return errors.New("storage generation identity is invalid")
 	}
@@ -802,7 +824,7 @@ func (c *updateController) activateStorageGeneration(ctx context.Context, active
 	}
 	previousID := active.ID
 	activationErr := c.supervisor.ActivateControlWith(operationCtx, id,
-		func() error { return c.registry.Activate(id) },
+		func() error { return commit(id) },
 		func() error { return c.registry.AbortActivation(id, previousID) },
 	)
 	current := c.registry.Snapshot()

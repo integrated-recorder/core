@@ -133,15 +133,24 @@ stable for the active stable application. Do not run an older installer that
 would discard this configuration. If activation fails, inspect the active
 generation before retrying. Do not delete state or force a downgrade.
 
-## Signed patch upgrade gate for v0.2.2
+## Signed patch upgrade and archive adoption gates for v0.2.3
 
-The development workflow rehearses the signed browser update from v0.2.0
-to the published v0.2.1 bundle. Before publication the release job repeats
-the gate with the v0.2.1 Host and the freshly signed v0.2.2 application.
+The development workflow rehearses the signed browser update from v0.2.1
+to the published v0.2.2 bundle. Before publication the release job repeats
+the gate with the v0.2.2 Host and the freshly signed v0.2.3 application.
 Both checks require exact tag commits, the pinned public signing key and
 an isolated Docker NFSv3 volume. Chrome checks, stages and activates the
 application. After restart the Host remains at its original identity and
 both Control Plane and Engine must match the signed target.
+
+The separate `nfs-adoption.yml` job requires a new Host. It provisions a
+disposable loopback kernel NFSv3 export, writes an archive through the
+official v0.2.2 image on a Docker named volume, then uses the candidate
+image and the Registry's official NFS provider. Chrome configures and
+adopts the existing root. The job requires a wrong-root rejection, stale
+request rejection, an idempotent retry, a new write, restart, reverse
+adoption, file inventory and SHA-256 comparisons, and authenticated VOD.
+Publication requires both jobs. Never point the fixture at a live export.
 
 For a later release update the explicit version pair and the runner ref
 allowlist together. An unrecognized ref stops publication. The historical

@@ -128,6 +128,7 @@ export const storageProvidersAPI = {
   saveInstanceConfig: (id: string, body: StorageProviderConfigBody) => api<StorageProviderConfig>(`/api/runtime/storage/instances/${encodeURIComponent(id)}/config`, { method: 'PUT', body }),
   probeInstance: (id: string) => api<void>(`/api/runtime/storage/instances/${encodeURIComponent(id)}/probe`, { method: 'POST', body: {} }),
   activateInstance: (id: string) => api<StorageProviderStatus>(`/api/runtime/storage/instances/${encodeURIComponent(id)}/activate`, { method: 'POST', body: {} }),
+  adoptInstance: (id: string, expectedSetID: string) => api<StorageProviderStatus>(`/api/runtime/storage/instances/${encodeURIComponent(id)}/adopt`, { method: 'POST', body: { expected_set_id: expectedSetID, confirm_same_archive: true } }),
   config: (id: string) => api<StorageProviderConfig>(`/api/runtime/storage/providers/${encodeURIComponent(id)}/config`),
   saveConfig: (id: string, body: StorageProviderConfigBody) => api<StorageProviderConfig>(`/api/runtime/storage/providers/${encodeURIComponent(id)}/config`, { method: 'PUT', body }),
   probe: (id: string) => api<void>(`/api/runtime/storage/providers/${encodeURIComponent(id)}/probe`, { method: 'POST', body: {} }),

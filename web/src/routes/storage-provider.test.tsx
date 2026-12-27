@@ -30,10 +30,10 @@ function status(probeReady = false, active = false) {
   }
 }
 
-async function renderStorage(fetchMock: ReturnType<typeof vi.fn>, Component: React.ComponentType = StorageLocationsPage) {
+async function renderStorage(fetchMock: ReturnType<typeof vi.fn>, Component: React.ComponentType = StorageLocationsPage, permissions = ['storage.read', 'storage.manage', 'plugin.read']) {
   vi.stubGlobal('fetch', fetchMock)
   vi.stubGlobal('scrollTo', vi.fn())
-  vi.spyOn(accountAPI, 'authorization').mockResolvedValue({ user_id: 'usr-00000000000000000000000000000001', login: 'admin-test', roles: ['administrator'], permissions: ['storage.read', 'storage.manage', 'plugin.read'] })
+  vi.spyOn(accountAPI, 'authorization').mockResolvedValue({ user_id: 'usr-00000000000000000000000000000001', login: 'admin-test', roles: ['administrator'], permissions })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
   client.setQueryData(qk.session, { auth_enabled: true, authenticated: true, needs_bootstrap: false, csrf_token: 'test-csrf' })
   const root = createRootRoute()
@@ -178,5 +178,117 @@ describe('storage information architecture', () => {
     await waitFor(() => expect(calls.some(call => call.url === `/api/runtime/storage/instances/${instances[1].id}/activate` && call.method === 'POST')).toBe(true))
     expect(activations.at(-1)).toEqual({ id: instances[1].id, setID: instances[1].desired_set_id })
     await waitFor(() => expect(screen.getByText('기본 저장소', { selector: 'span' })).toBeInTheDocument())
+  })
+})
+
+const nfsProvider = {
+  id: 'nfs', name: 'NFSv3 Storage', version: '1.0.0', configured: true, active: false, health: 'unknown',
+  distribution: 'registry', configuration_managed: false, uninstallable: true,
+  configuration_schema: { fields: [
+    { key: 'server', control: 'text', label: 'Server', required: true },
+    { key: 'export', control: 'text', label: 'Export', required: true },
+    { key: 'directory', control: 'text', label: 'Directory' },
+  ] },
+}
+
+function adoptionFixture(supportsAdoption = true) {
+  let primary = 'local'
+  let fail = false
+  const instances = [
+    { id: 'local-id', display_name: 'Local archive', provider_id: 'local', provider_name: 'Local Storage', desired_set_id: 'local-set', active: true, health: 'ready' },
+    { id: 'nfs-id', display_name: 'NFS archive', provider_id: 'nfs', provider_name: 'NFSv3 Storage', desired_set_id: 'nfs-set', active: false, health: 'ready' },
+  ]
+  const configs: Record<string, Record<string, unknown>> = { 'local-id': { root: '/mnt/archive' }, 'nfs-id': { server: 'nas.example', export: '/exports', directory: 'archive' } }
+  const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined
+    calls.push({ url, method, body })
+    const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
+    if (url === '/api/runtime/storage/provider') return json({ primary: { kind: 'plugin', provider_id: primary, version: '1.0.0', state: 'ready' }, providers: [localProvider, nfsProvider] })
+    if (url === '/api/runtime/storage/instances') {
+      if (method === 'POST') return json({}, 201)
+      return json(instances.map(item => ({ ...item, active: item.provider_id === primary, adoption_available: supportsAdoption && item.provider_id !== primary || undefined })))
+    }
+    const match = url.match(/^\/api\/runtime\/storage\/instances\/([^/]+)\/(config|probe|activate|adopt)$/)
+    if (match) {
+      const [, id, operation] = match
+      if (operation === 'config') {
+        if (method === 'PUT') {
+          configs[id] = { ...configs[id], ...body?.values as Record<string, unknown> }
+          const instance = instances.find(item => item.id === id)
+          if (instance) instance.desired_set_id = `${id}-updated`
+        }
+        return json({ values: configs[id], configured_secrets: [] })
+      }
+      if (operation === 'probe') return new Response(null, { status: 204 })
+      if (operation === 'adopt' && fail) return json({ error_code: 'storage_archive_mismatch', message: 'private server detail' }, 409)
+      primary = instances.find(item => item.id === id)?.provider_id ?? primary
+      return json({ primary: { provider_id: primary }, providers: [localProvider, nfsProvider] })
+    }
+    return json({})
+  })
+  return { fetchMock, calls, setFailure: (value: boolean) => { fail = value } }
+}
+
+describe('NFSv3 storage configuration and adoption', () => {
+  it('creates NFS directly with server and export, and requires saved configuration and separate adoption confirmation in both directions', async () => {
+    const fixture = adoptionFixture()
+    await renderStorage(fixture.fetchMock)
+    fireEvent.click(await screen.findByRole('button', { name: '인스턴스 추가' }))
+    fireEvent.change(screen.getByLabelText('표시 이름'), { target: { value: 'New NFS' } })
+    fireEvent.change(screen.getByLabelText('Storage Provider'), { target: { value: 'nfs' } })
+    const createForm = screen.getByRole('button', { name: '저장소 인스턴스 만들기' }).closest('form')!
+    fireEvent.change(within(createForm).getByLabelText(/NFS 서버/), { target: { value: 'nas.example' } })
+    fireEvent.change(within(createForm).getByLabelText(/내보낸 경로/), { target: { value: '/exports' } })
+    fireEvent.change(within(createForm).getByLabelText(/하위 디렉터리/), { target: { value: 'archive' } })
+    fireEvent.click(within(createForm).getByRole('button', { name: '저장소 인스턴스 만들기' }))
+    await waitFor(() => expect(fixture.calls).toContainEqual({ url: '/api/runtime/storage/instances', method: 'POST', body: { display_name: 'New NFS', provider_id: 'nfs', values: { server: 'nas.example', export: '/exports', directory: 'archive' }, secrets: {} } }))
+    const nfsCard = () => screen.getByText('NFS archive').closest('section')!
+    const localCard = () => screen.getByText('Local archive').closest('section')!
+    const adoptButton = () => within(nfsCard()).getByRole('button', { name: '기존 NFS 보관 데이터 인계' })
+    await waitFor(() => expect(adoptButton()).toBeEnabled())
+    expect(within(localCard()).queryByRole('button', { name: /인계/ })).not.toBeInTheDocument()
+    fireEvent.change(within(nfsCard()).getByLabelText(/내보낸 경로/), { target: { value: '/other' } })
+    expect(adoptButton()).toBeDisabled()
+    expect(within(nfsCard()).getByRole('button', { name: '연결 검사' })).toBeDisabled()
+    fireEvent.click(within(nfsCard()).getByRole('button', { name: '새 설정 저장' }))
+    await waitFor(() => expect(adoptButton()).toBeEnabled())
+    fireEvent.click(within(nfsCard()).getByRole('button', { name: '연결 검사' }))
+    await waitFor(() => expect(fixture.calls.some(call => call.url.endsWith('/nfs-id/probe'))).toBe(true))
+    fireEvent.click(adoptButton())
+    expect(screen.getByRole('dialog')).toHaveTextContent('NFS archive')
+    expect(fixture.calls.some(call => call.url.endsWith('/adopt'))).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: '취소' }))
+    fixture.setFailure(true)
+    fireEvent.click(adoptButton())
+    fireEvent.click(screen.getByRole('button', { name: '같은 보관 데이터 확인 후 인계' }))
+    expect(await within(nfsCard()).findByRole('alert')).toHaveTextContent('같은 기존 보관 데이터 루트인지 확인할 수 없습니다.')
+    expect(screen.queryByText('private server detail')).not.toBeInTheDocument()
+    fixture.setFailure(false)
+    fireEvent.click(adoptButton())
+    fireEvent.click(screen.getByRole('button', { name: '같은 보관 데이터 확인 후 인계' }))
+    await waitFor(() => expect(within(localCard()).getByRole('button', { name: '기존 보관 데이터를 로컬 저장소로 인계' })).toBeEnabled())
+    expect(fixture.calls.filter(call => call.url.endsWith('/nfs-id/adopt')).at(-1)?.body).toEqual({ expected_set_id: 'nfs-id-updated', confirm_same_archive: true })
+    fireEvent.click(within(localCard()).getByRole('button', { name: '기존 보관 데이터를 로컬 저장소로 인계' }))
+    fireEvent.click(screen.getByRole('button', { name: '같은 보관 데이터 확인 후 인계' }))
+    await waitFor(() => expect(fixture.calls).toContainEqual({ url: '/api/runtime/storage/instances/local-id/adopt', method: 'POST', body: { expected_set_id: 'local-set', confirm_same_archive: true } }))
+  })
+
+  it('does not offer adoption on an older Host without the operation', async () => {
+    const fixture = adoptionFixture(false)
+    await renderStorage(fixture.fetchMock)
+    expect(await screen.findByText('NFS archive')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /인계/ })).not.toBeInTheDocument()
+    expect(screen.getAllByText(/Runtime Host v0.2.3/).length).toBeGreaterThan(0)
+  })
+
+  it('does not expose management actions to storage readers', async () => {
+    const fixture = adoptionFixture()
+    await renderStorage(fixture.fetchMock, StorageLocationsPage, ['storage.read'])
+    expect(await screen.findByText('NFS archive')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /인계|인스턴스 추가|연결 검사|기본 저장소로 활성화|새 설정 저장/ })).not.toBeInTheDocument()
+    expect(fixture.calls.some(call => call.url.endsWith('/config'))).toBe(false)
   })
 })

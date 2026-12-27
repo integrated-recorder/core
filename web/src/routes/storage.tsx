@@ -1,6 +1,6 @@
 import { archiveUsage } from '@/lib/archive-usage'
 import { FilesystemCapacity } from '@/components/storage/filesystem-capacity'
-import { useState, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { Link, useParams } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ArrowRight, Check, Database, Gauge, HardDrive, Layers3, Server, ShieldCheck, Timer, TriangleAlert, Waves } from 'lucide-react'
@@ -52,6 +52,15 @@ export function StorageLocationsPage() {
 
 function localInstanceSchema(t: ReturnType<typeof useI18n>['t']): Schema { return { fields: [{ key: 'root', control: 'text', label: t('storage.localRoot'), required: true, constraints: { max_length: 4096 } }] } }
 
+function instanceSchema(providerID: string | undefined, schema: Schema | undefined, t: ReturnType<typeof useI18n>['t']): Schema | undefined {
+  if (providerID === 'local') return localInstanceSchema(t)
+  if (providerID !== 'nfs' || !schema) return schema
+  const labels: Record<string, string> = { server: t('storage.nfsServer'), export: t('storage.nfsExport'), directory: t('storage.nfsDirectory') }
+  return { fields: schema.fields.map(field => labels[field.key] ? {
+    ...field, label: labels[field.key], ...(field.key === 'directory' ? { description: t('storage.nfsDirectoryHelp') } : {}),
+  } : field) }
+}
+
 function StorageInstanceManagement({ providers, canManage }: { providers: StorageProviderSummary[]; canManage: boolean }) {
   const { t } = useI18n()
   const client = useQueryClient()
@@ -62,7 +71,7 @@ function StorageInstanceManagement({ providers, canManage }: { providers: Storag
   const [displayName, setDisplayName] = useState('')
   const [providerID, setProviderID] = useState(providers[0]?.id ?? '')
   const provider = providers.find(item => item.id === providerID)
-  const schema = provider?.id === 'local' ? localInstanceSchema(t) : provider?.configuration_schema
+  const schema = useMemo(() => instanceSchema(provider?.id, provider?.configuration_schema, t), [provider?.id, provider?.configuration_schema, t])
   const invalidate = async () => Promise.all([
     client.invalidateQueries({ queryKey }),
     client.invalidateQueries({ queryKey: ['runtime-storage-provider'] }),
@@ -74,6 +83,7 @@ function StorageInstanceManagement({ providers, canManage }: { providers: Storag
   })
   return <section aria-labelledby="storage-instances-title" className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 id="storage-instances-title" className="text-base font-semibold">{t('storage.instances')}</h2><p className="mt-1 text-xs text-muted-foreground">{t('storage.instancesHelp')}</p></div>{canManage && <Button variant="outline" onClick={() => setCreating(value => !value)}>{creating ? t('storage.instanceClose') : t('storage.instanceAdd')}</Button>}</div>
+    <p className="text-sm text-muted-foreground">{providers.some(item => item.id === 'nfs') ? t('storage.nfsHelp') : <>{t('storage.nfsRegistryHelp')} <Link to="/plugins" className="font-medium text-primary hover:underline">{t('nav.plugins')}</Link></>}</p>
     {canManage && creating && <Card><CardHeader><CardTitle className="text-base">{t('storage.instanceCreate')}</CardTitle><p className="text-xs text-muted-foreground">{t('storage.instanceCreateHelp')}</p></CardHeader><CardContent className="space-y-4">
       <label className="block space-y-2"><span className="text-sm font-medium">{t('storage.displayName')}</span><Input value={displayName} onChange={event => setDisplayName(event.target.value)} maxLength={128} placeholder={t('storage.instancePlaceholder')} /></label>
       <label className="block space-y-2"><span className="text-sm font-medium">{t('storage.provider')}</span><select className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" value={providerID} onChange={event => setProviderID(event.target.value)} aria-label={t('storage.provider')}>{providers.map(item => <option key={item.id} value={item.id}>{item.name} · {item.id}</option>)}</select></label>
@@ -89,22 +99,34 @@ function StorageInstanceCard({ instance, provider, active, onChanged, canManage 
   const client = useQueryClient()
   const { toast } = useToast()
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const [adoptSetID, setAdoptSetID] = useState<string | null>(null)
+  const [dirty, setDirty] = useState(false)
+  const [formRevision, setFormRevision] = useState(0)
   const [message, setMessage] = useState('')
-  const configKey = ['storage-instance-config', instance.id] as const
-  const config = useQuery({ queryKey: configKey, queryFn: () => storageProvidersAPI.instanceConfig(instance.id), staleTime: 10_000 })
-  const schema = instance.provider_id === 'local' ? localInstanceSchema(t) : provider?.configuration_schema
+  const configKey = ['storage-instance-config', instance.id, instance.desired_set_id] as const
+  const config = useQuery({ queryKey: configKey, queryFn: () => storageProvidersAPI.instanceConfig(instance.id), staleTime: 10_000, enabled: canManage })
+  const schema = useMemo(() => instanceSchema(provider?.id, provider?.configuration_schema, t), [provider?.id, provider?.configuration_schema, t])
   const invalidate = async () => Promise.all([onChanged(), client.invalidateQueries({ queryKey: configKey })])
-  const save = useMutation({ mutationFn: (body: StorageProviderConfigBody) => storageProvidersAPI.saveInstanceConfig(instance.id, body), onSuccess: async () => { setMessage(t('storage.savedSuccess')); toast(t('storage.saveConfigSuccess')); await invalidate() }, onError: error => setMessage(storageActionError(error, t)) })
+  const save = useMutation({ mutationFn: (body: StorageProviderConfigBody) => storageProvidersAPI.saveInstanceConfig(instance.id, body), onSuccess: async () => { setFormRevision(value => value + 1); setDirty(false); setMessage(t('storage.savedSuccess')); toast(t('storage.saveConfigSuccess')); await invalidate() }, onError: error => setMessage(storageActionError(error, t)) })
   const probe = useMutation({ mutationFn: () => storageProvidersAPI.probeInstance(instance.id), onSuccess: () => { setMessage(t('storage.probeSuccess')); toast(t('storage.probeToast')) }, onError: error => setMessage(storageActionError(error, t)) })
   const activate = useMutation({ mutationFn: () => storageProvidersAPI.activateInstance(instance.id), onSuccess: async () => { setConfirmOpen(false); setMessage(t('storage.activateGenerationSuccess')); toast(t('storage.activateToast')); await invalidate() }, onError: error => { setConfirmOpen(false); setMessage(storageActionError(error, t)) } })
-  const busy = save.isPending || probe.isPending || activate.isPending
+  const adopt = useMutation({ mutationFn: (expectedSetID: string) => storageProvidersAPI.adoptInstance(instance.id, expectedSetID), onSuccess: async () => { setAdoptSetID(null); setMessage(t('storage.adoptSuccess')); toast(t('storage.adoptSuccess')); await invalidate() }, onError: error => { setAdoptSetID(null); setMessage(storageActionError(error, t)) } })
+  const busy = save.isPending || probe.isPending || activate.isPending || adopt.isPending
+  const canAdopt = !active && instance.adoption_available === true
+  const actionsDisabled = !provider || instance.health === 'unavailable' || busy || dirty
   const configuredSecrets = Object.fromEntries((config.data?.configured_secrets ?? []).map(name => [name, true]))
   return <Card className="min-w-0">
     <CardHeader className="flex-row flex-wrap items-start justify-between gap-3 border-b border-border/70"><div className="min-w-0"><CardTitle className="truncate text-base">{instance.display_name}</CardTitle><p className="mt-1 font-mono text-[11px] text-muted-foreground">{instance.provider_name} · {instance.provider_id}</p></div><div className="flex flex-wrap gap-1.5"><Badge tone={active ? 'blue' : 'neutral'}>{active ? t('storage.defaultBadge') : t('storage.savedBadge')}</Badge><Badge tone={instance.health === 'ready' ? 'green' : instance.health === 'unavailable' ? 'red' : 'amber'}>{instance.health === 'ready' ? t('storage.providerReady') : instance.health === 'unavailable' ? t('storage.providerUpdateRequired') : t('storage.needsCheck')}</Badge></div></CardHeader>
-    <CardContent className="space-y-4 pt-4">{!provider ? <p role="status" className="text-sm text-muted-foreground">{t('storage.providerArtifactMissing')}</p> : !schema?.fields.length ? <p className="text-sm text-muted-foreground">{t('storage.noConfigFields')}</p> : config.isLoading ? <LoadingState label={t('storage.instanceConfigLoading')} /> : config.error ? <p role="alert" className="text-sm text-muted-foreground">{t('storage.configLoadFailed')}</p> : canManage ? <SchemaForm key={`${instance.id}-${JSON.stringify(config.data?.values ?? {})}-${(config.data?.configured_secrets ?? []).join(',')}`} schema={schema} initialValues={config.data?.values} initialSecrets={configuredSecrets} mode="config" submitLabel={t('storage.saveNewConfig')} busy={busy} onSubmit={({ values, secrets }) => { setMessage(''); save.mutate({ values, secrets }) }} /> : <p className="text-sm text-muted-foreground">{t('storage.instancesHelp')}</p>}
-      {canManage && <div className="flex flex-wrap gap-2 border-t border-border/70 pt-4"><Button variant="outline" disabled={!provider || instance.health === 'unavailable' || busy} onClick={() => { setMessage(''); probe.mutate() }}>{probe.isPending ? t('storage.checking') : t('storage.checkConnection')}</Button><Button disabled={!provider || instance.health === 'unavailable' || active || busy} onClick={() => { setMessage(''); setConfirmOpen(true) }}>{active ? <><Check className="h-4 w-4" />{t('storage.default')}</> : t('storage.activateAsDefault')}</Button></div>}
-      {message && <p role={message === t('storage.savedSuccess') || message === t('storage.probeSuccess') || message === t('storage.activateGenerationSuccess') ? 'status' : 'alert'} className="text-sm text-muted-foreground">{message}</p>}
+    <CardContent className="space-y-4 pt-4">{instance.provider_id === 'nfs' && <p className="text-sm text-muted-foreground">{t('storage.nfsHelp')}</p>}
+      {!canManage ? <p className="text-sm text-muted-foreground">{t('storage.instancesHelp')}</p> : !provider ? <p role="status" className="text-sm text-muted-foreground">{t('storage.providerArtifactMissing')}</p> : !schema?.fields.length ? <p className="text-sm text-muted-foreground">{t('storage.noConfigFields')}</p> : config.isLoading ? <LoadingState label={t('storage.instanceConfigLoading')} /> : config.error ? <p role="alert" className="text-sm text-muted-foreground">{t('storage.configLoadFailed')}</p> : <SchemaForm key={`${instance.id}-${formRevision}-${JSON.stringify(config.data?.values ?? {})}-${(config.data?.configured_secrets ?? []).join(',')}`} schema={schema} initialValues={config.data?.values} initialSecrets={configuredSecrets} onDirtyChange={setDirty} mode="config" submitLabel={t('storage.saveNewConfig')} busy={busy} onSubmit={({ values, secrets }) => { setMessage(''); save.mutate({ values, secrets }) }} />}
+      {canManage && <div className="space-y-2 border-t border-border/70 pt-4">
+        {dirty && <p role="status" className="text-sm text-muted-foreground">{t('storage.unsavedConfig')}</p>}
+        <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={actionsDisabled} onClick={() => { setMessage(''); probe.mutate() }}>{probe.isPending ? t('storage.checking') : t('storage.checkConnection')}</Button><Button disabled={actionsDisabled || active} onClick={() => { setMessage(''); setConfirmOpen(true) }}>{active ? <><Check className="h-4 w-4" />{t('storage.default')}</> : t('storage.activateAsDefault')}</Button>
+        {canAdopt && <Button variant="outline" disabled={actionsDisabled || config.isLoading || Boolean(config.error)} onClick={() => { setMessage(''); setAdoptSetID(instance.desired_set_id) }}>{t(instance.provider_id === 'nfs' ? 'storage.adopt' : 'storage.adoptLocal')}</Button>}</div>
+      </div>}
+      {message && <p role={message === t('storage.savedSuccess') || message === t('storage.probeSuccess') || message === t('storage.activateGenerationSuccess') || message === t('storage.adoptSuccess') ? 'status' : 'alert'} className="text-sm text-muted-foreground">{message}</p>}
       {canManage && <Dialog open={confirmOpen} onOpenChange={open => { if (!activate.isPending) setConfirmOpen(open) }}><DialogContent aria-describedby={`storage-instance-activate-${instance.id}`}><DialogTitle>{t('storage.confirmActivateTitle')}</DialogTitle><DialogDescription id={`storage-instance-activate-${instance.id}`} className="mt-2 text-sm leading-6 text-muted-foreground">{t('storage.confirmActivateBody', { name: instance.display_name })}</DialogDescription><div className="mt-5 flex justify-end gap-2"><Button variant="outline" disabled={activate.isPending} onClick={() => setConfirmOpen(false)}>{t('storage.cancel')}</Button><Button disabled={activate.isPending} onClick={() => activate.mutate()}>{activate.isPending ? t('storage.activating') : t('storage.confirmActivate')}</Button></div></DialogContent></Dialog>}
+      {canManage && canAdopt && <Dialog open={adoptSetID === instance.desired_set_id} onOpenChange={open => { if (!open && !adopt.isPending) setAdoptSetID(null) }}><DialogContent aria-describedby={`storage-instance-adopt-${instance.id}`}><DialogTitle>{t('storage.adoptTitle')}</DialogTitle><DialogDescription id={`storage-instance-adopt-${instance.id}`} className="mt-2 text-sm leading-6 text-muted-foreground">{t('storage.adoptBody', { name: instance.display_name })}</DialogDescription><div className="mt-5 flex justify-end gap-2"><Button variant="outline" disabled={adopt.isPending} onClick={() => setAdoptSetID(null)}>{t('storage.cancel')}</Button><Button disabled={actionsDisabled || config.isLoading || Boolean(config.error)} onClick={() => { if (adoptSetID) adopt.mutate(adoptSetID) }}>{adopt.isPending ? t('storage.adopting') : t('storage.adoptConfirm')}</Button></div></DialogContent></Dialog>}
     </CardContent>
   </Card>
 }

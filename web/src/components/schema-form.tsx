@@ -13,6 +13,7 @@ type Props = {
   schema: Schema
   initialValues?: Record<string, unknown>
   onTextChange?: (key: string, value: string) => void
+  onDirtyChange?: (dirty: boolean) => void
   normalizeText?: (key: string, value: string) => string
   storedValues?: Record<string, unknown>
   initialSecrets?: Record<string, { configured: boolean }> | Record<string, boolean>
@@ -24,7 +25,7 @@ type Props = {
   busy?: boolean
   allowPersistence?: boolean
 }
-export function SchemaForm({ schema, initialValues, onTextChange, normalizeText, storedValues, initialSecrets, valueSources, secretSources, mode = 'input', submitLabel, onSubmit, busy, allowPersistence = true }: Props) {
+export function SchemaForm({ schema, initialValues, onTextChange, onDirtyChange, normalizeText, storedValues, initialSecrets, valueSources, secretSources, mode = 'input', submitLabel, onSubmit, busy, allowPersistence = true }: Props) {
   const { t } = useI18n()
   const initial = useMemo(() => ({ ...defaultValues(schema), ...(initialValues ?? {}) }), [schema, initialValues])
   const [values, setValues] = useState<Record<string, unknown>>(initial)
@@ -38,6 +39,8 @@ export function SchemaForm({ schema, initialValues, onTextChange, normalizeText,
   const [formError, setFormError] = useState('')
   const formId = useId()
   useEffect(() => { setValues({ ...defaultValues(schema), ...(initialValues ?? {}) }); setSecrets({}); setErrors({}); setDirtyFields([]); setClearValues([]); setClearSecrets([]); setPersistFields([]); setShowSecrets({}); setFormError('') }, [schema, initialValues])
+  const dirty = dirtyFields.length > 0 || Object.values(secrets).some(Boolean) || clearValues.length > 0 || clearSecrets.length > 0
+  useEffect(() => { onDirtyChange?.(dirty) }, [dirty, onDirtyChange])
 
   const update = (key: string, value: unknown) => { setValues(current => ({ ...current, [key]: value })); setDirtyFields(current => current.includes(key) ? current : [...current, key]); setClearValues(current => current.filter(item => item !== key)); setErrors(current => ({ ...current, [key]: '' })) }
   const optionalPersistence = (field: SchemaField) => field.persistence?.mode === 'optional'

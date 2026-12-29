@@ -2,6 +2,7 @@ package resources
 
 import (
 	"errors"
+	"time"
 
 	"github.com/integrated-recorder/core/internal/runtimehook"
 	"github.com/integrated-recorder/core/internal/runtimehost/generation"
@@ -13,7 +14,12 @@ import (
 // read-only and pause/drain the source. The durable owner file is authoritative;
 // the registry lease is updated as the corresponding retirement projection.
 func (a *RecordingOwnerAuthority) Transfer(expected recordingowner.Owner, targetResourceOwnerID string) (recordingowner.Owner, error) {
-	return a.transfer(expected, targetResourceOwnerID, false)
+	return a.transfer(expected, targetResourceOwnerID, false, time.Time{})
+}
+
+// TransferBefore bounds a native-stream handover to the source's parked window.
+func (a *RecordingOwnerAuthority) TransferBefore(expected recordingowner.Owner, targetResourceOwnerID string, deadline time.Time) (recordingowner.Owner, error) {
+	return a.transfer(expected, targetResourceOwnerID, false, deadline)
 }
 
 // RollbackTransfer fences an ambiguously activated target before restoring
@@ -21,10 +27,10 @@ func (a *RecordingOwnerAuthority) Transfer(expected recordingowner.Owner, target
 // draining because the target was activated as the new default in a separate
 // operation. Callers must confirm the source process remains alive and parked.
 func (a *RecordingOwnerAuthority) RollbackTransfer(expected recordingowner.Owner, targetResourceOwnerID string) (recordingowner.Owner, error) {
-	return a.transfer(expected, targetResourceOwnerID, true)
+	return a.transfer(expected, targetResourceOwnerID, true, time.Time{})
 }
 
-func (a *RecordingOwnerAuthority) transfer(expected recordingowner.Owner, targetResourceOwnerID string, rollback bool) (recordingowner.Owner, error) {
+func (a *RecordingOwnerAuthority) transfer(expected recordingowner.Owner, targetResourceOwnerID string, rollback bool, deadline time.Time) (recordingowner.Owner, error) {
 	if a == nil || a.store == nil || a.registry == nil {
 		return recordingowner.Owner{}, ErrOwnerAuthorityUnavailable
 	}
@@ -73,7 +79,7 @@ func (a *RecordingOwnerAuthority) transfer(expected recordingowner.Owner, target
 	// Store.Transfer uses the same cross-process lock as every canonical commit.
 	// At this point the source Engine has already drained accepted writes; this
 	// durable tuple change is the only operation that revokes its write token.
-	next, err := a.store.Transfer(expected, targetRegistration.generation, targetRegistration.instance)
+	next, err := a.store.TransferBefore(expected, targetRegistration.generation, targetRegistration.instance, deadline)
 	if err != nil {
 		return recordingowner.Owner{}, err
 	}

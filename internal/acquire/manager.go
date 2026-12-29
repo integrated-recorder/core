@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"reflect"
@@ -138,8 +139,12 @@ type entry struct {
 	handoverWake            chan struct{}
 	// recoveryGate serializes historical commits with source handover. The
 	// source worker holds it after live work drains until resume or retirement.
-	recoveryGate chan struct{}
-	handover     *handoverOperation
+	recoveryGate    chan struct{}
+	handover        *handoverOperation
+	stream          *streamCapture
+	streamReceivers map[string]*streamFDReceive
+	streamCursors   map[string]StreamBoundary
+	streamDiscarded bool
 	// handoverCandidate owns bounded, non-canonical payload reservations until
 	// the first scheduler adopts them or the worker is torn down.
 	handoverCandidate *handoverContinuationCandidate
@@ -165,6 +170,7 @@ type Manager struct {
 	startCreationMu                  sync.Mutex
 	entries                          map[string]*entry
 	prepared                         map[string]preparedHandover
+	streamInputs                     map[*entry]struct{}
 	handoverMu                       sync.Mutex
 	// freshGeneration leaves existing archive documents read-only and does
 	// not take ownership of them. It is used for a candidate Engine generation
@@ -527,14 +533,20 @@ func (m *Manager) ConfigureAutomaticArchiveRecovery(claim func(context.Context, 
 }
 
 // HandoverSnapshot is the bounded, serializable continuation context needed to
-// prepare another Engine. It deliberately contains no worker, scheduler,
-// network connection, adapter process, or buffered media state.
+// prepare another Engine. It never serializes a worker, network connection or
+// buffered media. Native streams carry private, single-use rendezvous tickets.
 type HandoverSnapshot struct {
-	RecordingID string                    `json:"recording_id"`
-	Owner       OwnershipToken            `json:"owner"`
-	AdapterID   string                    `json:"adapter_id"`
-	Media       adapterproto.MediaSource  `json:"media"`
-	Resource    *adapterproto.ResourceRef `json:"resource,omitempty"`
+	// Set by the Host only for a verified successor of this source adapter.
+	// The unmodified source snapshot remains the rollback context.
+	AdapterChanged bool                      `json:"adapter_changed,omitempty"`
+	SourceRoot     string                    `json:"source_root,omitempty"`
+	StreamCommitBy int64                     `json:"stream_commit_by_ms,omitempty"`
+	Streams        map[string]StreamBoundary `json:"streams,omitempty"`
+	RecordingID    string                    `json:"recording_id"`
+	Owner          OwnershipToken            `json:"owner"`
+	AdapterID      string                    `json:"adapter_id"`
+	Media          adapterproto.MediaSource  `json:"media"`
+	Resource       *adapterproto.ResourceRef `json:"resource,omitempty"`
 }
 
 // HandoverTargetIdentity is Host-selected process identity for a prepared
@@ -556,6 +568,7 @@ const (
 )
 
 type handoverOperation struct {
+	stream           *streamBarrier
 	ctx              context.Context
 	cancel           context.CancelFunc
 	expected         OwnershipToken
@@ -574,6 +587,7 @@ type handoverOperation struct {
 }
 
 type preparedHandover struct {
+	streams            map[string]*streamFDReceive
 	snapshot           HandoverSnapshot
 	target             HandoverTargetIdentity
 	active             bool
@@ -612,12 +626,36 @@ func (m *Manager) HandoverSnapshot(id string) (HandoverSnapshot, error) {
 		return HandoverSnapshot{}, storage.ErrNotFound
 	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	paused := e.handover != nil && e.handover.state == handoverPaused
-	if e.recording == nil || e.recording.State != domain.StateRecording || e.ownership == nil || (e.scheduler == nil && !paused) || e.done == nil {
+	if e.recording == nil || e.recording.State != domain.StateRecording || e.ownership == nil || (e.scheduler == nil && e.stream == nil && !paused) || e.done == nil {
+		e.mu.Unlock()
 		return HandoverSnapshot{}, ErrHandoverUnavailable
 	}
-	return makeHandoverSnapshot(id, *e.ownership, e.adapterID, e.media, e.resource)
+	if !paused {
+		defer e.mu.Unlock()
+		return makeHandoverSnapshot(id, *e.ownership, e.adapterID, e.media, e.resource)
+	}
+	op := e.handover
+	snapshot := cloneHandoverSnapshot(op.snapshot)
+	e.mu.Unlock()
+	// Read through the source provider only after all admitted writes have
+	// drained. A different provider must observe this exact canonical root.
+	recording, err := m.store.LoadRecordingReadOnly(id)
+	if err != nil || recording == nil || recording.ID != id || recording.State != domain.StateRecording {
+		return HandoverSnapshot{}, ErrHandoverUnavailable
+	}
+	root, err := handoverRootFingerprint(recording)
+	e.mu.Lock()
+	stillPaused := e.handover == op && op.state == handoverPaused && sameOwner(e.ownership, snapshot.Owner)
+	if err == nil && stillPaused {
+		snapshot.SourceRoot = hex.EncodeToString(root[:])
+		op.snapshot.SourceRoot = snapshot.SourceRoot
+	}
+	e.mu.Unlock()
+	if err != nil || !stillPaused {
+		return HandoverSnapshot{}, ErrHandoverUnavailable
+	}
+	return snapshot, nil
 }
 
 // RequestHandoverCutoff closes source admission promptly without waiting for
@@ -675,18 +713,30 @@ func (m *Manager) requestHandoverCutoff(e *entry, id string, expected OwnershipT
 		e.mu.Unlock()
 		return nil, ErrHandoverOwnerMismatch
 	}
-	// A stream has no verified continuation cursor. Refuse before parking
-	// the owner so an update never splices two unrelated byte streams.
-	if e.recording.UnitKind != domain.UnitSegment {
+	// A continuous input can move only while its original session is live.
+	// Never try to reacquire an unseekable URL or an adapter's StreamRef.
+	native := e.recording.UnitKind != domain.UnitSegment
+	if native && (e.stream == nil || e.stream.ended || e.stream.detached || e.stream.ctx.Err() != nil) {
 		e.mu.Unlock()
 		return nil, ErrHandoverUnavailable
+	}
+	if native {
+		// Do not park a just-opened or stalled input with no proven prefix.
+		// It remains stoppable and a later pass can retry after the first
+		// committed unit on every track.
+		for _, track := range e.recording.Tracks {
+			if track == nil || track.MediaCount == 0 {
+				e.mu.Unlock()
+				return nil, ErrHandoverUnavailable
+			}
+		}
 	}
 	if op := e.handover; op != nil {
 		if !sameOwner(&op.expected, expected) || op.state == handoverResuming || op.state == handoverCompleted || op.state == handoverAborted {
 			e.mu.Unlock()
 			return nil, ErrHandoverConflict
 		}
-		if op.state == handoverPaused {
+		if op.state == handoverPaused || op.stream != nil {
 			e.mu.Unlock()
 			return op, nil
 		}
@@ -705,6 +755,11 @@ func (m *Manager) requestHandoverCutoff(e *entry, id string, expected OwnershipT
 		resume: make(chan struct{}), complete: make(chan struct{}),
 	}
 	e.handover = op
+	if native {
+		m.startStreamCutoff(e, op)
+		e.mu.Unlock()
+		return op, nil
+	}
 	scheduler := e.scheduler
 	e.mu.Unlock()
 	if scheduler == nil {
@@ -858,6 +913,11 @@ func (m *Manager) ResumeHandover(id string, newOwner OwnershipToken, snapshot Ha
 	defer releaseHandoverGate(e)
 	e.mu.Lock()
 	op := e.handover
+	// The optional provider proof may have been issued after Pause returned.
+	// The Host retains the original source snapshot for a pre-CAS abort.
+	if op != nil && snapshot.SourceRoot == "" {
+		snapshot.SourceRoot = op.snapshot.SourceRoot
+	}
 	if op == nil || op.state != handoverPaused || id != snapshot.RecordingID || !sameHandoverSnapshot(op.snapshot, snapshot) ||
 		!validOwnershipToken(newOwner) || newOwner.RecordingID != id ||
 		newOwner.EngineGeneration != op.expected.EngineGeneration || newOwner.WorkerInstance != op.expected.WorkerInstance ||
@@ -905,6 +965,10 @@ func (m *Manager) CompleteHandover(id string, expectedOld OwnershipToken) error 
 	defer releaseHandoverGate(e)
 	e.mu.Lock()
 	op := e.handover
+	if op == nil && len(e.streamReceivers) != 0 && e.stream == nil && sameOwner(e.ownership, expectedOld) {
+		e.mu.Unlock()
+		return m.discardFencedStreamTarget(e, expectedOld)
+	}
 	if op == nil || op.state != handoverPaused || !sameOwner(&op.expected, expectedOld) || !sameOwner(e.ownership, expectedOld) {
 		e.mu.Unlock()
 		return ErrHandoverOwnerMismatch
@@ -922,20 +986,35 @@ func (m *Manager) CompleteHandover(id string, expectedOld OwnershipToken) error 
 		m.mu.Unlock()
 		return ErrHandoverConflict
 	}
-	delete(m.entries, id)
-	m.managementEntryIDsValid = false
-	m.mu.Unlock()
 	e.mu.Lock()
 	if e.handover != op || op.state != handoverPaused {
 		e.mu.Unlock()
+		m.mu.Unlock()
 		return ErrHandoverConflict
 	}
+	delete(m.entries, id)
+	m.managementEntryIDsValid = false
+	if op.stream != nil {
+		e.stream.detached = true
+		if len(e.streamReceivers) == 0 {
+			if m.streamInputs == nil {
+				m.streamInputs = make(map[*entry]struct{})
+			}
+			m.streamInputs[e] = struct{}{}
+		}
+	}
+	m.mu.Unlock()
 	op.state = handoverCompleted
 	if op.cancel != nil {
 		op.cancel()
 	}
 	op.completeOnce.Do(func() { close(op.complete) })
 	e.mu.Unlock()
+	if op.stream != nil {
+		<-op.stream.released
+		m.releaseHandoverRecoveryGate(e, op)
+		return op.stream.err
+	}
 	<-e.done
 	m.releaseHandoverRecoveryGate(e, op)
 	return nil
@@ -993,7 +1072,7 @@ func (m *Manager) PrepareHandoverTargetWithSourceState(ctx context.Context, snap
 		return ErrHandoverUnavailable
 	}
 	rootFingerprint, err := handoverRootFingerprint(recording)
-	if err != nil {
+	if err != nil || (validated.SourceRoot != "" && (!sourceDrained || validated.SourceRoot != hex.EncodeToString(rootFingerprint[:]))) {
 		if preparedExists {
 			m.discardPreparedHandoverLocked(validated.RecordingID)
 		}
@@ -1008,7 +1087,8 @@ func (m *Manager) PrepareHandoverTargetWithSourceState(ctx context.Context, snap
 		}
 	}
 	if preparedExists {
-		if sameHandoverSnapshot(existing.snapshot, validated) && existing.rootFingerprint == rootFingerprint && existing.continuation != nil && existing.continuation.mediaPayload != nil {
+		if sameHandoverSnapshot(existing.snapshot, validated) && existing.rootFingerprint == rootFingerprint &&
+			((existing.continuation != nil && existing.continuation.mediaPayload != nil) || len(existing.streams) > 0) {
 			return nil
 		}
 		// Discard stale manifest-only preparation or staged bytes before
@@ -1027,6 +1107,12 @@ func (m *Manager) PrepareHandoverTargetWithSourceState(ctx context.Context, snap
 	defer cancel()
 	if err := runtimehook.Pause(runtimehook.DuringTargetPrepare, validated.RecordingID); err != nil {
 		return err
+	}
+	if validated.Media.Type != "hls" {
+		if !sourceDrained {
+			return ErrHandoverUnavailable
+		}
+		return m.prepareStreamHandover(probeCtx, validated, target, recording, rootFingerprint)
 	}
 	media, refreshCommit, continuation, err := m.probeHandoverContinuation(probeCtx, validated, recording, rootFingerprint, sourceDrained)
 	if err != nil {
@@ -1090,6 +1176,23 @@ func (m *Manager) probeHandoverContinuation(ctx context.Context, snapshot Handov
 	media := cloneMediaSource(snapshot.Media)
 	var refreshCommit func() error
 	refreshed := false
+	if snapshot.AdapterChanged {
+		// A new adapter may interpret the old opaque source differently. Do not
+		// invoke it until the old worker has stopped and its snapshot is final.
+		if !sourceDrained {
+			return adapterproto.MediaSource{}, nil, nil, ErrHandoverSourceRefreshRequired
+		}
+		var err error
+		media, refreshCommit, refreshed, err = m.prepareChangedAdapterMedia(ctx, snapshot)
+		if err != nil {
+			return adapterproto.MediaSource{}, nil, nil, ErrHandoverUnavailable
+		}
+		// A handover must never expose a newly sensitive source through an
+		// archive that was previously classified as public.
+		if recording == nil || recording.SourceURIClassification == "public" && media.SourceURIClassification() == "sensitive" {
+			return adapterproto.MediaSource{}, nil, nil, ErrHandoverUnavailable
+		}
+	}
 	if due, _ := proactiveRefreshDue(media, time.Now()); due {
 		if !sourceDrained {
 			return adapterproto.MediaSource{}, nil, nil, ErrHandoverSourceRefreshRequired
@@ -1118,7 +1221,15 @@ func (m *Manager) probeHandoverContinuation(ctx context.Context, snapshot Handov
 			}
 			return adapterproto.MediaSource{}, nil, nil, ErrHandoverUnavailable
 		}
-		epoch, source, ok, candidateErr := m.findHandoverCandidateForArchive(ctx, recording, playlist)
+		var epoch uint64
+		var source hls.MediaSegment
+		var ok bool
+		var candidateErr error
+		if snapshot.AdapterChanged {
+			epoch, source, ok, candidateErr = m.findChangedAdapterCandidate(ctx, recording, playlist)
+		} else {
+			epoch, source, ok, candidateErr = m.findHandoverCandidateForArchive(ctx, recording, playlist)
+		}
 		if candidateErr != nil {
 			return adapterproto.MediaSource{}, nil, nil, ErrHandoverUnavailable
 		}
@@ -1135,6 +1246,9 @@ func (m *Manager) probeHandoverContinuation(ctx context.Context, snapshot Handov
 			return adapterproto.MediaSource{}, nil, nil, ErrHandoverUnavailable
 		}
 		if err = m.validate(ctx, source.URI); err != nil {
+			return adapterproto.MediaSource{}, nil, nil, ErrHandoverUnavailable
+		}
+		if snapshot.AdapterChanged && !m.verifyChangedAdapterBoundary(ctx, snapshot.RecordingID, recording, playlist, epoch, source, media) {
 			return adapterproto.MediaSource{}, nil, nil, ErrHandoverUnavailable
 		}
 		if !sourceDrained {
@@ -1375,6 +1489,9 @@ func releaseHandoverContinuation(candidate *handoverContinuationCandidate) {
 
 func releasePreparedHandover(prepared preparedHandover) {
 	releaseHandoverContinuation(prepared.continuation)
+	for _, receiver := range prepared.streams {
+		_ = receiver.Close()
+	}
 }
 
 // findHandoverCandidate mirrors observePlaylistAtGeneration's source-epoch
@@ -1532,7 +1649,7 @@ func (m *Manager) ActivatePreparedHandover(owner OwnershipToken) (result error) 
 		}
 		stage = "root_fingerprint"
 		fingerprint, fingerprintErr := handoverRootFingerprint(recording)
-		if fingerprintErr != nil || fingerprint != prepared.rootFingerprint || prepared.continuation == nil {
+		if fingerprintErr != nil || fingerprint != prepared.rootFingerprint || (prepared.continuation == nil && len(prepared.streams) == 0) {
 			if fingerprintErr != nil {
 				causeType = fmt.Sprintf("%T", fingerprintErr)
 			} else {
@@ -1553,6 +1670,10 @@ func (m *Manager) ActivatePreparedHandover(owner OwnershipToken) (result error) 
 				causeType = fmt.Sprintf("%T", metadataErr)
 				return ErrHandoverUnavailable
 			}
+		}
+		if len(prepared.streams) > 0 {
+			stage = "stream_boundary"
+			return m.verifyStreamBoundary(context.Background(), recording, prepared.snapshot)
 		}
 		entrySnapshot := &entry{recording: recording}
 		stage = "next_archive_ordinal"
@@ -1645,7 +1766,12 @@ func (m *Manager) ActivatePreparedHandover(owner OwnershipToken) (result error) 
 		adapterID: prepared.snapshot.AdapterID, resource: cloneResourceRef(prepared.snapshot.Resource), ownership: &ownerCopy,
 		handoverGate: make(chan struct{}, 1), handoverWake: make(chan struct{}, 1),
 		recoveryGate:      newArchiveRecoveryGate(),
-		handoverCandidate: prepared.continuation, handoverFirstCommitPending: true,
+		handoverCandidate: prepared.continuation, handoverFirstCommitPending: prepared.continuation != nil,
+		streamReceivers: prepared.streams, streamCursors: prepared.snapshot.Streams,
+		stopRequested: make(chan struct{}),
+	}
+	if len(prepared.streams) > 0 {
+		e.manifestCancel = cancel
 	}
 	e.handoverGate <- struct{}{}
 	m.mu.Lock()
@@ -1706,11 +1832,11 @@ func makeHandoverSnapshot(id string, owner OwnershipToken, adapterID string, med
 func validateHandoverSnapshot(snapshot HandoverSnapshot) (HandoverSnapshot, error) {
 	if !validOwnershipToken(snapshot.Owner) || snapshot.Owner.RecordingID != snapshot.RecordingID ||
 		strings.TrimSpace(snapshot.AdapterID) == "" || strings.ContainsAny(snapshot.AdapterID, "/\\") ||
-		adapterproto.ValidateResourceRef(snapshot.Resource) != nil || adapterproto.ValidateMediaSource(snapshot.Media, []string{"hls"}) != nil {
+		adapterproto.ValidateResourceRef(snapshot.Resource) != nil || adapterproto.ValidateMediaSource(snapshot.Media, []string{"hls", "stream", "packet_stream", "mpegts"}) != nil ||
+		(len(snapshot.Streams) != 0 && (snapshot.Media.Type == "hls" || len(snapshot.Streams) != 1+len(snapshot.Media.AdditionalStreams))) {
 		return HandoverSnapshot{}, ErrHandoverTargetInvalid
 	}
-	snapshot.Media = cloneMediaSource(snapshot.Media)
-	snapshot.Resource = cloneResourceRef(snapshot.Resource)
+	snapshot = cloneHandoverSnapshot(snapshot)
 	encoded, err := json.Marshal(snapshot)
 	if err != nil || len(encoded) > maxHandoverSnapshotBytes {
 		return HandoverSnapshot{}, ErrHandoverTargetInvalid
@@ -1719,13 +1845,14 @@ func validateHandoverSnapshot(snapshot HandoverSnapshot) (HandoverSnapshot, erro
 }
 
 func cloneHandoverSnapshot(snapshot HandoverSnapshot) HandoverSnapshot {
+	snapshot.Streams = maps.Clone(snapshot.Streams)
 	snapshot.Media = cloneMediaSource(snapshot.Media)
 	snapshot.Resource = cloneResourceRef(snapshot.Resource)
 	return snapshot
 }
 
 func sameHandoverSnapshot(a, b HandoverSnapshot) bool {
-	return a.RecordingID == b.RecordingID && a.Owner == b.Owner && a.AdapterID == b.AdapterID &&
+	return maps.Equal(a.Streams, b.Streams) && a.StreamCommitBy == b.StreamCommitBy && a.SourceRoot == b.SourceRoot && a.AdapterChanged == b.AdapterChanged && a.RecordingID == b.RecordingID && a.Owner == b.Owner && a.AdapterID == b.AdapterID &&
 		reflect.DeepEqual(a.Media, b.Media) && reflect.DeepEqual(a.Resource, b.Resource)
 }
 
@@ -2360,7 +2487,10 @@ func (m *Manager) Close(ctx context.Context) error {
 	}
 
 	m.mu.RLock()
-	entries := make([]*entry, 0, len(m.entries))
+	entries := make([]*entry, 0, len(m.entries)+len(m.streamInputs))
+	for e := range m.streamInputs {
+		entries = append(entries, e)
+	}
 	for _, e := range m.entries {
 		entries = append(entries, e)
 	}
@@ -2939,6 +3069,11 @@ func (m *Manager) updateWithinAuthorizedCommit(e *entry, fn func(*domain.Recordi
 
 func (m *Manager) run(ctx context.Context, e *entry, media adapterproto.MediaSource) {
 	defer func() {
+		if media.Type != "hls" {
+			m.mu.Lock()
+			delete(m.streamInputs, e)
+			m.mu.Unlock()
+		}
 		close(e.done)
 		e.mu.Lock()
 		terminal := !e.deleted && e.recording != nil && e.recording.State != domain.StateRecording

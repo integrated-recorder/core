@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
@@ -161,6 +162,13 @@ func (s *Store) Claim(recordingID, generationID, workerInstance string) (Owner, 
 // Transfer atomically replaces an exact current owner with the target owner
 // and increments the epoch by one. A stale caller cannot take ownership.
 func (s *Store) Transfer(expected Owner, targetGeneration, targetInstance string) (Owner, error) {
+	return s.TransferBefore(expected, targetGeneration, targetInstance, time.Time{})
+}
+
+// TransferBefore tests the source's optional cutoff deadline under the same
+// lock as WithCommit. A late Host cannot take a stream after its source has
+// confirmed that it still owns the writer and resumed reading.
+func (s *Store) TransferBefore(expected Owner, targetGeneration, targetInstance string, deadline time.Time) (Owner, error) {
 	if s == nil || !validOwnerIdentity(expected) || !validIdentity(targetGeneration) || !validIdentity(targetInstance) {
 		return Owner{}, ErrInvalidIdentity
 	}
@@ -170,7 +178,7 @@ func (s *Store) Transfer(expected Owner, targetGeneration, targetInstance string
 		if err != nil {
 			return err
 		}
-		if current != expected {
+		if current != expected || (!deadline.IsZero() && !time.Now().Before(deadline)) {
 			return ErrStaleOwner
 		}
 		if current.Epoch == ^uint64(0) {

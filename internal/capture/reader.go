@@ -33,6 +33,21 @@ type input struct {
 	kind domain.UnitKind
 }
 
+// ReadAhead is also the maximum distance a stream transport may have read
+// past a committed capture boundary. A successor can replay that prefix.
+const ReadAhead = 64 << 10
+
+// Remaining returns the original input *including* any unread packet header
+// or TS lookahead. Only the current reader's owner may call it, between Next
+// calls. Once it consumes from Remaining it must never call Next again.
+func Remaining(reader Reader) (io.Reader, bool) {
+	input, ok := reader.(*input)
+	if !ok || input.r.Size() > ReadAhead {
+		return nil, false
+	}
+	return input.r, true
+}
+
 // Open accepts byte readers, including pipes and packet-preserving bridges.
 // The returned size is an upper bound on one atomic persistence job.
 func Open(r io.Reader, kind domain.UnitKind, limit int64) (Reader, int64, error) {
@@ -49,7 +64,7 @@ func Open(r io.Reader, kind domain.UnitKind, limit int64) (Reader, int64, error)
 	default:
 		return nil, 0, errors.New("unsupported capture framing")
 	}
-	return &input{r: bufio.NewReaderSize(r, 64<<10), kind: kind}, limit, nil
+	return &input{r: bufio.NewReaderSize(r, ReadAhead), kind: kind}, limit, nil
 }
 
 func (s *input) Next(dst []byte) (Frame, error) {

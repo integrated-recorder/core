@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -45,9 +46,37 @@ func sourceUnitKind(media adapterproto.MediaSource) (domain.UnitKind, error) {
 
 func (m *Manager) runStreamWorker(ctx context.Context, e *entry, media adapterproto.MediaSource) {
 	start, stop := m.captureObservers(ctx, e)
-	start()
-	err := m.receiveStreams(ctx, e, media)
-	stop()
+	// A prepared target has a duplicate endpoint, but may not consume a
+	// single byte or publish an observer update before source detachment.
+	var err error
+	for _, receiver := range e.streamReceivers {
+		defer receiver.Close()
+	}
+	for _, receiver := range e.streamReceivers {
+		if err = receiver.AwaitCommit(ctx); err != nil {
+			break
+		}
+	}
+	e.mu.Lock()
+	if e.streamDiscarded {
+		e.mu.Unlock()
+		return
+	}
+	if err == nil {
+		e.stream = &streamCapture{ctx: ctx, start: start, stop: stop, tracks: 1 + len(media.AdditionalStreams)}
+	}
+	e.mu.Unlock()
+	if err == nil {
+		start()
+		err = m.receiveStreams(ctx, e, media)
+		e.mu.Lock()
+		detached := e.stream.detached
+		e.mu.Unlock()
+		if detached {
+			return
+		}
+		stop()
+	}
 	state := domain.StateCompleted
 	if errors.Is(err, errStorageCommit) {
 		m.fail(e, err)
@@ -106,6 +135,17 @@ func (m *Manager) receiveStreams(ctx context.Context, e *entry, media adapterpro
 // policy. The deadline applies per blocked network read, never to the entire
 // broadcast or to time spent waiting for storage backpressure.
 func (m *Manager) receiveStream(ctx context.Context, e *entry, trackID string, media adapterproto.MediaSource) error {
+	defer e.streamEnded()
+	inputCtx, cancelInput := context.WithCancel(ctx)
+	defer cancelInput()
+	if receiver := e.streamReceivers[trackID]; receiver != nil {
+		conn := receiver.Conn()
+		stop := context.AfterFunc(ctx, func() { interruptStreamRead(conn) })
+		defer stop()
+		cursor := e.streamCursors[trackID]
+		src := &streamReceiver{conn: conn, offset: cursor.Offset}
+		return m.captureStream(ctx, cancelInput, e, trackID, src, conn, cursor)
+	}
 	if media.StreamRef != "" {
 		opener, ok := m.resolver.(mediaStreamOpener)
 		if !ok {
@@ -114,14 +154,14 @@ func (m *Manager) receiveStream(ctx context.Context, e *entry, trackID string, m
 		e.mu.Lock()
 		id, resource := e.adapterID, cloneResourceRef(e.resource)
 		e.mu.Unlock()
-		reader, err := opener.OpenMediaStream(ctx, id, resource, media)
+		reader, err := opener.OpenMediaStream(inputCtx, id, resource, media)
 		if err != nil {
 			return newFetchError("adapter stream", 0, false, false)
 		}
 		defer reader.Close()
-		return m.captureStream(ctx, e, trackID, reader)
+		return m.captureStream(ctx, cancelInput, e, trackID, reader, nil, StreamBoundary{})
 	}
-	requestCtx, cancel := context.WithCancel(ctx)
+	requestCtx, cancel := context.WithCancel(inputCtx)
 	defer cancel()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, media.ManifestURL, nil)
 	if err != nil {
@@ -146,7 +186,7 @@ func (m *Manager) receiveStream(ctx context.Context, e *entry, trackID string, m
 	if resp.Uncompressed || hasNonIdentityContentEncoding(resp.Header) || resp.Header.Get("Content-Range") != "" || isManifestOrError(resp.Header.Get("Content-Type")) {
 		return newFetchError("stream response", 0, false, false)
 	}
-	return m.captureStream(ctx, e, trackID, idleStream{resp.Body, idle, cancel})
+	return m.captureStream(ctx, cancelInput, e, trackID, idleStream{resp.Body, idle, cancel}, nil, StreamBoundary{})
 }
 
 func isManifestOrError(contentType string) bool {
@@ -172,7 +212,7 @@ func (s idleStream) Read(p []byte) (int, error) {
 
 // captureStream consumes a single ordered input. A different transport can
 // feed the same writer without exposing a playlist or inventing timestamps.
-func (m *Manager) captureStream(ctx context.Context, e *entry, trackID string, src io.Reader) error {
+func (m *Manager) captureStream(ctx context.Context, cancelInput context.CancelFunc, e *entry, trackID string, src io.Reader, existing *net.UnixConn, cursor StreamBoundary) error {
 	e.mu.Lock()
 	id, kind, owner := e.recording.ID, e.recording.UnitKind, e.ownership
 	e.mu.Unlock()
@@ -180,8 +220,18 @@ func (m *Manager) captureStream(ctx context.Context, e *entry, trackID string, s
 	if err != nil {
 		return err
 	}
-	var offset, sequence, discontinuity uint64
+	offset, sequence, discontinuity := cursor.Offset, cursor.Sequence, cursor.Discontinuity
 	for {
+		if sequence > 0 {
+			if m.atStreamBoundary(ctx, cancelInput, e, trackID, reader, existing, StreamBoundary{
+				Sequence: sequence, Offset: offset, Discontinuity: discontinuity,
+			}) {
+				return nil
+			}
+			e.mu.Lock()
+			owner = e.ownership // A failed activation may have advanced the fence.
+			e.mu.Unlock()
+		}
 		var frame capture.Frame
 		payload, readErr := m.ingest.ReadUnit(ctx, id, limit, func(dst []byte) (int, error) {
 			var err error

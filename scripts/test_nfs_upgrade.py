@@ -15,7 +15,7 @@ from unittest import mock
 
 import install
 import test_storage_provider_linux_acceptance as fixtures
-from ci_signed_nfs import SHA023, SHA024, SHA025, upgrade_pair
+from ci_signed_nfs import SHA023, SHA024, SHA025, SHA026, upgrade_pair
 
 
 BASELINE = "fe54ae6d25c1c1b117930a0cc86965cb75a8d3ee"
@@ -24,6 +24,8 @@ BASELINE = "fe54ae6d25c1c1b117930a0cc86965cb75a8d3ee"
 class SignedUpgradePair(unittest.TestCase):
     def test_release_and_rehearsal_pairs(self):
         candidate = "a" * 40
+        self.assertEqual(upgrade_pair("refs/tags/v0.2.7", candidate),
+                         ("0.2.6", SHA026, "0.2.7", candidate))
         self.assertEqual(upgrade_pair("refs/tags/v0.2.6", candidate),
                          ("0.2.5", SHA025, "0.2.6", candidate))
         self.assertEqual(upgrade_pair("refs/tags/v0.2.5", candidate),

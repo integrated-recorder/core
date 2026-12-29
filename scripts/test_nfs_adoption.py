@@ -205,10 +205,11 @@ class Adoption(unittest.TestCase):
                 os.environ.get("RUNNER_OS") == "Linux" and
                 os.environ.get("GITHUB_REPOSITORY") == "integrated-recorder/core" and
                 os.environ.get("GITHUB_REF") in ("refs/heads/feat/v0.2-nfs-adoption", "refs/heads/feat/v0.2-m0-foundation",
-                                                "refs/heads/main", "refs/tags/v0.2.6"),
+                                                "refs/heads/feat/seamless-recording-updates",
+                                                "refs/heads/main", "refs/tags/v0.2.7"),
                 "requires disposable Linux acceptance workflow")
         # Both the candidate and published installer must upgrade the preceding stable Host.
-        prior, prior_sha = "v0.2.5", "e52fe6185ece0ea7dad6de62e7020f20454296d7"
+        prior, prior_sha = "v0.2.6", "97b3e92c081fc5d140f5c867a1733abc79418925"
         sha = os.environ["GITHUB_SHA"]
         require(re.fullmatch(r"[0-9a-f]{40}", sha), "invalid candidate SHA")
         root = Path(os.environ["IR_NFS_ADOPTION_ROOT"])
@@ -282,19 +283,24 @@ class Adoption(unittest.TestCase):
                 print(f"Official Core {prior} archive on Docker NFSv3 volume, hashed files", len(original_hashes), flush=True)
                 image = "ir-nfs-adoption:" + sha
                 published = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
-                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.6")
+                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.7")
                 if published:
                     # After publication require real release resolution and the
                     # installer-produced image. Never fall back to a local tag.
                     fixtures.docker(["network", "disconnect", network, baseline])
                     install.install(install.cli_parser().parse_args([
-                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.6",
+                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.7",
                     ]))
                     current = install.load_metadata(app / "deployment.json")
-                    require(current["release"]["tag"] == "v0.2.6" and current["release"]["commit"] == sha
+                    require(current["release"]["tag"] == "v0.2.7" and current["release"]["commit"] == sha
                             and current["release"]["manifest_identity_checked"] is True
                             and current["recordings_volume"] == nfs_volume and current["state_volume"] == state_volume
-                            and not (app / "deployment.pending.json").exists(), "published upgrade identity")
+                            and not (app / "deployment.pending.json").exists()
+                            and not current.get("install_commit_id")
+                            and not current.get("bundle_upgrade_from")
+                            and not current.get("upgrade_bundled_local"), "published upgrade identity")
+                    require("IR_INSTALL_COMMIT_ID" not in (app / "compose.yaml").read_text(),
+                            "installer receipt was not removed from committed Compose")
                     live = fixtures.compose_container(app)
                     details = json.loads(fixtures.docker(["inspect", live]).stdout)[0]
                     image = details["Image"]
@@ -306,7 +312,7 @@ class Adoption(unittest.TestCase):
                     require(hashes(archive) == original_hashes, "published upgrade changed archive bytes")
                     verify_capture(port, viewer, captures[0])
                     fixtures.check_upgrade_vod(self, port, viewer)
-                    print(f"Official {prior} to published v0.2.6 installer PASS", sha, image, flush=True)
+                    print(f"Official {prior} to published v0.2.7 installer PASS", sha, image, flush=True)
                 # Use loopback in this disposable VM so the direct provider
                 # can reach the same kernel server without exposing it.
                 install.run(install.compose_command(app / "compose.yaml", "stop", "archiver"))
@@ -335,7 +341,7 @@ class Adoption(unittest.TestCase):
                     wait_ready(port)
                     env[:] = [v for v in env if not v.startswith(("IR_IMAGE_BUNDLE_UPGRADE_", "IR_UPGRADE_BUNDLED_"))]
                     host = api(port, owner, "/api/runtime/update")["host"]
-                    require(host["version"] == "0.2.6" and host["commit"] == sha, "candidate identity")
+                    require(host["version"] == "0.2.7" and host["commit"] == sha, "candidate identity")
                     fixtures.docker(["exec", container, "sh", "-ec",
                         "grep ' /data/recordings ' /proc/self/mountinfo | grep ' - nfs ' | grep 'vers=3'"])
 
@@ -378,13 +384,13 @@ class Adoption(unittest.TestCase):
                 # the Host to reconcile its new bundled source before recording.
                 for _ in range(90):
                     adapters = api(port, owner, "/api/adapters")
-                    if any(d.get("id") == "hls" and d.get("version") == "0.2.6" and
+                    if any(d.get("id") == "hls" and d.get("version") == "0.2.7" and
                            {"hls", "stream", "packet_stream", "mpegts"}.issubset(d.get("media_types", []))
                            for d in (entry.get("descriptor") or {} for entry in adapters)):
                         break
                     time.sleep(1)
                 else:
-                    raise AssertionError("bundled direct source did not advance to 0.2.6")
+                    raise AssertionError("bundled direct source did not advance to 0.2.7")
                 plugins = api(port, owner, "/api/runtime/plugins/refresh", "POST", {})
                 nfs = next((p for p in plugins["plugins"] if p["id"] == "nfs"), None)
                 require(nfs and nfs["type"] == "storage" and nfs["available_version"] == "0.1.0",

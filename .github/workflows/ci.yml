@@ -173,6 +173,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts -p 'test_install.py'
           python3 scripts/test_pack_dev_update.py
+          /usr/bin/python3 scripts/test_nfs_upgrade.py SignedUpgradePair
       - name: Upgrade acceptance assertion tests
         run: python3 scripts/test_storage_provider_linux_acceptance.py UpgradeSettingsTests UpgradeCredentialTests DiagnosticStartupClassificationTests
       - name: Local writer dependency boundaries

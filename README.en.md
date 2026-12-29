@@ -5,7 +5,7 @@
 Integrated Recorder Core is the runtime that preserves original live-stream media segments and broadcast metadata, then serves browser playback.
 
 > [!NOTE]
-> [v0.2.6 release notes](docs/RELEASE_NOTES_v0.2.6.md) · [Latest stable release](https://github.com/integrated-recorder/core/releases/latest)
+> [v0.2.7 release notes](docs/RELEASE_NOTES_v0.2.7.md) · [Latest stable release](https://github.com/integrated-recorder/core/releases/latest)
 > For the official NFSv3 plugin and existing archive handoff, see the [v0.2.3 Host upgrade guide](docs/RELEASE_NOTES_v0.2.3.md).
 > Install or update CHZZK separately under **Plugins → Refresh Registry → CHZZK**.
 
@@ -27,7 +27,9 @@ cd core
 
 For a remote server, run `ssh -N -L 18080:127.0.0.1:8080 user@server` on the browser computer, then open `http://127.0.0.1:18080/setup`. Replace 8080 with the port printed by the installer. Keep the setup port off the public internet.
 
-The installer selects an official GitHub release, resolves its published tag to an exact commit SHA, and builds the image from that tag's source. It prints a notice when it selects a prerelease because no stable release is available. Pin a version with `--version v0.2.6`. An existing install keeps its recorded version unless you explicitly pass `--upgrade`.
+The installer selects an official GitHub release, resolves its published tag to an exact commit SHA, and builds the image from that tag's source. It prints a notice when it selects a prerelease because no stable release is available. Select an image with `--version v0.2.7`. Pass `--upgrade` to replace an installed image.
+
+**Coming from v0.2.6?** [Upgrade the Docker image once](docs/RELEASE_NOTES_v0.2.7.md) between recordings to install the new Runtime Host. Official installs then check for newer signed stable applications about every 15 minutes. Compatible recordings move at media boundaries. Set `IR_APPLICATION_AUTO_UPDATE=0` when running the installer to disable automatic application updates.
 
 Application state, credentials, Runtime Host state, and plugin/generation metadata live in a dedicated Docker volume mounted at `/data`. Only the recording archive is bind-mounted from the requested host directory to `/data/recordings`. The application runs as container UID:GID `10001:10001`; the installer checks real file creation, read, rename, and deletion as that identity. It uses host port `8080` when free, otherwise selects and reports another loopback port. The default bind is `127.0.0.1`; LAN access requires an explicit `--bind 0.0.0.0` or a specific host interface address.
 
@@ -35,7 +37,7 @@ Open the browser URL printed by the installer and enter the first Owner login an
 
 The default install is loopback HTTP. LAN access is an explicit choice with `--bind 0.0.0.0`; configure a firewall, and create the first Owner before allowing other LAN users to connect. After Owner setup, enable HTTPS in **System → HTTPS access**. Runtime Host directly serves Go TLS; no proxy container is added. A self-signed certificate is generated with the supplied real hostname/IP and detected interface IPs in its SAN. Browsers will warn until that certificate is trusted. For a public-domain certificate, enter one domain and select automatic ACME issuance; DNS must point here, and external TCP 443 must reach the host. Rerun the installer with `--https-port 443` to publish the TLS-ALPN validation port. Runtime Host obtains it on the first HTTPS connection and renews it directly. HTTP-to-HTTPS redirection waits for the certificate to be ready; keep external access restricted until issuance succeeds. To use a private CA, first enable self-signed HTTPS, reconnect over HTTPS, then upload the matching PEM certificate chain and private key; clients must trust that CA. Private-key uploads are never sent over cleartext HTTP. Self-signed certificates renew automatically at startup within 30 days of expiry and can be rotated from the UI; uploaded certificates can be replaced by uploading a renewed pair. Set the HTTP-to-HTTPS redirect in the UI. Host ports are selectable during install with `--port` and `--https-port`; rerunning the installer changes port mappings without selecting a different application release.
 
-The installer prints the exact Compose project/file prefix and selected port. Add `logs -f archiver`, `stop`, `start`, or `restart` to that prefix. Check the running version/channel at `/api/setup/status` on the printed loopback URL. Back up both the `/data` named volume and the selected recordings directory. A normal rerun keeps the pinned release; use `--upgrade` to select an upgrade. Correct permission failures only on the dedicated archive directory, and do not delete a detected existing state volume to bypass an installation check.
+The installer prints the exact Compose project/file prefix and selected port. Add `logs -f archiver`, `stop`, `start`, or `restart` to that prefix. Check the running version/channel at `/api/setup/status` on the printed loopback URL. Back up both the `/data` named volume and the selected recordings directory. The running application can advance beyond the installed image version. Correct permission failures only on the dedicated archive directory, and do not delete a detected existing state volume to bypass an installation check.
 
 See the [deployment guide](docs/DEPLOYMENT.md) for operations, backups/upgrades, NFS permissions, and recovery. The Korean guide is [here](docs/DEPLOYMENT.ko.md).
 

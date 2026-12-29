@@ -289,6 +289,15 @@ release feed, and signing key are fixtures.
   transition, installer acknowledgment and a later automatic update across
   a restart. This test launches processes directly. It does not exercise
   a Docker daemon, a live Registry or an NFS mount.
+- The NFS adoption workflow runs the candidate Docker image against an
+  isolated Linux NFSv3 export. `scripts/ci_live_nfs.py` serves advancing H.264
+  HLS and an unseekable byte stream together, first on a Docker named volume
+  and then through the official NFS provider. It exposes signed successor
+  fixtures built from the candidate with a per-run key. Each pass checks
+  the Host process, both ownership epochs, media order and bytes, one
+  upstream connection for the byte stream, and playback after restart.
+  Neither fixture is published. The separate release gate uses the real
+  signed assets for the previous Host's browser update.
 - `TestProductionHandoverHostCrashRecoveryE2E` SIGKILLs and restarts the real
   Host across prepare, source admission/drain, owner CAS, target activation,
   target first commit, source retirement, and lease transfer boundaries. The

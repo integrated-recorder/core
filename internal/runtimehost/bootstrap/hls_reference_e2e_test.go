@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -42,6 +43,10 @@ func TestProductionBundledHLSReferenceRecordingE2E(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { makeRuntimeE2ETreeWritable(dataDir) })
+	sdkBinary := os.Getenv("IR_EXTERNAL_STREAM_ADAPTER_BINARY")
+	if sdkBinary != "" {
+		atomicInstallAdapter(t, operatorAdapterDir, "integrated-recorder-adapter-example-memory-stream", sdkBinary)
+	}
 
 	listenAddr := reserveRuntimeAddress(t)
 	command := exec.Command(artifacts.hostA)
@@ -52,6 +57,11 @@ func TestProductionBundledHLSReferenceRecordingE2E(t *testing.T) {
 		"IR_STORAGE_LOCAL_PLUGIN=" + artifacts.storageLocalBinary,
 		"AUTH_DISABLED=1",
 	})
+	if sdkBinary != "" {
+		// The isolated cross-repository fixture is operator-supplied. Leave
+		// default plugin admission unchanged for the normal bundled test.
+		command.Env = append(command.Env, "IR_ALLOW_OPERATOR_PLUGINS=1")
+	}
 	process := &runtimeHostProcess{command: command, done: make(chan struct{})}
 	command.Stdout, command.Stderr = &process.output, &process.output
 	if err := command.Start(); err != nil {
@@ -111,12 +121,14 @@ func TestProductionBundledHLSReferenceRecordingE2E(t *testing.T) {
 	if err != nil || code != http.StatusOK {
 		t.Fatalf("GET /api/adapters returned code=%d err=%v; host output: %s", code, err, process.output.String())
 	}
-	foundHLS, foundOwncast := false, false
+	foundHLS, foundOwncast, foundSDK := false, false, false
 	for _, adapter := range adapters {
 		if adapter.Descriptor == nil {
 			continue
 		}
 		switch adapter.Descriptor.ID {
+		case "example-memory-stream":
+			foundSDK = true
 		case "hls":
 			foundHLS = true
 			if adapter.Trust == nil || adapter.Trust.Provenance != "bundled" || adapter.Trust.Authority != "core_release" || adapter.Trust.Publisher != "first_party" || !adapter.Trust.Reviewed {
@@ -128,6 +140,15 @@ func TestProductionBundledHLSReferenceRecordingE2E(t *testing.T) {
 	}
 	if !foundHLS || foundOwncast {
 		t.Fatalf("adapter projection must include bundled HLS and omit Owncast: hls=%t owncast=%t adapters=%+v", foundHLS, foundOwncast, adapters)
+	}
+	if sdkBinary != "" && !foundSDK {
+		names := []string{}
+		for _, entry := range adapters {
+			if entry.Descriptor != nil {
+				names = append(names, entry.Descriptor.ID)
+			}
+		}
+		t.Fatalf("external SDK producer missing from activated set %v", names)
 	}
 
 	snapshot := readRuntimeGenerationSnapshot(t, dataDir)
@@ -201,6 +222,49 @@ func TestProductionBundledHLSReferenceRecordingE2E(t *testing.T) {
 		if statusCode != http.StatusOK || string(payload) != want {
 			t.Fatalf("VOD segment read at index %d (sequence %d) differs from original source bytes: status=%d got=%q want=%q", index, sequence, statusCode, payload, want)
 		}
+	}
+
+	// The same installed bundle must also accept original bytes without
+	// manufacturing a manifest or requiring a second recording engine.
+	checkOriginal := func(t *testing.T, adapter string, input map[string]string, kind domain.UnitKind, want []byte) {
+		t.Helper()
+		created := createRuntimeRecordingWithAdapter(t, client, baseURL, adapter, "Continuous original", input)
+		waitRuntimeRecordingState(t, client, baseURL, created.ID, domain.StateCompleted, 20*time.Second)
+		stored := getRecording(t, dataDir, client, baseURL, created.ID)
+		if stored.UnitKind != kind || stored.Tracks["main"] == nil || stored.Tracks["main"].PayloadBytes != uint64(len(want)) {
+			t.Fatalf("stored %q kind=%q, want %q and %d bytes", adapter, stored.UnitKind, kind, len(want))
+		}
+		path := "/api/recordings/" + created.ID
+		got, status := getRuntimeBody(t, client, baseURL, path+"/original")
+		if status != http.StatusOK || !bytes.Equal(got, want) {
+			t.Fatalf("production download status=%d bytes=%d, want %d", status, len(got), len(want))
+		}
+		if _, status := getRuntimeBody(t, client, baseURL, path+"/play/master.m3u8"); status != http.StatusConflict {
+			t.Fatalf("unexpected raw playback response %d", status)
+		}
+	}
+	for _, sample := range []struct {
+		format string
+		kind   domain.UnitKind
+		data   []byte
+	}{
+		{"stream", domain.UnitBytes, bytes.Repeat([]byte{0, 1, 0x47, 0xff, 0x80}, 250003)},
+		{"packet_stream", domain.UnitPackets, bytes.Repeat([]byte{0, 2, 0x80, 0xff, 0, 0}, 50000)},
+	} {
+		t.Run(sample.format, func(t *testing.T) {
+			path := "/e2e/media/" + sample.format
+			fixture.server.Config.Handler.(*http.ServeMux).HandleFunc("GET "+path, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.(http.Flusher).Flush()
+				_, _ = w.Write(sample.data)
+			})
+			checkOriginal(t, "hls", map[string]string{"manifest_url": fixture.server.URL + path, "format": sample.format}, sample.kind, sample.data)
+		})
+	}
+	if sdkBinary != "" {
+		t.Run("external SDK producer", func(t *testing.T) {
+			checkOriginal(t, "example-memory-stream", map[string]string{}, domain.UnitBytes, []byte("Integrated Recorder SDK stream fixture\n"))
+		})
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -22,11 +23,23 @@ func TestDescribeIsBundledHLSResolveAdapter(t *testing.T) {
 	if len(descriptor.Capabilities) != 1 || descriptor.Capabilities[0] != adapterproto.CapabilityResolve {
 		t.Fatalf("capabilities = %#v", descriptor.Capabilities)
 	}
-	if len(descriptor.InputSchema.Fields) != 1 || descriptor.InputSchema.Fields[0].Key != "manifest_url" || !descriptor.InputSchema.Fields[0].Required {
+	if len(descriptor.InputSchema.Fields) != 2 || descriptor.InputSchema.Fields[0].Key != "manifest_url" || !descriptor.InputSchema.Fields[0].Required {
 		t.Fatalf("input schema = %#v", descriptor.InputSchema)
 	}
-	if len(descriptor.ConfigurationSchema.Fields) != 0 || len(descriptor.ResourceTypes) != 0 || len(descriptor.MediaTypes) != 1 || descriptor.MediaTypes[0] != "hls" {
+	format := descriptor.InputSchema.Fields[1]
+	if format.Key != "format" || format.Control != "select" || format.Required || string(format.Default) != `"hls"` {
+		t.Fatalf("format schema = %#v", format)
+	}
+	if len(descriptor.ConfigurationSchema.Fields) != 0 || len(descriptor.ResourceTypes) != 0 || !reflect.DeepEqual(descriptor.MediaTypes, []string{"hls", "stream", "mpegts", "packet_stream"}) {
 		t.Fatalf("descriptor declares unsupported surfaces: %#v", descriptor)
+	}
+	if len(format.Options) != len(descriptor.MediaTypes) {
+		t.Fatalf("format options = %#v", format.Options)
+	}
+	for i, option := range format.Options {
+		if option.Value != descriptor.MediaTypes[i] {
+			t.Fatalf("format option = %#v", option)
+		}
 	}
 	encoded, err := json.Marshal(descriptor)
 	if err != nil {
@@ -35,6 +48,34 @@ func TestDescribeIsBundledHLSResolveAdapter(t *testing.T) {
 	for _, selfClaim := range []string{"trust", "provenance", "publisher", "registry_authority", "reviewed"} {
 		if bytes.Contains(encoded, []byte(selfClaim)) {
 			t.Fatalf("descriptor self-claims %q: %s", selfClaim, encoded)
+		}
+	}
+}
+
+func TestResolveExplicitFormats(t *testing.T) {
+	for _, format := range []string{"hls", "stream", "mpegts", "packet_stream"} {
+		t.Run(format, func(t *testing.T) {
+			input, err := json.Marshal(map[string]string{"manifest_url": "https://media.example/live?token=a%2Fb#fragment", "format": format})
+			if err != nil {
+				t.Fatal(err)
+			}
+			media, err := Resolve(input)
+			if err != nil || media.Type != format || media.ManifestURL != "https://media.example/live?token=a%2Fb" || len(media.Headers) != 0 {
+				t.Fatalf("Resolve = %#v, %v", media, err)
+			}
+		})
+	}
+	for _, input := range []string{
+		`{"manifest_url":"https://media.example/live","format":""}`,
+		`{"manifest_url":"https://media.example/live","format":"unknown"}`,
+		`{"manifest_url":"https://media.example/live","format":null}`,
+		`{"manifest_url":"https://media.example/live","format":12}`,
+		`{"manifest_url":"https://media.example/live","format":{}}`,
+		`{"manifest_url":"file:///tmp/stream","format":"stream"}`,
+		`{"manifest_url":"https://user:secret@media.example/live","format":"mpegts"}`,
+	} {
+		if media, err := Resolve(json.RawMessage(input)); err == nil {
+			t.Errorf("Resolve(%s) unexpectedly returned %#v", input, media)
 		}
 	}
 }
@@ -190,5 +231,45 @@ func TestServeInvalidInputReturnsSafeErrorAndContinues(t *testing.T) {
 	second, err := adapterproto.ReadResponse(reader)
 	if err != nil || second.ID != "good-2" || second.Error != nil {
 		t.Fatalf("subsequent resolve response = %#v, err %v", second, err)
+	}
+}
+
+func TestServeResolvesDeclaredFormats(t *testing.T) {
+	var input bytes.Buffer
+	formats := []string{"hls", "stream", "mpegts", "packet_stream", "invalid"}
+	for _, format := range formats {
+		params, err := json.Marshal(map[string]any{"input": map[string]string{
+			"manifest_url": "https://media.example/live?signature=private#fragment",
+			"format":       format,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapterproto.WriteRequest(&input, adapterproto.Request{
+			ProtocolVersion: adapterproto.Version, ID: format, Method: adapterproto.MethodResolve, Params: params,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var output bytes.Buffer
+	if err := Serve(&input, &output); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(&output)
+	for _, format := range formats {
+		response, err := adapterproto.ReadResponse(reader)
+		if err != nil || response.ID != format {
+			t.Fatalf("response for %s = %#v, %v", format, response, err)
+		}
+		if format == "invalid" {
+			if response.Error == nil || response.Error.Code != "invalid_input" || bytes.Contains([]byte(response.Error.Message), []byte("private")) {
+				t.Fatalf("invalid response = %#v", response)
+			}
+			continue
+		}
+		var media adapterproto.MediaSource
+		if response.Error != nil || json.Unmarshal(response.Result, &media) != nil || media.Type != format || media.ManifestURL != "https://media.example/live?signature=private" {
+			t.Fatalf("response for %s = %#v", format, response)
+		}
 	}
 }

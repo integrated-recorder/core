@@ -156,6 +156,7 @@ export const recordingsAPI = {
   createReplicaOffer: (id: string, body: { owner_subject_id: string; grant_hash: string; key_epoch: number; data_key?: string; key_envelope?: import('@/identity/cryptoarchive').KeyEnvelope; lease_id: string; provider_node_id: string }) => postArchiveKey<{ manifest?: ReplicaManifest; lease: import('@/types/api').ReplicaLeaseSummary; reused?: boolean }>(`/api/recordings/${encodeURIComponent(id)}/replicas/offers`, body),
   events: (id: string) => api<{ items: RecordingEvent[] }>(`/api/recordings/${encodeURIComponent(id)}/events`),
   timedEvents: (id: string, query: { limit?: number; cursor?: string; after?: number; tail?: 1; type?: string; from_ms?: number; to_ms?: number } = {}) => api<TimedEventPage>(`/api/recordings/${encodeURIComponent(id)}/timed-events${queryString(query)}`),
+  original: (id: string) => `/api/recordings/${encodeURIComponent(id)}/original`,
   timedEventsExport: (id: string) => `/api/recordings/${encodeURIComponent(id)}/timed-events/export`,
   metadata: (id: string) => api<RecordingMetadata>(`/api/recordings/${encodeURIComponent(id)}/metadata`),
   previews: (id: string, query: PreviewQuery) => api<PreviewFramesResponse>(`/api/recordings/${encodeURIComponent(id)}/previews${queryString(query)}`),

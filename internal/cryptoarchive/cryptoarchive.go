@@ -187,6 +187,8 @@ type objectBinding struct {
 }
 
 type wireCoordinate struct {
+	UnitKind              string `json:"unit_kind,omitempty"`
+	StreamOffset          string `json:"stream_offset,omitempty"`
 	SessionID             string `json:"session_id"`
 	TrackID               string `json:"track_id"`
 	SourceEpoch           string `json:"source_epoch"`
@@ -427,6 +429,10 @@ func normalizeObjectDescriptor(input ObjectDescriptor) (ObjectDescriptor, object
 		ObjectType: input.ObjectType, PlaintextSize: strconv.FormatInt(input.PlaintextSize, 10),
 		PlaintextSHA256: input.PlaintextSHA256, FormatVersion: strconv.Itoa(FormatVersion),
 		KeyEpoch: strconv.FormatUint(input.KeyEpoch, 10),
+	}
+	if coordinate.UnitKind != "" {
+		binding.Coordinate.UnitKind = string(coordinate.UnitKind)
+		binding.Coordinate.StreamOffset = strconv.FormatUint(coordinate.StreamOffset, 10)
 	}
 	expectedHash, _ := hex.DecodeString(strings.TrimPrefix(input.PlaintextSHA256, "sha256:"))
 	return input, binding, expectedHash, nil

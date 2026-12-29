@@ -1,5 +1,5 @@
-// Package hls implements the bundled, generic HLS manifest source adapter.
-// It validates and returns direct manifest URLs; media acquisition remains
+// Package hls implements the bundled, generic direct source adapter.
+// It validates and returns direct source URLs; media acquisition remains
 // owned by the Core.
 package hls
 
@@ -33,21 +33,36 @@ func Describe() adapterproto.Descriptor {
 		InputSchema: adapterproto.Schema{Fields: []adapterproto.Field{{
 			Key:      "manifest_url",
 			Control:  "text",
-			Label:    "HLS manifest URL",
+			Label:    "Source URL",
 			Required: true,
 			Constraints: &adapterproto.Constraints{
 				MaxLength: intPointer(MaxManifestURLBytes),
 			},
+		}, {
+			Key:     "format",
+			Control: "select",
+			Label:   "Source format",
+			Default: json.RawMessage(`"hls"`),
+			Options: []adapterproto.Option{
+				{Value: "hls", Label: "HLS manifest"},
+				{Value: "stream", Label: "Continuous byte stream"},
+				{Value: "mpegts", Label: "Continuous MPEG-TS"},
+				{Value: "packet_stream", Label: "Length-prefixed packet stream"},
+			},
 		}}},
 		ConfigurationSchema: adapterproto.Schema{Fields: []adapterproto.Field{}},
 		ResourceTypes:       []adapterproto.ResourceType{},
-		MediaTypes:          []string{"hls"},
+		MediaTypes:          mediaTypes(),
 	}
+}
+
+func mediaTypes() []string {
+	return []string{"hls", "stream", "mpegts", "packet_stream"}
 }
 
 func intPointer(value int) *int { return &value }
 
-// Resolve accepts a direct HTTP(S) manifest URL without performing network
+// Resolve accepts a direct HTTP(S) source URL without performing network
 // access. Query parameters are preserved and fragments are removed because
 // they are not sent in HTTP requests.
 func Resolve(input json.RawMessage) (adapterproto.MediaSource, error) {
@@ -59,7 +74,9 @@ func Resolve(input json.RawMessage) (adapterproto.MediaSource, error) {
 	}
 	var values struct {
 		ManifestURL string `json:"manifest_url"`
+		Format      string `json:"format"`
 	}
+	values.Format = "hls"
 	if err := json.Unmarshal(input, &values); err != nil {
 		return adapterproto.MediaSource{}, errors.New("manifest URL input is invalid")
 	}
@@ -87,8 +104,8 @@ func Resolve(input json.RawMessage) (adapterproto.MediaSource, error) {
 	if len(manifestURL) > MaxManifestURLBytes {
 		return adapterproto.MediaSource{}, errors.New("manifest URL is too long")
 	}
-	media := adapterproto.MediaSource{Type: "hls", ManifestURL: manifestURL}
-	if err := adapterproto.ValidateMediaSource(media, []string{"hls"}); err != nil {
+	media := adapterproto.MediaSource{Type: values.Format, ManifestURL: manifestURL}
+	if err := adapterproto.ValidateMediaSource(media, mediaTypes()); err != nil {
 		return adapterproto.MediaSource{}, errors.New("manifest URL is invalid")
 	}
 	return media, nil

@@ -54,7 +54,7 @@ Core는 Runtime Host, Recorder Engine, Control Plane, Web UI/API와 canonical ar
 
 ## Bundled components
 
-- **source.hls** — 특정 플랫폼에 종속되지 않는 generic direct HLS Source Plugin.
+- **source.hls** — HLS와 연속 바이트, MPEG-TS, 길이 접두사가 있는 패킷을 직접 입력받는 [범용 소스](docs/MEDIA_ARCHIVE.md)입니다. 기존 HLS 설정은 그대로 사용합니다.
 - **storage.local** — Storage Provider Protocol v1을 사용하는 reference Storage Plugin.
 
 Owncast는 first-party Source Plugin이지만 Core나 Docker image에 bundled되지 않습니다. 공식 Plugin Registry를 통해 v0.2.0으로 배포됩니다. 현재 plugin executable은 native code이며 sandbox가 없습니다. 상세한 admission provenance와 한계는 [Plugin Trust Model](docs/PLUGIN_TRUST_MODEL.md)을 참고하세요.

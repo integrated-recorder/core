@@ -22,7 +22,7 @@ import (
 )
 
 func primaryTrack(recording *domain.Recording) *domain.Track {
-	if recording == nil || len(recording.Tracks) == 0 {
+	if !supportsRecording(recording) || len(recording.Tracks) == 0 {
 		return nil
 	}
 	if track := recording.Tracks["main"]; track != nil && track.ID != "" {
@@ -36,6 +36,11 @@ func primaryTrack(recording *domain.Recording) *domain.Track {
 		}
 	}
 	return nil
+}
+
+// Only timed, playable units can be decoded as preview segments.
+func supportsRecording(recording *domain.Recording) bool {
+	return recording != nil && recording.UnitKind.HLSPlayable()
 }
 
 // orderedSegments returns a read-only view. Most snapshots are already in

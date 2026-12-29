@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/integrated-recorder/core/internal/archiveindex"
+	"github.com/integrated-recorder/core/internal/domain"
 )
 
 type objectTestVector struct {
@@ -28,12 +29,14 @@ type objectTestVector struct {
 	Descriptor       struct {
 		ArchiveID  string `json:"archive_id"`
 		Coordinate struct {
-			SessionID             string `json:"session_id"`
-			TrackID               string `json:"track_id"`
-			SourceEpoch           string `json:"source_epoch"`
-			DiscontinuitySequence string `json:"discontinuity_sequence"`
-			Sequence              string `json:"sequence"`
-			Kind                  string `json:"kind"`
+			UnitKind              domain.UnitKind `json:"unit_kind,omitempty"`
+			StreamOffset          string          `json:"stream_offset,omitempty"`
+			SessionID             string          `json:"session_id"`
+			TrackID               string          `json:"track_id"`
+			SourceEpoch           string          `json:"source_epoch"`
+			DiscontinuitySequence string          `json:"discontinuity_sequence"`
+			Sequence              string          `json:"sequence"`
+			Kind                  string          `json:"kind"`
 		} `json:"coordinate"`
 		ObjectType       string `json:"object_type"`
 		PlaintextSize    int64  `json:"plaintext_size"`
@@ -45,7 +48,13 @@ type objectTestVector struct {
 }
 
 func TestSharedObjectTestVector(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "protocol", "cryptoarchive-v1", "object-test-vector.json"))
+	for _, name := range []string{"object-test-vector.json", "stream-object-test-vector.json"} {
+		t.Run(name, func(t *testing.T) { checkSharedObjectVector(t, name) })
+	}
+}
+
+func checkSharedObjectVector(t *testing.T, name string) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "protocol", "cryptoarchive-v1", name))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +106,19 @@ func TestSharedObjectTestVector(t *testing.T) {
 	}
 	if coordinate.Kind != archiveindex.ObjectMedia {
 		t.Fatal("shared vector object kind mismatch")
+	}
+	if coordinate.UnitKind != domain.UnitSegment {
+		for _, mutate := range []func(*archiveindex.Coordinate){
+			func(c *archiveindex.Coordinate) { c.StreamOffset++ },
+			func(c *archiveindex.Coordinate) { c.UnitKind = domain.UnitPackets },
+		} {
+			other := descriptor
+			mutate(&other.Coordinate)
+			restored.Reset()
+			if err := DecryptObject(context.Background(), dek, other, bytes.NewReader(ciphertext), &restored); err == nil || restored.Len() != 0 {
+				t.Fatal("stream framing or byte offset not authenticated")
+			}
+		}
 	}
 }
 
@@ -198,6 +220,7 @@ func TestSharedBrowserObjectVector(t *testing.T) {
 }
 
 func vectorDescriptor(vector objectTestVector) ObjectDescriptor {
+	offset, _ := strconv.ParseUint(vector.Descriptor.Coordinate.StreamOffset, 10, 64)
 	sourceEpoch, _ := strconv.ParseUint(vector.Descriptor.Coordinate.SourceEpoch, 10, 64)
 	discontinuity, _ := strconv.ParseUint(vector.Descriptor.Coordinate.DiscontinuitySequence, 10, 64)
 	sequence, _ := strconv.ParseUint(vector.Descriptor.Coordinate.Sequence, 10, 64)
@@ -205,6 +228,7 @@ func vectorDescriptor(vector objectTestVector) ObjectDescriptor {
 	return ObjectDescriptor{
 		ArchiveID: vector.Descriptor.ArchiveID,
 		Coordinate: archiveindex.Coordinate{
+			UnitKind: vector.Descriptor.Coordinate.UnitKind, StreamOffset: offset,
 			SessionID: vector.Descriptor.Coordinate.SessionID, TrackID: vector.Descriptor.Coordinate.TrackID,
 			SourceEpoch: sourceEpoch, DiscontinuitySequence: discontinuity, Sequence: sequence,
 			Kind: archiveindex.ObjectKind(vector.Descriptor.Coordinate.Kind),

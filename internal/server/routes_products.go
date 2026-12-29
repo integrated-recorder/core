@@ -632,7 +632,7 @@ func (s *Server) recordingQueryBaseItem(ctx context.Context, recording *domain.R
 		return recordquery.Item{}, err
 	}
 	item := recordquery.Item{
-		ID: recording.ID, Title: recordingDisplayTitle(recording, nil), AdapterID: recording.AdapterID,
+		UnitKind: recording.UnitKind, ID: recording.ID, Title: recordingDisplayTitle(recording, nil), AdapterID: recording.AdapterID,
 		State: string(recording.State), StartedAt: recording.StartedAt, CreatedAt: recording.CreatedAt,
 		DurationSeconds: statistics.DurationSeconds, ArchiveSizeBytes: statistics.ArchiveSizeBytes,
 		MediaPayloadSizeBytes: statistics.MediaPayloadSizeBytes, ManifestSizeBytes: statistics.ManifestSizeBytes,

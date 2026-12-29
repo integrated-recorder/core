@@ -709,13 +709,18 @@ func ReplicaManifestHash(snapshot archivesnapshot.Snapshot, manifest ReplicaMani
 	}
 	for _, object := range manifest.Objects {
 		coordinate := object.Coordinate
-		document.Objects = append(document.Objects, replicaManifestHashObject{
+		hashObject := replicaManifestHashObject{
 			SessionID: coordinate.SessionID, TrackID: coordinate.TrackID,
 			SourceEpoch:           strconv.FormatUint(coordinate.SourceEpoch, 10),
 			DiscontinuitySequence: strconv.FormatUint(coordinate.DiscontinuitySequence, 10),
 			Sequence:              strconv.FormatUint(coordinate.Sequence, 10), Kind: string(coordinate.Kind),
 			ObjectID: object.ObjectID, CiphertextSize: object.CiphertextSize, CiphertextSHA256: object.CiphertextSHA256,
-		})
+		}
+		if coordinate.UnitKind != "" {
+			hashObject.UnitKind = string(coordinate.UnitKind)
+			hashObject.StreamOffset = strconv.FormatUint(coordinate.StreamOffset, 10)
+		}
+		document.Objects = append(document.Objects, hashObject)
 	}
 	encoded, err := json.Marshal(document)
 	if err != nil {
@@ -744,6 +749,8 @@ type replicaManifestHashObject struct {
 	DiscontinuitySequence string `json:"discontinuity_sequence"`
 	Sequence              string `json:"sequence"`
 	Kind                  string `json:"kind"`
+	UnitKind              string `json:"unit_kind,omitempty"`
+	StreamOffset          string `json:"stream_offset,omitempty"`
 	ObjectID              string `json:"object_id"`
 	CiphertextSize        string `json:"ciphertext_size"`
 	CiphertextSHA256      string `json:"ciphertext_sha256"`

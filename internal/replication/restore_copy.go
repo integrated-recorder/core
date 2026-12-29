@@ -18,6 +18,7 @@ import (
 	"github.com/integrated-recorder/core/internal/archiveindex"
 	"github.com/integrated-recorder/core/internal/archivesnapshot"
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
+	"github.com/integrated-recorder/core/internal/domain"
 )
 
 const (
@@ -43,12 +44,18 @@ type RestoreCopy struct {
 	PlaybackPlaylist string             `json:"playback_playlist,omitempty"`
 	TrackPlaylists   []RestoredPlaylist `json:"track_playlists,omitempty"`
 	Objects          []RestoredObject   `json:"objects"`
+	OriginalKind     domain.UnitKind    `json:"-"`
+	OriginalSize     uint64             `json:"-"`
+	OriginalTracks   []string           `json:"-"`
 }
 
 type restoreCopyDisk struct {
 	Copy          RestoreCopy       `json:"copy"`
 	Content       RestoreManifest   `json:"content"`
 	PlaylistFiles []restoreCopyFile `json:"playlist_files,omitempty"`
+	// Native originals require the immutable descriptor to bind offsets and
+	// plaintext hashes to the snapshot ID even without the replica store.
+	Snapshot *archivesnapshot.Snapshot `json:"snapshot,omitempty"`
 }
 
 type restoreCopyFile struct {
@@ -316,6 +323,17 @@ func (s *RestoreCopyStore) Restore(ctx context.Context, encrypted *Store, snapsh
 		Objects:        append([]RestoredObject(nil), content.Objects...),
 	}
 	disk := restoreCopyDisk{Copy: copy, Content: content}
+	for _, object := range snapshot.Content.Objects {
+		if object.Coordinate.UnitKind != domain.UnitSegment {
+			disk.Snapshot = &snapshot
+			break
+		}
+	}
+	if disk.Snapshot != nil {
+		if err := projectRestoredOriginal(&copy, snapshot); err != nil {
+			return RestoreCopy{}, err
+		}
+	}
 	for _, relative := range restoredPlaylistPaths(content) {
 		data, err := os.ReadFile(filepath.Join(contentPath, filepath.FromSlash(relative)))
 		if err != nil {
@@ -657,6 +675,11 @@ func (s *RestoreCopyStore) load(path, recordingID, archiveID, snapshotID string,
 	}
 	if !equalRestoreContent(copy, disk.Content) {
 		return RestoreCopy{}, ErrInvalid
+	}
+	if disk.Snapshot != nil {
+		if err := projectRestoredOriginal(&copy, *disk.Snapshot); err != nil {
+			return RestoreCopy{}, err
+		}
 	}
 	playlistPaths := restoredPlaylistPaths(disk.Content)
 	if len(playlistPaths) != len(disk.PlaylistFiles) {

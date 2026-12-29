@@ -11,7 +11,7 @@ import (
 )
 
 func primaryTrack(recording *domain.Recording) (*domain.Track, error) {
-	if recording == nil || len(recording.Tracks) == 0 {
+	if recording == nil || !recording.UnitKind.HLSPlayable() || len(recording.Tracks) == 0 {
 		return nil, ErrUnsupported
 	}
 	if main := recording.Tracks["main"]; main != nil {
@@ -81,7 +81,7 @@ func buildPlaylist(recording *domain.Recording, localNames map[string]string) (s
 	}
 	maxDuration := 0.0
 	for _, segment := range segments {
-		if segment.TrackID != track.ID || segment.StoragePath == "" || math.IsNaN(segment.Duration) || math.IsInf(segment.Duration, 0) || segment.Duration <= 0 {
+		if !segment.UnitKind.HLSPlayable() || segment.TrackID != track.ID || segment.StoragePath == "" || math.IsNaN(segment.Duration) || math.IsInf(segment.Duration, 0) || segment.Duration <= 0 {
 			return "", ErrUnsupported
 		}
 		if segment.Duration > maxDuration {

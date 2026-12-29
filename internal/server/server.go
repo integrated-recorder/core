@@ -358,6 +358,7 @@ func NewWithOptions(manager recordingManager, adapters *adapterhost.Host, config
 	s.registerReplicaLeaseRoutes()
 	s.registerPeerArchiveRoutes()
 	s.registerRestoreCopyRoutes()
+	s.mux.HandleFunc("GET /api/recordings/{id}/original", s.originalRecording)
 	s.mux.HandleFunc("GET /api/recordings/{id}/play/master.m3u8", s.masterPlaylist)
 	s.mux.HandleFunc("GET /api/recordings/{id}/play/tracks/{track}/playlist.m3u8", s.trackPlaylist)
 	s.mux.HandleFunc("GET /api/recordings/{id}/play/live/master.m3u8", s.liveMasterPlaylist)
@@ -912,6 +913,7 @@ func resourceQuery(r *http.Request) (*adapterproto.ResourceRef, error) {
 }
 
 type recordingSummary struct {
+	UnitKind                domain.UnitKind           `json:"unit_kind,omitempty"`
 	WatchID                 string                    `json:"watch_id,omitempty"`
 	ID                      string                    `json:"id"`
 	Title                   string                    `json:"title,omitempty"`
@@ -938,7 +940,7 @@ func summary(r *domain.Recording) recordingSummary {
 	if classification == "" {
 		classification = "sensitive"
 	}
-	return recordingSummary{ID: r.ID, Title: r.Title, AdapterID: r.AdapterID, Adapter: r.Adapter, Resource: r.Resource, SourceURIClassification: classification, State: r.State, CreatedAt: r.CreatedAt, StartedAt: r.StartedAt, StoppedAt: r.StoppedAt, TrackCount: len(r.Tracks), SegmentCount: r.SegmentCount(), Duration: r.Duration(), GapCount: recordingGapCount(r), LastError: publicLastError(r.LastError)}
+	return recordingSummary{UnitKind: r.UnitKind, ID: r.ID, Title: r.Title, AdapterID: r.AdapterID, Adapter: r.Adapter, Resource: r.Resource, SourceURIClassification: classification, State: r.State, CreatedAt: r.CreatedAt, StartedAt: r.StartedAt, StoppedAt: r.StoppedAt, TrackCount: len(r.Tracks), SegmentCount: r.SegmentCount(), Duration: r.Duration(), GapCount: recordingGapCount(r), LastError: publicLastError(r.LastError)}
 }
 
 func (s *Server) recordingSummary(r *domain.Recording) recordingSummary {
@@ -1531,6 +1533,10 @@ func (s *Server) segment(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, err)
 		return
 	}
+	if !recording.UnitKind.HLSPlayable() {
+		writeError(w, http.StatusConflict, "recording has no HLS projection")
+		return
+	}
 	var found *domain.Segment
 	for _, track := range recording.Tracks {
 		for i := range track.Segments {
@@ -1664,6 +1670,9 @@ func (s *Server) playableRecording(id string) (*domain.Recording, error) {
 	r, err := s.manager.Get(id)
 	if err != nil {
 		return nil, err
+	}
+	if !r.UnitKind.HLSPlayable() {
+		return nil, fmt.Errorf("recording has no HLS projection")
 	}
 	if r.State == domain.StateRecording {
 		return nil, fmt.Errorf("VOD playback is available after recording stops")

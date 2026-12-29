@@ -17,6 +17,7 @@ import (
 	"github.com/integrated-recorder/core/internal/authn"
 	"github.com/integrated-recorder/core/internal/authority"
 	"github.com/integrated-recorder/core/internal/cryptoarchive"
+	"github.com/integrated-recorder/core/internal/domain"
 	"github.com/integrated-recorder/core/internal/lease"
 	"github.com/integrated-recorder/core/internal/replication"
 )
@@ -37,6 +38,7 @@ type replicaRestoreResponse struct {
 	SnapshotID  string `json:"snapshot_id"`
 	ReadOnly    bool   `json:"read_only"`
 	PlaylistURL string `json:"playlist_url,omitempty"`
+	OriginalURL string `json:"original_url,omitempty"`
 }
 
 type restoredCopyView struct {
@@ -47,12 +49,14 @@ type restoredCopyView struct {
 	PreviousSnapshot string `json:"previous_snapshot_id,omitempty"`
 	ReadOnly         bool   `json:"read_only"`
 	PlaylistURL      string `json:"playlist_url,omitempty"`
+	OriginalURL      string `json:"original_url,omitempty"`
 }
 
 func (s *Server) registerRestoreCopyRoutes() {
 	s.mux.HandleFunc("POST /api/replica-restores", s.replicaRestore)
 	s.mux.HandleFunc("POST /api/replica-restores/preflight", func(w http.ResponseWriter, r *http.Request) { s.handleReplicaRestore(w, r, true) })
 	s.mux.HandleFunc("GET /api/restored-archives", s.restoredCopiesList)
+	s.mux.HandleFunc("GET /api/restored-archives/{recordingID}/original", s.restoredCopyOriginal)
 	s.mux.HandleFunc("GET /api/restored-archives/{recordingID}/play/index.m3u8", s.restoredCopyMasterPlaylist)
 	s.mux.HandleFunc("GET /api/restored-archives/{recordingID}/play/playlists/{playlistID}", s.restoredCopyTrackPlaylist)
 	s.mux.HandleFunc("GET /api/restored-archives/{recordingID}/play/objects/{objectID}", s.restoredCopyObject)
@@ -204,9 +208,10 @@ func (s *Server) handleReplicaRestore(w http.ResponseWriter, r *http.Request, pr
 	if copy.PlaybackPlaylist != "" {
 		playlistURL = "/api/restored-archives/" + copy.RecordingID + "/play/index.m3u8"
 	}
+	originalURL := restoredOriginalURL(copy)
 	writeJSON(w, http.StatusOK, replicaRestoreResponse{
 		RecordingID: copy.RecordingID, ArchiveID: copy.ArchiveID, SnapshotID: copy.SnapshotID,
-		ReadOnly: true, PlaylistURL: playlistURL,
+		ReadOnly: true, PlaylistURL: playlistURL, OriginalURL: originalURL,
 	})
 }
 
@@ -440,9 +445,34 @@ func (s *Server) restoredCopiesList(w http.ResponseWriter, r *http.Request) {
 		if copy.PlaybackPlaylist != "" {
 			view.PlaylistURL = "/api/restored-archives/" + copy.RecordingID + "/play/index.m3u8"
 		}
+		view.OriginalURL = restoredOriginalURL(copy)
 		views = append(views, view)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"restored_archives": views, "next_cursor": next})
+}
+
+func restoredOriginalURL(copy replication.RestoreCopy) string {
+	if copy.OriginalSize == 0 || copy.OriginalKind == domain.UnitSegment || !copy.OriginalKind.Valid() {
+		return ""
+	}
+	return "/api/restored-archives/" + copy.RecordingID + "/original"
+}
+
+func (s *Server) restoredCopyOriginal(w http.ResponseWriter, r *http.Request) {
+	if s.restoreCopies == nil {
+		writeCodedError(w, http.StatusServiceUnavailable, "replica_restore_unavailable", "Local restored archive storage is unavailable.")
+		return
+	}
+	id := r.PathValue("recordingID")
+	copy, err := s.restoreCopies.Get(r.Context(), id)
+	if err != nil || restoredOriginalURL(copy) == "" {
+		writeCodedError(w, http.StatusNotFound, "restored_archive_not_found", "Restored archive original was not found.")
+		return
+	}
+	bundle := len(copy.OriginalTracks) > 1 || (len(copy.OriginalTracks) == 1 && copy.OriginalTracks[0] != "main")
+	serveOriginal(w, r, copy.RecordingID, copy.OriginalKind, copy.OriginalSize, bundle, func(visit func(string, []byte) error) error {
+		return s.restoreCopies.VisitOriginalTracks(r.Context(), id, visit)
+	})
 }
 
 func (s *Server) restoredCopyMasterPlaylist(w http.ResponseWriter, r *http.Request) {

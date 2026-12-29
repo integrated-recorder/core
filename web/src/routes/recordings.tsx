@@ -8,6 +8,7 @@ import { adaptersQuery, qk } from '@/api/queries'
 import { invalidateRecordingViews } from '@/lib/recording-queries'
 import { formatBytes, formatDate, formatDuration } from '@/lib/utils'
 import { localDateBoundary, localDateInputValue } from '@/lib/recordings'
+import { isArchiveOnly, isArchiveUnit } from '@/lib/recording-units'
 import type { RecordingQuery } from '@/api'
 import { recordingStates, type RecordingListItem } from '@/types/api'
 import { StatusBadge } from '@/components/status-badge'
@@ -38,15 +39,15 @@ function recordingSize(item: RecordingListItem, t: ReturnType<typeof useI18n>['t
   }
   return '—'
 }
-function buildColumns(t: ReturnType<typeof useI18n>['t']): ColumnDef<RecordingListItem>[] {
+function buildColumns(t: ReturnType<typeof useI18n>['t'], hasArchiveUnits: boolean): ColumnDef<RecordingListItem>[] {
   return [
     { accessorKey: 'state', header: t('recordings.column.state'), cell: ({ row }) => <StatusBadge state={row.original.state} /> },
-    { accessorKey: 'title', header: t('recordings.column.title'), cell: ({ row }) => <div className="max-w-[270px]"><RecordingTitle recordingId={row.original.id} title={row.original.title} preview={row.original.preview} adapterId={row.original.adapter_id} adapterName={row.original.adapter_name} /></div> },
+    { accessorKey: 'title', header: t('recordings.column.title'), cell: ({ row }) => <div className="max-w-[270px]"><RecordingTitle recordingId={row.original.id} title={row.original.title} preview={isArchiveOnly(row.original.unit_kind) ? undefined : row.original.preview} adapterId={row.original.adapter_id} adapterName={row.original.adapter_name} /></div> },
     { accessorKey: 'adapter_id', header: t('recordings.column.source'), cell: ({ row }) => <RecordingListIdentity item={row.original} /> },
     { accessorKey: 'started_at', header: t('recordings.column.started'), cell: ({ row }) => <span className="whitespace-nowrap text-xs text-muted-foreground">{formatDate(row.original.started_at)}</span> },
-    { accessorKey: 'duration_seconds', header: t('recordings.column.duration'), cell: ({ row }) => <span className="tabular-nums">{formatDuration(row.original.duration_seconds)}</span> },
+    { accessorKey: 'duration_seconds', header: t('recordings.column.duration'), cell: ({ row }) => <span className="tabular-nums">{row.original.unit_kind && !row.original.duration_seconds ? '—' : formatDuration(row.original.duration_seconds)}</span> },
     { accessorKey: 'archive_size_bytes', header: t('recordings.column.archiveSize'), cell: ({ row }) => <span className="tabular-nums">{recordingSize(row.original, t)}</span> },
-    { accessorKey: 'segment_count', header: t('recordings.column.segments'), cell: ({ row }) => <span className="tabular-nums">{row.original.segment_count ?? 0}</span> },
+    { accessorKey: 'segment_count', header: t(hasArchiveUnits ? 'detail.units.mixedCount' : 'recordings.column.segments'), cell: ({ row }) => <span className="tabular-nums">{row.original.segment_count ?? 0}</span> },
     { accessorKey: 'gap_count', header: t('recordings.column.gaps'), cell: ({ row }) => row.original.gap_count ? <Badge tone="amber">{row.original.gap_count}</Badge> : <span className="text-muted-foreground">0</span> },
     { accessorKey: 'integrity', header: t('recordings.column.integrity'), cell: ({ row }) => <StatusBadge state={row.original.integrity} /> },
     { accessorKey: 'tags', header: t('recordings.column.tags'), cell: ({ row }) => <div className="flex max-w-32 flex-wrap gap-1">{row.original.tags?.slice(0, 2).map(tag => <Badge key={tag}>{tag}</Badge>)}</div> },
@@ -86,7 +87,8 @@ export function RecordingsPage() {
   const remove = useMutation({ mutationFn: recordingsAPI.remove, onSuccess: (_, id) => { toast(t('recordings.deleteAction')); void invalidateRecordingViews(client); client.removeQueries({ queryKey: qk.recording(id) }) }, onError: error => toast(t('recordings.delete'), errorMessage(error), 'error') })
   const set = (patch: Partial<SearchState>) => { void navigate({ search: previous => ({ ...previous, ...patch, cursor: undefined }) }) }
   const clearFilters = () => { setSearchText(''); void navigate({ search: { sort: '-started_at', limit: 25 } }) }
-  const columns = useMemo(() => buildColumns(t), [t])
+  const hasArchiveUnits = records.data?.items.some(item => isArchiveUnit(item.unit_kind)) ?? false
+  const columns = useMemo(() => buildColumns(t, hasArchiveUnits), [t, hasArchiveUnits])
   const table = useReactTable({ data: records.data?.items ?? [], columns, getCoreRowModel: getCoreRowModel(), manualPagination: true, pageCount: -1 })
   const activeFilterCount = Object.entries(search).filter(([key, value]) => !['cursor', 'limit', 'sort', 'channel', 'broadcast'].includes(key) && Boolean(value)).length
   const goNext = () => { if (!records.data?.next_cursor) return; void navigate({ search: previous => ({ ...previous, cursor: records.data?.next_cursor }) }) }
@@ -110,7 +112,7 @@ export function RecordingsPage() {
       <div className="space-y-2 lg:hidden">{records.data.items.map(item => <MobileRecording key={item.id} item={item} onDelete={() => remove.mutate(item.id)} busy={remove.isPending} canDelete={can('recording.delete')} />)}</div>
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground"><span>{t('recordings.pageCount', { total: records.data.total, current: records.data.items.length })}</span><div className="flex gap-2"><Button variant="outline" size="sm" onClick={goNext} disabled={!records.data.next_cursor}><span>{t('recordings.next')}</span><ChevronRight className="h-4 w-4" /></Button></div></div>
     </>}
-    <RemoteArchiveBrowser hideEmptyRestores />
+    <RemoteArchiveBrowser hideEmptyRestores canExport={can('recording.export')} />
   </div>
 }
 function MobileRecording({ item, onDelete, busy, canDelete }: { item: RecordingListItem; onDelete: () => void; busy: boolean; canDelete: boolean }) {
@@ -120,16 +122,16 @@ function MobileRecording({ item, onDelete, busy, canDelete }: { item: RecordingL
   return <Card className="p-3">
     <div className="flex items-start gap-2">
       <div className="min-w-0 flex-1">
-        <RecordingTitle compact recordingId={item.id} title={item.title} preview={item.preview} adapterId={item.adapter_id} adapterName={item.adapter_name} adapter={adapter} />
+        <RecordingTitle compact recordingId={item.id} title={item.title} preview={isArchiveOnly(item.unit_kind) ? undefined : item.preview} adapterId={item.adapter_id} adapterName={item.adapter_name} adapter={adapter} />
       </div>
-      <Link to="/recordings/$recordingId" params={{ recordingId: item.id }} className={buttonClasses({ variant: 'outline', size: 'sm' })} aria-label={`${t('detail.play')}: ${item.title || t('recordings.noTitle')}`}><Play className="h-3.5 w-3.5" />{t('detail.play')}</Link>
+      <Link to="/recordings/$recordingId" params={{ recordingId: item.id }} className={buttonClasses({ variant: 'outline', size: 'sm' })} aria-label={`${t(item.unit_kind ? 'detail.units.open' : 'detail.play')}: ${item.title || t('recordings.noTitle')}`}><Play className="h-3.5 w-3.5" />{t(item.unit_kind ? 'detail.units.open' : 'detail.play')}</Link>
     </div>
     <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-      <StatusBadge state={item.state} /><span>{item.source?.channel_name || item.adapter_name || item.adapter_id}</span><time>{formatDate(item.started_at)}</time><span>{formatDuration(item.duration_seconds)}</span>
+      <StatusBadge state={item.state} /><span>{item.source?.channel_name || item.adapter_name || item.adapter_id}</span><time>{formatDate(item.started_at)}</time><span>{item.unit_kind && !item.duration_seconds ? '—' : formatDuration(item.duration_seconds)}</span>
     </div>
     <details className="mt-2 text-xs">
       <summary className="cursor-pointer text-muted-foreground">{t('recordings.column.actions')}</summary>
-      <div className="mt-2 flex flex-wrap items-center gap-2"><span>{recordingSize(item, t)}</span><span>{t('recordings.segmentCount', { count: item.segment_count })}</span>
+      <div className="mt-2 flex flex-wrap items-center gap-2"><span>{recordingSize(item, t)}</span><span>{t(item.unit_kind ? 'detail.units.countLabel' : 'recordings.segmentCount', { count: item.segment_count })}</span>
         {item.gap_count ? <Badge tone="amber">{t('recordings.gapsCount', { count: item.gap_count })}</Badge> : <Badge>{t('recordings.gapsNone')}</Badge>}<StatusBadge state={item.integrity} />
         {canDelete && <Confirm trigger={<Button variant="ghost" size="sm" aria-label={t('recordings.delete')} disabled={busy || item.state === 'recording'}><Trash2 className="h-4 w-4 text-destructive" /></Button>} title={t('recordings.deleteTitle')} description={`${item.title || item.id} (${item.id}) · ${t('recordings.deleteDescription')}`} confirmLabel={t('recordings.deleteAction')} destructive onConfirm={onDelete} disabled={busy || item.state === 'recording'} />}
       </div>

@@ -1,4 +1,5 @@
 import type { RecordingDetail } from '@/types/api'
+import { isArchiveUnit } from '@/lib/recording-units'
 
 export type RecordingEventView = { id: string; at: string; type?: string }
 
@@ -48,4 +49,9 @@ export function timelineProjectionOmitted(item: Partial<Pick<RecordingDetail, 'f
   const totalSegments = item.statistics?.segment_count ?? item.segment_count ?? loadedSegments
   const totalGaps = item.statistics?.gap_count ?? loadedGaps
   return totalSegments > loadedSegments || totalGaps > loadedGaps
+}
+
+export function canDownloadOriginal(item: Pick<RecordingDetail, 'unit_kind' | 'state' | 'segment_count' | 'statistics'>) {
+  return isArchiveUnit(item.unit_kind) && item.state !== 'recording' &&
+    (item.statistics?.segment_count ?? item.segment_count ?? 0) > 0
 }

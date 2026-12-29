@@ -119,12 +119,14 @@ type SessionIdentity struct {
 // Coordinate names a logical source object independently of discovery order
 // and archive ordinal.
 type Coordinate struct {
-	SessionID             string     `json:"session_id"`
-	TrackID               string     `json:"track_id"`
-	SourceEpoch           uint64     `json:"source_epoch"`
-	DiscontinuitySequence uint64     `json:"discontinuity_sequence"`
-	Sequence              uint64     `json:"sequence"`
-	Kind                  ObjectKind `json:"kind,omitempty"`
+	UnitKind              domain.UnitKind `json:"unit_kind,omitempty"`
+	StreamOffset          uint64          `json:"stream_offset,omitempty"`
+	SessionID             string          `json:"session_id"`
+	TrackID               string          `json:"track_id"`
+	SourceEpoch           uint64          `json:"source_epoch"`
+	DiscontinuitySequence uint64          `json:"discontinuity_sequence"`
+	Sequence              uint64          `json:"sequence"`
+	Kind                  ObjectKind      `json:"kind,omitempty"`
 }
 
 type Claim struct {
@@ -373,7 +375,7 @@ func (inventory Inventory) Validate() error {
 		}
 		segmentIDs[segment.ID] = struct{}{}
 		coordinates[coordinate] = struct{}{}
-		if !validDuration(segment.Duration, coordinate.Kind) || !validText(segment.InitIdentity, MaxInitIdentityBytes, true) || !validCoverageState(segment.State) || !validByteRange(segment.ByteRange) {
+		if !validUnitMetadata(coordinate, segment.Duration, segment.InitIdentity, segment.ByteRange) || !validText(segment.InitIdentity, MaxInitIdentityBytes, true) || !validCoverageState(segment.State) || !validByteRange(segment.ByteRange) {
 			return fmt.Errorf("%w: invalid segment metadata", ErrInvalidInventory)
 		}
 		if segment.ProgramDateTime != nil && segment.ProgramDateTime.IsZero() {
@@ -474,7 +476,7 @@ func ApplyClaim(inventory *Inventory, input ClaimInput) (ClaimDisposition, error
 	if err := validateClaim(newClaim); err != nil {
 		return "", err
 	}
-	if !validDuration(input.Duration, input.Coordinate.Kind) || !validText(input.InitIdentity, MaxInitIdentityBytes, true) || input.ProgramDateTime != nil && input.ProgramDateTime.IsZero() || !validByteRange(input.ByteRange) {
+	if !validUnitMetadata(input.Coordinate, input.Duration, input.InitIdentity, input.ByteRange) || !validText(input.InitIdentity, MaxInitIdentityBytes, true) || input.ProgramDateTime != nil && input.ProgramDateTime.IsZero() || !validByteRange(input.ByteRange) {
 		return "", fmt.Errorf("%w: invalid segment metadata", ErrInvalidClaim)
 	}
 	for _, segment := range inventory.Segments {
@@ -711,7 +713,7 @@ func FromLegacy(recording *domain.Recording) (Inventory, error) {
 // adopting an archive that has no archive-index provenance; callers restoring
 // a newer recording after sidecar loss should pass false.
 func FromRecording(recording *domain.Recording, legacyAdoption bool) (Inventory, error) {
-	if recording == nil || !validText(recording.ID, MaxRecordingIDBytes, false) {
+	if recording == nil || !recording.UnitKind.Valid() || !validText(recording.ID, MaxRecordingIDBytes, false) {
 		return Inventory{}, fmt.Errorf("%w: invalid legacy recording", ErrInvalidInventory)
 	}
 	adapterID := recording.AdapterID
@@ -771,11 +773,17 @@ func FromRecording(recording *domain.Recording, legacyAdoption bool) (Inventory,
 			fallbackTrack = key
 		}
 		for _, legacy := range track.Segments {
+			if legacy.UnitKind != recording.UnitKind {
+				return Inventory{}, fmt.Errorf("%w: mixed media unit kinds", ErrInvalidInventory)
+			}
 			if err := appendLegacySegment(&inventory, legacy, fallbackTrack, ObjectMedia, acquiredAt); err != nil {
 				return Inventory{}, err
 			}
 		}
 		for _, legacy := range track.InitSegments {
+			if recording.UnitKind != domain.UnitSegment {
+				return Inventory{}, fmt.Errorf("%w: unexpected stream initialization object", ErrInvalidInventory)
+			}
 			if err := appendLegacySegment(&inventory, legacy, fallbackTrack, ObjectInit, acquiredAt); err != nil {
 				return Inventory{}, err
 			}
@@ -835,7 +843,7 @@ func appendLegacySegment(inventory *Inventory, legacy domain.Segment, fallbackTr
 	coordinate := Coordinate{
 		SessionID: inventory.Session.ID, TrackID: trackID,
 		SourceEpoch: legacy.SourceEpoch, DiscontinuitySequence: legacy.DiscontinuitySequence,
-		Sequence: legacy.Sequence, Kind: kind,
+		Sequence: legacy.Sequence, Kind: kind, UnitKind: legacy.UnitKind, StreamOffset: legacy.StreamOffset,
 	}
 	segmentID, err := SegmentIdentity(coordinate)
 	if err != nil {
@@ -878,7 +886,7 @@ func appendLegacySegment(inventory *Inventory, legacy domain.Segment, fallbackTr
 }
 
 func validateSegmentForLegacy(segment Segment) error {
-	if !validDuration(segment.Duration, segment.Coordinate.Kind) {
+	if !validUnitMetadata(segment.Coordinate, segment.Duration, segment.InitIdentity, segment.ByteRange) {
 		return fmt.Errorf("%w: invalid legacy segment duration", ErrInvalidInventory)
 	}
 	if err := validateClaim(segment.Claims[0]); err != nil {
@@ -1020,6 +1028,10 @@ func validateCoordinate(coordinate Coordinate) error {
 	if !strings.HasPrefix(coordinate.SessionID, "session-") || len(coordinate.SessionID) != len("session-")+sha256.Size*2 || !isLowerHex(coordinate.SessionID[len("session-"):]) || !validToken(coordinate.TrackID, MaxTrackIDBytes) {
 		return fmt.Errorf("%w: invalid coordinate", ErrInvalidClaim)
 	}
+	if !coordinate.UnitKind.Valid() || (coordinate.UnitKind == domain.UnitSegment && coordinate.StreamOffset != 0) ||
+		(coordinate.UnitKind != domain.UnitSegment && (coordinate.Kind != ObjectMedia || coordinate.Sequence == 0)) {
+		return fmt.Errorf("%w: invalid media unit coordinate", ErrInvalidClaim)
+	}
 	if coordinate.Kind != ObjectMedia && coordinate.Kind != ObjectInit {
 		return fmt.Errorf("%w: invalid coordinate object kind", ErrInvalidClaim)
 	}
@@ -1088,7 +1100,14 @@ func normalizeKind(kind ObjectKind) ObjectKind {
 	return kind
 }
 
-func validDuration(duration float64, kind ObjectKind) bool {
+func validUnitMetadata(c Coordinate, duration float64, initID string, r *domain.ByteRange) bool {
+	if c.UnitKind != domain.UnitSegment && (initID != "" || r != nil) {
+		return false
+	}
+	if !c.UnitKind.HLSPlayable() {
+		return c.UnitKind.Valid() && duration == 0
+	}
+	kind := c.Kind
 	if kind == ObjectInit {
 		return !math.IsNaN(duration) && !math.IsInf(duration, 0) && duration >= 0 && duration <= MaxSegmentDuration.Seconds()
 	}

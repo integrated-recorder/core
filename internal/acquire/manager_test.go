@@ -30,6 +30,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("IR_ACQUIRE_ADAPTER_HELPER") == "producer" {
+		os.Exit(runProducerHelper())
+	}
 	if os.Getenv("IR_ACQUIRE_ADAPTER_HELPER") == "1" {
 		os.Exit(runAcquireAdapterHelper())
 	}

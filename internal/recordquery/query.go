@@ -20,6 +20,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/integrated-recorder/core/internal/domain"
 	"github.com/integrated-recorder/core/internal/preview"
 	"github.com/integrated-recorder/core/internal/sourceinfo"
 )
@@ -38,6 +39,7 @@ var errInvalidQuery = errors.New("invalid recording query")
 // Item is a prepared recording read-model item. Fields are populated by the
 // caller from canonical recording data and management projections.
 type Item struct {
+	UnitKind              domain.UnitKind    `json:"unit_kind,omitempty"`
 	WatchID               string             `json:"watch_id,omitempty"`
 	Source                *sourceinfo.Source `json:"source,omitempty"`
 	ID                    string             `json:"id"`

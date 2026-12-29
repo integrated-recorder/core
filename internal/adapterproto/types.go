@@ -304,7 +304,9 @@ type AdapterProvenance struct {
 
 type MediaSource struct {
 	Type                   string                  `json:"type"`
-	ManifestURL            string                  `json:"manifest_url"`
+	ManifestURL            string                  `json:"manifest_url,omitempty"`
+	StreamRef              string                  `json:"stream_ref,omitempty"`
+	AdditionalStreams      []StreamTrack           `json:"additional_streams,omitempty"`
 	Headers                map[string]string       `json:"headers,omitempty"`
 	RequestPolicy          *RequestPolicy          `json:"request_policy,omitempty"`
 	SessionRef             string                  `json:"session_ref,omitempty"`
@@ -1429,8 +1431,8 @@ func optionContains(options []Option, candidate any) bool {
 }
 
 func ValidateMediaSource(media MediaSource, supported []string) error {
-	if media.Type == "" || media.ManifestURL == "" {
-		return fmt.Errorf("media type and manifest URL are required")
+	if media.Type == "" || (media.ManifestURL == "") == (media.StreamRef == "") {
+		return fmt.Errorf("media type and exactly one source locator are required")
 	}
 	ok := false
 	for _, v := range supported {
@@ -1442,9 +1444,25 @@ func ValidateMediaSource(media MediaSource, supported []string) error {
 	if !ok {
 		return fmt.Errorf("unsupported media type")
 	}
-	u, err := url.ParseRequestURI(media.ManifestURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-		return fmt.Errorf("invalid media manifest URL")
+	if media.AdditionalStreams != nil && !validStreamTracks(media) {
+		return fmt.Errorf("invalid additional media tracks")
+	}
+	switch media.Type {
+	case "stream", "packet_stream", "mpegts":
+		if media.HistoricalAvailability != nil || len(media.Refresh) != 0 || media.RefreshPolicy != nil ||
+			media.RequestPolicy != nil && media.RequestPolicy.URLTransform != nil {
+			return fmt.Errorf("continuous source cannot declare playlist recovery or transforms")
+		}
+	}
+	if media.StreamRef != "" {
+		if !validProducerSource(media) {
+			return fmt.Errorf("invalid adapter stream reference")
+		}
+	} else {
+		u, err := url.ParseRequestURI(media.ManifestURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return fmt.Errorf("invalid media manifest URL")
+		}
 	}
 	seenHeaders := map[string]bool{}
 	for key, value := range media.Headers {

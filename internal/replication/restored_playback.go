@@ -39,6 +39,16 @@ func buildRestoredPlaylists(snapshot archivesnapshot.Snapshot, objects []Restore
 	if snapshot.SchemaVersion < 2 {
 		return "", nil, nil, nil
 	}
+	// Native objects are still restored and checked against the signed snapshot.
+	// They have no HLS presentation, so never manufacture a playlist for them.
+	for _, object := range snapshot.Content.Objects {
+		if !object.Coordinate.UnitKind.HLSPlayable() {
+			if err := verifyRestoredObjectBindings(snapshot, objects); err != nil {
+				return "", nil, nil, err
+			}
+			return "", nil, nil, nil
+		}
+	}
 	for _, coverage := range snapshot.Content.Coverage {
 		switch coverage.State {
 		case archiveindex.CoverageKnownMissing, archiveindex.CoverageAcquisitionFailed, archiveindex.CoverageConflict:
@@ -127,6 +137,34 @@ func buildRestoredPlaylists(snapshot archivesnapshot.Snapshot, objects []Restore
 	}
 	files["index.m3u8"] = []byte(master.String())
 	return "index.m3u8", playlists, files, nil
+}
+
+func verifyRestoredObjectBindings(snapshot archivesnapshot.Snapshot, objects []RestoredObject) error {
+	expected := make(map[archiveindex.Coordinate]archivesnapshot.Object, len(snapshot.Content.Objects))
+	for _, object := range snapshot.Content.Objects {
+		if object.State != archiveindex.CoveragePresent {
+			continue
+		}
+		if _, duplicate := expected[object.Coordinate]; duplicate {
+			return ErrInvalid
+		}
+		expected[object.Coordinate] = object
+	}
+	for _, object := range objects {
+		objectID := strings.TrimSuffix(path.Base(object.Path), ".payload")
+		if object.Size <= 0 || !validObjectID(objectID) || object.Path != path.Join("objects", objectID+".payload") {
+			return ErrInvalid
+		}
+		want, ok := expected[object.Coordinate]
+		if !ok || want.PlaintextSize != object.Size || want.PlaintextSHA256 != object.SHA256 {
+			return ErrPlaybackIncomplete
+		}
+		delete(expected, object.Coordinate)
+	}
+	if len(expected) != 0 {
+		return ErrPlaybackIncomplete
+	}
+	return nil
 }
 
 func buildRestoredMediaPlaylist(track string, media []archivesnapshot.Object, byCoordinate map[archiveindex.Coordinate]RestoredObject, initPaths map[string]restoredInitObject) ([]byte, error) {

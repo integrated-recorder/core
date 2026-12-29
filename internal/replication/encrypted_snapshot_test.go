@@ -775,6 +775,338 @@ func TestEncryptRestoreSnapshotPreservesOriginalBytesAndExposesCiphertextOnlyRef
 	}
 }
 
+func TestMPEGTSUnitRestoresHLSProjection(t *testing.T) {
+	session, err := archiveindex.NewSessionIdentity("recording-ts", "ts", nil, "ts-broadcast")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := archiveindex.NewInventory("recording-ts", session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("transport stream extent")
+	digest := sha256.Sum256(payload)
+	hash := hex.EncodeToString(digest[:])
+	coordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: "main", SourceEpoch: 1, Sequence: 1, Kind: archiveindex.ObjectMedia, UnitKind: domain.UnitMPEGTS}
+	if _, err := archiveindex.ApplyClaim(&inventory, archiveindex.ClaimInput{
+		Coordinate: coordinate, ClaimID: "ts", Source: archiveindex.ClaimLiveOrigin,
+		AcquiredAt: time.Unix(1700000000, 0).UTC(), PayloadPath: "private/ts",
+		Size: int64(len(payload)), SHA256: hash, Verification: archiveindex.VerificationVerified, Duration: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := archivesnapshot.Build(inventory, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := RestoredObject{Coordinate: coordinate, Path: "objects/ob_" + base64.RawURLEncoding.EncodeToString(digest[:]) + ".payload", Size: int64(len(payload)), SHA256: "sha256:" + hash}
+	master, tracks, files, err := buildRestoredPlaylists(snapshot, []RestoredObject{object})
+	if err != nil || master != "index.m3u8" || len(tracks) != 1 || !strings.Contains(string(files[tracks[0].Path]), "#EXTINF:2,") {
+		t.Fatalf("MPEG-TS restore projection: master=%q tracks=%v err=%v", master, tracks, err)
+	}
+}
+
+func TestConflictingFinalUnitDoesNotExposeTruncatedOriginal(t *testing.T) {
+	session, err := archiveindex.NewSessionIdentity("recording-conflict", "native", nil, "conflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := archiveindex.NewInventory("recording-conflict", session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A conflict on the last coordinate leaves a perfectly contiguous
+	// prefix in the replica. No separate missing-coverage record is needed.
+	var first RestoredObject
+	for i, payload := range []string{"one", "two", "alt"} {
+		seq := uint64(min(i+1, 2))
+		coordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: "main", SourceEpoch: 1,
+			Sequence: seq, Kind: archiveindex.ObjectMedia, UnitKind: domain.UnitBytes, StreamOffset: (seq - 1) * 3}
+		digest := sha256.Sum256([]byte(payload))
+		hash := hex.EncodeToString(digest[:])
+		if _, err := archiveindex.ApplyClaim(&inventory, archiveindex.ClaimInput{
+			Coordinate: coordinate, ClaimID: payload, Source: archiveindex.ClaimLiveOrigin, AcquiredAt: time.Unix(1700000000, 0).UTC(),
+			PayloadPath: "private/" + payload, Size: 3, SHA256: hash, Verification: archiveindex.VerificationVerified,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = RestoredObject{Coordinate: coordinate, Path: "objects/ob_" + base64.RawURLEncoding.EncodeToString(digest[:]) + ".payload", Size: 3, SHA256: "sha256:" + hash}
+		}
+	}
+	snap, err := archivesnapshot.Build(inventory, 1, "")
+	if err != nil || len(snap.Content.Objects) != 2 || snap.Content.Objects[1].State != archiveindex.CoverageConflict || len(snap.Content.Coverage) != 0 {
+		t.Fatalf("conflict fixture: %v", err)
+	}
+	restored := RestoreCopy{ArchiveID: snap.Content.ArchiveID, SnapshotID: snap.SnapshotID, Sequence: 1, Objects: []RestoredObject{first}}
+	if err := projectRestoredOriginal(&restored, snap); err != nil {
+		t.Fatal(err)
+	}
+	if restored.OriginalSize != 0 || len(restored.OriginalTracks) != 0 || restored.OriginalKind != domain.UnitSegment {
+		t.Fatal("a prefix missing the conflicted last unit was exported as complete")
+	}
+}
+
+func TestMultiTrackNativeOriginalRestore(t *testing.T) {
+	ctx := context.Background()
+	session, err := archiveindex.NewSessionIdentity("recording-multitrack", "native", nil, "multitrack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := archiveindex.NewInventory("recording-multitrack", session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := coordinateMapSource{}
+	expected := map[string][]byte{}
+	for _, track := range []string{"main", "audio"} {
+		var offset uint64
+		for i := 1; i <= 2; i++ {
+			data := []byte(track + strings.Repeat("_", 5-len(track)) + "-" + strconv.Itoa(i))
+			coordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: track, SourceEpoch: 1, Sequence: uint64(i), Kind: archiveindex.ObjectMedia, UnitKind: domain.UnitBytes, StreamOffset: offset}
+			digest := sha256.Sum256(data)
+			if _, err := archiveindex.ApplyClaim(&inventory, archiveindex.ClaimInput{
+				Coordinate: coordinate, ClaimID: track + "-" + strconv.Itoa(i), Source: archiveindex.ClaimLiveOrigin,
+				AcquiredAt: time.Unix(1700000000, 0).UTC(), PayloadPath: "private/" + track + "-" + strconv.Itoa(i),
+				Size: int64(len(data)), SHA256: hex.EncodeToString(digest[:]), Verification: archiveindex.VerificationVerified,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			source[coordinate] = data
+			expected[track] = append(expected[track], data...)
+			offset += uint64(len(data))
+		}
+	}
+	snapshot, err := archivesnapshot.Build(inventory, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := Open(filepath.Join(t.TempDir(), "cipher"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek, err := cryptoarchive.NewDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dek.Destroy()
+	bundle, err := cipher.EncryptSnapshot(ctx, snapshot, source, dek, 1, testAuthorization(&testAuthorizer{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copies, err := OpenRestoreCopyStore(filepath.Join(t.TempDir(), "copies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy, err := copies.Restore(ctx, cipher, snapshot, bundle, dek, testAuthorization(&testAuthorizer{}))
+	if err != nil || copy.OriginalKind != domain.UnitBytes || strings.Join(copy.OriginalTracks, ",") != "audio,main" ||
+		copy.OriginalSize != uint64(len(expected["audio"])+len(expected["main"])) {
+		t.Fatalf("multi-track copy = %+v, err = %v", copy, err)
+	}
+	if err := copies.VisitOriginal(ctx, copy.RecordingID, func([]byte) error {
+		t.Fatal("multi-track stream was merged")
+		return nil
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("single-track API accepted multiple tracks: %v", err)
+	}
+	actual := map[string][]byte{}
+	var order []string
+	if err := copies.VisitOriginalTracks(ctx, copy.RecordingID, func(track string, data []byte) error {
+		order = append(order, track)
+		actual[track] = append(actual[track], data...)
+		return nil
+	}); err != nil || strings.Join(order, ",") != "audio,audio,main,main" ||
+		!bytes.Equal(actual["audio"], expected["audio"]) || !bytes.Equal(actual["main"], expected["main"]) {
+		t.Fatalf("multi-track bytes/order: %v %v %v", actual, order, err)
+	}
+	// Swapping same-sized payloads across tracks must fail verification before
+	// the altered unit is delivered, even though the byte counts match.
+	var first, second RestoredObject
+	for _, obj := range copy.Objects {
+		if obj.Coordinate.Sequence == 1 {
+			if obj.Coordinate.TrackID == "audio" {
+				first = obj
+			} else if obj.Coordinate.TrackID == "main" {
+				second = obj
+			}
+		}
+	}
+	firstPath := filepath.Join(copies.publishedPath(copy.RecordingID), "content", filepath.FromSlash(first.Path))
+	secondPath := filepath.Join(copies.publishedPath(copy.RecordingID), "content", filepath.FromSlash(second.Path))
+	firstBytes, err := os.ReadFile(firstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondBytes, err := os.ReadFile(secondPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(firstBytes) != len(secondBytes) {
+		t.Fatal("fixture units must have equal sizes")
+	}
+	if err := os.WriteFile(firstPath, secondBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secondPath, firstBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copies.VisitOriginalTracks(ctx, copy.RecordingID, func(string, []byte) error {
+		t.Fatal("corrupted first unit was delivered")
+		return nil
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("corrupted track accepted: %v", err)
+	}
+	if err := os.WriteFile(firstPath, firstBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secondPath, secondBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Cross-track source substitution is rejected by encryption's snapshot
+	// digest binding, even if the substituted payload has the expected size.
+	source[first.Coordinate], source[second.Coordinate] = source[second.Coordinate], source[first.Coordinate]
+	other, err := Open(filepath.Join(t.TempDir(), "other"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.EncryptSnapshot(ctx, snapshot, source, dek, 1, testAuthorization(&testAuthorizer{})); err == nil {
+		t.Fatal("substituted source bytes accepted")
+	}
+}
+
+func TestNativeUnitsRestoreWithoutHLSProjection(t *testing.T) {
+	for _, kind := range []domain.UnitKind{domain.UnitBytes, domain.UnitPackets} {
+		t.Run(string(kind), func(t *testing.T) {
+			ctx := context.Background()
+			store, err := Open(filepath.Join(t.TempDir(), "replica-state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := archiveindex.NewSessionIdentity("recording-native", "native", nil, "native-broadcast")
+			if err != nil {
+				t.Fatal(err)
+			}
+			inventory, err := archiveindex.NewInventory("recording-native", session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payloads := coordinateMapSource{}
+			extents := [][]byte{[]byte("first native extent"), []byte("second native extent")}
+			if kind == domain.UnitPackets {
+				// RFC 4571 length prefix followed by a minimal RTP header and payload.
+				extents = [][]byte{
+					{0, 13, 0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0x11},
+					{0, 13, 0x80, 96, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0x22},
+				}
+			}
+			for i, data := range extents {
+				offset := uint64(0)
+				if i == 1 {
+					offset = uint64(len(extents[0]))
+				}
+				coordinate := archiveindex.Coordinate{SessionID: session.ID, TrackID: "main", SourceEpoch: 1, Sequence: uint64(i + 1), Kind: archiveindex.ObjectMedia, UnitKind: kind, StreamOffset: offset}
+				digest := sha256.Sum256(data)
+				_, err := archiveindex.ApplyClaim(&inventory, archiveindex.ClaimInput{
+					Coordinate: coordinate, ClaimID: "native-" + strconv.Itoa(i), Source: archiveindex.ClaimLiveOrigin,
+					AcquiredAt: time.Unix(1700000000, 0).UTC(), PayloadPath: "private/native-" + strconv.Itoa(i),
+					Size: int64(len(data)), SHA256: hex.EncodeToString(digest[:]), Verification: archiveindex.VerificationVerified,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				payloads[coordinate] = data
+			}
+			snapshot, err := archivesnapshot.Build(inventory, 1, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dek, err := cryptoarchive.NewDEK()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dek.Destroy()
+			bundle, err := store.EncryptSnapshot(ctx, snapshot, payloads, dek, 1, testAuthorization(&testAuthorizer{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			public, err := PublicReplicaManifest(snapshot, bundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(public)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded ReplicaManifest
+			if err := json.Unmarshal(encoded, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := BundleFromPublicReplicaManifest(snapshot, decoded); err != nil {
+				t.Fatalf("public manifest lost native coordinate: %v", err)
+			}
+			dest := filepath.Join(t.TempDir(), "restored")
+			manifest, err := store.RestoreSnapshot(ctx, snapshot, bundle, dek, dest, testAuthorization(&testAuthorizer{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if manifest.PlaybackPlaylist != "" || len(manifest.TrackPlaylists) != 0 || len(manifest.Objects) != len(payloads) {
+				t.Fatalf("unexpected native restore manifest: %+v", manifest)
+			}
+			for _, object := range manifest.Objects {
+				data, err := os.ReadFile(filepath.Join(dest, filepath.FromSlash(object.Path)))
+				if err != nil || !bytes.Equal(data, payloads[object.Coordinate]) {
+					t.Fatalf("restored native bytes differ: %v", err)
+				}
+			}
+			copies, err := OpenRestoreCopyStore(filepath.Join(t.TempDir(), "copies"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			copy, err := copies.Restore(ctx, store, snapshot, bundle, dek, testAuthorization(&testAuthorizer{}))
+			if err != nil || copy.PlaybackPlaylist != "" || len(copy.Objects) != len(payloads) || copy.OriginalKind != kind {
+				t.Fatalf("native copy restore: %+v, %v", copy, err)
+			}
+			if _, err := copies.Restore(ctx, store, snapshot, bundle, dek, testAuthorization(&testAuthorizer{})); err != nil {
+				t.Fatalf("native copy verification on retry: %v", err)
+			}
+			reader, object, err := copies.OpenObject(ctx, copy.RecordingID, bundle.Objects[0].ObjectID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := ioReadAllAndClose(reader)
+			if err != nil || !bytes.Equal(data, payloads[object.Coordinate]) {
+				t.Fatalf("native object retrieval: %v", err)
+			}
+			var original bytes.Buffer
+			if err := copies.VisitOriginal(ctx, copy.RecordingID, func(data []byte) error {
+				_, err := original.Write(data)
+				return err
+			}); err != nil || !bytes.Equal(original.Bytes(), bytes.Join(extents, nil)) {
+				t.Fatalf("native original differs: %v", err)
+			}
+			// A damaged unit must never be forwarded to the consumer.
+			object = copy.Objects[len(copy.Objects)-1]
+			file := filepath.Join(copies.publishedPath(copy.RecordingID), "content", filepath.FromSlash(object.Path))
+			if err := os.WriteFile(file, bytes.Repeat([]byte{0}, int(object.Size)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := copies.VisitOriginal(ctx, copy.RecordingID, func(data []byte) error {
+				if bytes.Equal(data, make([]byte, len(data))) {
+					t.Fatal("corrupted native unit was forwarded")
+				}
+				return nil
+			}); err == nil {
+				t.Fatal("corrupt original was accepted")
+			}
+			altered := append([]RestoredObject(nil), manifest.Objects...)
+			altered[0].SHA256 = "sha256:" + strings.Repeat("0", 64)
+			if _, _, _, err := buildRestoredPlaylists(snapshot, altered); err == nil {
+				t.Fatal("native restore accepted a mismatched binding")
+			}
+		})
+	}
+}
+
 func TestRestoreSnapshotRebuildsInitMapAndVODOrderWithoutChangingBytes(t *testing.T) {
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), "replica-state"))

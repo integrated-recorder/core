@@ -54,7 +54,7 @@ Source Plugins provide platform-specific behavior; Storage Providers place physi
 
 ## Bundled components
 
-- **source.hls** — a generic direct-HLS Source Plugin with no platform-specific behavior.
+- **source.hls** — a [direct source](docs/MEDIA_ARCHIVE.md) for HLS, continuous bytes, MPEG-TS and length-prefixed packets. Existing HLS inputs remain valid.
 - **storage.local** — the reference Storage Plugin using Storage Provider Protocol v1.
 
 Owncast is a first-party Source Plugin, but it is not bundled in Core or the Docker image. It is distributed as v0.2.0 through the official Plugin Registry. Plugin executables are native code and are not sandboxed. See the [Plugin Trust Model](docs/PLUGIN_TRUST_MODEL.md) for admission provenance and its limits.

@@ -64,6 +64,7 @@ type entry struct {
 	stateMu         sync.Mutex
 	descriptor      *adapterproto.Descriptor
 	process         *process
+	mediaProcesses  map[*process]struct{} // protected by stateMu, one dedicated reader per source
 	status          Status
 	path            string
 	nextRestart     time.Time

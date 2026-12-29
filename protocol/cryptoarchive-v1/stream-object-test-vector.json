@@ -1,0 +1,27 @@
+{
+  "vector_version": "ir.cryptoarchive.object.vector/1",
+  "test_only_note": "Public test vector only. Never deploy these values and never use these keys in real recordings.",
+  "dek_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+  "object_salt_hex": "3838383838383838383838383838383838383838383838383838383838383838",
+  "plaintext_base64": "djAuMi4wIGNyb3NzLWxhbmd1YWdlIGFyY2hpdmUgb2JqZWN0IHZlY3Rvcgo=",
+  "ciphertext_base64": "SVJBQwEAAQAAAAAAAAAAACw4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4OGmGRYyxc1ZlUqcmeUou6CjSupR93dMvZaKFQ8NUL2riIUaLl9HyNZJ8zWsrsu1HHUtEktbeDy8wyKjjCQ==",
+  "descriptor": {
+    "archive_id": "arc_0123456789abcdefghijkl",
+    "coordinate": {
+      "unit_kind": "byte_extent",
+      "stream_offset": "1048576",
+      "session_id": "session-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "track_id": "track-0",
+      "source_epoch": "1",
+      "discontinuity_sequence": "2",
+      "sequence": "2",
+      "kind": "media"
+    },
+    "object_type": "media",
+    "plaintext_size": 44,
+    "plaintext_sha256": "sha256:40832698240cd41cc223c5e1a46137d7c651e94c157756b27919bab1715f7fd4",
+    "key_epoch": "7",
+    "ciphertext_size": 109,
+    "ciphertext_sha256": "sha256:0aabd59e15603b4def4bbe0e4842a8bafa7a269d5caa19e06e52f140d940cec7"
+  }
+}

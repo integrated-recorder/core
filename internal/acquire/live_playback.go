@@ -1079,7 +1079,7 @@ func livePresentationForState(state *domain.LivePresentationState, epoch, discon
 // migration preserves overlapping URIs during an application handover; later
 // VOD timeline changes cannot rewrite those identities.
 func migrateLivePresentation(recording *domain.Recording) (bool, error) {
-	if recording == nil || recording.Tracks["main"] == nil {
+	if recording == nil || !recording.UnitKind.HLSPlayable() || recording.Tracks["main"] == nil {
 		return false, nil
 	}
 	track := recording.Tracks["main"]

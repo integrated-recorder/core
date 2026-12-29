@@ -20,6 +20,7 @@ const defaultCallTimeout = 15 * time.Second
 type process struct {
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
+	stdout       io.ReadCloser
 	requests     chan struct{}
 	responses    chan readResult
 	done         chan struct{}
@@ -82,7 +83,12 @@ func (b *boundedCapture) Write(p []byte) (int, error) {
 }
 
 func startProcess(path string) (*process, error) {
-	cmd := exec.Command(path)
+	return startAdapterCommand(exec.Command(path))
+}
+
+func startAdapterCommand(cmd *exec.Cmd) (*process, error) {
+	// Do not wait forever on a stderr copy if a descendant inherits the pipe.
+	cmd.WaitDelay = time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -96,7 +102,7 @@ func startProcess(path string) (*process, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
-	p := &process{cmd: cmd, stdin: stdin, requests: make(chan struct{}, 1), responses: make(chan readResult, 1), done: make(chan struct{}), stderr: stderr, startedAt: time.Now(), streams: make(map[string]*eventSubscription)}
+	p := &process{cmd: cmd, stdin: stdin, stdout: stdout, requests: make(chan struct{}, 1), responses: make(chan readResult, 1), done: make(chan struct{}), stderr: stderr, startedAt: time.Now(), streams: make(map[string]*eventSubscription)}
 	p.requests <- struct{}{}
 	go func() {
 		p.readLoop(bufio.NewReaderSize(stdout, 32<<10))
@@ -350,7 +356,11 @@ func (p *process) shutdown() {
 		case <-p.done:
 		case <-time.After(2 * time.Second):
 			p.kill()
-			<-p.done
+			select {
+			case <-p.done:
+			case <-time.After(2 * time.Second):
+				// The reaper continues even if the OS has not released the PID.
+			}
 		}
 	})
 }
@@ -365,7 +375,13 @@ func (p *process) kill() {
 		// exits. Terminating the child first closes the read end and releases the
 		// writer; closing stdin then prevents any further writes.
 		if p.cmd.Process != nil {
+			terminateProducerGroup(p.cmd)
 			_ = p.cmd.Process.Kill()
+		}
+		// The reader normally drains stdout before Wait. On forced teardown
+		// a helper can still hold the write end, so explicitly unblock it.
+		if p.stdout != nil {
+			_ = p.stdout.Close()
 		}
 		_ = p.stdin.Close()
 	})

@@ -119,8 +119,25 @@ describe('archive cryptographic protocol', () => {
     expect(Array.from(join(restored))).toEqual(Array.from(plain))
   })
 
-  it('decrypts the shared Go-generated format vector byte-for-byte', async () => {
-    const text = await readFile(resolve(process.cwd(), '../protocol/cryptoarchive-v1/object-test-vector.json'), 'utf8')
+  it.each(['byte_extent', 'packet_batch', 'mpegts_extent'] as const)('binds %s and its zero stream offset to the encrypted object', async unitKind => {
+    const plain = new TextEncoder().encode('continuous media bytes')
+    const dek = new Uint8Array(32).fill(0x42)
+    const expected = descriptor(plain)
+    expected.coordinate = { ...expected.coordinate, unitKind, streamOffset: '0' }
+    const encrypted: Uint8Array[] = []
+    await encryptArchiveObject(dek, expected, streamFrom(plain), async chunk => { encrypted.push(chunk.slice()) })
+    const cipher = join(encrypted)
+    const restored: Uint8Array[] = []
+    await decryptArchiveObject(dek, expected, streamFrom(cipher), async chunk => { restored.push(chunk.slice()) })
+    expect(Array.from(join(restored))).toEqual(Array.from(plain))
+    await expect(decryptArchiveObject(dek, { ...expected, coordinate: { ...expected.coordinate, streamOffset: '1' } },
+      streamFrom(cipher), async () => {})).rejects.toThrow()
+    await expect(decryptArchiveObject(dek, { ...expected, coordinate: { ...expected.coordinate, unitKind: undefined, streamOffset: undefined } },
+      streamFrom(cipher), async () => {})).rejects.toThrow()
+  })
+
+  it.each(['object-test-vector.json', 'stream-object-test-vector.json'])('decrypts shared Go vector %s byte-for-byte', async file => {
+    const text = await readFile(resolve(process.cwd(), '../protocol/cryptoarchive-v1', file), 'utf8')
     const vector = JSON.parse(text) as {
       test_only_note: string
       dek_hex: string
@@ -129,6 +146,8 @@ describe('archive cryptographic protocol', () => {
       descriptor: {
         archive_id: string
         coordinate: {
+          unit_kind?: 'byte_extent'
+          stream_offset?: string
           session_id: string
           track_id: string
           source_epoch: string
@@ -152,6 +171,8 @@ describe('archive cryptographic protocol', () => {
     await decryptArchiveObject(dek, {
       archiveId: vector.descriptor.archive_id,
       coordinate: {
+        unitKind: vector.descriptor.coordinate.unit_kind,
+        streamOffset: vector.descriptor.coordinate.stream_offset,
         sessionId: vector.descriptor.coordinate.session_id,
         trackId: vector.descriptor.coordinate.track_id,
         sourceEpoch: vector.descriptor.coordinate.source_epoch,

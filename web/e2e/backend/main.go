@@ -52,7 +52,12 @@ import (
 
 const segmentPayload = "integrated-recorder-browser-e2e-source-segment"
 
+// A finite binary stream lets the browser verify the original download byte
+// for byte without requiring an external source or a media decoder.
+var streamFixturePayload = bytes.Repeat([]byte{0x00, 0x7f, 0x80, 0xff, 0x49, 0x52, 0x0a, 0x0d}, 8192)
+
 type sourceFixture struct {
+	continuousTS      []byte
 	mu                sync.RWMutex
 	playlist          []byte
 	segments          map[string][]byte
@@ -106,6 +111,21 @@ func run() error {
 	}
 
 	fixture, ffmpegPath := buildSourceFixture(dataDir)
+	if path := os.Getenv("IR_E2E_MPEGTS_FIXTURE"); path != "" {
+		// Optional, locally generated media for testing independent muxers.
+		// Never accept a filesystem path from a browser request.
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 16<<20 {
+			return fmt.Errorf("invalid external MPEG-TS fixture")
+		}
+		fixture.continuousTS, err = os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "e2e-source-stream"), streamFixturePayload, 0o600); err != nil {
+		return err
+	}
 	source := http.Server{Handler: http.HandlerFunc(fixture.serveHTTP)}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1130,6 +1150,9 @@ func buildSourceFixture(dataDir string) (*sourceFixture, string) {
 	}
 	fallback.playlist, fallback.segments = []byte(published.String()), segments
 	for _, name := range playlistSegmentNames(playlist) {
+		fallback.continuousTS = append(fallback.continuousTS, segments[name]...)
+	}
+	for _, name := range playlistSegmentNames(playlist) {
 		if payload := segments[name]; len(payload) > 0 {
 			if err := os.WriteFile(filepath.Join(dataDir, "e2e-source-segment"), payload, 0600); err != nil {
 				return fallback, ""
@@ -1153,6 +1176,31 @@ func playlistSegmentNames(playlist []byte) []string {
 }
 
 func (fixture *sourceFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/stream/transport" {
+		w.Header().Set("Content-Type", "video/mp2t")
+		// The recorder receives only a continuous response. No manifest or
+		// segment boundaries are visible in the HTTP input.
+		w.(http.Flusher).Flush()
+		for data := fixture.continuousTS; len(data) > 0; {
+			n := min(1487, len(data))
+			if _, err := w.Write(data[:n]); err != nil {
+				return
+			}
+			data = data[n:]
+		}
+		return
+	}
+	if r.URL.Path == "/stream/bytes" {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(streamFixturePayload)
+		return
+	}
+	if r.URL.Path == "/stream/packets" {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		// One null record and a binary packet, repeated over multiple batches.
+		_, _ = w.Write(bytes.Repeat([]byte{0, 0, 0, 4, 0x80, 0x60, 0, 0xff}, 40000))
+		return
+	}
 	if r.URL.Path == "/api/status" {
 		fixture.mu.RLock()
 		online := fixture.online

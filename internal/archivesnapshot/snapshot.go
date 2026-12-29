@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/integrated-recorder/core/internal/archiveindex"
+	"github.com/integrated-recorder/core/internal/domain"
 )
 
 const (
@@ -370,11 +371,35 @@ func validateSnapshotContent(schemaVersion int, content Content, provenance []Cl
 		return fmt.Errorf("%w: archive index projection: %v", ErrInvalidSnapshot, err)
 	}
 	coordinates := make(map[archiveindex.Coordinate]struct{}, len(content.Objects))
+	var nextOffset uint64
+	var streamTracks int
 	for i, object := range content.Objects {
+		c := object.Coordinate
+		if c.UnitKind != content.Objects[0].Coordinate.UnitKind {
+			return fmt.Errorf("%w: mixed media unit kinds", ErrInvalidSnapshot)
+		}
+		if c.UnitKind != domain.UnitSegment {
+			if i == 0 || c.TrackID != content.Objects[i-1].Coordinate.TrackID {
+				streamTracks++
+				if !domain.ValidStreamTrackID(c.TrackID) || streamTracks > domain.MaxStreamTracks ||
+					(streamTracks > 1 && c.UnitKind != domain.UnitBytes) {
+					return fmt.Errorf("%w: invalid stream track at object %d", ErrInvalidSnapshot, i)
+				}
+				nextOffset = 0
+			}
+			if schemaVersion < 2 || c.StreamOffset != nextOffset || object.PlaintextSize <= 0 || object.PlaintextSize > domain.MaxStreamUnitBytes ||
+				uint64(object.PlaintextSize) > maxSafeInteger-nextOffset ||
+				object.InitIdentity != "" || object.ByteRange != nil || object.TimelineOrdinal != uint64(i+1) ||
+				(nextOffset == 0 && c.Sequence != 1) ||
+				(nextOffset > 0 && c.Sequence != content.Objects[i-1].Coordinate.Sequence+1) {
+				return fmt.Errorf("%w: discontinuous stream at object %d", ErrInvalidSnapshot, i)
+			}
+			nextOffset += uint64(object.PlaintextSize)
+		}
 		_, coordinateErr := archiveindex.SegmentIdentity(object.Coordinate)
 		if coordinateErr != nil || object.Coordinate.SessionID != content.Session.ID || object.PlaintextSize <= 0 || object.PlaintextSize > archiveindex.MaxPayloadBytes || !validDigest(object.PlaintextSHA256) ||
 			object.Coordinate.SourceEpoch > maxSafeInteger || object.Coordinate.DiscontinuitySequence > maxSafeInteger || object.Coordinate.Sequence > maxSafeInteger || object.TimelineOrdinal > maxSafeInteger ||
-			(object.Coordinate.Kind == archiveindex.ObjectMedia && (!finiteDuration(object.Duration) || object.Duration <= 0 || object.TimelineOrdinal == 0)) ||
+			(object.Coordinate.Kind == archiveindex.ObjectMedia && (!finiteDuration(object.Duration) || (c.UnitKind.HLSPlayable() && object.Duration <= 0) || (!c.UnitKind.HLSPlayable() && object.Duration != 0) || object.TimelineOrdinal == 0)) ||
 			(object.Coordinate.Kind == archiveindex.ObjectInit && (!finiteDuration(object.Duration) || object.Duration < 0 || object.TimelineOrdinal != 0)) ||
 			(object.State != archiveindex.CoveragePresent && object.State != archiveindex.CoverageConflict) || !validByteRange(object.ByteRange) ||
 			(i > 0 && !objectLess(content.Objects[i-1], object)) {
@@ -439,9 +464,12 @@ func validateSnapshotContent(schemaVersion int, content Content, provenance []Cl
 		}
 	}
 	for i, claim := range provenance {
+		if claim.Coordinate.UnitKind != domain.UnitSegment && (schemaVersion < 2 || claim.PlaintextSize > domain.MaxStreamUnitBytes) {
+			return fmt.Errorf("%w: invalid stream claim %d", ErrInvalidSnapshot, i)
+		}
 		_, coordinateErr := archiveindex.SegmentIdentity(claim.Coordinate)
 		if coordinateErr != nil || claim.Coordinate.SessionID != content.Session.ID || claim.PlaintextSize <= 0 || claim.PlaintextSize > archiveindex.MaxPayloadBytes || !validDigest(claim.PlaintextSHA256) ||
-			claim.Coordinate.SourceEpoch > maxSafeInteger || claim.Coordinate.DiscontinuitySequence > maxSafeInteger || claim.Coordinate.Sequence > maxSafeInteger ||
+			claim.Coordinate.StreamOffset > maxSafeInteger || claim.Coordinate.SourceEpoch > maxSafeInteger || claim.Coordinate.DiscontinuitySequence > maxSafeInteger || claim.Coordinate.Sequence > maxSafeInteger ||
 			!validClaimSource(claim.Source) || !validVerification(claim.Verification) || !validDisposition(claim.Disposition) ||
 			(i > 0 && provenanceLess(claim, provenance[i-1])) {
 			return fmt.Errorf("%w: provenance %d", ErrInvalidSnapshot, i)

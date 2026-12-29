@@ -77,6 +77,14 @@ jobs:
       - name: Chrome segment progress and motion preferences
         working-directory: web
         run: node scripts/test-segment-flow.mjs
+      - name: Install FFmpeg for original-byte and playback checks
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Direct input, original download and MPEG-TS playback
+        working-directory: web
+        env:
+          IR_E2E_BROWSER_CHANNEL: chrome
+          IR_MPEGTS_FFMPEG_TEST: "1"
+        run: npm run test:e2e -- direct-stream.spec.ts
       - working-directory: web
         env:
           IR_E2E_BROWSER_CHANNEL: chrome
@@ -144,6 +152,7 @@ jobs:
     timeout-minutes: 45
     env:
       IR_RUN_SCALE_TESTS: "0"
+      IR_MPEGTS_FFMPEG_TEST: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -158,6 +167,8 @@ jobs:
         run: python3 scripts/test_storage_provider_linux_acceptance.py UpgradeSettingsTests UpgradeCredentialTests DiagnosticStartupClassificationTests
       - name: Local writer dependency boundaries
         run: python3 scripts/check_distributed_boundaries.py
+      - name: Install FFmpeg for continuous input fixtures
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - name: Test and verify v0.2 Go requirements
         run: |
           set -o pipefail

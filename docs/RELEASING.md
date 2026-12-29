@@ -194,3 +194,18 @@ For the optional development-branch signed web transition and image fixture,
 include the `Test-Stable-Web: 0.2.0` trailer in the candidate commit.
 The release workflow always runs the signed upgrade and NFS adoption gates
 before publication, independently of this trailer.
+
+## Signed patch upgrade and archive adoption gates for v0.2.6
+
+The signed release gate boots the exact v0.2.5 Host, activates the signed
+v0.2.6 Control Plane and Engine in Chrome and checks their identities again
+after restart. Web updates retain the existing bundled adapter pin. The
+development rehearsal uses published v0.2.4 and v0.2.5 assets.
+
+Run `gh workflow run nfs-adoption.yml --ref main` on the verified merge
+before tagging. The adoption job starts with the official v0.2.5 installer
+and an isolated Docker NFSv3 volume. It requires the new image to reconcile
+the bundled v0.2.6 source and checks original byte downloads, HLS playback,
+restart and reverse adoption. After publication, run
+`gh workflow run nfs-adoption.yml --ref v0.2.6` to require the published
+installer and release identity. Review both runs before reporting success.

@@ -95,7 +95,7 @@ func TestImagePatch024RequiresExactSignedPredecessor(t *testing.T) {
 				t.Fatal("accepted non-stable target")
 			}
 			bad = target
-			bad.Version = "0.2.6"
+			bad.Version = "0.2.7"
 			if supportsImagePatch(prior, bad) {
 				t.Fatal("accepted an unreviewed target")
 			}
@@ -104,6 +104,35 @@ func TestImagePatch024RequiresExactSignedPredecessor(t *testing.T) {
 				t.Fatal("new predecessor pins must not widen the previous 0.2.1 transition")
 			}
 		})
+	}
+}
+
+func TestImagePatch026RequiresExactSignedPredecessor(t *testing.T) {
+	target := buildinfo.Info{Version: "0.2.6", ReleaseChannel: "stable"}
+	prior := buildinfo.Info{Version: "0.2.5", ReleaseChannel: "stable", Commit: "e52fe6185ece0ea7dad6de62e7020f20454296d7"}
+	if !supportsImagePatch(prior, target) {
+		t.Fatal("rejected signed 0.2.5 predecessor")
+	}
+	for _, version := range []string{"0.2.1", "0.2.4", "0.2.5", "0.2.7"} {
+		bad := target
+		bad.Version = version
+		if supportsImagePatch(prior, bad) {
+			t.Fatalf("allowed 0.2.5 predecessor for %s", version)
+		}
+	}
+	bad := prior
+	bad.Commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if supportsImagePatch(bad, target) {
+		t.Fatal("accepted unknown 0.2.5 commit")
+	}
+	bad = prior
+	bad.ReleaseChannel = "prerelease"
+	if supportsImagePatch(bad, target) {
+		t.Fatal("accepted mismatched predecessor channel")
+	}
+	target.ReleaseChannel = "development"
+	if supportsImagePatch(prior, target) {
+		t.Fatal("accepted development target")
 	}
 }
 
@@ -117,12 +146,13 @@ func TestImagePatch025RequiresExactSignedPredecessor(t *testing.T) {
 		{Version: "0.2.4", Commit: "f2cb82654360214e08b3b9279df22c5d41cfe4dc", ReleaseChannel: "stable"},
 	} {
 		t.Run(prior.Version, func(t *testing.T) {
-			if !supportsImagePatch(prior, target) {
+			next := buildinfo.Info{Version: "0.2.6", ReleaseChannel: "stable"}
+			if !supportsImagePatch(prior, target) || !supportsImagePatch(prior, next) {
 				t.Fatal("rejected verified predecessor")
 			}
 			bad := prior
 			bad.Commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-			if supportsImagePatch(bad, target) {
+			if supportsImagePatch(bad, target) || supportsImagePatch(bad, next) {
 				t.Fatal("accepted mismatched predecessor commit")
 			}
 			bad = prior

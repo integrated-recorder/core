@@ -193,7 +193,14 @@ func currentHostCompatibility() release.HostCompatibility {
 // explicit image maintenance. Match the application, which may have advanced
 // independently of the old Host. Never infer its identity from version order.
 func supportsImagePatch(prior, target buildinfo.Info) bool {
-	if target.ReleaseChannel != "stable" || (target.Version != "0.2.1" && target.Version != "0.2.4" && target.Version != "0.2.5") {
+	// Keep an explicit allowlist. Ordering a version string is never proof
+	// that either image has passed a migration rehearsal.
+	if target.ReleaseChannel != "stable" {
+		return false
+	}
+	switch target.Version {
+	case "0.2.1", "0.2.4", "0.2.5", "0.2.6":
+	default:
 		return false
 	}
 	if prior.ReleaseChannel == "prerelease" {
@@ -206,13 +213,15 @@ func supportsImagePatch(prior, target buildinfo.Info) bool {
 	case "0.2.0":
 		return prior.Commit == "46f5f4b092755bfd9bcc08e7f8b45bb40376c866"
 	case "0.2.1":
-		return (target.Version == "0.2.4" || target.Version == "0.2.5") && prior.Commit == "0b49929f5576b034ed3da9cb61a7d8ba6625159f"
+		return target.Version != "0.2.1" && prior.Commit == "0b49929f5576b034ed3da9cb61a7d8ba6625159f"
 	case "0.2.2":
-		return (target.Version == "0.2.4" || target.Version == "0.2.5") && prior.Commit == "153673bc994c9b85e14c579391168bde4e2a505b"
+		return target.Version != "0.2.1" && prior.Commit == "153673bc994c9b85e14c579391168bde4e2a505b"
 	case "0.2.3":
-		return (target.Version == "0.2.4" || target.Version == "0.2.5") && prior.Commit == "6eb8a412bf5ed82f2af6745d8d757c1438351870"
+		return target.Version != "0.2.1" && prior.Commit == "6eb8a412bf5ed82f2af6745d8d757c1438351870"
 	case "0.2.4":
-		return target.Version == "0.2.5" && prior.Commit == "f2cb82654360214e08b3b9279df22c5d41cfe4dc"
+		return (target.Version == "0.2.5" || target.Version == "0.2.6") && prior.Commit == "f2cb82654360214e08b3b9279df22c5d41cfe4dc"
+	case "0.2.5":
+		return target.Version == "0.2.6" && prior.Commit == "e52fe6185ece0ea7dad6de62e7020f20454296d7"
 	default:
 		return false
 	}

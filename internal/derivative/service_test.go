@@ -139,6 +139,41 @@ func TestExportHappyPathIsProjectionAndDownloadable(t *testing.T) {
 	}
 }
 
+func TestExportRejectsNativeUnitsBeforeInvokingFFmpeg(t *testing.T) {
+	for _, kind := range []domain.UnitKind{domain.UnitBytes, domain.UnitPackets} {
+		t.Run(string(kind), func(t *testing.T) {
+			root, store, recording := fixtureRecording(t)
+			recording.UnitKind = kind
+			recording.Tracks["main"].Segments[0].UnitKind = kind
+			recording.Tracks["main"].Segments[0].Duration = 0
+			marker := filepath.Join(t.TempDir(), "invoked")
+			t.Setenv("DERIVATIVE_FAKE_FFMPEG", "success")
+			t.Setenv("DERIVATIVE_FAKE_INVOKED", marker)
+			service := openService(t, root, store, fakeFFmpeg(t), 1)
+			if _, err := service.Start(context.Background(), recording); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("native export error = %v", err)
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("ffmpeg was invoked or marker stat failed: %v", err)
+			}
+			if _, err := buildPlaylist(recording, nil); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("native playlist error = %v", err)
+			}
+		})
+	}
+}
+
+func TestMPEGTSUnitRetainsPlaylistProjection(t *testing.T) {
+	_, _, recording := fixtureRecording(t)
+	recording.UnitKind = domain.UnitMPEGTS
+	segment := &recording.Tracks["main"].Segments[0]
+	segment.UnitKind = domain.UnitMPEGTS
+	playlist, err := buildPlaylist(recording, map[string]string{segment.StoragePath: "segment.ts"})
+	if err != nil || !strings.Contains(playlist, "#EXTINF:2,\nsegment.ts") {
+		t.Fatalf("MPEG-TS projection = %q, %v", playlist, err)
+	}
+}
+
 func TestExportFreshnessTracksCanonicalAndTimelineRevisions(t *testing.T) {
 	root, store, recording := fixtureRecording(t)
 	recording.ArchiveRevision = 4

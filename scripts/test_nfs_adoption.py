@@ -84,7 +84,7 @@ class TestStream(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def record(port, owner, network, title):
+def record(port, owner, network, title, *, stream=False):
     # Reuse the performance suite's internal-only source link. No production
     # allowlist, URL guard or authentication setting is changed for this test.
     link = json.loads(fixtures.docker(["network", "inspect", network]).stdout)[0]
@@ -94,9 +94,13 @@ def record(port, owner, network, title):
         thread = threading.Thread(target=source.serve_forever, daemon=True)
         thread.start()
         try:
+            source_input = {"manifest_url": f"http://{gateway}:{source.server_port}/live.m3u8"}
+            if stream:
+                source_input = {"manifest_url": f"http://{gateway}:{source.server_port}/segment00.m4s",
+                                "format": "stream"}
             item = api(port, owner, "/api/recordings", "POST", {
                 "adapter_id": "hls", "title": title, "preview_mode": "disabled",
-                "input": {"manifest_url": f"http://{gateway}:{source.server_port}/live.m3u8"},
+                "input": source_input,
             }, expected=201)
             rid = item["id"]
             require(re.fullmatch("[0-9a-f]{32}", rid), "unexpected recording ID")
@@ -104,12 +108,22 @@ def record(port, owner, network, title):
                 state = api(port, owner, "/api/recordings/" + rid)["state"]
                 if state == "completed":
                     return rid
-                require(state == "recording", "HLS capture did not finish normally")
+                require(state == "recording", "capture did not finish normally")
                 time.sleep(0.5)
-            raise AssertionError("HLS capture timed out")
+            raise AssertionError("capture timed out")
         finally:
             source.shutdown()
             thread.join(5)
+
+
+def verify_original(port, owner, rid):
+    expected = TestStream.files["/segment00.m4s"]
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/recordings/{rid}/original",
+                                 headers={"Cookie": owner})
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:
+        require(response.status == 200 and response.read(len(expected) + 1) == expected,
+                "original byte stream changed")
+    print("Verified stream original through authenticated download", flush=True)
 
 
 def verify_capture(port, viewer, rid):
@@ -191,10 +205,10 @@ class Adoption(unittest.TestCase):
                 os.environ.get("RUNNER_OS") == "Linux" and
                 os.environ.get("GITHUB_REPOSITORY") == "integrated-recorder/core" and
                 os.environ.get("GITHUB_REF") in ("refs/heads/feat/v0.2-nfs-adoption", "refs/heads/feat/v0.2-m0-foundation",
-                                                "refs/heads/main", "refs/tags/v0.2.5"),
+                                                "refs/heads/main", "refs/tags/v0.2.6"),
                 "requires disposable Linux acceptance workflow")
         # Both the candidate and published installer must upgrade the preceding stable Host.
-        prior, prior_sha = "v0.2.4", "f2cb82654360214e08b3b9279df22c5d41cfe4dc"
+        prior, prior_sha = "v0.2.5", "e52fe6185ece0ea7dad6de62e7020f20454296d7"
         sha = os.environ["GITHUB_SHA"]
         require(re.fullmatch(r"[0-9a-f]{40}", sha), "invalid candidate SHA")
         root = Path(os.environ["IR_NFS_ADOPTION_ROOT"])
@@ -268,16 +282,16 @@ class Adoption(unittest.TestCase):
                 print(f"Official Core {prior} archive on Docker NFSv3 volume, hashed files", len(original_hashes), flush=True)
                 image = "ir-nfs-adoption:" + sha
                 published = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
-                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.5")
+                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.6")
                 if published:
                     # After publication require real release resolution and the
                     # installer-produced image. Never fall back to a local tag.
                     fixtures.docker(["network", "disconnect", network, baseline])
                     install.install(install.cli_parser().parse_args([
-                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.5",
+                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.6",
                     ]))
                     current = install.load_metadata(app / "deployment.json")
-                    require(current["release"]["tag"] == "v0.2.5" and current["release"]["commit"] == sha
+                    require(current["release"]["tag"] == "v0.2.6" and current["release"]["commit"] == sha
                             and current["release"]["manifest_identity_checked"] is True
                             and current["recordings_volume"] == nfs_volume and current["state_volume"] == state_volume
                             and not (app / "deployment.pending.json").exists(), "published upgrade identity")
@@ -292,7 +306,7 @@ class Adoption(unittest.TestCase):
                     require(hashes(archive) == original_hashes, "published upgrade changed archive bytes")
                     verify_capture(port, viewer, captures[0])
                     fixtures.check_upgrade_vod(self, port, viewer)
-                    print(f"Official {prior} to published v0.2.5 installer PASS", sha, image, flush=True)
+                    print(f"Official {prior} to published v0.2.6 installer PASS", sha, image, flush=True)
                 # Use loopback in this disposable VM so the direct provider
                 # can reach the same kernel server without exposing it.
                 install.run(install.compose_command(app / "compose.yaml", "stop", "archiver"))
@@ -321,7 +335,7 @@ class Adoption(unittest.TestCase):
                     wait_ready(port)
                     env[:] = [v for v in env if not v.startswith(("IR_IMAGE_BUNDLE_UPGRADE_", "IR_UPGRADE_BUNDLED_"))]
                     host = api(port, owner, "/api/runtime/update")["host"]
-                    require(host["version"] == "0.2.5" and host["commit"] == sha, "candidate identity")
+                    require(host["version"] == "0.2.6" and host["commit"] == sha, "candidate identity")
                     fixtures.docker(["exec", container, "sh", "-ec",
                         "grep ' /data/recordings ' /proc/self/mountinfo | grep ' - nfs ' | grep 'vers=3'"])
 
@@ -330,6 +344,7 @@ class Adoption(unittest.TestCase):
                     fixtures.docker(["rm", container])
 
                 new_written = False
+                stream_id = None
 
                 def verify(expected_provider, set_id):
                     primary = api(port, owner, "/api/runtime/storage/provider")["primary"]
@@ -352,11 +367,24 @@ class Adoption(unittest.TestCase):
                     fixtures.check_upgrade_vod(self, port, viewer)
                     for rid in captures:
                         verify_capture(port, viewer, rid)
+                    if stream_id:
+                        verify_original(port, owner, stream_id)
                     if new_written:
                         write_fixture(container, "verify", set_id)
 
                 start()
                 require(hashes(archive) == original_hashes, "candidate changed baseline archive bytes")
+                # The image initially keeps the prior adapter pins. Wait for
+                # the Host to reconcile its new bundled source before recording.
+                for _ in range(90):
+                    adapters = api(port, owner, "/api/adapters")
+                    if any(d.get("id") == "hls" and d.get("version") == "0.2.6" and
+                           {"hls", "stream", "packet_stream", "mpegts"}.issubset(d.get("media_types", []))
+                           for d in (entry.get("descriptor") or {} for entry in adapters)):
+                        break
+                    time.sleep(1)
+                else:
+                    raise AssertionError("bundled direct source did not advance to 0.2.6")
                 plugins = api(port, owner, "/api/runtime/plugins/refresh", "POST", {})
                 nfs = next((p for p in plugins["plugins"] if p["id"] == "nfs"), None)
                 require(nfs and nfs["type"] == "storage" and nfs["available_version"] == "0.1.0",
@@ -405,6 +433,7 @@ class Adoption(unittest.TestCase):
                 verify("nfs", target["desired_set_id"])
                 browser(port, viewer, exported, "play", captures[0])
                 captures.append(record(port, owner, network, "Direct NFS capture"))
+                stream_id = record(port, owner, network, "Direct byte stream", stream=True)
                 write_fixture(container, "create", target["desired_set_id"])
                 after_write = hashes(archive)
                 require(all(after_write.get(path) == digest for path, digest in original_hashes.items()),

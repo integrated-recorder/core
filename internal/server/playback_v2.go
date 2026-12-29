@@ -178,6 +178,10 @@ func (s *Server) serveShardedVODMasterPlaylist(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return r.Context().Err() != nil
 	}
+	if !header.UnitKind.HLSPlayable() {
+		writeError(w, http.StatusConflict, "recording has no HLS projection")
+		return true
+	}
 	if header.State == domain.StateRecording {
 		writeError(w, http.StatusConflict, "VOD playback is available after recording stops")
 		return true
@@ -215,6 +219,10 @@ func (s *Server) serveShardedVODTrackPlaylist(w http.ResponseWriter, r *http.Req
 	}
 	if !ok {
 		return r.Context().Err() != nil
+	}
+	if !header.UnitKind.HLSPlayable() {
+		writeError(w, http.StatusConflict, "recording has no HLS projection")
+		return true
 	}
 	if header.State == domain.StateRecording {
 		writeError(w, http.StatusConflict, "VOD playback is available after recording stops")
@@ -344,6 +352,10 @@ func (s *Server) serveShardedSegment(w http.ResponseWriter, r *http.Request) boo
 	}
 	if !ok {
 		return r.Context().Err() != nil
+	}
+	if !header.UnitKind.HLSPlayable() {
+		writeError(w, http.StatusConflict, "recording has no HLS projection")
+		return true
 	}
 	record, err := s.storage.LookupShardedMediaByID(r.Context(), header.ID, r.PathValue("segmentID"))
 	if err != nil {

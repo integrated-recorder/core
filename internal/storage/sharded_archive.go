@@ -575,7 +575,7 @@ func (b *ObjectStoreArchiveBackend) SaveRecordingContext(ctx context.Context, re
 	if err := validateArchiveRecording(recording); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(recording, "", "  ")
+	data, err := marshalRecordingRoot(recording)
 	if err != nil || len(data)+1 > maxRecordingJSONBytes {
 		return errors.New("recording metadata exceeds size limit")
 	}
@@ -851,6 +851,16 @@ func (s *Store) SaveRecordingHeader(ctx context.Context, header *domain.Recordin
 	lock := s.v2Lock(header.ID)
 	lock.Lock()
 	defer lock.Unlock()
+	if header.UnitKind != domain.UnitSegment {
+		current, err := s.loadRecordingContext(ctx, header.ID)
+		if err != nil {
+			return err
+		}
+		if !streamHeaderWithin(current, header) {
+			return ErrShardedArchiveConflict
+		}
+		return s.saveHeaderLocked(ctx, header, current)
+	}
 	return s.saveHeaderLocked(ctx, header, nil)
 }
 
@@ -882,6 +892,12 @@ func (s *Store) PublishShardedMedia(ctx context.Context, header *domain.Recordin
 	}
 	if err := validateV2Header(header); err != nil {
 		return err
+	}
+	if header.UnitKind != current.UnitKind {
+		return ErrShardedArchiveInvalid
+	}
+	if current.UnitKind != domain.UnitSegment && !streamHeaderWithin(current, header) {
+		return ErrShardedArchiveConflict
 	}
 	if err := validateV2Record(current, record); err != nil {
 		return fmt.Errorf("validate sharded media publication: %w", err)
@@ -949,6 +965,11 @@ func (s *Store) PublishShardedMedia(ctx context.Context, header *domain.Recordin
 		return err
 	}
 
+	// A retry of a visible unit was handled above. No new stream unit may
+	// create a byte hole, overlap an earlier unit, or change its ordering.
+	if !streamAppendMatches(track, record) {
+		return ErrShardedArchiveConflict
+	}
 	pointer, err := s.writeV2RecordObjects(ctx, header.ID, record, current)
 	if err != nil {
 		return fmt.Errorf("write sharded media indexes: %w", err)
@@ -1145,7 +1166,9 @@ func (s *Store) LookupShardedMediaByArchiveOrdinal(ctx context.Context, id, trac
 		return V2MediaRecord{}, ErrShardedArchiveInvalid
 	}
 	record := pageData.Entries[offset]
-	if record.Segment.IsInit || record.Segment.ArchiveOrdinal != ordinal || record.Segment.TrackID != trackID {
+	if record.Segment.IsInit || record.Segment.ArchiveOrdinal != ordinal || record.Segment.TrackID != trackID ||
+		record.Segment.UnitKind != header.UnitKind || record.Coordinate.UnitKind != header.UnitKind ||
+		(header.UnitKind != domain.UnitSegment && validateV2Record(header, record) != nil) {
 		return V2MediaRecord{}, ErrShardedArchiveInvalid
 	}
 	return record, nil
@@ -1215,6 +1238,9 @@ func (s *Store) IterateShardedTimeline(ctx context.Context, id, trackID string, 
 	if header.Tracks[trackID] == nil {
 		return ErrNotFound
 	}
+	if header.UnitKind != domain.UnitSegment {
+		return s.iterateStreamTimeline(ctx, header, trackID, visit)
+	}
 	ordinal := uint64(0)
 	cache := newV2MediaPageCache(s, ctx, id, trackID, 16)
 	return s.iterateV2TimelineProjection(ctx, id, trackID, func(entry v2TimelineEntry, segment domain.Segment) error {
@@ -1248,6 +1274,9 @@ func (s *Store) IterateShardedTimelineProjection(ctx context.Context, id, trackI
 	track := header.Tracks[trackID]
 	if track == nil {
 		return ErrNotFound
+	}
+	if header.UnitKind != domain.UnitSegment {
+		return s.iterateStreamTimeline(ctx, header, trackID, visit)
 	}
 	ordinal := uint64(0)
 	return s.iterateV2TimelineProjection(ctx, id, trackID, func(entry v2TimelineEntry, segment domain.Segment) error {
@@ -1292,6 +1321,7 @@ func (s *Store) iterateV2TimelineProjection(ctx context.Context, id, trackID str
 func segmentFromV2TimelineEntry(entry v2TimelineEntry) domain.Segment {
 	coordinate := entry.Coordinate
 	return domain.Segment{
+		UnitKind: coordinate.UnitKind, StreamOffset: coordinate.StreamOffset,
 		ID: entry.ID, TrackID: coordinate.TrackID, Sequence: coordinate.Sequence,
 		SourceEpoch: coordinate.SourceEpoch, DiscontinuitySequence: coordinate.DiscontinuitySequence,
 		ArchiveOrdinal: entry.ArchiveOrdinal, Duration: entry.Duration,
@@ -1372,6 +1402,7 @@ func (s *Store) IterateShardedLiveTail(ctx context.Context, id, trackID string, 
 			return nil
 		}
 		return visit(V2MediaRecord{Coordinate: archiveindex.Coordinate{
+			UnitKind: slot.Segment.UnitKind, StreamOffset: slot.Segment.StreamOffset,
 			TrackID: slot.Segment.TrackID, SourceEpoch: slot.Segment.SourceEpoch,
 			DiscontinuitySequence: slot.Segment.DiscontinuitySequence,
 			Sequence:              slot.Segment.Sequence, Kind: archiveindex.ObjectMedia,
@@ -2402,6 +2433,10 @@ func (s *Store) ReconcileShardedArchive(ctx context.Context, id string) error {
 			if record.Segment.ArchiveOrdinal != next || record.Segment.TrackID != trackID || record.Segment.IsInit {
 				return ErrShardedArchiveInvalid
 			}
+			if header.UnitKind != record.Coordinate.UnitKind || record.Segment.UnitKind != header.UnitKind ||
+				header.UnitKind != domain.UnitSegment && (validateV2Record(header, record) != nil || !streamAppendMatches(track, record)) {
+				return ErrShardedArchiveInvalid
+			}
 			if err := advanceV2ReconciledRevisions(header, false); err != nil {
 				return err
 			}
@@ -2445,7 +2480,7 @@ func (s *Store) ReconcileShardedArchive(ctx context.Context, id string) error {
 				return pageErr
 			}
 			record := pageDoc.Entries[offset]
-			if !record.Segment.IsInit || record.Segment.TrackID != trackID || record.IndexOrdinal != 0 && record.IndexOrdinal != next {
+			if header.UnitKind != domain.UnitSegment || !record.Segment.IsInit || record.Segment.TrackID != trackID || record.IndexOrdinal != 0 && record.IndexOrdinal != next {
 				return ErrShardedArchiveInvalid
 			}
 			if err := advanceV2ReconciledRevisions(header, true); err != nil {
@@ -2776,6 +2811,20 @@ func (s *Store) iterateArchiveOrdinal(ctx context.Context, id, trackID string, i
 	if err != nil {
 		return err
 	}
+	return s.iterateVisibleUnits(ctx, header, trackID, init, visit)
+}
+
+// Continuous sources have one authoritative order. Unlike a playlist, a
+// missing or reordered byte range cannot be fixed by sorting what remains.
+func (s *Store) iterateStreamTimeline(ctx context.Context, header *domain.Recording, trackID string, visit func(V2MediaRecord) error) error {
+	return s.iterateVisibleUnits(ctx, header, trackID, false, func(record V2MediaRecord) error {
+		record.Segment.TimelineOrdinal = record.Segment.ArchiveOrdinal
+		return visit(record)
+	})
+}
+
+func (s *Store) iterateVisibleUnits(ctx context.Context, header *domain.Recording, trackID string, init bool, visit func(V2MediaRecord) error) error {
+	id := header.ID
 	track := header.Tracks[trackID]
 	if track == nil {
 		return ErrNotFound
@@ -2784,6 +2833,7 @@ func (s *Store) iterateArchiveOrdinal(ctx context.Context, id, trackID string, i
 	if init {
 		count = track.InitCount
 	}
+	var streamOffset uint64
 	for ordinal := uint64(1); ordinal <= count; {
 		if err := checkV2Context(ctx); err != nil {
 			return err
@@ -2808,6 +2858,19 @@ func (s *Store) iterateArchiveOrdinal(ctx context.Context, id, trackID string, i
 			}
 			if !init && record.Segment.ArchiveOrdinal != slot {
 				return ErrShardedArchiveInvalid
+			}
+			if header.UnitKind != record.Segment.UnitKind || record.Coordinate.UnitKind != header.UnitKind {
+				return ErrShardedArchiveInvalid
+			}
+			if header.UnitKind != domain.UnitSegment {
+				if validateV2Record(header, record) != nil || record.Coordinate.StreamOffset != streamOffset ||
+					uint64(record.Segment.PayloadSize) > track.PayloadBytes-streamOffset {
+					return ErrShardedArchiveInvalid
+				}
+				streamOffset += uint64(record.Segment.PayloadSize)
+				if (slot == count) != (streamOffset == track.PayloadBytes) {
+					return ErrShardedArchiveInvalid
+				}
 			}
 			if err := visit(record); err != nil {
 				return err
@@ -4018,7 +4081,8 @@ func validateV2TimelinePage(page v2TimelinePage, trackID string, coordinate arch
 
 func timelineEntryForRecord(record V2MediaRecord) (v2TimelineEntry, error) {
 	coordinate, err := canonicalV2Coordinate(record.Coordinate)
-	if err != nil || coordinate != record.Coordinate || record.Segment.ID == "" || record.Segment.TrackID != coordinate.TrackID {
+	if err != nil || coordinate != record.Coordinate || record.Segment.ID == "" || record.Segment.TrackID != coordinate.TrackID ||
+		record.Segment.UnitKind != coordinate.UnitKind || record.Segment.StreamOffset != coordinate.StreamOffset {
 		return v2TimelineEntry{}, ErrShardedArchiveInvalid
 	}
 	entry := v2TimelineEntry{
@@ -4090,7 +4154,7 @@ func (s *Store) saveHeaderLocked(ctx context.Context, supplied, known *domain.Re
 			return err
 		}
 	}
-	if known.ID != merged.ID || known.ArchiveID != merged.ArchiveID || known.FormatVersion != ShardedArchiveFormatVersion {
+	if known.ID != merged.ID || known.ArchiveID != merged.ArchiveID || known.UnitKind != merged.UnitKind || known.FormatVersion != ShardedArchiveFormatVersion {
 		return ErrShardedArchiveInvalid
 	}
 	if merged.ArchiveRevision < known.ArchiveRevision || merged.TimelineRevision < known.TimelineRevision {
@@ -4289,7 +4353,7 @@ func (s *Store) v2Lock(id string) *sync.Mutex {
 }
 
 func validateV2Header(recording *domain.Recording) error {
-	if recording == nil || recording.FormatVersion != ShardedArchiveFormatVersion || !recordingIDPattern.MatchString(recording.ID) || recording.ShardedArchive == nil {
+	if recording == nil || !recording.UnitKind.Valid() || recording.FormatVersion != ShardedArchiveFormatVersion || !recordingIDPattern.MatchString(recording.ID) || recording.ShardedArchive == nil {
 		return ErrShardedArchiveInvalid
 	}
 	if recording.ArchiveID != "" && !domain.ValidArchiveID(recording.ArchiveID) {
@@ -4301,10 +4365,29 @@ func validateV2Header(recording *domain.Recording) error {
 	if recording.Tracks == nil || len(recording.Tracks) == 0 {
 		return ErrShardedArchiveInvalid
 	}
+	if recording.UnitKind != domain.UnitSegment && (recording.Tracks["main"] == nil ||
+		len(recording.Tracks) > domain.MaxStreamTracks || (len(recording.Tracks) > 1 && recording.UnitKind != domain.UnitBytes)) {
+		return ErrShardedArchiveInvalid
+	}
+	var streamCount, streamBytes uint64
 	for id, track := range recording.Tracks {
 		if track == nil || id == "" || track.ID != id || len(track.Segments) != 0 || len(track.InitSegments) != 0 || len(track.PendingSegments) != 0 || len(track.PendingSequences) != 0 {
 			return ErrShardedArchiveInvalid
 		}
+		if recording.UnitKind != domain.UnitSegment {
+			if !domain.ValidStreamTrackID(id) || track.InitCount != 0 || track.MediaHighWater != track.MediaCount || (track.MediaCount == 0) != (track.PayloadBytes == 0) ||
+				track.PayloadBytes > ^uint64(0)-streamBytes || track.MediaCount > ^uint64(0)-streamCount ||
+				(!recording.UnitKind.HLSPlayable() && (track.DurationSeconds != 0 || track.LiveSlotHighWater != 0)) {
+				return ErrShardedArchiveInvalid
+			}
+			streamCount += track.MediaCount
+			streamBytes += track.PayloadBytes
+		}
+	}
+	if recording.UnitKind != domain.UnitSegment && (recording.ShardedArchive.MediaCount != streamCount ||
+		recording.ShardedArchive.PayloadBytes != streamBytes || recording.ShardedArchive.InitCount != 0 ||
+		(!recording.UnitKind.HLSPlayable() && recording.ShardedArchive.DurationSeconds != 0)) {
+		return ErrShardedArchiveInvalid
 	}
 	if recording.ShardedArchive.TimedEventLastOffsetMillis < 0 {
 		return ErrShardedArchiveInvalid
@@ -4339,12 +4422,44 @@ func validateV2Header(recording *domain.Recording) error {
 	return nil
 }
 
+// Only publication or verified orphan recovery may advance stream counters.
+// A stale metadata update can be merged, but it cannot invent a longer stream.
+func streamHeaderWithin(current, next *domain.Recording) bool {
+	if current == nil || current.UnitKind != next.UnitKind || len(current.Tracks) != len(next.Tracks) {
+		return false
+	}
+	for id, t := range next.Tracks {
+		old := current.Tracks[id]
+		if t == nil || old == nil || t.PayloadBytes > old.PayloadBytes || t.MediaCount > old.MediaCount ||
+			t.DurationSeconds > old.DurationSeconds {
+			return false
+		}
+	}
+	return true
+}
+
+func streamAppendMatches(track *domain.Track, record V2MediaRecord) bool {
+	c := record.Coordinate
+	return c.UnitKind == domain.UnitSegment || (c.StreamOffset == track.PayloadBytes &&
+		c.Sequence == track.MediaCount+1 && c.Sequence == track.MediaHighWater+1 &&
+		uint64(record.Segment.PayloadSize) <= ^uint64(0)-c.StreamOffset)
+}
+
 func validateV2Record(header *domain.Recording, record V2MediaRecord) error {
 	coord, err := canonicalV2Coordinate(record.Coordinate)
 	if err != nil {
 		return err
 	}
 	segment := record.Segment
+	if header.UnitKind != coord.UnitKind || segment.UnitKind != coord.UnitKind || segment.StreamOffset != coord.StreamOffset {
+		return ErrShardedArchiveInvalid
+	}
+	if coord.UnitKind != domain.UnitSegment && (segment.IsInit || segment.InitSegmentID != "" || segment.ByteRange != nil ||
+		segment.PayloadSize <= 0 || segment.PayloadSize > domain.MaxStreamUnitBytes || segment.Sequence != segment.ArchiveOrdinal ||
+		(coord.UnitKind.HLSPlayable() && segment.Duration <= 0) ||
+		(!coord.UnitKind.HLSPlayable() && (segment.Duration != 0 || segment.LivePresentationOrdinal != 0))) {
+		return ErrShardedArchiveInvalid
+	}
 	if segment.ID == "" || len(segment.ID) > archiveindex.MaxClaimIDBytes || segment.TrackID != coord.TrackID || segment.Sequence != coord.Sequence || segment.SourceEpoch != coord.SourceEpoch || segment.DiscontinuitySequence != coord.DiscontinuitySequence || segment.IsInit != (coord.Kind == archiveindex.ObjectInit) || segment.SourceURI == "" || len(segment.SourceURI) > maxV2SourceURIBytes || segment.StoragePath == "" || len(segment.StoragePath) > archiveindex.MaxPayloadPathBytes || !canonicalRelativePath(segment.StoragePath) || segment.PayloadSize < 0 || !validLowerDigest(segment.SHA256) {
 		return ErrShardedArchiveInvalid
 	}

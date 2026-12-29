@@ -194,6 +194,31 @@ func OpenWithGet(root string, store *storage.Store, list RecordingList, get Reco
 
 func (s *Service) Available() bool { return s != nil && s.ffmpegPath != "" }
 
+// lookupRecording uses the bounded lookup when available. Older callers
+// supplying only a list retain compatibility.
+func (s *Service) lookupRecording(id string) *domain.Recording {
+	if s.get != nil {
+		recording, err := s.get(id)
+		if err != nil {
+			return nil
+		}
+		return recording
+	}
+	for _, recording := range s.list() {
+		if recording != nil && recording.ID == id {
+			return recording
+		}
+	}
+	return nil
+}
+
+func (s *Service) unsupportedRecordingID(id string) bool {
+	recording := s.lookupRecording(id)
+	// A failed bounded lookup must not expose a stale frame or enable work.
+	// List-only legacy callers may manage indexes independently of the list.
+	return recording == nil && s.get != nil || recording != nil && !supportsRecording(recording)
+}
+
 func (s *Service) Run(ctx context.Context) error {
 	if s == nil {
 		return ErrUnavailable
@@ -301,6 +326,11 @@ func (s *Service) SetMode(recordingID string, mode Mode) (Summary, error) {
 	if s == nil || !previewIDPattern.MatchString(recordingID) || mode != ModeDisabled && mode != ModeSegment {
 		return Summary{}, ErrInvalid
 	}
+	if mode == ModeSegment {
+		if s.unsupportedRecordingID(recordingID) {
+			return Summary{}, ErrUnavailable
+		}
+	}
 	policy := Policy{Version: 1, Mode: mode}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -338,6 +368,9 @@ func (s *Service) Policy(recordingID string) Policy {
 func (s *Service) Summary(recording *domain.Recording) Summary {
 	if recording == nil || !previewIDPattern.MatchString(recording.ID) {
 		return Summary{Mode: ModeDisabled, State: StateDisabled}
+	}
+	if !supportsRecording(recording) {
+		return Summary{Mode: ModeDisabled, State: StateUnavailable}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -439,6 +472,9 @@ func (s *Service) Items(recording *domain.Recording, sampling Sampling, limit in
 	if s == nil || recording == nil || !previewIDPattern.MatchString(recording.ID) {
 		return Response{}, ErrInvalid
 	}
+	if !supportsRecording(recording) {
+		return Response{}, ErrUnavailable
+	}
 	if limit < 1 || limit > maxPreviewLimit || sampling != SamplingUniform && sampling != SamplingRecent && sampling != SamplingNearest || sampling == SamplingNearest && (math.IsNaN(timeSeconds) || math.IsInf(timeSeconds, 0) || timeSeconds < 0) {
 		return Response{}, ErrInvalidSample
 	}
@@ -455,6 +491,9 @@ func (s *Service) Items(recording *domain.Recording, sampling Sampling, limit in
 
 func (s *Service) OpenFrame(recordingID string, ordinal uint64) (*os.File, Frame, error) {
 	if s == nil || !previewIDPattern.MatchString(recordingID) || ordinal == 0 {
+		return nil, Frame{}, ErrNotFound
+	}
+	if s.unsupportedRecordingID(recordingID) {
 		return nil, Frame{}, ErrNotFound
 	}
 	s.mu.Lock()
@@ -502,6 +541,9 @@ func (s *Service) OpenFrame(recordingID string, ordinal uint64) (*os.File, Frame
 func (s *Service) RetryFailed(recordingID string) error {
 	if s == nil || !previewIDPattern.MatchString(recordingID) {
 		return ErrInvalid
+	}
+	if s.unsupportedRecordingID(recordingID) {
+		return ErrUnavailable
 	}
 	s.mu.Lock()
 	if s.closed || s.deleted[recordingID] {
@@ -629,7 +671,7 @@ func (s *Service) Reconcile() error {
 			s.mu.Unlock()
 			continue
 		}
-		if recording == nil {
+		if !supportsRecording(recording) {
 			s.reconcileID = id
 			s.mu.Unlock()
 			continue
@@ -791,7 +833,7 @@ func boundedRecordingSnapshot(recording *domain.Recording, segments []domain.Seg
 			track.InitSegments = append(track.InitSegments, init)
 		}
 	}
-	return &domain.Recording{ID: recording.ID, State: recording.State, Tracks: map[string]*domain.Track{track.ID: track}}
+	return &domain.Recording{ID: recording.ID, State: recording.State, UnitKind: recording.UnitKind, Tracks: map[string]*domain.Track{track.ID: track}}
 }
 
 func (s *Service) worker() {

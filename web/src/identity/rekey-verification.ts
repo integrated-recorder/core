@@ -2,6 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import type { ArchiveSnapshot, ReplicaManifest, VerifiedGlobalIdentityRecipient } from '@/types/api'
 import { canonicalIdentityJSON, type RecoveryKeyMaterial } from './recovery'
 import { decryptArchiveObject, openArchiveDEK, recipientKeyId, type CryptoObjectDescriptor, type KeyEnvelope } from './cryptoarchive'
+import { archiveCoordinateKey, cryptoUnitCoordinate, validArchiveUnitLayout } from './archive-coordinate'
 
 const REKEY_DOMAIN = new TextEncoder().encode('IR/archive-rekey-history/v1\0')
 const SNAPSHOT_CONTENT_V1 = 'IR/archive-snapshot/v1/content\0'
@@ -118,14 +119,7 @@ function decodeBase64url(value: string, expectedLength: number): Uint8Array {
 }
 
 function coordinateKey(value: ReplicaManifest['objects'][number]['coordinate']): string {
-  const kind = value.kind || 'media'
-  if (!/^session-[0-9a-f]{64}$/u.test(value.session_id) || !/^[A-Za-z0-9._:-]{1,128}$/u.test(value.track_id) ||
-      !Number.isSafeInteger(value.source_epoch) || value.source_epoch < 0 ||
-      !Number.isSafeInteger(value.discontinuity_sequence) || value.discontinuity_sequence < 0 ||
-      !Number.isSafeInteger(value.sequence) || value.sequence < 0 || (kind !== 'media' && kind !== 'init')) {
-    throw new TypeError('archive rekey coordinate is invalid')
-  }
-  return [value.session_id, value.track_id, value.source_epoch, value.discontinuity_sequence, value.sequence, kind].join('\0')
+  return archiveCoordinateKey(value)
 }
 
 function snapshotCoordinateKey(value: ArchiveSnapshot['content']['objects'][number]['coordinate']): string {
@@ -175,7 +169,9 @@ function verifySnapshot(snapshot: ArchiveSnapshot, archiveID: string): void {
       !/^snap_[0-9a-f]{64}$/u.test(snapshot.snapshot_id) || !/^sha256:[0-9a-f]{64}$/u.test(snapshot.content_hash) ||
       !/^sha256:[0-9a-f]{64}$/u.test(snapshot.provenance_hash) || snapshot.content.archive_id !== archiveID ||
       snapshot.content.archive_state !== 'sealed' || snapshot.content.capture_state !== 'closed' ||
-      !Array.isArray(snapshot.content.objects) || !Array.isArray(snapshot.content.coverage) || !Array.isArray(snapshot.provenance)) {
+      !validArchiveUnitLayout(snapshot.content.objects) ||
+      (snapshot.schema_version < 2 && snapshot.content.objects.some(object => object.coordinate.unit_kind)) ||
+      !Array.isArray(snapshot.content.coverage) || !Array.isArray(snapshot.provenance)) {
     throw new TypeError('archive rekey snapshot is invalid or not sealed')
   }
   const contentHash = digest(snapshot.schema_version === 1 ? SNAPSHOT_CONTENT_V1 : SNAPSHOT_CONTENT_V2, utf8(canonicalSnapshotJSON(snapshot.content)))
@@ -226,6 +222,7 @@ function manifestHash(snapshot: ArchiveSnapshot, manifest: ReplicaManifest, expe
       discontinuity_sequence: String(object.coordinate.discontinuity_sequence),
       sequence: String(object.coordinate.sequence),
       kind: object.coordinate.kind || '',
+      ...(object.coordinate.unit_kind ? { unit_kind: object.coordinate.unit_kind, stream_offset: String(object.coordinate.stream_offset ?? 0) } : {}),
       object_id: object.object_id,
       ciphertext_size: object.ciphertext_size,
       ciphertext_sha256: object.ciphertext_sha256,
@@ -264,6 +261,7 @@ async function verifyEncryptedObject(
       discontinuitySequence: String(object.coordinate.discontinuity_sequence),
       sequence: String(object.coordinate.sequence),
       kind,
+      ...cryptoUnitCoordinate(object.coordinate),
     },
     objectType: kind,
     plaintextSize: metadata.plaintext_size,

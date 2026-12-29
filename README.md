@@ -5,7 +5,7 @@
 Integrated Recorder Core는 라이브 스트림의 원본 미디어 세그먼트와 방송 메타데이터를 보존하고 브라우저 재생을 제공하는 실행 본체입니다.
 
 > [!NOTE]
-> [v0.2.5 변경 사항](docs/RELEASE_NOTES_v0.2.5.md) · [최신 정식 릴리스](https://github.com/integrated-recorder/core/releases/latest)
+> [v0.2.6 변경 사항](docs/RELEASE_NOTES_v0.2.6.md) · [최신 정식 릴리스](https://github.com/integrated-recorder/core/releases/latest)
 > [공식 NFSv3 플러그인 설치와 전환 방법](docs/RELEASE_NOTES_v0.2.3.md)을 확인하세요. 기존 녹화 인계에는 Runtime Host v0.2.3 이상이 필요합니다.
 > 치지직은 **플러그인 → Registry 새로고침 → CHZZK**에서 별도로 설치하거나 업데이트합니다.
 
@@ -27,7 +27,7 @@ cd core
 
 다른 기기에서 서버를 운영한다면 브라우저 기기에서 `ssh -N -L 18080:127.0.0.1:8080 user@server`로 연결한 뒤 `http://127.0.0.1:18080/setup`을 여세요. 원격 포트 8080은 설치기가 출력한 실제 포트로 바꾸세요. 초기 설정 전에 포트를 인터넷에 공개하지 마세요.
 
-스크립트는 공식 GitHub release를 선택하고 공개 release tag를 정확한 commit SHA로 확인한 뒤, 그 tag의 source로 이미지를 빌드합니다. Stable release가 없을 경우 prerelease를 선택했다는 알림을 출력합니다. 특정 버전을 고정하려면 `--version v0.2.5`를 추가하세요. 기존 설치는 명시적으로 `--upgrade`를 지정하지 않는 한 기록된 버전을 유지합니다.
+스크립트는 공식 GitHub release를 선택하고 공개 release tag를 정확한 commit SHA로 확인한 뒤, 그 tag의 source로 이미지를 빌드합니다. Stable release가 없을 경우 prerelease를 선택했다는 알림을 출력합니다. 특정 버전을 고정하려면 `--version v0.2.6`를 추가하세요. 기존 설치는 명시적으로 `--upgrade`를 지정하지 않는 한 기록된 버전을 유지합니다.
 
 Application state, 인증 정보, Runtime Host 및 plugin/generation state는 전용 Docker volume의 `/data`에 저장됩니다. Recording archive만 지정한 host directory를 `/data/recordings`에 bind mount합니다. 앱은 container UID:GID `10001:10001`로 실행되며 installer는 그 identity로 파일 생성·읽기·rename·삭제를 검사합니다. 기본 host port `8080`이 사용 중이면 다른 loopback port를 선택합니다. 기본 network는 `127.0.0.1`이며 LAN 접근은 `--bind 0.0.0.0` 또는 특정 interface 주소를 명시해야 합니다.
 
@@ -54,7 +54,7 @@ Core는 Runtime Host, Recorder Engine, Control Plane, Web UI/API와 canonical ar
 
 ## Bundled components
 
-- **source.hls** — 특정 플랫폼에 종속되지 않는 generic direct HLS Source Plugin.
+- **source.hls** — HLS와 연속 바이트, MPEG-TS, 길이 접두사가 있는 패킷을 직접 입력받는 [범용 소스](docs/MEDIA_ARCHIVE.md)입니다. 기존 HLS 설정은 그대로 사용합니다.
 - **storage.local** — Storage Provider Protocol v1을 사용하는 reference Storage Plugin.
 
 Owncast는 first-party Source Plugin이지만 Core나 Docker image에 bundled되지 않습니다. 공식 Plugin Registry를 통해 v0.2.0으로 배포됩니다. 현재 plugin executable은 native code이며 sandbox가 없습니다. 상세한 admission provenance와 한계는 [Plugin Trust Model](docs/PLUGIN_TRUST_MODEL.md)을 참고하세요.

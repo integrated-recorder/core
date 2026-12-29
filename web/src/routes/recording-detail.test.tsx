@@ -4,13 +4,27 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { ArchiveSnapshotRetryAction, Events, ExportRow, MetadataTimeline, Timeline } from './recording-detail'
-import { archiveIndexNextPageParam, lastIntegrityCheck, orderRecordingEvents, recordingHasCommittedMedia, timelineProjectionOmitted } from './recording-detail-utils'
+import { archiveIndexNextPageParam, canDownloadOriginal, lastIntegrityCheck, orderRecordingEvents, recordingHasCommittedMedia, timelineProjectionOmitted } from './recording-detail-utils'
+import { isArchiveOnly, isArchiveUnit } from '@/lib/recording-units'
+import type { RecordingUnitKind } from '@/types/api'
 import { authAPI, userPreferencesAPI } from '@/api'
 import { I18nProvider } from '@/i18n/provider'
 
 afterEach(() => { vi.restoreAllMocks(); document.documentElement.lang = 'ko-KR' })
 
 describe('bounded V2 detail projection', () => {
+  it.each([
+    [undefined, false, false], ['', false, false], ['byte_extent', true, true],
+    ['packet_batch', true, true], ['mpegts_extent', false, true],
+  ] as const)('classifies %s and gates original downloads', (kind, archiveOnly, archiveUnit) => {
+    const unit_kind: RecordingUnitKind | undefined = kind
+    expect(isArchiveOnly(unit_kind)).toBe(archiveOnly)
+    expect(isArchiveUnit(unit_kind)).toBe(archiveUnit)
+    expect(canDownloadOriginal({ unit_kind, state: 'recording', segment_count: 5 })).toBe(false)
+    expect(canDownloadOriginal({ unit_kind, state: 'completed', segment_count: 0 })).toBe(false)
+    expect(canDownloadOriginal({ unit_kind, state: 'completed', segment_count: 5 })).toBe(archiveUnit)
+    expect(canDownloadOriginal({ unit_kind, state: 'interrupted', segment_count: 5 })).toBe(archiveUnit)
+  })
   it('does not treat an unset integrity result as an old verification', () => {
     expect(lastIntegrityCheck('0001-01-01T00:00:00Z')).toBeUndefined()
     expect(lastIntegrityCheck()).toBeUndefined()

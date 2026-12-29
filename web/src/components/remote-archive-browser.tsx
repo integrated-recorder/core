@@ -11,7 +11,8 @@ import { useI18n } from '@/i18n/provider'
 import { scheduleGrantExpiry } from '@/identity/grant-expiry'
 import { decodeRecoveryFileBlob, deriveRecoveryKeys, recoveryEntropyFromMnemonic } from '@/identity/recovery'
 import { createSessionDEKKeyPair, openArchiveDEK, openSessionDEKEnvelope, type KeyEnvelope, type SessionDEKBinding } from '@/identity/cryptoarchive'
-import { createPeerArchiveFragmentLoader, createPeerPlaybackPlan, decryptPeerPlaybackObject, type PeerPlaybackPlan } from '@/identity/peer-playback'
+import { createPeerArchiveFragmentLoader, createPeerPlaybackPlan, decryptPeerPlaybackObject, verifyPeerArchiveManifest, type PeerPlaybackPlan } from '@/identity/peer-playback'
+import { hasTimedArchiveUnits, validArchiveUnitLayout } from '@/identity/archive-coordinate'
 import { serializeAssertionCredential, webAuthnRequestOptions, base64UrlBytes } from '@/identity/webauthn'
 import type { PeerArchiveCapabilities, PeerArchiveHead, ReplicaManifest, RestoredArchiveCopy } from '@/types/api'
 
@@ -64,6 +65,11 @@ type ResolvedArchiveHead = PeerArchiveHead & {
 function isSafeRestoredPlaylistURL(copy: RestoredArchiveCopy) {
   return /^rec_[A-Za-z0-9_-]{21}[AQgw]$/u.test(copy.recording_id) &&
     copy.playlist_url === `/api/restored-archives/${copy.recording_id}/play/index.m3u8`
+}
+
+function isSafeRestoredOriginalURL(copy: RestoredArchiveCopy) {
+  return copy.read_only === true && /^rec_[A-Za-z0-9_-]{21}[AQgw]$/u.test(copy.recording_id) &&
+    copy.original_url === `/api/restored-archives/${copy.recording_id}/original`
 }
 
 function playbackDeadline(grant: ArchiveGrant, node: string) {
@@ -129,8 +135,9 @@ function validScopedSnapshot(snapshot: PeerArchiveHead['snapshot'], id: string) 
     Number.isSafeInteger(snapshot.sequence) && snapshot.sequence > 0 &&
     (snapshot.sequence === 1 ? snapshot.previous_snapshot_id === undefined :
       typeof snapshot.previous_snapshot_id === 'string' && snapshotIDPattern.test(snapshot.previous_snapshot_id) && snapshot.previous_snapshot_id !== id) &&
-    Array.isArray(snapshot.content.objects) && snapshot.content.objects.every(object =>
-      typeof object?.coordinate?.track_id === 'string' && Number.isFinite(object.duration))
+    validArchiveUnitLayout(snapshot.content.objects) &&
+    (snapshot.schema_version >= 2 || !snapshot.content.objects.some(object => object.coordinate.unit_kind)) &&
+    snapshot.content.objects.every(object => Number.isFinite(object.duration) && object.duration >= 0)
 }
 
 async function resolvePeerArchiveSnapshot(
@@ -166,7 +173,7 @@ async function resolvePeerArchiveSnapshot(
   return { ...first.response, peerIdentityID: first.session.identity_id, providers: snapshots.map(item => item.session), unavailableReplicaCount: results.length - snapshots.length }
 }
 
-export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyRestores?: boolean } = {}) {
+export function RemoteArchiveBrowser({ hideEmptyRestores = false, canExport = false }: { hideEmptyRestores?: boolean; canExport?: boolean } = {}) {
   const { t } = useI18n()
   const [nodeID, setNodeID] = useState('')
   const [loadedSnapshot, setSelectedSnapshot] = useState<ResolvedArchiveHead | null>(null)
@@ -197,6 +204,9 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
   const hlsRef = useRef<{ destroy: () => void } | null>(null)
   const playlistURLRef = useRef('')
   const dekRef = useRef<Uint8Array | null>(null)
+  const canExportRef = useRef(canExport)
+  canExportRef.current = canExport
+  const restoreOnlyGrantRef = useRef('')
   const playbackAttemptRef = useRef(0)
   const recoveryKeysRef = useRef<Awaited<ReturnType<typeof deriveRecoveryKeys>> | null>(null)
   const sessionKeyPairRef = useRef<ReturnType<typeof createSessionDEKKeyPair> | null>(null)
@@ -254,8 +264,14 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
     (!item.snapshot_id || item.snapshot_id === selectedSnapshot?.snapshot.snapshot_id) && Date.parse(item.expires_at) > Date.now())
   // Another attempt would discard a pending reconnect's bookmark and accept
   // credentials that the current playback session will never consume.
-  const playbackBusy = Boolean(authorizing || playbackPlan)
-  const canStartPlayback = !snapshotLoading && !capabilities.error && selectedPeerConnected && selectedGrantActive && Boolean(selectedSnapshot && nodeID && destination)
+  const playbackBusy = Boolean(authorizing || playbackPlan || playbackKeyEpoch)
+  const timedPlaybackAvailable = Boolean(selectedSnapshot?.snapshot.content.objects.length &&
+    selectedSnapshot.snapshot.content.objects.every(object => hasTimedArchiveUnits(object.coordinate)))
+  const canAccessSnapshot = !snapshotLoading && !capabilities.error && selectedPeerConnected && selectedGrantActive && Boolean(selectedSnapshot && nodeID && destination)
+  const canStartPlayback = canAccessSnapshot && timedPlaybackAvailable
+  const canRestoreNative = canAccessSnapshot && !timedPlaybackAvailable && canExport && Boolean(selectedRestoreGrant) &&
+    Boolean(selectedSnapshot?.snapshot.content.objects.length) && window.isSecureContext && window.location.protocol === 'https:'
+  const canUnlock = canStartPlayback || canRestoreNative
 
   const clearRecoveryFile = useCallback(() => {
     if (recoveryInput.current) recoveryInput.current.value = ''
@@ -287,6 +303,7 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
     setRestorePending(false)
     playbackAttemptRef.current++
     playbackScopeRef.current = null
+    restoreOnlyGrantRef.current = ''
     setAuthorizing(null)
     trackStartRef.current = 0
     trackPlayerRef.current = null
@@ -316,7 +333,7 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
 
   // Localhost can expose WebCrypto over HTTP. Sending a DEK requires TLS.
   const restoreHTTPS = window.isSecureContext && window.location.protocol === 'https:'
-  const restoreScope = canStartPlayback && playbackPlan && selectedRestoreGrant && destination && playbackKeyEpoch
+  const restoreScope = canExport && canAccessSnapshot && (playbackPlan || restoreOnlyGrantRef.current) && selectedRestoreGrant && destination && playbackKeyEpoch
     ? JSON.stringify([destination, nodeID, selectedSnapshot?.peerIdentityID, selectedGrant?.grant_hash,
       selectedRestoreGrant.owner_subject_id, selectedRestoreGrant.archive_id, selectedRestoreGrant.grant_hash,
       selectedSnapshot?.snapshot.snapshot_id, playbackKeyEpoch])
@@ -337,7 +354,7 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
     // may still be waiting for React to render when preflight resolves.
     const stillCurrent = () => {
       const latest = queryClient.getQueryState<PeerArchiveCapabilities>(['peerArchives', 'capabilities'])
-      return !isDocumentHidden() && playbackScopeRef.current === scope && dekRef.current === dek &&
+      return canExportRef.current && !isDocumentHidden() && playbackScopeRef.current === scope && dekRef.current === dek &&
         Date.parse(grant.expires_at) > Date.now() && Date.parse(selectedGrant.expires_at) > Date.now() &&
         !latest?.error && permitsPlayback(latest?.data, scope, grant.grant_hash)
     }
@@ -369,7 +386,8 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
       const result = await replicaRestoresAPI.restore({ ...intent, data_key: base64UrlBytes(dek) }, request.signal)
       if (restoreRequest.current !== request) return
       if (result.archive_id !== snapshot.content.archive_id || result.snapshot_id !== snapshot.snapshot_id || result.read_only !== true ||
-        !result.recording_id || (result.playlist_url !== undefined && !isSafeRestoredPlaylistURL(result))) {
+        !result.recording_id || (result.playlist_url !== undefined && !isSafeRestoredPlaylistURL(result)) ||
+        (result.original_url !== undefined && !isSafeRestoredOriginalURL(result))) {
         throw new TypeError('restored archive response is invalid')
       }
       restoreRequest.current = null
@@ -433,9 +451,10 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
     } else if (identities.size === 0) {
       if (authorizing && !active) clearPlayback()
       if (active) {
+        const restoreOnly = Boolean(restoreOnlyGrantRef.current)
         const position = playbackPosition(videoRef.current, trackStartRef.current)
         clearPlayback()
-        peerRecoveryScopeRef.current = { ...active, track: trackID, position }
+        if (!restoreOnly) peerRecoveryScopeRef.current = { ...active, track: trackID, position }
       }
       setPlaybackMessage('')
       setPeerRecoveryPending(Boolean(peerRecoveryScopeRef.current))
@@ -446,6 +465,33 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
       setPlaybackMessage(t('identity.remotePlaybackPeerReconnected'))
     }
   }, [authorizing, capabilities.data, capabilities.dataUpdatedAt, capabilities.error, clearPlayback, peerRecoveryPending, playbackPlan, t, trackID])
+
+  useEffect(() => {
+    const restoreHash = restoreOnlyGrantRef.current
+    if (!restoreHash) return
+    const scope = playbackScopeRef.current ?? authorizing
+    if (!canExport || !scope || capabilities.error || !permitsPlayback(capabilities.data, scope, restoreHash)) {
+      clearPlayback()
+      setPlaybackMessage('')
+      setPlaybackError(t('identity.remotePlaybackAuthorizationUnavailable'))
+      return
+    }
+    const grant = capabilities.data?.restore_capabilities?.find(item => item.grant_hash === restoreHash)
+    if (!grant) return
+    return scheduleGrantExpiry(Date.parse(grant.expires_at), () => {
+      clearPlayback()
+      setPlaybackMessage('')
+      setPlaybackError(t('identity.remotePlaybackAuthorizationUnavailable'))
+    })
+  }, [authorizing, canExport, capabilities.data, capabilities.error, clearPlayback, playbackKeyEpoch, t])
+
+  useEffect(() => {
+    if (!canExport && (restoreConsent || restoreRequest.current)) {
+      clearPlayback()
+      setPlaybackMessage('')
+      setPlaybackError(t('identity.remotePlaybackAuthorizationUnavailable'))
+    }
+  }, [canExport, clearPlayback, restoreConsent, t])
 
   // Handle a peer disconnect first, so clearing an interrupted restore
   // preserves just the playback bookmark, never restore consent or the key.
@@ -564,7 +610,8 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
   const assertProvider = (scope: PlaybackAuthorization, attemptID: number) => {
     const current = queryClient.getQueryState<PeerArchiveCapabilities>(['peerArchives', 'capabilities'])
     if (attemptID !== playbackAttemptRef.current || isDocumentHidden() || current?.error ||
-      !permitsPlayback(current?.data, scope)) {
+      !permitsPlayback(current?.data, scope, restoreOnlyGrantRef.current || undefined) ||
+      (Boolean(restoreOnlyGrantRef.current) && !canExportRef.current)) {
       throw new Error(t('identity.remotePlaybackAuthorizationUnavailable'))
     }
   }
@@ -628,6 +675,16 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
     const snapshot = selectedSnapshot?.snapshot
     if (!snapshot) throw new Error(t('identity.remotePlaybackUnavailable'))
     assertCurrentAttempt()
+    if (restoreOnlyGrantRef.current) {
+      verifyPeerArchiveManifest(snapshot, manifest)
+      assertCurrentAttempt()
+      dekRef.current = dek
+      playbackScopeRef.current = scope
+      setAuthorizing(null)
+      setPlaybackKeyEpoch(scope.keyEpoch)
+      setPlaybackMessage(t('identity.remoteArchiveRestoreUnlocked'))
+      return
+    }
     const plan = createPeerPlaybackPlan(snapshot, manifest)
     const firstTrack = plan.tracks[0]
     if (!firstTrack) throw new TypeError('remote archive has no playable tracks')
@@ -695,11 +752,12 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
   }
 
   const startPlayback = async () => {
-    if (playbackBusy || !canStartPlayback || !destination || !nodeID || !selectedGrant || !selectedSnapshot) return
+    if (playbackBusy || !canUnlock || !destination || !nodeID || !selectedGrant || !selectedSnapshot) return
     const { bookmark, attemptID, initial } = beginPlayback({
       localNodeID: destination, identityID: selectedSnapshot.peerIdentityID, nodeID, ownerSubjectID: selectedGrant.owner_subject_id,
       archiveID: selectedGrant.archive_id, grantHash: selectedGrant.grant_hash, snapshotID: selectedSnapshot.snapshot.snapshot_id,
     })
+    if (!timedPlaybackAvailable && selectedRestoreGrant) restoreOnlyGrantRef.current = selectedRestoreGrant.grant_hash
     let entropy: Uint8Array | null = null
     let keys: Awaited<ReturnType<typeof deriveRecoveryKeys>> | null = null
     let dek: Uint8Array | null = null
@@ -758,11 +816,12 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
   }
 
   const startPlaybackWithPasskey = async () => {
-    if (playbackBusy || !canStartPlayback || !destination || !nodeID || !selectedGrant || !selectedSnapshot) return
+    if (playbackBusy || !canUnlock || !destination || !nodeID || !selectedGrant || !selectedSnapshot) return
     const { bookmark, attemptID, initial } = beginPlayback({
       localNodeID: destination, identityID: selectedSnapshot.peerIdentityID, nodeID, ownerSubjectID: selectedGrant.owner_subject_id,
       archiveID: selectedGrant.archive_id, grantHash: selectedGrant.grant_hash, snapshotID: selectedSnapshot.snapshot.snapshot_id,
     })
+    if (!timedPlaybackAvailable && selectedRestoreGrant) restoreOnlyGrantRef.current = selectedRestoreGrant.grant_hash
     let dek: Uint8Array | null = null
     let keyPair: ReturnType<typeof createSessionDEKKeyPair> | null = null
     try {
@@ -873,6 +932,7 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
             {playingCopy === copy.recording_id && <RecordingPlayer recordingId={copy.recording_id} restored />}
           </>
           : <p className="text-muted-foreground">{t('identity.remoteArchiveRestorePlaybackUnavailable')}</p>}
+        {canExport && isSafeRestoredOriginalURL(copy) && <a className="text-primary underline" href={copy.original_url} download>{t('identity.remoteArchiveDownloadOriginal')}</a>}
       </div>)}
       {restoredCopiesQuery.hasNextPage && <Button type="button" variant="outline" disabled={restoredCopiesQuery.isFetching}
         onClick={() => void restoredCopiesQuery.fetchNextPage()}>{t('identity.moreRestoredArchives')}</Button>}
@@ -910,26 +970,27 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
           <ol aria-label={t('identity.remoteArchiveObjects')} className="space-y-1">
             {selectedSnapshot.snapshot.content.objects.slice(-24).map((object, index) => <li key={`${object.coordinate.session_id}-${object.coordinate.track_id}-${object.coordinate.source_epoch}-${object.coordinate.discontinuity_sequence}-${object.coordinate.sequence}-${index}`} className="rounded border border-border/60 px-2 py-1">
               <span className="font-mono">{object.coordinate.track_id} · {object.coordinate.source_epoch}:{object.coordinate.discontinuity_sequence}:{object.coordinate.sequence}</span>
-              <span className="ml-2 text-muted-foreground">#{object.timeline_ordinal} · {object.duration.toFixed(2)}s</span>
+              <span className="ml-2 text-muted-foreground">#{object.timeline_ordinal} · {hasTimedArchiveUnits(object.coordinate) ? `${object.duration.toFixed(2)}s` : `${object.coordinate.unit_kind} · ${object.coordinate.stream_offset ?? 0} B`}</span>
             </li>)}
           </ol>
         </div>
         <div className="space-y-3 rounded-md border border-border p-3">
-          <p className="text-sm font-medium">{t('identity.remotePlaybackTitle')}</p>
-          <p className="text-xs text-muted-foreground">{t('identity.remotePlaybackHelp')}</p>
+          <p className="text-sm font-medium">{t(timedPlaybackAvailable ? 'identity.remotePlaybackTitle' : 'identity.remoteArchiveNativeUnlockTitle')}</p>
+          <p className="text-xs text-muted-foreground">{t(timedPlaybackAvailable ? 'identity.remotePlaybackHelp' : 'identity.remoteArchiveNativeUnlockHelp')}</p>
           <p className="text-xs text-muted-foreground">{t('identity.remotePlaybackPasskeyHelp')}</p>
           {playbackKeyEpoch && <p role="status" className="text-xs text-muted-foreground">{t('identity.remotePlaybackSelectedEpoch', { epoch: playbackKeyEpoch })}</p>}
           <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryPhrase')}<textarea disabled={playbackBusy} className="min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" value={recoveryPhrase} onChange={event => { setInputReceiver(destination); setRecoveryPhrase(event.target.value); clearRecoveryFile() }} autoComplete="off" spellCheck={false} /></label>
           <label className="block space-y-1.5 text-sm">{t('identity.remotePlaybackRecoveryFile')}<Input ref={bindRecoveryInput} disabled={playbackBusy} type="file" accept=".irrc,application/octet-stream" onChange={event => { setInputReceiver(destination); setRecoveryFile(event.target.files?.[0] ?? null); if (event.target.files?.[0]) setRecoveryPhrase('') }} /></label>
           <div className="flex flex-wrap gap-2">
-            <Button type="button" size="sm" disabled={playbackBusy || !canStartPlayback || head.isPending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void startPlayback()}>{t('identity.remotePlaybackStart')}</Button>
-            <Button type="button" size="sm" variant="outline" disabled={playbackBusy || !canStartPlayback || head.isPending} onClick={() => void startPlaybackWithPasskey()}>{t('identity.remotePlaybackPasskey')}</Button>
+            <Button type="button" size="sm" disabled={playbackBusy || !canUnlock || head.isPending || (!recoveryFile && !recoveryPhrase.trim())} onClick={() => void startPlayback()}>{t(timedPlaybackAvailable ? 'identity.remotePlaybackStart' : 'identity.remoteArchiveNativeUnlock')}</Button>
+            <Button type="button" size="sm" variant="outline" disabled={playbackBusy || !canUnlock || head.isPending} onClick={() => void startPlaybackWithPasskey()}>{t(timedPlaybackAvailable ? 'identity.remotePlaybackPasskey' : 'identity.remoteArchiveNativeUnlockPasskey')}</Button>
             {playbackPlan && <>
               {playbackPlan.tracks.length > 1 && <label className="flex items-center gap-2 text-sm">{t('identity.remotePlaybackTrack')}<select aria-label={t('identity.remotePlaybackTrack')} className="h-9 rounded-md border border-input bg-background px-3" value={trackID} onChange={event => changeTrack(event.target.value)}>{playbackPlan.tracks.map(track => <option key={track} value={track}>{track}</option>)}</select></label>}
               <Button type="button" size="sm" variant="outline" onClick={clearPlayback}>{t('identity.remotePlaybackStop')}</Button>
             </>}
+            {restoreOnlyGrantRef.current && playbackKeyEpoch && <Button type="button" size="sm" variant="outline" onClick={clearPlayback}>{t('identity.remoteArchiveLock')}</Button>}
           </div>
-          {playbackPlan && dekRef.current && selectedRestoreGrant && <div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+          {(playbackPlan || restoreOnlyGrantRef.current) && dekRef.current && canExport && selectedRestoreGrant && <div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
             <p className="text-sm font-medium">{t('identity.remoteArchiveRestoreTitle')}</p>
             <p className="text-xs text-muted-foreground">{t('identity.remoteArchiveRestoreHelp')}</p>
             <label className="flex items-start gap-2 text-xs">
@@ -943,7 +1004,7 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
           </div>}
           {playbackMessage && <p role="status" className="text-xs text-muted-foreground">{playbackMessage}</p>}
           {playbackError && <p role="alert" className="text-sm text-destructive">{playbackError}</p>}
-      <video ref={videoRef} controls playsInline preload="auto" hidden={!playbackPlan} className="aspect-video w-full rounded-md bg-black" />
+      {timedPlaybackAvailable && <video ref={videoRef} controls playsInline preload="auto" hidden={!playbackPlan} className="aspect-video w-full rounded-md bg-black" />}
         </div>
       </>}
       {restoredCopy && <div className="rounded-md border border-border bg-muted/30 p-3 text-xs" role="status">
@@ -952,6 +1013,7 @@ export function RemoteArchiveBrowser({ hideEmptyRestores = false }: { hideEmptyR
         {isSafeRestoredPlaylistURL(restoredCopy)
           ? <a className="text-primary underline" href={restoredCopy.playlist_url}>{t('identity.remoteArchiveRestoredPlaylist')}</a>
           : <p>{t('identity.remoteArchiveRestorePlaybackUnavailable')}</p>}
+        {canExport && isSafeRestoredOriginalURL(restoredCopy) && <a className="text-primary underline" href={restoredCopy.original_url} download>{t('identity.remoteArchiveDownloadOriginal')}</a>}
       </div>}
       {restoreError && <p role="alert" className="text-sm text-destructive">{restoreError}</p>}
     </CardContent>

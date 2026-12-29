@@ -14,6 +14,7 @@ type Props = {
   schema: Schema
   initialValues?: Record<string, unknown>
   onTextChange?: (key: string, value: string) => void
+  onValueChange?: (key: string, value: unknown) => void
   onDirtyChange?: (dirty: boolean) => void
   normalizeText?: (key: string, value: string) => string
   storedValues?: Record<string, unknown>
@@ -27,7 +28,7 @@ type Props = {
   submitDisabled?: boolean
   allowPersistence?: boolean
 }
-export function SchemaForm({ schema, initialValues, onTextChange, onDirtyChange, normalizeText, storedValues, initialSecrets, valueSources, secretSources, mode = 'input', submitLabel, onSubmit, busy, submitDisabled, allowPersistence = true, beforeSubmit }: Props) {
+export function SchemaForm({ schema, initialValues, onTextChange, onValueChange, onDirtyChange, normalizeText, storedValues, initialSecrets, valueSources, secretSources, mode = 'input', submitLabel, onSubmit, busy, submitDisabled, allowPersistence = true, beforeSubmit }: Props) {
   const { t } = useI18n()
   const initial = useMemo(() => ({ ...defaultValues(schema), ...(initialValues ?? {}) }), [schema, initialValues])
   const [values, setValues] = useState<Record<string, unknown>>(initial)
@@ -44,7 +45,7 @@ export function SchemaForm({ schema, initialValues, onTextChange, onDirtyChange,
   const dirty = dirtyFields.length > 0 || Object.values(secrets).some(Boolean) || clearValues.length > 0 || clearSecrets.length > 0
   useEffect(() => { onDirtyChange?.(dirty) }, [dirty, onDirtyChange])
 
-  const update = (key: string, value: unknown) => { setValues(current => ({ ...current, [key]: value })); setDirtyFields(current => current.includes(key) ? current : [...current, key]); setClearValues(current => current.filter(item => item !== key)); setErrors(current => ({ ...current, [key]: '' })) }
+  const update = (key: string, value: unknown) => { setValues(current => ({ ...current, [key]: value })); onValueChange?.(key, value); setDirtyFields(current => current.includes(key) ? current : [...current, key]); setClearValues(current => current.filter(item => item !== key)); setErrors(current => ({ ...current, [key]: '' })) }
   const optionalPersistence = (field: SchemaField) => field.persistence?.mode === 'optional'
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()

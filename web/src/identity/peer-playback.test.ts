@@ -2,7 +2,8 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { describe, expect, it, vi } from 'vitest'
 import type { FragmentLoaderContext, HlsConfig, LoaderCallbacks, LoaderConfiguration } from 'hls.js'
 import { encryptArchiveObject, type CryptoObjectDescriptor } from './cryptoarchive'
-import { createPeerArchiveFragmentLoader, createPeerPlaybackPlan, decryptPeerPlaybackObject, fetchCiphertextRangeWithRetry } from './peer-playback'
+import { validArchiveUnitLayout } from './archive-coordinate'
+import { createPeerArchiveFragmentLoader, createPeerPlaybackPlan, decryptPeerPlaybackObject, fetchCiphertextRangeWithRetry, verifyPeerArchiveManifest } from './peer-playback'
 import type { PeerArchiveHead, ReplicaManifest } from '@/types/api'
 
 const archiveID = `arc_${'A'.repeat(22)}`
@@ -102,6 +103,54 @@ describe('encrypted peer HLS playback', () => {
     expect(playlist).toContain(`https://peer-object.invalid/o/${media1ID}`)
     expect(playlist).toContain(`https://peer-object.invalid/o/${media2ID}`)
     expect(playlist).toContain('#EXT-X-ENDLIST')
+  })
+
+  it.each(['byte_extent', 'packet_batch', 'mpegts_extent'] as const)('only projects timed %s units into HLS', unitKind => {
+    const { snapshot, manifest } = fixture()
+    snapshot.content.objects = [snapshot.content.objects[1]!]
+    manifest.objects = [manifest.objects[1]!]
+    delete snapshot.content.objects[0]!.init_identity
+    snapshot.content.objects[0]!.coordinate = { ...snapshot.content.objects[0]!.coordinate, unit_kind: unitKind, stream_offset: 0 }
+    manifest.objects[0]!.coordinate = { ...manifest.objects[0]!.coordinate, unit_kind: unitKind, stream_offset: 0 }
+    if (unitKind === 'mpegts_extent') {
+      expect(createPeerPlaybackPlan(snapshot, manifest).playlist('main')).toContain('#EXTINF:2,')
+    } else {
+      expect(() => createPeerPlaybackPlan(snapshot, manifest)).toThrow('no timed playback projection')
+    }
+    manifest.objects[0]!.coordinate.stream_offset = 1
+    expect(() => createPeerPlaybackPlan(snapshot, manifest)).toThrow()
+  })
+
+  it.each(['byte_extent', 'packet_batch'] as const)('verifies %s manifest bindings independently of playback', unitKind => {
+    const { snapshot, manifest } = fixture()
+    snapshot.content.objects = [snapshot.content.objects[1]!]
+    manifest.objects = [manifest.objects[1]!]
+    const object = snapshot.content.objects[0]!
+    delete object.init_identity
+    object.duration = 0
+    object.coordinate = { ...object.coordinate, unit_kind: unitKind, stream_offset: 0 }
+    manifest.objects[0]!.coordinate = { ...manifest.objects[0]!.coordinate, unit_kind: unitKind, stream_offset: 0 }
+    expect(verifyPeerArchiveManifest(snapshot, manifest).objects.size).toBe(1)
+    expect(() => createPeerPlaybackPlan(snapshot, manifest)).toThrow()
+    manifest.objects[0]!.coordinate.stream_offset = 1
+    expect(() => verifyPeerArchiveManifest(snapshot, manifest)).toThrow()
+  })
+
+  it('resets offsets per ordered byte track and enforces the capture limits', () => {
+    const { snapshot } = fixture()
+    const media = snapshot.content.objects[1]!
+    const units = Array.from({ length: 9 }, (_, index) => ({
+      ...media, duration: 0, init_identity: '', timeline_ordinal: index + 1,
+      coordinate: { ...media.coordinate, unit_kind: 'byte_extent' as const, track_id: 'track-' + index, sequence: 1 },
+    }))
+    expect(validArchiveUnitLayout(units.slice(0, 8))).toBe(true)
+    expect(validArchiveUnitLayout(units)).toBe(false)
+    expect(validArchiveUnitLayout(units.slice(0, 2).reverse())).toBe(false)
+    expect(validArchiveUnitLayout(units.slice(0, 2).map(unit => ({
+      ...unit, coordinate: { ...unit.coordinate, unit_kind: 'packet_batch' as const },
+    })))).toBe(false)
+    units[0]!.coordinate.track_id = 'Track'
+    expect(validArchiveUnitLayout(units.slice(0, 1))).toBe(false)
   })
 
   it('projects archive-wide ordinals into separate playlists without accepting a gap or reset', () => {

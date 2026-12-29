@@ -36,18 +36,18 @@ export function RecordingName({ value, onChange }: { value: string; onChange: (v
   </div>
 }
 
-export function RecordingOptions({ mode, onChange, version, formats }: {
-  mode: PreviewMode; onChange: (next: PreviewMode) => void; version?: string; formats?: string[]
+export function RecordingOptions({ mode, onChange, version, formats, previewAvailable = true }: {
+  mode: PreviewMode; onChange: (next: PreviewMode) => void; version?: string; formats?: string[]; previewAvailable?: boolean
 }) {
   const { t } = useI18n()
   return <details className="text-sm">
     <summary className="cursor-pointer py-2 font-medium">{t('quick.technical')}</summary>
     <div className="space-y-2 rounded-md bg-muted/40 p-3">
-      <label className="flex cursor-pointer items-start gap-2">
+      {previewAvailable && <label className="flex cursor-pointer items-start gap-2">
         <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-primary" checked={mode === 'segment'}
           onChange={event => onChange(event.target.checked ? 'segment' : 'disabled')} />
         <span>{t('wizard.preview')}<span className="mt-1 block text-xs text-muted-foreground">{t('wizard.previewHelp')}</span></span>
-      </label>
+      </label>}
       <p className="text-xs text-muted-foreground">{t('quick.fallback')}</p>
       {(version || formats?.length) && <p className="break-words text-xs text-muted-foreground">{[version, formats?.join(', ')].filter(Boolean).join(' · ')}</p>}
     </div>

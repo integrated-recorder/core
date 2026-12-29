@@ -32,6 +32,10 @@ func (h *Host) SetEnabled(id string, enabled bool) error {
 	}
 
 	e.stateMu.Lock()
+	if !enabled && len(e.mediaProcesses) != 0 {
+		e.stateMu.Unlock()
+		return ErrAdapterBusy
+	}
 	if enabled && e.restartRejected {
 		e.status.State = "rejected"
 		e.status.Error = "adapter restart failed validation"

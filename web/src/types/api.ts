@@ -73,7 +73,9 @@ export type GapCoverageSummary = {
   present_sequence_count?: number; recovered_sequence_count?: number; historical_recovered_sequence_count?: number; unresolved_sequence_count?: number
 }
 export type Track = { id?: string; name?: string; type?: string; segments?: Segment[]; init_segments?: Segment[]; [key: string]: unknown }
+export type RecordingUnitKind = '' | 'byte_extent' | 'packet_batch' | 'mpegts_extent'
 export type RecordingSummary = {
+  unit_kind?: RecordingUnitKind
   watch_id?: string
   source?: RecordingSource
   id: string; title?: string; adapter_id?: string; adapter?: { id: string; name?: string; version?: string; protocol_version?: number; fingerprint?: string };
@@ -84,6 +86,7 @@ export type RecordingSummary = {
 }
 export type RecordingSource = { channel_key: string; channel_id: string; channel_name?: string; broadcast_key?: string; title?: string; category?: string; started_at?: string }
 export type RecordingListItem = {
+  unit_kind?: RecordingUnitKind
   watch_id?: string
   id: string; title?: string; adapter_id: string; adapter_name?: string; state: RecordingState;
   resource_type?: string; resource_id?: string; tags: string[]; created_at: string; started_at: string;
@@ -97,6 +100,7 @@ export type RecordingListItem = {
 export type RecordingChannel = { channel_key: string; channel_id: string; channel_name?: string; adapter_id: string; recording_count: number; broadcast_count: number; media_payload_size_bytes: number; last_started_at: string; partial?: boolean }
 export type RecordingChannelsPage = { items: RecordingChannel[]; total: number; unclassified_count: number; next_cursor?: string; total_is_partial?: boolean }
 export type RecordingDetail = {
+  unit_kind?: RecordingUnitKind
   format_version?: number; id: string; title?: string; adapter_id?: string;
   adapter?: { id: string; name?: string; version: string; protocol_version: number; descriptor_fingerprint?: string };
   resource?: ResourceRef & { display_name?: string }; source_uri_classification?: string;
@@ -268,9 +272,15 @@ export type SearchResult = { type: 'recording' | 'adapter' | 'resource' | 'workf
 export type ArchiveEntry = { kind: string; path: string; size: number; sha256?: string }
 export type ArchiveIndexPage = { recording_id: string; entries: ArchiveEntry[]; next_cursor?: string; has_more: boolean }
 export type ArchiveSnapshotIdentity = { recording_id: string; archive_id: string; snapshot_id: string; sequence: number; object_count: number; coverage_count: number }
+export type RemoteArchiveCoordinate = {
+  session_id: string; track_id: string; source_epoch: number; discontinuity_sequence: number; sequence: number
+  kind?: 'media' | 'init'
+  unit_kind?: 'byte_extent' | 'packet_batch' | 'mpegts_extent'
+  stream_offset?: number
+}
 export type ReplicaManifest = {
   replica_manifest_version: string; archive_id: string; snapshot_id: string; key_epoch: string;
-  objects: Array<{ coordinate: { session_id: string; track_id: string; source_epoch: number; discontinuity_sequence: number; sequence: number; kind: 'media' | 'init' }; object_id: string; ciphertext_size: string; ciphertext_sha256: string }>
+  objects: Array<{ coordinate: RemoteArchiveCoordinate & { kind: 'media' | 'init' }; object_id: string; ciphertext_size: string; ciphertext_sha256: string }>
 }
 
 export type ReplicaLeaseSummary = {
@@ -379,7 +389,7 @@ export type ArchiveSnapshot = {
       state: 'present' | 'conflict'
       plaintext_size: number
       plaintext_sha256: string
-      coordinate: { session_id: string; track_id: string; source_epoch: number; discontinuity_sequence: number; sequence: number; kind?: 'media' | 'init' }
+      coordinate: RemoteArchiveCoordinate
     }>
     coverage: unknown[]
   }
@@ -400,6 +410,7 @@ export type RestoredArchiveCopy = {
   previous_snapshot_id?: string
   read_only: true
   playlist_url?: string
+  original_url?: string
 }
 export type RestoredArchiveCopies = { restored_archives: RestoredArchiveCopy[]; next_cursor?: string }
 export type NodeEnrollmentProof = { identity_id: string; previous_event_hash: string; node_id: string; node_public_key: string; enrollment_nonce: string; node_proof: string; expires_at: string }

@@ -422,7 +422,9 @@ func representedByShardedGap(known map[string]domain.Gap, identity string, candi
 }
 
 func (m *Manager) loadShardedRuntimeTail(recording *domain.Recording) error {
-	if !isShardedRecording(recording) {
+	// Byte and packet archives deliberately have no HLS live-slot index.
+	// The committed prefix is addressed by archive ordinal instead.
+	if !isShardedRecording(recording) || !recording.UnitKind.HLSPlayable() {
 		return nil
 	}
 	track := recording.Tracks["main"]
@@ -789,7 +791,11 @@ func (m *Manager) commitShardedArchiveSegment(e *entry, owner *OwnershipToken, s
 		if err != nil {
 			return newStorageStageError("reconstruct archive identity", err)
 		}
-		segment.TrackID = "main"
+		if segment.UnitKind == domain.UnitSegment {
+			segment.TrackID = "main"
+		} else if segment.UnitKind != header.UnitKind || header.Tracks[segment.TrackID] == nil {
+			return storage.ErrShardedArchiveInvalid
+		}
 		segment.PayloadSize, segment.SHA256 = result.Size, result.SHA256
 		coordinate := coordinateForSegment(identity.ID, segment)
 		segmentID, err := archiveindex.SegmentIdentity(coordinate)
@@ -952,7 +958,7 @@ func (m *Manager) commitShardedArchiveSegment(e *entry, owner *OwnershipToken, s
 		}
 
 		if existing {
-			promote := source == archiveindex.ClaimLiveOrigin &&
+			promote := segment.UnitKind.HLSPlayable() && source == archiveindex.ClaimLiveOrigin &&
 				existingRecord.Segment.LivePresentationOrdinal == 0 &&
 				existingRecord.Segment.PayloadSize == result.Size && existingRecord.Segment.SHA256 == result.SHA256
 			publishExistingLive := !existingRecord.Segment.IsInit && existingRecord.Segment.LivePresentationOrdinal != 0
@@ -1015,7 +1021,7 @@ func (m *Manager) commitShardedArchiveSegment(e *entry, owner *OwnershipToken, s
 			// A live-origin gap already reserved a stable playlist slot. Fill
 			// that slot when historical recovery later supplies its media.
 			assignShardedGapPresentationIdentity(header, &segment)
-			if source == archiveindex.ClaimLiveOrigin {
+			if segment.UnitKind.HLSPlayable() && source == archiveindex.ClaimLiveOrigin {
 				track := header.Tracks[segment.TrackID]
 				state := track.LivePresentation
 				if segment.SourceEpoch > 0 && (state == nil || !state.HasEpochMapping || state.MappedSourceEpoch != segment.SourceEpoch) {

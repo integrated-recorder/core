@@ -17,15 +17,18 @@ from verify_stable_assets import verify, require, ROLES
 SHA022 = "153673bc994c9b85e14c579391168bde4e2a505b"
 SHA023 = "6eb8a412bf5ed82f2af6745d8d757c1438351870"
 SHA024 = "f2cb82654360214e08b3b9279df22c5d41cfe4dc"
+SHA025 = "e52fe6185ece0ea7dad6de62e7020f20454296d7"
 
 
 def upgrade_pair(ref, sha):
+    if ref == "refs/tags/v0.2.6":
+        return "0.2.5", SHA025, "0.2.6", sha
     if ref == "refs/tags/v0.2.5":
         return "0.2.4", SHA024, "0.2.5", sha
     if ref == "refs/tags/v0.2.4":
         return "0.2.3", SHA023, "0.2.4", sha
     require(ref == "refs/heads/feat/v0.2-m0-foundation", "unexpected signed upgrade ref")
-    return "0.2.3", SHA023, "0.2.4", SHA024
+    return "0.2.4", SHA024, "0.2.5", SHA025
 
 
 if __name__ == "__main__":
@@ -87,7 +90,7 @@ if __name__ == "__main__":
                 require(state["host"]["version"] == prior and state["host"]["commit"] == source, "Host changed")
                 for role in ("application", "active_control", "default_engine"):
                     require(state[role]["version"] == version and state[role]["commit"] == target, role)
-                if version in ("0.2.4", "0.2.5"):
+                if version in ("0.2.4", "0.2.5", "0.2.6"):
                     require(installed_api(port, owner, "/api/restored-archives").get("restored_archives") == [],
                             "restored archive list after the signed update")
                     require(installed_api(port, owner, "/api/retention/candidates").get("enabled") is False,

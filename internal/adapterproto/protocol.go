@@ -35,6 +35,7 @@ const (
 	CapabilityResolveWorkflow = "resolve_workflow"
 	CapabilityResourceBrowse  = "resource_browse"
 	CapabilityWatch           = "watch"
+	CapabilityMediaStream     = "media_stream"
 )
 
 const (
@@ -53,6 +54,8 @@ const (
 	MethodResourceList        = "resource.list"
 	MethodResourceSearch      = "resource.search"
 	MethodWatchCheck          = "watch.check"
+	MethodMediaOpen           = "media.open"
+	MethodMediaRead           = "media.read"
 )
 
 type Request struct {

@@ -5,7 +5,7 @@
 Integrated Recorder Core is the runtime that preserves original live-stream media segments and broadcast metadata, then serves browser playback.
 
 > [!NOTE]
-> [v0.2.5 release notes](docs/RELEASE_NOTES_v0.2.5.md) · [Latest stable release](https://github.com/integrated-recorder/core/releases/latest)
+> [v0.2.6 release notes](docs/RELEASE_NOTES_v0.2.6.md) · [Latest stable release](https://github.com/integrated-recorder/core/releases/latest)
 > For the official NFSv3 plugin and existing archive handoff, see the [v0.2.3 Host upgrade guide](docs/RELEASE_NOTES_v0.2.3.md).
 > Install or update CHZZK separately under **Plugins → Refresh Registry → CHZZK**.
 
@@ -27,7 +27,7 @@ cd core
 
 For a remote server, run `ssh -N -L 18080:127.0.0.1:8080 user@server` on the browser computer, then open `http://127.0.0.1:18080/setup`. Replace 8080 with the port printed by the installer. Keep the setup port off the public internet.
 
-The installer selects an official GitHub release, resolves its published tag to an exact commit SHA, and builds the image from that tag's source. It prints a notice when it selects a prerelease because no stable release is available. Pin a version with `--version v0.2.5`. An existing install keeps its recorded version unless you explicitly pass `--upgrade`.
+The installer selects an official GitHub release, resolves its published tag to an exact commit SHA, and builds the image from that tag's source. It prints a notice when it selects a prerelease because no stable release is available. Pin a version with `--version v0.2.6`. An existing install keeps its recorded version unless you explicitly pass `--upgrade`.
 
 Application state, credentials, Runtime Host state, and plugin/generation metadata live in a dedicated Docker volume mounted at `/data`. Only the recording archive is bind-mounted from the requested host directory to `/data/recordings`. The application runs as container UID:GID `10001:10001`; the installer checks real file creation, read, rename, and deletion as that identity. It uses host port `8080` when free, otherwise selects and reports another loopback port. The default bind is `127.0.0.1`; LAN access requires an explicit `--bind 0.0.0.0` or a specific host interface address.
 
@@ -54,7 +54,7 @@ Source Plugins provide platform-specific behavior; Storage Providers place physi
 
 ## Bundled components
 
-- **source.hls** — a generic direct-HLS Source Plugin with no platform-specific behavior.
+- **source.hls** — a [direct source](docs/MEDIA_ARCHIVE.md) for HLS, continuous bytes, MPEG-TS and length-prefixed packets. Existing HLS inputs remain valid.
 - **storage.local** — the reference Storage Plugin using Storage Provider Protocol v1.
 
 Owncast is a first-party Source Plugin, but it is not bundled in Core or the Docker image. It is distributed as v0.2.0 through the official Plugin Registry. Plugin executables are native code and are not sandboxed. See the [Plugin Trust Model](docs/PLUGIN_TRUST_MODEL.md) for admission provenance and its limits.

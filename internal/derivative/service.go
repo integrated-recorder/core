@@ -1230,7 +1230,7 @@ func verifyExistingShardedInput(path string, segment domain.Segment) (bool, erro
 }
 
 func primaryTrackHeader(recording *domain.Recording) (string, *domain.Track, error) {
-	if recording == nil || recording.FormatVersion != storage.ShardedArchiveFormatVersion || len(recording.Tracks) == 0 {
+	if recording == nil || !recording.UnitKind.HLSPlayable() || recording.FormatVersion != storage.ShardedArchiveFormatVersion || len(recording.Tracks) == 0 {
 		return "", nil, ErrUnsupported
 	}
 	if main := recording.Tracks["main"]; main != nil && main.ID == "main" {
@@ -1249,7 +1249,7 @@ func primaryTrackHeader(recording *domain.Recording) (string, *domain.Track, err
 }
 
 func validShardedSegment(segment domain.Segment, trackID string, init bool) bool {
-	if segment.ID == "" || segment.TrackID != trackID || segment.IsInit != init || !validShardedObjectPath(segment.StoragePath) || segment.PayloadSize < 0 || segment.PayloadSize > storage.MaxObjectBytes {
+	if !segment.UnitKind.HLSPlayable() || segment.ID == "" || segment.TrackID != trackID || segment.IsInit != init || !validShardedObjectPath(segment.StoragePath) || segment.PayloadSize < 0 || segment.PayloadSize > storage.MaxObjectBytes {
 		return false
 	}
 	if !init && (math.IsNaN(segment.Duration) || math.IsInf(segment.Duration, 0) || segment.Duration <= 0) {

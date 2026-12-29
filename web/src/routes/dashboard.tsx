@@ -1,3 +1,4 @@
+import { isArchiveOnly } from '@/lib/recording-units'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, HardDrive, Radio, Video, Waves } from 'lucide-react'
 import { Link, Navigate } from '@tanstack/react-router'
@@ -88,7 +89,7 @@ export function DashboardPage() {
                 <th role="columnheader" scope="col" className="pb-2 font-medium">{t('dashboard.table.title')}</th>
                 <th role="columnheader" scope="col" className="w-1/5 pb-2 font-medium">{t('dashboard.table.source')}</th>
                 <th role="columnheader" scope="col" className="w-1/5 pb-2 text-right font-medium">{t('dashboard.table.started')}</th>
-                <th role="columnheader" scope="col" className="w-[12%] pb-2 text-right font-medium">{t('dashboard.table.segments')}</th>
+                <th role="columnheader" scope="col" className="w-[12%] pb-2 text-right font-medium">{t(data.recent_recordings.some(item => item.unit_kind) ? 'detail.units.mixedCount' : 'dashboard.table.segments')}</th>
               </tr>
             </thead>
             <tbody role="rowgroup">{data.recent_recordings.map(recording => {
@@ -96,7 +97,7 @@ export function DashboardPage() {
               return <tr role="row" key={recording.id} className="border-b border-border/60 last:border-0">
                 <td role="cell" className="recent-state py-3"><StatusBadge state={recording.state} /></td>
                 <td role="cell" className="recent-title py-3 pr-2">
-                  <RecordingTitle compact recordingId={recording.id} title={recording.title} preview={recording.preview} adapterId={recording.adapter_id} adapterName={recording.adapter?.name} adapter={adapter} />
+                  <RecordingTitle compact recordingId={recording.id} title={recording.title} preview={isArchiveOnly(recording.unit_kind) ? undefined : recording.preview} adapterId={recording.adapter_id} adapterName={recording.adapter?.name} adapter={adapter} />
                 </td>
                 <td role="cell" className="recent-source py-3">
                   <div className="flex min-w-0 items-center gap-2">
@@ -153,7 +154,7 @@ function ActiveRow({ recording, onStop, busy, adapter, canStop, showOrigin }: {
   const { t } = useI18n()
   return <div className="flex min-w-0 flex-wrap items-center gap-3 rounded-md border border-border/70 p-3">
     <div className="hidden shrink-0 sm:block">
-      <PreviewThumbnail recordingId={recording.id} summary={recording.preview} adapter={adapter} adapterId={recording.adapter_id} adapterName={recording.adapter?.name} className="w-20" />
+      <PreviewThumbnail recordingId={recording.id} summary={isArchiveOnly(recording.unit_kind) ? undefined : recording.preview} adapter={adapter} adapterId={recording.adapter_id} adapterName={recording.adapter?.name} className="w-20" />
     </div>
     <div className="min-w-0 flex-1 basis-44 space-y-1">
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -166,8 +167,8 @@ function ActiveRow({ recording, onStop, busy, adapter, canStop, showOrigin }: {
         recording.source?.channel_name || recording.source?.channel_id || (recording.resource && resourceLabel(recording.resource))].filter(Boolean).join(' · ')}</p>
     </div>
     <div className="hidden shrink-0 text-right sm:block">
-      <p className="text-sm tabular-nums">{formatDuration(recording.duration_seconds)}</p>
-      <p className="text-[11px] text-muted-foreground">{t('timeline.segmentCount', { count: recording.segment_count ?? 0 })} · {t('recordings.gapsCount', { count: recording.gap_count ?? 0 })}</p>
+      <p className="text-sm tabular-nums">{recording.unit_kind && !recording.duration_seconds ? '—' : formatDuration(recording.duration_seconds)}</p>
+      <p className="text-[11px] text-muted-foreground">{t(recording.unit_kind ? 'detail.units.countLabel' : 'timeline.segmentCount', { count: recording.segment_count ?? 0 })} · {t('recordings.gapsCount', { count: recording.gap_count ?? 0 })}</p>
     </div>
     {canStop && <Confirm trigger={<Button variant="outline" size="sm">{t('detail.stop')}</Button>} title={t('dashboard.empty.stopTitle')} description={t('dashboard.empty.stopDescription')} confirmLabel={t('detail.stop')} onConfirm={onStop} disabled={busy} />}
   </div>

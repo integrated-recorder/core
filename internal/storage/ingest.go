@@ -664,6 +664,60 @@ func newIngestLeaseID() (string, error) {
 	return "i-" + hex.EncodeToString(value[:]), nil
 }
 
+func (s *IngestService) newReservedPayload(ctx context.Context, recordingID string, reserve int64) (*IngestPayload, error) {
+	payload := &IngestPayload{service: s, recordingID: recordingID}
+	if s.global != nil {
+		leaseID, err := newIngestLeaseID()
+		if err != nil {
+			return nil, err
+		}
+		payload.reservationID = leaseID
+	}
+	if err := s.reserve(ctx, payload, reserve); err != nil {
+		payload.Release()
+		return nil, err
+	}
+	return payload, nil
+}
+
+// ReadUnit reserves the entire bounded workspace before letting a stream
+// framer fill it. A framer returns only complete units and must not retain dst.
+// Like io.Reader it can return valid data AND a terminal error. The caller
+// must submit or release every non-nil payload, even on an interrupted read.
+func (s *IngestService) ReadUnit(ctx context.Context, recordingID string, limit int64, fill func(dst []byte) (int, error)) (*IngestPayload, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if recordingID == "" || fill == nil || limit <= 0 || limit > s.options.MaxPayloadBytes {
+		return nil, errors.New("invalid ingest unit request")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	payload, err := s.newReservedPayload(ctx, recordingID, limit)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, int(limit))
+	n, err := fill(buf)
+	if n <= 0 || n > len(buf) {
+		payload.Release()
+		if n != 0 {
+			return nil, ErrIngestSizeMismatch
+		}
+		if err == nil {
+			err = io.ErrNoProgress
+		}
+		return nil, err
+	}
+	payload.data = buf[:n:n]
+	payload.used = int64(n)
+	s.addUsed(payload.used)
+	hash := sha256.Sum256(payload.data)
+	payload.result = PayloadResult{Size: int64(n), SHA256: hex.EncodeToString(hash[:])}
+	return payload, err
+}
+
 // ReadPayload reserves an advertised size as an allocation hint and otherwise
 // reserves incrementally as the backing array grows. Content-Length is only
 // an admission hint; max and exact-size checks remain authoritative.
@@ -688,16 +742,8 @@ func (s *IngestService) ReadPayload(ctx context.Context, recordingID string, src
 	// size is only a hint and is converted to the same geometric capacity used
 	// by the allocation path.
 	reserve = allocationCapacity(reserve, max)
-	payload := &IngestPayload{service: s, recordingID: recordingID}
-	if s.global != nil {
-		leaseID, err := newIngestLeaseID()
-		if err != nil {
-			return nil, err
-		}
-		payload.reservationID = leaseID
-	}
-	if err := s.reserve(ctx, payload, reserve); err != nil {
-		payload.Release()
+	payload, err := s.newReservedPayload(ctx, recordingID, reserve)
+	if err != nil {
 		return nil, err
 	}
 	hash := sha256.New()

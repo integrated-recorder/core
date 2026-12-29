@@ -675,6 +675,12 @@ func (m *Manager) requestHandoverCutoff(e *entry, id string, expected OwnershipT
 		e.mu.Unlock()
 		return nil, ErrHandoverOwnerMismatch
 	}
+	// A stream has no verified continuation cursor. Refuse before parking
+	// the owner so an update never splices two unrelated byte streams.
+	if e.recording.UnitKind != domain.UnitSegment {
+		e.mu.Unlock()
+		return nil, ErrHandoverUnavailable
+	}
 	if op := e.handover; op != nil {
 		if !sameOwner(&op.expected, expected) || op.state == handoverResuming || op.state == handoverCompleted || op.state == handoverAborted {
 			e.mu.Unlock()
@@ -1884,7 +1890,7 @@ func (m *Manager) Start(ctx context.Context, adapterID string, input json.RawMes
 }
 
 // StartResolved creates a recording from a media source already resolved by
-// an adapter workflow. The shared HLS acquisition path is identical to Start.
+// an adapter workflow. The shared acquisition path is identical to Start.
 func (m *Manager) StartResolved(ctx context.Context, adapterID string, media adapterproto.MediaSource, resource *adapterproto.ResourceRef, title string, provenance *adapterproto.AdapterProvenance) (*domain.Recording, error) {
 	if err := m.beginStart(nil); err != nil {
 		return nil, err
@@ -1968,20 +1974,40 @@ func (m *Manager) startResolved(ctx context.Context, id, adapterID string, media
 	if err := adapterproto.ValidateResourceRef(resource); err != nil {
 		return nil, fmt.Errorf("invalid resource reference")
 	}
-	var err error
-	if err = adapterproto.ValidateMediaSource(media, []string{"hls"}); err != nil {
-		return nil, errors.New("adapter returned invalid media source")
-	}
-	if err = m.validate(ctx, media.ManifestURL); err != nil {
-		return nil, fmt.Errorf("invalid resolved media URL")
-	}
-	acquisitionContext, err := mediaContext(media)
+	kind, err := sourceUnitKind(media)
 	if err != nil {
 		return nil, err
 	}
-	contextDoc, err := acquisitionContextDocument(acquisitionContext)
-	if err != nil {
-		return nil, errors.New("recording acquisition context could not be initialized")
+	if media.StreamRef != "" {
+		opener, ok := m.resolver.(mediaStreamOpener)
+		if !ok {
+			return nil, errors.New("adapter streaming unavailable")
+		}
+		actual, err := opener.Provenance(adapterID)
+		if err != nil || actual.ID != adapterID || actual.Fingerprint == "" || (provenance != nil && *provenance != actual) {
+			return nil, errors.New("adapter stream identity mismatch")
+		}
+		provenance = &actual
+	} else {
+		if err = m.validate(ctx, media.ManifestURL); err != nil {
+			return nil, fmt.Errorf("invalid resolved media URL")
+		}
+		for _, track := range media.AdditionalStreams {
+			if err := m.validate(ctx, track.URL); err != nil {
+				return nil, fmt.Errorf("invalid resolved track URL")
+			}
+		}
+	}
+	var contextDoc acquisitionContextSidecar
+	if kind == domain.UnitSegment {
+		acquisitionContext, err := mediaContext(media)
+		if err != nil {
+			return nil, err
+		}
+		contextDoc, err = acquisitionContextDocument(acquisitionContext)
+		if err != nil {
+			return nil, errors.New("recording acquisition context could not be initialized")
+		}
 	}
 	sessionIdentity, err := archiveindex.NewSessionIdentity(id, adapterID, archiveResource(resource), media.SessionRef)
 	if err != nil {
@@ -1996,11 +2022,26 @@ func (m *Manager) startResolved(ctx context.Context, id, adapterID string, media
 	recording := &domain.Recording{FormatVersion: storage.ShardedArchiveFormatVersion, ShardedArchive: &domain.ShardedArchiveSummary{}, ID: id, ArchiveID: archiveID, SourceSessionID: sessionIdentity.ID, Title: title, AdapterID: adapterID, Adapter: archiveProvenance(provenance), Resource: archiveResource(resource), SourceURIClassification: classification, State: domain.StateRecording, CreatedAt: now, StartedAt: now, ArchiveRevision: 1, Tracks: map[string]*domain.Track{
 		"main": {ID: "main", SourcePlaylistURL: media.ManifestURL, NextArchiveOrdinal: 1, LivePresentation: &domain.LivePresentationState{NextOrdinal: 1}, Segments: []domain.Segment{}, InitSegments: []domain.Segment{}},
 	}}
+	if kind != domain.UnitSegment {
+		// A live byte source cannot be reopened at an unverified position.
+		// Its transport URL and credentials are never a durable locator.
+		recording.UnitKind = kind
+		recording.Tracks["main"].SourcePlaylistURL = ""
+		for _, track := range media.AdditionalStreams {
+			recording.Tracks[track.TrackID] = &domain.Track{ID: track.TrackID, NextArchiveOrdinal: 1}
+		}
+		if !kind.HLSPlayable() {
+			recording.Tracks["main"].LivePresentation = nil
+		}
+	}
 	if err = m.withOwnershipCommit(owner, func() error {
 		if _, loadErr := m.store.LoadRecordingReadOnly(id); loadErr == nil {
 			return errors.New("recording already exists")
 		} else if !errors.Is(loadErr, storage.ErrNotFound) {
 			return errors.New("recording storage is unavailable")
+		}
+		if kind != domain.UnitSegment {
+			return m.store.CreateShardedRecording(recording)
 		}
 		return m.store.CreateShardedRecordingWithSidecar(recording, acquisitionContextPath, contextDoc)
 	}); err != nil {
@@ -2017,6 +2058,10 @@ func (m *Manager) startResolved(ctx context.Context, id, adapterID string, media
 		ownershipCopy = &copy
 	}
 	e := &entry{recording: recording, cancel: cancel, done: make(chan struct{}), stopRequested: make(chan struct{}), media: cloneMediaSource(media), livePlayback: newLivePlaybackProjection(), refreshGate: make(chan struct{}, 1), adapterID: adapterID, resource: cloneResourceRef(resource), ownership: ownershipCopy, recoveryGate: newArchiveRecoveryGate()}
+	if kind != domain.UnitSegment {
+		// Install the read cancellation hook before Stop can observe this entry.
+		e.manifestCancel = cancel
+	}
 	if ownershipCopy != nil {
 		e.handoverGate = make(chan struct{}, 1)
 		e.handoverGate <- struct{}{}
@@ -2325,26 +2370,39 @@ func (m *Manager) Close(ctx context.Context) error {
 	// waiting inline here could otherwise leave later recordings running when
 	// the shutdown deadline expires.
 	type workerWait struct {
-		e    *entry
-		done <-chan struct{}
+		e           *entry
+		done        <-chan struct{}
+		flushStream bool
 	}
 	waits := make([]workerWait, 0, len(entries))
 	for _, e := range entries {
 		e.mu.Lock()
 		cancel, done := e.cancel, e.done
 		active := e.recording.State == domain.StateRecording
+		flushStream := active && e.recording.UnitKind != domain.UnitSegment
 		e.mu.Unlock()
 		if active && cancel != nil {
 			cancel()
 		}
-		waits = append(waits, workerWait{e: e, done: done})
+		waits = append(waits, workerWait{e: e, done: done, flushStream: flushStream})
 	}
 	if recovery != nil {
 		if err := recovery.wait(ctx); err != nil {
 			return err
 		}
 	}
-	// Start closing ingest admission immediately after cancelling acquisitions.
+	// An interrupted continuous read can still return a final valid prefix.
+	// Give those workers a chance to submit it before closing admission.
+	for _, worker := range waits {
+		if worker.flushStream {
+			select {
+			case <-worker.done:
+			case <-ctx.Done():
+				_ = m.ingest.Close(ctx)
+				return ctx.Err()
+			}
+		}
+	}
 	// IngestService.Close starts its bounded drain coordinator before honoring
 	// this caller's deadline; that coordinator also wakes Submit calls which
 	// have completed their bodies but have not yet acquired a queue slot.
@@ -2894,13 +2952,25 @@ func (m *Manager) run(ctx context.Context, e *entry, media adapterproto.MediaSou
 			m.signalAutomaticArchiveRecovery(id)
 		}
 	}()
-	m.runWorker(ctx, e, media)
+	if media.Type == "hls" {
+		m.runWorker(ctx, e, media)
+	} else {
+		m.runStreamWorker(ctx, e, media)
+	}
 	e.mu.Lock()
+	// terminalLifecycleState checks these handles as well as done. All input
+	// workers have stopped here, including streams that ended without Stop.
+	e.cancel, e.manifestCancel = nil, nil
+	if media.Type != "hls" {
+		// A completed source reference cannot be resumed. Drop transient
+		// locators and headers rather than retaining them with the archive.
+		e.media = adapterproto.MediaSource{}
+	}
 	staged := e.handoverCandidate
 	e.handoverCandidate = nil
 	e.mu.Unlock()
 	releaseHandoverContinuation(staged)
-	// runWorker has joined its metadata monitor and scheduler and has durably
+	// The worker has joined its metadata monitor and scheduler and has durably
 	// published any terminal root state before returning. Release is therefore
 	// after the acquisition work is complete; keeping done open until this
 	// callback finishes makes Manager.Close and StopContext wait for cleanup.
@@ -2936,7 +3006,7 @@ func (m *Manager) retainTerminalRecoveryOwner(e *entry, owner OwnershipToken) bo
 		return false
 	}
 	e.mu.Lock()
-	eligible := !e.deleted && e.recording != nil && e.recording.State != domain.StateRecording &&
+	eligible := !e.deleted && e.recording != nil && e.recording.UnitKind == domain.UnitSegment && e.recording.State != domain.StateRecording &&
 		!e.recording.ArchiveSealed && sameOwner(e.ownership, owner)
 	media := cloneMediaSource(e.media)
 	id := ""

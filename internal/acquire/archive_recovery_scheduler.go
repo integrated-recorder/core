@@ -683,7 +683,7 @@ func (m *Manager) automaticRecoveryEligible(id string) bool {
 		return false
 	}
 	e.mu.Lock()
-	if e.deleted || e.recording == nil || e.recording.ArchiveSealed || e.handover != nil {
+	if e.deleted || e.recording == nil || e.recording.UnitKind != domain.UnitSegment || e.recording.ArchiveSealed || e.handover != nil {
 		e.mu.Unlock()
 		return false
 	}

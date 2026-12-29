@@ -210,6 +210,7 @@ func coordinateForSegment(sessionID string, segment domain.Segment) archiveindex
 		kind = archiveindex.ObjectInit
 	}
 	return archiveindex.Coordinate{
+		UnitKind: segment.UnitKind, StreamOffset: segment.StreamOffset,
 		SessionID: sessionID, TrackID: segment.TrackID,
 		SourceEpoch: segment.SourceEpoch, DiscontinuitySequence: segment.DiscontinuitySequence,
 		Sequence: segment.Sequence, Kind: kind,
@@ -946,7 +947,7 @@ func (m *Manager) commitArchiveSegmentOwned(e *entry, owner *OwnershipToken, seg
 			}
 			return storage.PayloadResult{}, nil, err
 		}
-		if source == archiveindex.ClaimLiveOrigin {
+		if source == archiveindex.ClaimLiveOrigin && segment.UnitKind == domain.UnitSegment {
 			m.signalAutomaticArchiveRecovery(recordingID(e))
 		}
 		return result, marker, nil

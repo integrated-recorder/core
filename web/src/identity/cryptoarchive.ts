@@ -32,6 +32,8 @@ export type CryptoObjectDescriptor = {
     discontinuitySequence: string
     sequence: string
     kind: 'media' | 'init'
+    unitKind?: 'byte_extent' | 'packet_batch' | 'mpegts_extent'
+    streamOffset?: string
   }
   objectType: 'media' | 'init'
   plaintextSize: number
@@ -101,6 +103,8 @@ export type SessionDEKKeyPair = {
 export type ArchiveStreamSink = (chunk: Uint8Array) => Promise<void>
 
 type WireCoordinate = {
+  unit_kind?: 'byte_extent' | 'packet_batch' | 'mpegts_extent'
+  stream_offset?: string
   session_id: string
   track_id: string
   source_epoch: string
@@ -177,6 +181,10 @@ function validateDescriptor(value: CryptoObjectDescriptor): WireBinding {
     || !decimal(coordinate.discontinuitySequence)
     || !decimal(coordinate.sequence)
     || !['media', 'init'].includes(coordinate.kind)
+    || (coordinate.unitKind === undefined ? coordinate.streamOffset !== undefined :
+      !['byte_extent', 'packet_batch', 'mpegts_extent'].includes(coordinate.unitKind) ||
+      coordinate.kind !== 'media' || !decimal(coordinate.sequence, false) ||
+      coordinate.streamOffset === undefined || !decimal(coordinate.streamOffset))
     || value.objectType !== coordinate.kind
     || !Number.isSafeInteger(value.plaintextSize)
     || value.plaintextSize <= 0 || value.plaintextSize > MAX_OBJECT_BYTES
@@ -197,6 +205,7 @@ function validateDescriptor(value: CryptoObjectDescriptor): WireBinding {
       discontinuity_sequence: coordinate.discontinuitySequence,
       sequence: coordinate.sequence,
       kind: coordinate.kind,
+      ...(coordinate.unitKind ? { unit_kind: coordinate.unitKind, stream_offset: coordinate.streamOffset! } : {}),
     },
     object_type: value.objectType,
     plaintext_size: String(value.plaintextSize),

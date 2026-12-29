@@ -102,6 +102,15 @@ func (s *Server) previewFrame(w http.ResponseWriter, r *http.Request) {
 	lock := s.productLock(id)
 	lock.RLock()
 	defer lock.RUnlock()
+	recording, err := s.recordingSnapshot(r.Context(), id)
+	if err != nil {
+		writeStorageError(w, err)
+		return
+	}
+	if !recording.UnitKind.HLSPlayable() {
+		writePreviewError(w, preview.ErrNotFound)
+		return
+	}
 	file, frame, err := s.previews.OpenFrame(id, ordinal)
 	if err != nil {
 		writePreviewError(w, err)
@@ -134,6 +143,10 @@ func (s *Server) previewEnable(w http.ResponseWriter, r *http.Request) {
 	recording, err := s.recordingSnapshot(r.Context(), id)
 	if err != nil {
 		writeStorageError(w, err)
+		return
+	}
+	if !recording.UnitKind.HLSPlayable() {
+		writePreviewError(w, preview.ErrUnavailable)
 		return
 	}
 	if _, err = s.previews.SetMode(id, request.Mode); err != nil {

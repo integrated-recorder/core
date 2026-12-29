@@ -238,7 +238,8 @@ func (h *Host) checkSource(ctx context.Context, id string, input json.RawMessage
 		return adapterproto.WatchCheckResult{}, err
 	}
 	var result adapterproto.WatchCheckResult
-	if err := json.Unmarshal(raw, &result); err != nil || result.Validate(d.MediaTypes) != nil {
+	if err := json.Unmarshal(raw, &result); err != nil || result.Validate(d.MediaTypes) != nil ||
+		(result.Media != nil && validateMediaForDescriptor(d, *result.Media) != nil) {
 		return adapterproto.WatchCheckResult{}, fmt.Errorf("adapter returned an invalid watch result")
 	}
 	if preview {
@@ -396,6 +397,9 @@ func marshalObject(values map[string]json.RawMessage) json.RawMessage {
 func validateMediaForDescriptor(d adapterproto.Descriptor, media adapterproto.MediaSource) error {
 	if err := adapterproto.ValidateMediaSource(media, d.MediaTypes); err != nil {
 		return err
+	}
+	if media.StreamRef != "" && !hasCapability(d, adapterproto.CapabilityMediaStream) {
+		return fmt.Errorf("adapter returned a stream without media_stream capability")
 	}
 	if media.RefreshPolicy != nil && !hasCapability(d, adapterproto.CapabilityRefresh) {
 		return fmt.Errorf("adapter returned refresh policy without refresh capability")
@@ -1559,7 +1563,14 @@ func (h *Host) Close() {
 			e.stateMu.Lock()
 			p := e.process
 			e.process = nil
+			producers := make([]*process, 0, len(e.mediaProcesses))
+			for reader := range e.mediaProcesses {
+				producers = append(producers, reader)
+			}
 			e.stateMu.Unlock()
+			for _, reader := range producers {
+				reader.kill()
+			}
 			if p != nil {
 				closingMu.Lock()
 				closing = append(closing, p)

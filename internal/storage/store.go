@@ -893,7 +893,7 @@ func (s *LocalFilesystemBackend) createRecording(recording *domain.Recording, si
 	if recording.Tracks == nil {
 		recording.Tracks = map[string]*domain.Track{}
 	}
-	data, err := json.MarshalIndent(recording, "", "  ")
+	data, err := marshalRecordingRoot(recording)
 	if err != nil {
 		return err
 	}
@@ -964,7 +964,7 @@ func (s *LocalFilesystemBackend) SaveRecording(recording *domain.Recording) erro
 	if err := domain.ValidateMetadataTimeline(recording.MetadataTimeline); err != nil {
 		return fmt.Errorf("invalid recording metadata timeline")
 	}
-	data, err := json.MarshalIndent(recording, "", "  ")
+	data, err := marshalRecordingRoot(recording)
 	if err != nil {
 		return err
 	}
@@ -1053,7 +1053,7 @@ func (s *LocalFilesystemBackend) LoadAll() ([]*domain.Recording, error) {
 			continue
 		}
 		var recording domain.Recording
-		if err = json.Unmarshal(data, &recording); err != nil {
+		if err = unmarshalRecordingRoot(data, &recording); err != nil {
 			s.addRecoveryIssue(RecoveryIssue{ID: id, Code: "metadata_invalid", Message: "recording metadata is invalid; directory data was preserved"})
 			continue
 		}
@@ -1305,7 +1305,7 @@ func (s *LocalFilesystemBackend) LoadRecordingReadOnly(id string) (*domain.Recor
 		return nil, err
 	}
 	var recording domain.Recording
-	if err := json.Unmarshal(data, &recording); err != nil {
+	if err := unmarshalRecordingRoot(data, &recording); err != nil {
 		return nil, errors.New("recording metadata is invalid")
 	}
 	if recording.ID != id {

@@ -39,6 +39,7 @@ func TestPublicProtocolV1GoldenFrames(t *testing.T) {
 		"metadata.request.json": "5", "refresh.request.json": "6",
 		"resource-list.request.json": "7", "workflow-begin.request.json": "8",
 		"workflow-continue.request.json": "9", "shutdown.request.json": "10",
+		"media-open.request.json": "11", "media-read.request.json": "12",
 	}
 	responseIDs := map[string]string{
 		"describe.response.json": "1", "resolve.response.json": "2",
@@ -46,6 +47,7 @@ func TestPublicProtocolV1GoldenFrames(t *testing.T) {
 		"metadata.response.json": "5", "refresh.response.json": "6",
 		"resource-list.response.json": "7", "workflow-begin.response.json": "8",
 		"workflow-continue.response.json": "9", "shutdown.response.json": "10",
+		"media-open.response.json": "11", "media-read.response.json": "12",
 	}
 	for filename, wantID := range requestIDs {
 		t.Run(filename, func(t *testing.T) {

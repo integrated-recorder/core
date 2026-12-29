@@ -5,7 +5,7 @@ import { decodeRecoveryFileBlob } from '@/identity/recovery'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { globalIdentityAPI, peerArchivesAPI, replicaRestoresAPI } from '@/api'
 import { APIError } from '@/api/client'
-import { createPeerArchiveFragmentLoader, createPeerPlaybackPlan, decryptPeerPlaybackObject } from '@/identity/peer-playback'
+import { createPeerArchiveFragmentLoader, createPeerPlaybackPlan, decryptPeerPlaybackObject, verifyPeerArchiveManifest } from '@/identity/peer-playback'
 import { createSessionDEKKeyPair, openArchiveDEK, openSessionDEKEnvelope } from '@/identity/cryptoarchive'
 import { RemoteArchiveBrowser } from './remote-archive-browser'
 
@@ -41,6 +41,7 @@ vi.mock('@/identity/peer-playback', () => ({
   createPeerArchiveFragmentLoader: vi.fn(() => ({})),
   createPeerPlaybackPlan: vi.fn(() => ({ tracks: ['main'], objects: new Map(), playlist: () => '#EXTM3U' })),
   decryptPeerPlaybackObject: vi.fn(),
+  verifyPeerArchiveManifest: vi.fn(),
 }))
 
 const players = vi.hoisted(() => [] as { startPosition?: number; fatal: () => void }[])
@@ -89,21 +90,21 @@ function head(nodeID: string, snapshotID = `snap_${'c'.repeat(64)}`, sequence = 
   return {
     node_id: nodeID,
     snapshot: { schema_version: 2, sequence, ...(previousSnapshotID ? { previous_snapshot_id: previousSnapshotID } : {}), snapshot_id: snapshotID, content_hash: contentHash, content: {
-      archive_id: archiveID, session: { id: 'session-public', adapter_id: 'hls' },
-      objects: [{ timeline_ordinal: 9, duration: 2.5, coordinate: { session_id: 'session-public', track_id: 'main', source_epoch: 2, discontinuity_sequence: 3, sequence: 9 } }],
+      archive_id: archiveID, session: { id: `session-${'a'.repeat(64)}`, adapter_id: 'hls' },
+      objects: [{ timeline_ordinal: 9, duration: 2.5, coordinate: { session_id: `session-${'a'.repeat(64)}`, track_id: 'main', source_epoch: 2, discontinuity_sequence: 3, sequence: 9 } }],
       coverage: [],
     } },
   }
 }
 
-function renderBrowser(seedEmptyRestoredList = true) {
+function renderBrowser(seedEmptyRestoredList = true, canExport = true) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
   if (seedEmptyRestoredList) queryClient.setQueryData(['restoredArchives'], { pages: [{ restored_archives: [] }], pageParams: [''] })
-  render(<QueryClientProvider client={queryClient}><RemoteArchiveBrowser /></QueryClientProvider>)
+  render(<QueryClientProvider client={queryClient}><RemoteArchiveBrowser canExport={canExport} /></QueryClientProvider>)
   return queryClient
 }
 
-function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlaylist = true, protocol = 'https:', restoreGate?: Promise<void>) {
+function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlaylist = true, protocol = 'https:', restoreGate?: Promise<void>, native?: 'byte_extent' | 'packet_batch', originalURL?: string) {
   vi.stubGlobal('window', new Proxy(window, {
     get(target, property) {
       if (property === 'location') return { ...target.location, protocol }
@@ -125,7 +126,18 @@ function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlay
     let status = 200
     if (path === '/api/peer-archives/capabilities') body = capabilitiesWithRestore()
     else if (path === '/api/restored-archives') body = { restored_archives: [] }
-    else if (path.includes('/head?')) body = head(path.match(/^\/api\/peer-archives\/([^/]+)\/head/u)?.[1] ?? nodeA)
+    else if (path.includes('/head?')) {
+      const response = head(path.match(/^\/api\/peer-archives\/([^/]+)\/head/u)?.[1] ?? nodeA)
+      if (native) {
+        const object = response.snapshot.content.objects[0]!
+        object.duration = 0
+        object.timeline_ordinal = 1
+        object.coordinate.sequence = 1
+        Object.assign(object, { plaintext_size: 188 })
+        Object.assign(object.coordinate, { kind: 'media', unit_kind: native })
+      }
+      body = response
+    }
     else if (path.includes('/key-epochs?')) body = { node_id: nodeA, archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, key_epochs: ['7'] }
     else if (path.includes('/manifest?')) body = { replica_manifest_version: 'ir.replica-manifest/1', archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, key_epoch: '7', objects: [] }
     else if (path.includes('/key-envelope?')) body = { envelope_version: 'ir.key-envelope/1' }
@@ -136,7 +148,7 @@ function prepareRestoreBrowser(dek: Uint8Array, restoreStatus = 200, includePlay
       await restoreGate
       status = restoreStatus
       body = restoreStatus === 200
-        ? { recording_id: 'rec_AAAAAAAAAAAAAAAAAAAAAA', archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, read_only: true, ...(includePlaylist ? { playlist_url: '/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/play/index.m3u8' } : {}) }
+        ? { recording_id: 'rec_AAAAAAAAAAAAAAAAAAAAAA', archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, read_only: true, ...(includePlaylist ? { playlist_url: '/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/play/index.m3u8' } : {}), ...(originalURL ? { original_url: originalURL } : {}) }
         : { error_code: 'replica_restore_unavailable', message: 'Restored copy is unavailable.' }
     } else status = 404
     return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -326,6 +338,22 @@ describe('remote archive browser', () => {
       expect(path).toContain(`/snapshots/${scopedID}`)
       expect(path).toContain(`grant_hash=${encodeURIComponent(grantHash)}`)
     }
+  })
+
+  it.each(['byte_extent', 'packet_batch'] as const)('does not offer HLS playback for %s snapshots', async unitKind => {
+    prepareScopedBrowser(response => {
+      const object = response.snapshot.content.objects[0]!
+      object.timeline_ordinal = 1
+      object.duration = 0
+      object.coordinate.sequence = 1
+      Object.assign(object, { plaintext_size: 188 })
+      Object.assign(object.coordinate, { kind: 'media', unit_kind: unitKind })
+    }, true)
+    fireEvent.click(await screen.findByRole('button', { name: '허용된 스냅샷 불러오기' }))
+    expect(await screen.findByText('허용된 스냅샷 3 · 객체 1개')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '복원 키 확인' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Passkey로 복원 키 받기' })).toBeDisabled()
+    expect(document.querySelector('video')).toBeNull()
   })
 
   it.each(['sequence', 'invalid sequence', 'id', 'archive', 'node', 'predecessor', 'hash'])('rejects a conflicting scoped snapshot %s', async mismatch => {
@@ -619,7 +647,7 @@ describe('remote archive browser', () => {
     expect(reveal).not.toHaveBeenCalled()
     await authenticate()
     expect(video).toHaveAttribute('preload', 'auto')
-    expect(reveal).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(reveal).toHaveBeenCalledTimes(1))
     video.currentTime = 1.25
     fireEvent.change(screen.getByLabelText('트랙'), { target: { value: 'alternate' } })
     await waitFor(() => expect(players).toHaveLength(2))
@@ -638,7 +666,7 @@ describe('remote archive browser', () => {
     vi.mocked(openArchiveDEK).mockResolvedValueOnce(fresh)
     await authenticate()
     expect(screen.getByLabelText('트랙')).toHaveValue('alternate')
-    expect(reveal).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(reveal).toHaveBeenCalledTimes(2))
     expect(players[2]?.startPosition).toBe(expected)
     act(() => players[1]!.fatal())
     expect(fresh[0]).toBe(8)
@@ -1135,6 +1163,105 @@ describe('remote archive browser', () => {
     })
     expect(dek.every(byte => byte === 0)).toBe(true)
     expect(screen.getByRole('link', { name: '복원된 복사본 재생목록 열기' })).toHaveAttribute('href', '/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/play/index.m3u8')
+  })
+
+  it.each(['byte_extent', 'packet_batch'] as const)('restores %s without creating a player', async unitKind => {
+    vi.mocked(createPeerPlaybackPlan).mockClear()
+    vi.mocked(verifyPeerArchiveManifest).mockClear()
+    const dek = new Uint8Array(32).fill(0x7b)
+    const originalURL = '/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/original'
+    const requests = prepareRestoreBrowser(dek, 200, false, 'https:', undefined, unitKind, originalURL)
+    renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복원 키 확인' }))
+    await screen.findByText('확인된 키 Epoch: 7')
+    expect(verifyPeerArchiveManifest).toHaveBeenCalled()
+    expect(createPeerPlaybackPlan).not.toHaveBeenCalled()
+    expect(document.querySelector('video')).toBeNull()
+    const restore = screen.getByRole('button', { name: '읽기 전용 복사본 복원' })
+    expect(restore).toBeDisabled()
+    fireEvent.click(screen.getByLabelText('이 장치에 평문 복사본을 저장하는 것을 확인합니다.'))
+    fireEvent.click(restore)
+    await waitFor(() => expect(requests.some(request => request.path === '/api/replica-restores')).toBe(true))
+    await waitFor(() => expect(dek.every(byte => byte === 0)).toBe(true))
+    expect(await screen.findByRole('link', { name: '원본 데이터 다운로드' })).toHaveAttribute('href', originalURL)
+  })
+
+  it('requires local export permission for native restore and original download', async () => {
+    prepareRestoreBrowser(new Uint8Array(32), 200, false, 'https:', undefined, 'byte_extent')
+    renderBrowser(true, false)
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    expect(screen.getByRole('button', { name: 'Passkey로 복원 키 받기' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '읽기 전용 복사본 복원' })).toBeNull()
+  })
+
+  it('clears a native restore key immediately when export permission is removed', async () => {
+    const dek = new Uint8Array(32).fill(0x45)
+    const requests = prepareRestoreBrowser(dek, 200, false, 'https:', undefined, 'byte_extent')
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    client.setQueryData(['restoredArchives'], { pages: [{ restored_archives: [] }], pageParams: [''] })
+    const view = render(<QueryClientProvider client={client}><RemoteArchiveBrowser canExport /></QueryClientProvider>)
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.change(screen.getByLabelText('Global Identity 복구 문구'), { target: { value: 'recovery phrase fixture' } })
+    fireEvent.click(screen.getByRole('button', { name: '복원 키 확인' }))
+    await screen.findByText('확인된 키 Epoch: 7')
+    view.rerender(<QueryClientProvider client={client}><RemoteArchiveBrowser canExport={false} /></QueryClientProvider>)
+    await waitFor(() => expect(dek.every(byte => byte === 0)).toBe(true))
+    expect(screen.queryByRole('button', { name: '읽기 전용 복사본 복원' })).toBeNull()
+    expect(requests.some(request => request.path === '/api/replica-restores')).toBe(false)
+  })
+
+  it('requires HTTPS to unlock a native restore', async () => {
+    prepareRestoreBrowser(new Uint8Array(32), 200, false, 'http:', undefined, 'packet_batch')
+    renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    expect(screen.getByRole('button', { name: 'Passkey로 복원 키 받기' })).toBeDisabled()
+  })
+
+  it('unlocks a native restore with Passkey and clears the key on lock', async () => {
+    const dek = new Uint8Array(32).fill(0x39)
+    prepareRestoreBrowser(dek, 200, false, 'https:', undefined, 'packet_batch')
+    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue({} as Credential) } })
+    vi.spyOn(globalIdentityAPI, 'loginOptions').mockResolvedValue({ publicKey: { challenge: 'AQID' } })
+    vi.spyOn(globalIdentityAPI, 'loginFinish').mockResolvedValue({ authenticated: true, identity_id: `gi_${'I'.repeat(22)}` })
+    vi.spyOn(globalIdentityAPI, 'session').mockResolvedValue({
+      authenticated: true, identity_id: `gi_${'I'.repeat(22)}`, global_csrf_token: 'test-global-csrf', playback_key_bound: true,
+    })
+    vi.spyOn(globalIdentityAPI, 'sessionKeyEpochs').mockImplementation(async node => ({
+      node_id: node, archive_id: archiveID, snapshot_id: `snap_${'c'.repeat(64)}`, key_epochs: ['7'],
+    }))
+    vi.spyOn(globalIdentityAPI, 'sessionDEKEnvelope').mockResolvedValue({ envelope_version: 'ir.session-dek-envelope/1' } as never)
+    vi.mocked(openSessionDEKEnvelope).mockResolvedValueOnce(dek)
+    renderBrowser()
+    fireEvent.click(await screen.findByRole('button', { name: '스냅샷 목록 불러오기' }))
+    await screen.findByText('스냅샷 5 · 객체 1개')
+    fireEvent.click(screen.getByRole('button', { name: 'Passkey로 복원 키 받기' }))
+    await screen.findByText('확인된 키 Epoch: 7')
+    expect(document.querySelector('video')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '키 지우기' }))
+    expect(dek.every(byte => byte === 0)).toBe(true)
+  })
+
+  it.each([
+    ['https://evil.example/original', true],
+    ['/api/restored-archives/rec_BBBBBBBBBBBBBBBBBBBBBB/original', true],
+    ['/api/restored-archives/rec_AAAAAAAAAAAAAAAAAAAAAA/original', false],
+  ])('does not expose untrusted or unauthorized original URL %s', async (originalURL, canExport) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/restored-archives') return Response.json({ restored_archives: [{
+        recording_id: 'rec_AAAAAAAAAAAAAAAAAAAAAA', archive_id: archiveID, snapshot_id: scopedID,
+        read_only: true, original_url: originalURL,
+      }] })
+      return Response.json({ ...capabilities(), sessions: [], capabilities: [] })
+    }))
+    renderBrowser(false, canExport)
+    await screen.findByText('불변 읽기 전용 복사본')
+    expect(screen.queryByRole('link', { name: '원본 데이터 다운로드' })).toBeNull()
   })
 
   it.each(['revoked', 'replaced', 'different node', 'disconnected', 'expired'])('does not send a DEK when the restore preflight is %s', async change => {

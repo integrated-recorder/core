@@ -1,6 +1,7 @@
 import { LoadStats, type FragmentLoaderContext, type FragmentLoaderConstructor, type Loader, type LoaderCallbacks, type LoaderConfiguration } from 'hls.js'
-import type { PeerArchiveHead, PeerReplicaManifest } from '@/types/api'
+import type { PeerArchiveHead, PeerReplicaManifest, RemoteArchiveCoordinate } from '@/types/api'
 import { decryptArchiveObject, type CryptoObjectDescriptor } from './cryptoarchive'
+import { archiveCoordinateKey, cryptoUnitCoordinate, hasTimedArchiveUnits, validArchiveUnitLayout } from './archive-coordinate'
 import { PEER_CIPHERTEXT_RANGE_BYTES as RANGE_BYTES } from './ciphertext-range'
 export { fetchCiphertextRangeWithRetry } from './ciphertext-range'
 
@@ -19,16 +20,8 @@ export type PeerPlaybackPlan = {
   playlist(trackID: string): string
 }
 
-function coordinateKey(coordinate: {
-  session_id: string
-  track_id: string
-  source_epoch: number
-  discontinuity_sequence: number
-  sequence: number
-  kind?: string
-}): string {
-  const kind = coordinate.kind || 'media'
-  return [coordinate.session_id, coordinate.track_id, coordinate.source_epoch, coordinate.discontinuity_sequence, coordinate.sequence, kind].join('\u0000')
+function coordinateKey(coordinate: RemoteArchiveCoordinate): string {
+  return archiveCoordinateKey(coordinate)
 }
 
 function canonicalObjectID(value: string): boolean {
@@ -50,13 +43,17 @@ function safeObjectSize(size: string): number {
  * the custom HLS fragment loader resolves them only through the authenticated
  * same-origin peer API and never performs a direct network request to it.
  */
-export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], manifest: PeerReplicaManifest): PeerPlaybackPlan {
+export function verifyPeerArchiveManifest(snapshot: PeerArchiveHead['snapshot'], manifest: PeerReplicaManifest) {
   if (snapshot.schema_version !== 2 || !/^snap_[0-9a-f]{64}$/u.test(snapshot.snapshot_id)
     || manifest.replica_manifest_version !== 'ir.replica-manifest/1'
     || manifest.snapshot_id !== snapshot.snapshot_id || manifest.archive_id !== snapshot.content.archive_id
-    || !/^[1-9][0-9]{0,19}$/u.test(manifest.key_epoch)) {
+    || !/^[1-9][0-9]{0,19}$/u.test(manifest.key_epoch) || BigInt(manifest.key_epoch) > (1n << 64n) - 1n ||
+    !Array.isArray(manifest.objects) || manifest.objects.length === 0 ||
+    !Array.isArray(snapshot.content.objects) || snapshot.content.objects.length === 0 ||
+    snapshot.content.objects.some(object => object.state !== 'present')) {
     throw new TypeError('remote archive snapshot and encrypted manifest do not match')
   }
+  if (!validArchiveUnitLayout(snapshot.content.objects)) throw new TypeError('remote archive unit layout is invalid')
   // Match the local restore contract: do not expose an apparently complete
   // VOD playlist when the immutable snapshot records missing, failed, or
   // conflicting coverage. The peer playlist cannot represent these ranges
@@ -86,6 +83,7 @@ export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], ma
         discontinuitySequence: String(item.coordinate.discontinuity_sequence),
         sequence: String(item.coordinate.sequence),
         kind,
+        ...cryptoUnitCoordinate(item.coordinate),
       }, objectType: kind, plaintextSize: 0, plaintextSha256: '', keyEpoch: manifest.key_epoch,
         ciphertextSize: safeObjectSize(item.ciphertext_size), ciphertextSha256: item.ciphertext_sha256 },
     })
@@ -126,7 +124,16 @@ export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], ma
     || manifestObjects.size !== objects.size) {
     throw new TypeError('remote replica manifest does not exactly match present snapshot objects')
   }
+  return { manifestObjects, objects, initByTrack }
+}
 
+export function createPeerPlaybackPlan(snapshot: PeerArchiveHead['snapshot'], manifest: PeerReplicaManifest): PeerPlaybackPlan {
+  if (snapshot.content.objects.some(object => !hasTimedArchiveUnits(object.coordinate)) ||
+      manifest.objects.some(object => !hasTimedArchiveUnits(object.coordinate))) {
+    throw new TypeError('remote archive has no timed playback projection')
+  }
+  const { manifestObjects, objects, initByTrack } = verifyPeerArchiveManifest(snapshot, manifest)
+  const snapshotObjects = snapshot.content.objects
   // Snapshot media ordinals are archive-wide. Validate before projecting
   // into track playlists, preserving canonical order and source coordinates.
   const mediaByTrack = new Map<string, typeof snapshotObjects>()

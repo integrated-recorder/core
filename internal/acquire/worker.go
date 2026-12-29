@@ -1133,11 +1133,6 @@ func (r *responseBodyReadTracker) Read(p []byte) (int, error) {
 }
 
 func (m *Manager) runWorker(ctx context.Context, e *entry, media adapterproto.MediaSource) {
-	defer func() {
-		e.mu.Lock()
-		e.cancel = nil
-		e.mu.Unlock()
-	}()
 	var resumeReady *handoverOperation
 	for {
 		paused := m.runWorkerCycle(ctx, e, media, resumeReady)
@@ -1194,43 +1189,9 @@ func (m *Manager) runWorker(ctx context.Context, e *entry, media adapterproto.Me
 	}
 }
 
-// runWorkerCycle runs one fresh scheduler lifetime. A true result means the
-// worker has drained and closed that scheduler for a handover and must remain
-// parked until Manager explicitly resumes or completes it.
-func (m *Manager) runWorkerCycle(ctx context.Context, e *entry, media adapterproto.MediaSource, resumeReady *handoverOperation) (paused bool) {
-	scheduler, schedulerErr := newSegmentScheduler(ctx, m, e)
-	if schedulerErr != nil {
-		completeHandoverResume(e, resumeReady, schedulerErr)
-		m.fail(e, schedulerErr)
-		return false
-	}
-	completeHandoverResume(e, resumeReady, nil)
-	if e.stopWasRequested() {
-		scheduler.closeLiveAdmission()
-	}
-	defer func() {
-		if closeErr := scheduler.close(); closeErr != nil {
-			m.fail(e, closeErr)
-			return
-		}
-		if ctx.Err() == nil && !e.stopWasRequested() {
-			return
-		}
-		if err := m.update(e, func(r *domain.Recording) error {
-			if r.State == domain.StateRecording {
-				if err := m.finalizePending(r, "recording stopped before pending media could be captured"); err != nil {
-					return err
-				}
-				r.State = domain.StateStopped
-				now := time.Now().UTC()
-				r.StoppedAt = &now
-			}
-			return nil
-		}); err != nil {
-			m.recordStorageFailureDiagnostic(e, err)
-			m.setTerminalError(e, sanitizedPersistenceError(err))
-		}
-	}()
+// captureObservers keeps adapter metadata and timed events independent of
+// how the source supplies media. Stop joins all observers before finalizing.
+func (m *Manager) captureObservers(ctx context.Context, e *entry) (start, stop func()) {
 	var observerCancel context.CancelFunc
 	var observerDone []chan struct{}
 	startMetadata := func() {
@@ -1278,8 +1239,47 @@ func (m *Manager) runWorkerCycle(ctx context.Context, e *entry, media adapterpro
 		observerCancel = nil
 		observerDone = nil
 	}
-	startObservers := func() { startMetadata() }
-	stopObservers := func() { stopMetadata() }
+	return startMetadata, stopMetadata
+}
+
+// runWorkerCycle runs one fresh scheduler lifetime. A true result means the
+// worker has drained and closed that scheduler for a handover and must remain
+// parked until Manager explicitly resumes or completes it.
+func (m *Manager) runWorkerCycle(ctx context.Context, e *entry, media adapterproto.MediaSource, resumeReady *handoverOperation) (paused bool) {
+	scheduler, schedulerErr := newSegmentScheduler(ctx, m, e)
+	if schedulerErr != nil {
+		completeHandoverResume(e, resumeReady, schedulerErr)
+		m.fail(e, schedulerErr)
+		return false
+	}
+	completeHandoverResume(e, resumeReady, nil)
+	if e.stopWasRequested() {
+		scheduler.closeLiveAdmission()
+	}
+	defer func() {
+		if closeErr := scheduler.close(); closeErr != nil {
+			m.fail(e, closeErr)
+			return
+		}
+		if ctx.Err() == nil && !e.stopWasRequested() {
+			return
+		}
+		if err := m.update(e, func(r *domain.Recording) error {
+			if r.State == domain.StateRecording {
+				if err := m.finalizePending(r, "recording stopped before pending media could be captured"); err != nil {
+					return err
+				}
+				r.State = domain.StateStopped
+				now := time.Now().UTC()
+				r.StoppedAt = &now
+			}
+			return nil
+		}); err != nil {
+			m.recordStorageFailureDiagnostic(e, err)
+			m.setTerminalError(e, sanitizedPersistenceError(err))
+		}
+	}()
+	startObservers, stopObservers := m.captureObservers(ctx, e)
 	stopAndDrain := func() {
 		stopObservers()
 		scheduler.closeLiveAdmission()

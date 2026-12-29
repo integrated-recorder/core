@@ -35,6 +35,10 @@ func (s *Server) thumbnailGet(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, err)
 		return
 	}
+	if !recording.UnitKind.HLSPlayable() {
+		writeError(w, http.StatusNotFound, "thumbnail is not available")
+		return
+	}
 	if s.previews != nil {
 		summary := s.previews.Summary(recording)
 		if summary.ImageArchiveOrdinal != nil {
@@ -80,6 +84,10 @@ func (s *Server) thumbnailRegenerate(w http.ResponseWriter, r *http.Request) {
 	recording, err := s.recordingSnapshot(r.Context(), id)
 	if err != nil {
 		writeStorageError(w, err)
+		return
+	}
+	if !recording.UnitKind.HLSPlayable() {
+		writeThumbnailError(w, derivative.ErrUnsupported)
 		return
 	}
 	if _, err := s.previews.SetMode(id, "segment"); err != nil {
@@ -136,6 +144,11 @@ func (s *Server) exportStart(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		lock.RUnlock()
 		writeStorageError(w, err)
+		return
+	}
+	if !recording.UnitKind.HLSPlayable() {
+		lock.RUnlock()
+		writeDerivativeError(w, derivative.ErrUnsupported)
 		return
 	}
 	job, err := s.derivatives.Start(r.Context(), recording)

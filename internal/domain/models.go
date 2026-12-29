@@ -13,8 +13,9 @@ const (
 
 // Recording is the self-describing root document for one captured stream.
 type Recording struct {
-	FormatVersion int    `json:"format_version"`
-	ID            string `json:"id"`
+	UnitKind      UnitKind `json:"unit_kind,omitempty"`
+	FormatVersion int      `json:"format_version"`
+	ID            string   `json:"id"`
 	// ArchiveID is the immutable logical identity shared by copies of this
 	// recording across Recorder nodes. It is independent of this installation's
 	// local Recording ID. Empty is accepted only for RC12-era archives, whose
@@ -186,15 +187,21 @@ type AdapterProvenance struct {
 	Fingerprint     string `json:"descriptor_fingerprint,omitempty"`
 }
 
-// Segment describes an original source object. Payload bytes are never decoded
-// or transformed; IsInit distinguishes an HLS initialization section.
-type Segment struct {
-	ID                    string `json:"id"`
-	TrackID               string `json:"track_id"`
-	Sequence              uint64 `json:"sequence"`
-	SourceEpoch           uint64 `json:"source_epoch,omitempty"`
-	DiscontinuitySequence uint64 `json:"discontinuity_sequence,omitempty"`
-	ArchiveOrdinal        uint64 `json:"archive_ordinal,omitempty"`
+// Segment is the historical source and API name for a canonical media unit.
+type Segment = MediaUnit
+
+// MediaUnit identifies immutable original bytes. For continuous sources
+// StreamOffset counts bytes in this track, including packet framing. Sequence
+// is then the one-based unit number, not an upstream media sequence.
+type MediaUnit struct {
+	UnitKind              UnitKind `json:"unit_kind,omitempty"`
+	StreamOffset          uint64   `json:"stream_offset,omitempty"`
+	ID                    string   `json:"id"`
+	TrackID               string   `json:"track_id"`
+	Sequence              uint64   `json:"sequence"`
+	SourceEpoch           uint64   `json:"source_epoch,omitempty"`
+	DiscontinuitySequence uint64   `json:"discontinuity_sequence,omitempty"`
+	ArchiveOrdinal        uint64   `json:"archive_ordinal,omitempty"`
 	// TimelineOrdinal is a revisionable playback position. Unlike
 	// ArchiveOrdinal, it can change when a late prefix or repaired segment is
 	// inserted into the timeline.

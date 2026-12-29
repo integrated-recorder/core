@@ -32,6 +32,10 @@ func makeProxy(target *url.URL) *fixedProxy {
 }
 
 func (p *fixedProxy) ServeHTTP(w http.ResponseWriter, incoming *http.Request) {
+	p.serveHTTP(w, incoming, nil, nil)
+}
+
+func (p *fixedProxy) serveHTTP(w http.ResponseWriter, incoming *http.Request, notFound func() bool, onFeed func()) {
 	request := incoming.Clone(incoming.Context())
 	target := p.target
 	target.Path = incoming.URL.Path
@@ -67,6 +71,9 @@ func (p *fixedProxy) ServeHTTP(w http.ResponseWriter, incoming *http.Request) {
 		return
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound && notFound != nil && notFound() {
+		return
+	}
 	for name, values := range response.Header {
 		for _, value := range values {
 			w.Header().Add(name, value)
@@ -74,6 +81,9 @@ func (p *fixedProxy) ServeHTTP(w http.ResponseWriter, incoming *http.Request) {
 	}
 	removeHopHeaders(w.Header())
 	w.WriteHeader(response.StatusCode)
+	if onFeed != nil && response.StatusCode == http.StatusOK && response.Header.Get("Content-Type") == "text/event-stream" {
+		onFeed()
+	}
 	copyResponse(w, response.Body)
 	for name, values := range response.Trailer {
 		for _, value := range values {

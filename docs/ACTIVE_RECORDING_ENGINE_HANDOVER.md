@@ -59,11 +59,20 @@ ownership.
 
 ## Target continuation preflight
 
-The Host only considers a target whose immutable adapter-set, storage-provider
-set, and storage-instance identities exactly match the source generation.
-Ordinary application-release updates carry those exact pinned identities
-forward. Set changes are not compatible handovers. Existing Recordings are
-never silently moved to a different adapter or storage configuration. The
+The Host compares immutable pins for the adapter used by **each** Recording.
+An unrelated plugin change can leave that adapter identical. A new executable
+requires the same adapter ID, protocol and trust, a newer numeric version and
+either the bundled HLS or official first-party source authority. The Host
+checks the ID at cutoff and again after drain. A changed HLS adapter must
+also prove continuation against the last committed object and the adjacent
+candidate. If the overlap has already left the live window or the resource
+cannot be refreshed safely, the source keeps recording.
+
+The storage instance stays fixed. A changed set must be a compatible version
+of bundled local or official NFS with identical configuration and trust.
+The target must see the same canonical root after drain and recheck its
+fingerprint at activation. Changing exports, roots, secrets or credentials
+is outside this procedure. The
 authenticated bounded handover context contains the source owner tuple, adapter
 ID, resource reference, current media source, and Recording ID; secrets, signed
 URLs, and adapter state are not copied into the archive or public API. The
@@ -71,7 +80,7 @@ target generation uses its own pinned immutable adapter-set directory, while
 shared configuration, secrets, and adapter-owned state are loaded through the
 existing adapter runtime.
 
-After source drain, the target:
+After HLS source drain, the target:
 
 1. Loads the canonical Recording read-only and derives the next ordinal and
    source identity from its root and sidecars.
@@ -146,10 +155,38 @@ process is granted write permission.
 The application release may already be active when an individual Recording
 handover fails. The failed Recording resumes or remains on its current owner
 and does not roll back the release. New recordings use the active generation.
-An old source task parked at cutoff does not create a GAP; the target continues
-from the first canonically uncommitted coordinate. Adapter, storage-provider,
-or storage-instance set changes are not eligible for existing-recording
-handover.
+An old source task parked at cutoff does not create a GAP. The target continues
+from the first canonically uncommitted coordinate.
+
+## Continuous inputs on Linux and macOS
+
+For byte streams, MPEG-TS and framed packets the boundary is a complete
+persisted archive unit on **every** track. Metadata observers and archive
+recovery join the cutoff. A private, one-use Unix socket ticket passes a
+duplicate reader to the target through SCM_RIGHTS. Read-ahead stays with the
+original input, with bounded replay on subsequent transfers. The target checks
+track cursors, offsets and canonical identity before accepting ownership.
+The source cutoff deadline also applies under the durable owner lock. Before
+transfer an expired offer resumes only under the matching source fence.
+
+The target reads only after transfer and source retirement acknowledgment.
+The Host retries a lost acknowledgment using authenticated inventory. Abort
+closes the duplicate without consuming bytes. An activated but fenced target
+can be discarded after rollback. There is one upstream connection. Its
+original producer process and adapter session, including a non-seekable Grid
+connection, stay alive until the input closes. Later transfers pass the same
+reader without adding relay processes. New sessions start on the new plugin.
+Unsupported transports or platforms keep their existing owner.
+
+## Browser continuity
+
+The listener waits for admitted mutations, holds new requests in a bounded
+queue during the route switch and never replays a mutation. EventSource can
+reconnect and obtain fresh state. The Host keeps bounded snapshots of the two
+most recent distinct UI asset sets for old tabs loading hashed chunks after
+a switch. Existing tabs keep their current JavaScript and unsaved form state.
+New tabs load the new UI. Long-lived tabs spanning more releases than the
+cache covers may need a reload. This is not a guarantee of zero network latency.
 
 ## Cold Host startup reconciliation
 
@@ -231,6 +268,36 @@ release feed, and signing key are fixtures.
   refresh and sequence-4 candidate fetch before the owner CAS. Its refresh
   failure case verifies that A remains owner and resumes capture without a
   gap.
+- `TestProductionAutomaticApplicationUpdateE2E` uses the scheduler, signed
+  release artifacts, the bundled HLS and local storage processes and an
+  authenticated Owner. It checks the same Host, consecutive segments,
+  progress reconnection, and the active pins after restart. With web
+  dependencies installed, set `IR_UPDATE_E2E_BROWSER=chrome` or `webkit`
+  to check the open tab, an edit across activation and lazy routes.
+- `TestProductionAutomaticNativeStreamUpdateE2E` compares a continuous
+  source byte for byte across an automatic generation switch and checks
+  that the upstream connection opened once.
+- `TestProductionAutomaticPluginHandoverE2E` runs the Host with an in-memory
+  Registry transport and external processes. One recording moves twice,
+  first to a refreshed source and then to a newer provider on the same
+  storage instance. It checks the original bytes, range playback and
+  integrity job. The provider simulates the NFS identity on a directory.
+  `TestChangedOfficialAdapterRecordingHandoverIntegration` also checks
+  rejection and source recovery when a new adapter cannot refresh.
+- `TestProductionAutomaticImageAdoptionE2E` uses the v0.2.6 source commit
+  and fixture image and application versions. It verifies the maintenance
+  transition, installer acknowledgment and a later automatic update across
+  a restart. This test launches processes directly. It does not exercise
+  a Docker daemon, a live Registry or an NFS mount.
+- The NFS adoption workflow runs the candidate Docker image against an
+  isolated Linux NFSv3 export. `scripts/ci_live_nfs.py` serves advancing H.264
+  HLS and an unseekable byte stream together, first on a Docker named volume
+  and then through the official NFS provider. It exposes signed successor
+  fixtures built from the candidate with a per-run key. Each pass checks
+  the Host process, both ownership epochs, media order and bytes, one
+  upstream connection for the byte stream, and playback after restart.
+  Neither fixture is published. The separate release gate uses the real
+  signed assets for the previous Host's browser update.
 - `TestProductionHandoverHostCrashRecoveryE2E` SIGKILLs and restarts the real
   Host across prepare, source admission/drain, owner CAS, target activation,
   target first commit, source retirement, and lease transfer boundaries. The
@@ -251,12 +318,13 @@ release activation.
   records live under `DATA_DIR/runtime`.
 - Existing archive payloads and adapter provenance are unchanged. Runtime
   generation history is not canonical adapter provenance.
-- A different adapter-set ID is not eligible for v1 handover.
+- Version, provenance, storage and media continuity checks are mandatory
+  when immutable pins change. A failed check defers just that Recording.
 - Protocol v1 workflow sessions are not migrated. Current resource/media
   context and adapter refresh are used when sufficient.
 - Handover is local to one Runtime Host and one shared archive root. There is
-  no multi-host consensus, cross-machine Engine migration, Plugin Store,
-  adapter sandbox, or active-Recording handover to a different adapter set.
+  no multi-host consensus, cross-machine Engine migration or in-place
+  replacement of PID 1. Host/image maintenance requires a quiet window.
 - Logs include only bounded lifecycle identities, epoch, stage, safe error
   code, and duration; they do not include signed URLs, request headers, secrets,
   or adapter-owned state.

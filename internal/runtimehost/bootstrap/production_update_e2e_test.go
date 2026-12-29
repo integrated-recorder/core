@@ -168,7 +168,16 @@ type runtimeUpdateArtifacts struct {
 	manifestB          release.Manifest
 }
 
-func buildRuntimeUpdateArtifacts(t *testing.T, fixtureURL string) runtimeUpdateArtifacts {
+type runtimeUpdateBuildOptions struct {
+	versionA, versionB, channel string
+	browser                     bool
+}
+
+func buildRuntimeUpdateArtifacts(t *testing.T, fixtureURL string, options ...runtimeUpdateBuildOptions) runtimeUpdateArtifacts {
+	buildOptions := runtimeUpdateBuildOptions{versionA: e2eVersionA, versionB: e2eVersionB, channel: "prerelease"}
+	if len(options) > 0 {
+		buildOptions = options[0]
+	}
 	t.Helper()
 	moduleRoot := findRuntimeE2EModuleRoot(t)
 	root := newRuntimeE2ETempDir(t)
@@ -183,12 +192,17 @@ func buildRuntimeUpdateArtifacts(t *testing.T, fixtureURL string) runtimeUpdateA
 			"-X github.com/integrated-recorder/core/internal/buildinfo.version=" + version,
 			"-X github.com/integrated-recorder/core/internal/buildinfo.commit=" + commit,
 			"-X github.com/integrated-recorder/core/internal/buildinfo.buildTime=2026-09-30T00:00:00Z",
-			"-X github.com/integrated-recorder/core/internal/buildinfo.releaseChannel=prerelease",
+			"-X github.com/integrated-recorder/core/internal/buildinfo.releaseChannel=" + buildOptions.channel,
 		}, " ")
 	}
 	build := func(output, packagePath string, tags string, flags string) string {
 		t.Helper()
 		args := []string{"build", "-o", output}
+		if buildOptions.browser && packagePath == "./cmd/control-plane" {
+			slot := filepath.Base(output)
+			runCommand(t, filepath.Join(moduleRoot, "web"), 3*time.Minute, nil, "node", "scripts/test-runtime-update.mjs", "--build", root, slot)
+			args = append(args, "-overlay", filepath.Join(root, slot+"-overlay.json"))
+		}
 		if tags != "" {
 			args = append(args, "-tags", tags)
 		}
@@ -200,18 +214,19 @@ func buildRuntimeUpdateArtifacts(t *testing.T, fixtureURL string) runtimeUpdateA
 		return output
 	}
 	bin := filepath.Join(root, "bin")
-	controlA := build(filepath.Join(bin, "control-a"), "./cmd/control-plane", "", ldflags(e2eVersionA, e2eCommitA))
-	engineFlagsA := ldflags(e2eVersionA, e2eCommitA) + " -X main.runtimeE2EFixtureOrigin=" + fixtureURL
+	controlA := build(filepath.Join(bin, "control-a"), "./cmd/control-plane", "", ldflags(buildOptions.versionA, e2eCommitA))
+	engineFlagsA := ldflags(buildOptions.versionA, e2eCommitA) + " -X main.runtimeE2EFixtureOrigin=" + fixtureURL
 	engineA := build(filepath.Join(bin, "engine-a"), "./cmd/recorder-engine", "runtime_e2e", engineFlagsA)
-	controlB := build(filepath.Join(bin, "control-b"), "./cmd/control-plane", "", ldflags(e2eVersionB, e2eCommitB))
-	engineFlagsB := ldflags(e2eVersionB, e2eCommitB) + " -X main.runtimeE2EFixtureOrigin=" + fixtureURL
+	controlB := build(filepath.Join(bin, "control-b"), "./cmd/control-plane", "", ldflags(buildOptions.versionB, e2eCommitB))
+	engineFlagsB := ldflags(buildOptions.versionB, e2eCommitB) + " -X main.runtimeE2EFixtureOrigin=" + fixtureURL
 	engineB := build(filepath.Join(bin, "engine-b"), "./cmd/recorder-engine", "runtime_e2e", engineFlagsB)
-	// adapter-runtime remains a required signed release role for compatibility;
-	// it now carries the bundled generic HLS source executable.
-	adapterRuntime := build(filepath.Join(bin, "adapter-runtime"), "./cmd/adapters/hls", "", "")
+	// Exercise an older HLS-only release followed by the current signed
+	// dual-purpose executable used in the release workflow.
+	adapterRuntime := build(filepath.Join(bin, "adapter-runtime"), "./cmd/bundled-plugins", "", ldflags(buildOptions.versionB, e2eCommitB))
 	bundledHLS := filepath.Join(root, "bundled-adapters", "integrated-recorder-adapter-hls")
-	copyRuntimeArtifact(t, adapterRuntime, bundledHLS, 0555)
-	storageLocalBinary := build(filepath.Join(bin, "storage-local"), "./cmd/storage-local", "", "")
+	adapterA := build(filepath.Join(bin, "adapter-a"), "./cmd/adapters/hls", "", ldflags(buildOptions.versionA, e2eCommitA))
+	copyRuntimeArtifact(t, adapterA, bundledHLS, 0555)
+	storageLocalBinary := build(filepath.Join(bin, "storage-local"), "./cmd/storage-local", "", ldflags(buildOptions.versionA, e2eCommitA))
 	packager := build(filepath.Join(bin, "release-pack"), "./cmd/release-pack", "", "")
 	fixtureAdapter := build(filepath.Join(root, "adapters", "integrated-recorder-adapter-runtime-update-fixture"), "./web/e2e/runtime_update_adapter", "", "")
 	_ = fixtureAdapter
@@ -231,8 +246,8 @@ func buildRuntimeUpdateArtifacts(t *testing.T, fixtureURL string) runtimeUpdateA
 		return ldflags(version, commit) + " -X github.com/integrated-recorder/core/internal/runtimehost/bootstrap.defaultBundleDir=" + bundleA +
 			" -X github.com/integrated-recorder/core/internal/runtimehost/bootstrap.defaultBundledHLSBinary=" + bundledHLS
 	}
-	hostA := build(filepath.Join(bin, "runtime-host-a"), "./cmd/runtime-host", "runtime_e2e", hostFlags(e2eVersionA, e2eCommitA))
-	hostB := build(filepath.Join(bin, "runtime-host-b"), "./cmd/runtime-host", "runtime_e2e", hostFlags(e2eVersionB, e2eCommitB))
+	hostA := build(filepath.Join(bin, "runtime-host-a"), "./cmd/runtime-host", "runtime_e2e", hostFlags(buildOptions.versionA, e2eCommitA))
+	hostB := build(filepath.Join(bin, "runtime-host-b"), "./cmd/runtime-host", "runtime_e2e", hostFlags(buildOptions.versionB, e2eCommitB))
 
 	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -247,9 +262,9 @@ func buildRuntimeUpdateArtifacts(t *testing.T, fixtureURL string) runtimeUpdateA
 	privateKeyEnv := base64.StdEncoding.EncodeToString(privateKey)
 
 	packageA := filepath.Join(root, "releases", "a")
-	packageReleaseWithProductionTool(t, root, packager, privateKeyEnv, packageA, e2eVersionA, e2eCommitA, hostA, controlA, engineA, adapterRuntime, keyID)
+	packageReleaseWithProductionTool(t, root, packager, privateKeyEnv, packageA, buildOptions.versionA, e2eCommitA, hostA, controlA, engineA, adapterA, keyID, buildOptions.channel)
 	packageB := filepath.Join(root, "releases", "b")
-	packageReleaseWithProductionTool(t, root, packager, privateKeyEnv, packageB, e2eVersionB, e2eCommitB, hostB, controlB, engineB, adapterRuntime, keyID)
+	packageReleaseWithProductionTool(t, root, packager, privateKeyEnv, packageB, buildOptions.versionB, e2eCommitB, hostB, controlB, engineB, adapterRuntime, keyID, buildOptions.channel)
 	manifestBytes, err := os.ReadFile(filepath.Join(packageB, "release.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -300,11 +315,15 @@ func newRuntimeE2ETempDir(t *testing.T) string {
 	return root
 }
 
-func packageReleaseWithProductionTool(t *testing.T, root, packager, signingKey, output, version, commit, host, control, engine, adapterRuntime, keyID string) {
+func packageReleaseWithProductionTool(t *testing.T, root, packager, signingKey, output, version, commit, host, control, engine, adapterRuntime, keyID string, channels ...string) {
 	t.Helper()
+	channel := "prerelease"
+	if len(channels) > 0 {
+		channel = channels[0]
+	}
 	args := []string{
 		"-version", version, "-commit", commit, "-build-time", "2026-09-30T00:00:00Z",
-		"-channel", "prerelease", "-platform", runtime.GOOS, "-architecture", runtime.GOARCH,
+		"-channel", channel, "-platform", runtime.GOOS, "-architecture", runtime.GOARCH,
 		"-key-id", keyID, "-output", output, "-runtime-host", host,
 		"-control-plane", control, "-recorder-engine", engine, "-adapter-runtime", adapterRuntime,
 	}
@@ -422,6 +441,7 @@ type runtimeUpdateStream struct {
 	description       string
 	tokenGeneration   uint64
 	expired           bool
+	allowEarlyRefresh bool
 	segmentRequests   map[uint64][]runtimeSegmentRequest
 	manifestRequests  []runtimeManifestRequest
 	historyManifest   []byte
@@ -686,7 +706,7 @@ func (f *runtimeUpdateFixture) handleRefresh(w http.ResponseWriter, r *http.Requ
 	stream, token := r.URL.Query().Get("stream"), r.URL.Query().Get("token")
 	f.mu.Lock()
 	value := f.streams[stream]
-	if value == nil || !value.expired || token != fmt.Sprintf("token-%d", value.tokenGeneration) {
+	if value == nil || (!value.expired && !value.allowEarlyRefresh) || token != fmt.Sprintf("token-%d", value.tokenGeneration) {
 		f.mu.Unlock()
 		http.Error(w, "refresh is not currently required", http.StatusConflict)
 		return

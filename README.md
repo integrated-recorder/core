@@ -5,7 +5,7 @@
 Integrated Recorder Core는 라이브 스트림의 원본 미디어 세그먼트와 방송 메타데이터를 보존하고 브라우저 재생을 제공하는 실행 본체입니다.
 
 > [!NOTE]
-> [v0.2.6 변경 사항](docs/RELEASE_NOTES_v0.2.6.md) · [최신 정식 릴리스](https://github.com/integrated-recorder/core/releases/latest)
+> [v0.2.7 변경 사항](docs/RELEASE_NOTES_v0.2.7.md) · [최신 정식 릴리스](https://github.com/integrated-recorder/core/releases/latest)
 > [공식 NFSv3 플러그인 설치와 전환 방법](docs/RELEASE_NOTES_v0.2.3.md)을 확인하세요. 기존 녹화 인계에는 Runtime Host v0.2.3 이상이 필요합니다.
 > 치지직은 **플러그인 → Registry 새로고침 → CHZZK**에서 별도로 설치하거나 업데이트합니다.
 
@@ -27,7 +27,9 @@ cd core
 
 다른 기기에서 서버를 운영한다면 브라우저 기기에서 `ssh -N -L 18080:127.0.0.1:8080 user@server`로 연결한 뒤 `http://127.0.0.1:18080/setup`을 여세요. 원격 포트 8080은 설치기가 출력한 실제 포트로 바꾸세요. 초기 설정 전에 포트를 인터넷에 공개하지 마세요.
 
-스크립트는 공식 GitHub release를 선택하고 공개 release tag를 정확한 commit SHA로 확인한 뒤, 그 tag의 source로 이미지를 빌드합니다. Stable release가 없을 경우 prerelease를 선택했다는 알림을 출력합니다. 특정 버전을 고정하려면 `--version v0.2.6`를 추가하세요. 기존 설치는 명시적으로 `--upgrade`를 지정하지 않는 한 기록된 버전을 유지합니다.
+스크립트는 공식 GitHub release를 선택하고 공개 release tag를 정확한 commit SHA로 확인한 뒤, 그 tag의 source로 이미지를 빌드합니다. Stable release가 없을 경우 prerelease를 선택했다는 알림을 출력합니다. 특정 이미지 버전을 선택하려면 `--version v0.2.7`을 추가하세요. 기존 설치의 이미지는 `--upgrade`로 교체합니다.
+
+**v0.2.6에서 자동 업데이트를 도입하려면** 녹화가 없는 시간에 [기존 설치의 이미지를 한 번 교체](docs/RELEASE_NOTES_v0.2.7.md)하세요. 이후 공식 설치는 약 15분마다 새 정식 앱을 확인합니다. 호환되는 녹화는 미디어 경계에서 인계합니다. 설치기 실행 시 `IR_APPLICATION_AUTO_UPDATE=0`으로 앱 자동 적용을 끌 수 있습니다.
 
 Application state, 인증 정보, Runtime Host 및 plugin/generation state는 전용 Docker volume의 `/data`에 저장됩니다. Recording archive만 지정한 host directory를 `/data/recordings`에 bind mount합니다. 앱은 container UID:GID `10001:10001`로 실행되며 installer는 그 identity로 파일 생성·읽기·rename·삭제를 검사합니다. 기본 host port `8080`이 사용 중이면 다른 loopback port를 선택합니다. 기본 network는 `127.0.0.1`이며 LAN 접근은 `--bind 0.0.0.0` 또는 특정 interface 주소를 명시해야 합니다.
 
@@ -35,7 +37,7 @@ Application state, 인증 정보, Runtime Host 및 plugin/generation state는 �
 
 기본 설치는 loopback HTTP입니다. LAN 접근은 설치할 때 명시적으로 `--bind 0.0.0.0`을 선택하고 방화벽을 제한하세요. 첫 Owner를 만들기 전에 LAN에 열면 먼저 접속한 사람이 계정을 선점할 수 있습니다. HTTPS는 최초 Owner 생성 후 **시스템 → HTTPS 연결**에서 켭니다. 자체 서명 인증서는 지정한 실제 호스트명/IP 및 감지된 인터페이스 IP를 SAN에 넣어 생성되며 브라우저 경고가 표시됩니다. 도메인 공개 인증서는 도메인을 한 개 입력하고 ACME 자동 발급을 선택하세요. DNS가 이 host를 가리키고 외부 TCP 443이 도달해야 하며 설치기를 `--https-port 443`로 다시 실행해 포트를 연결해야 합니다. Runtime Host가 첫 HTTPS 접속 시 Go TLS-ALPN challenge로 발급하고 자동 갱신합니다. DNS/포트 사전 검사와 실제 인증서가 준비되기 전에는 HTTP→HTTPS redirect가 시작되지 않으므로, 발급 전 외부 접근은 방화벽으로 막아 두세요. 내부 CA 인증서는 먼저 자체 서명 HTTPS를 켜고 HTTPS URL로 재접속한 뒤 해당 호스트 SAN에 맞는 PEM 인증서와 개인키를 업로드하세요. private key는 cleartext HTTP로 전송되지 않습니다. 자체 서명 인증서는 만료 30일 전 Runtime Host 시작 시 자동 갱신되며 UI에서 즉시 교체할 수도 있습니다. 업로드 인증서는 새 PEM 쌍으로 갱신합니다. 자체 CA를 쓰면 각 클라이언트가 CA를 신뢰하도록 설정해야 합니다. 설치 시 HTTP/HTTPS 호스트 포트는 `--port`와 `--https-port`로 선택할 수 있고, 이후 Web UI에서 HTTP→HTTPS redirect를 설정합니다. 기존 설치의 포트 변경은 같은 설치기를 다시 실행하면 앱 release를 바꾸지 않고 Compose mapping만 갱신합니다.
 
-Installer는 사용할 정확한 Compose project/file prefix와 실제 port를 출력합니다. 그 prefix에 `logs -f archiver`, `stop`, `start`, `restart`를 붙여 운영하고, 출력된 loopback URL의 `/api/setup/status`에서 version/channel을 확인할 수 있습니다. `/data`의 named volume과 지정한 recording directory를 함께 백업하세요. 일반 재실행은 버전을 고정하며, 업그레이드에는 `--upgrade`가 필요합니다. 권한 문제는 지정 archive directory에 대해서만 해결하고, 감지된 기존 데이터 volume을 삭제해 설치를 우회하지 마세요.
+Installer는 사용할 정확한 Compose project/file prefix와 실제 port를 출력합니다. 그 prefix에 `logs -f archiver`, `stop`, `start`, `restart`를 붙여 운영하고, 출력된 loopback URL의 `/api/setup/status`에서 version/channel을 확인할 수 있습니다. `/data`의 named volume과 지정한 recording directory를 함께 백업하세요. 이미지 버전과 자동으로 갱신되는 앱 버전은 다를 수 있습니다. 권한 문제는 지정 archive directory에 대해서만 해결하고, 감지된 기존 데이터 volume을 삭제해 설치를 우회하지 마세요.
 
 운영 명령, 설치 경로, 백업/upgrade, NFS 권한과 장애 복구는 [Deployment guide](docs/DEPLOYMENT.ko.md)를 참고하세요. 영문 문서는 [Deployment guide (English)](docs/DEPLOYMENT.md)에 있습니다.
 

@@ -4,7 +4,7 @@ set -euo pipefail
 if [[ ${GITHUB_ACTIONS:-} != true || ${IR_RUNNER_KIND:-} != github-hosted ||
       ${RUNNER_OS:-} != Linux || ${GITHUB_REPOSITORY:-} != integrated-recorder/core ||
       $(uname -s) != Linux || ( ${GITHUB_REF:-} != refs/heads/feat/v0.2-m0-foundation &&
-      ${GITHUB_REF:-} != refs/tags/v0.2.6 ) ]]; then
+      ${GITHUB_REF:-} != refs/tags/v0.2.7 ) ]]; then
   echo 'Requires the disposable Linux acceptance workflow' >&2
   exit 1
 fi
@@ -32,7 +32,7 @@ udp=n
 grace-time=10
 lease-time=10
 CONFIG
-sudo apt-get install -y --no-install-recommends nfs-kernel-server nfs-common python3-cryptography
+sudo apt-get install -y --no-install-recommends nfs-kernel-server nfs-common python3-cryptography ffmpeg
 
 root=$(mktemp -d /tmp/ir-archive-nfs.XXXXXXXX)
 exported="$root/export"

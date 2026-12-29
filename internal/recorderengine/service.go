@@ -915,7 +915,7 @@ func validHandoverSnapshot(snapshot acquire.HandoverSnapshot, expected recording
 	if !validOwnerIdentity(snapshot.RecordingID, snapshot.Owner) || snapshot.Owner != expected || !adapterproto.IsValidIdentifier(snapshot.AdapterID) {
 		return false
 	}
-	if adapterproto.ValidateMediaSource(snapshot.Media, []string{"hls"}) != nil || adapterproto.ValidateResourceRef(snapshot.Resource) != nil {
+	if adapterproto.ValidateMediaSource(snapshot.Media, []string{"hls", "stream", "packet_stream", "mpegts"}) != nil || adapterproto.ValidateResourceRef(snapshot.Resource) != nil {
 		return false
 	}
 	return true
@@ -984,7 +984,7 @@ func (e *Engine) activeRecordingCount(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	count := 0
+	count := e.manager.LiveInputCount()
 	for _, row := range rows {
 		if row.State == domain.StateRecording {
 			count++

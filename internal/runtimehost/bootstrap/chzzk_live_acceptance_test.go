@@ -91,61 +91,13 @@ func TestOfficialCHZZKPublicLiveAcceptance(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	base := "http://" + addr
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatal("cannot create isolated cookie jar")
-	}
-	authTransport := &acceptanceAuthTransport{base: http.DefaultTransport, origin: base}
-	client := &http.Client{Timeout: 30 * time.Second, Jar: jar, Transport: authTransport}
-	// Wait for the Host setup endpoint before using the normal Owner bootstrap.
-	ready := false
-	for until := time.Now().Add(40 * time.Second); time.Now().Before(until); {
-		resp, err := client.Get(base + "/api/setup/status")
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				ready = true
-				break
-			}
-		}
-		select {
-		case <-process.done:
-			t.Fatal("Runtime Host exited before setup")
-		default:
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	if !ready {
-		t.Fatal("Runtime Host setup endpoint did not become ready")
-	}
-	var auth struct {
-		Authenticated bool   `json:"authenticated"`
-		CSRF          string `json:"csrf_token"`
-	}
-	var password [24]byte
-	rand.Read(password[:])
-	code, err := requestRuntimeJSON(client, base, http.MethodPost, "/api/auth/bootstrap",
-		map[string]string{"login": "acceptance-owner", "password": hex.EncodeToString(password[:])}, &auth)
-	if err != nil || code != http.StatusOK || !auth.Authenticated || auth.CSRF == "" {
-		t.Fatalf("Owner bootstrap failed (HTTP %d)", code)
-	}
-	authTransport.csrf = auth.CSRF
-	for _, path := range []string{"/api/setup/begin", "/api/setup/storage-test", "/api/setup/complete"} {
-		var setup map[string]any
-		code, err = requestRuntimeJSON(client, base, http.MethodPost, path, map[string]any{}, &setup)
-		if err != nil || code != http.StatusOK {
-			t.Fatalf("Owner setup %s failed (HTTP %d)", path, code)
-		}
-		if path == "/api/setup/storage-test" && (setup["capacity_known"] != true || setup["total_bytes"] == nil || setup["used_bytes"] == nil || setup["free_bytes"] == nil) {
-			t.Fatal("setup capacity missing")
-		}
-	}
+	client, _ := setupRuntimeAcceptanceOwner(t, base, process)
 	status := waitRuntimeStatus(t, ctx, client, base, func(s httpapi.Status) bool {
 		return s.ActiveControl != nil && s.DefaultEngine != nil
 	}, process)
 	initial := status.DefaultEngine.ID
 	var plugins httpapi.PluginStatus
-	code, err = requestRuntimeJSON(client, base, http.MethodPost, httpapi.PluginsEndpoint+"/refresh", map[string]any{}, &plugins)
+	code, err := requestRuntimeJSON(client, base, http.MethodPost, httpapi.PluginsEndpoint+"/refresh", map[string]any{}, &plugins)
 	if err != nil || code != http.StatusOK || plugins.State != "ready" {
 		t.Fatalf("official Registry refresh failed (HTTP %d)", code)
 	}
@@ -350,6 +302,62 @@ func verifyPublicCHZZKSegmentStream(t *testing.T, parent context.Context, client
 		}
 	}
 	t.Fatal("no new archived public CHZZK segment arrived through the acquisition stream")
+}
+
+// setupRuntimeAcceptanceOwner performs the public setup flow against a private
+// test Host. The optional browser uses a second normal session for that Owner.
+func setupRuntimeAcceptanceOwner(t *testing.T, base string, process *runtimeHostProcess) (*http.Client, string) {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal("cannot create isolated cookie jar")
+	}
+	authTransport := &acceptanceAuthTransport{base: http.DefaultTransport, origin: base}
+	client := &http.Client{Timeout: 30 * time.Second, Jar: jar, Transport: authTransport}
+	// Wait for the Host setup endpoint before using the normal Owner bootstrap.
+	ready := false
+	for until := time.Now().Add(40 * time.Second); time.Now().Before(until); {
+		resp, err := client.Get(base + "/api/setup/status")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		select {
+		case <-process.done:
+			t.Fatal("Runtime Host exited before setup")
+		default:
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("Runtime Host setup endpoint did not become ready")
+	}
+	var auth struct {
+		Authenticated bool   `json:"authenticated"`
+		CSRF          string `json:"csrf_token"`
+	}
+	var password [24]byte
+	rand.Read(password[:])
+	code, err := requestRuntimeJSON(client, base, http.MethodPost, "/api/auth/bootstrap",
+		map[string]string{"login": "acceptance-owner", "password": hex.EncodeToString(password[:])}, &auth)
+	if err != nil || code != http.StatusOK || !auth.Authenticated || auth.CSRF == "" {
+		t.Fatalf("Owner bootstrap failed (HTTP %d)", code)
+	}
+	authTransport.csrf = auth.CSRF
+	for _, path := range []string{"/api/setup/begin", "/api/setup/storage-test", "/api/setup/complete"} {
+		var setup map[string]any
+		code, err = requestRuntimeJSON(client, base, http.MethodPost, path, map[string]any{}, &setup)
+		if err != nil || code != http.StatusOK {
+			t.Fatalf("Owner setup %s failed (HTTP %d)", path, code)
+		}
+		if path == "/api/setup/storage-test" && (setup["capacity_known"] != true || setup["total_bytes"] == nil || setup["used_bytes"] == nil || setup["free_bytes"] == nil) {
+			t.Fatal("setup capacity missing")
+		}
+	}
+	return client, hex.EncodeToString(password[:])
 }
 
 // acceptanceAuthTransport follows the same Origin and CSRF requirements as

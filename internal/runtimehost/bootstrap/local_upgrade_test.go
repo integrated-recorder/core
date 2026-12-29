@@ -107,6 +107,28 @@ func TestImagePatch024RequiresExactSignedPredecessor(t *testing.T) {
 	}
 }
 
+func TestImagePatch027RequiresExactSignedPredecessor(t *testing.T) {
+	target := buildinfo.Info{Version: "0.2.7", ReleaseChannel: "stable"}
+	prior := buildinfo.Info{Version: "0.2.6", ReleaseChannel: "stable", Commit: "97b3e92c081fc5d140f5c867a1733abc79418925"}
+	if !supportsImagePatch(prior, target) {
+		t.Fatal("rejected verified 0.2.6 predecessor")
+	}
+	for _, mutate := range []func(*buildinfo.Info, *buildinfo.Info){
+		func(p, _ *buildinfo.Info) { p.Commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+		func(p, _ *buildinfo.Info) { p.ReleaseChannel = "prerelease" },
+		func(p, _ *buildinfo.Info) { p.Version = "0.2.5" },
+		func(_, n *buildinfo.Info) { n.ReleaseChannel = "development" },
+		func(_, n *buildinfo.Info) { n.Version = "0.2.8" },
+		func(_, n *buildinfo.Info) { n.Version = "0.2.6" },
+	} {
+		a, b := prior, target
+		mutate(&a, &b)
+		if supportsImagePatch(a, b) {
+			t.Fatal("allowed an unverified image transition")
+		}
+	}
+}
+
 func TestImagePatch026RequiresExactSignedPredecessor(t *testing.T) {
 	target := buildinfo.Info{Version: "0.2.6", ReleaseChannel: "stable"}
 	prior := buildinfo.Info{Version: "0.2.5", ReleaseChannel: "stable", Commit: "e52fe6185ece0ea7dad6de62e7020f20454296d7"}

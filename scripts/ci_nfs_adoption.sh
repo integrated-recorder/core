@@ -4,8 +4,9 @@ set -euo pipefail
 if [[ ${GITHUB_ACTIONS:-} != true || ${IR_RUNNER_KIND:-} != github-hosted ||
       ${RUNNER_OS:-} != Linux || ${GITHUB_REPOSITORY:-} != integrated-recorder/core ||
       ( ${GITHUB_REF:-} != refs/heads/feat/v0.2-nfs-adoption && ${GITHUB_REF:-} != refs/heads/feat/v0.2-m0-foundation &&
+        ${GITHUB_REF:-} != refs/heads/feat/seamless-recording-updates &&
         ${GITHUB_REF:-} != refs/heads/main &&
-        ${GITHUB_REF:-} != refs/tags/v0.2.6 ) || $(uname -s) != Linux ]]; then
+        ${GITHUB_REF:-} != refs/tags/v0.2.7 ) || $(uname -s) != Linux ]]; then
   echo 'Requires the disposable NFS adoption workflow' >&2
   exit 1
 fi
@@ -31,7 +32,7 @@ vers3=y
 vers4=n
 udp=n
 CONFIG
-sudo apt-get install -y --no-install-recommends nfs-kernel-server nfs-common
+sudo apt-get install -y --no-install-recommends nfs-kernel-server nfs-common ffmpeg python3-cryptography
 root=$(mktemp -d /tmp/ir-nfs-adoption.XXXXXXXX)
 exported="$root/export"
 client="$root/client"
@@ -45,7 +46,7 @@ cleanup() {
 trap cleanup EXIT
 sudo chmod 0755 "$root"
 sudo install -d -m 0755 "$exported" "$client"
-sudo install -d -m 0755 -o 10001 -g 10001 "$exported/archive" "$exported/unrelated"
+sudo install -d -m 0755 -o 10001 -g 10001 "$exported/archive" "$exported/unrelated" "$exported/web"
 sudo systemctl start nfs-server
 # The unprivileged provider uses a TCP source port above 1024. This export
 # remains restricted to the loopback-only server and client.
@@ -55,18 +56,23 @@ sudo mount -t nfs -o vers=3,proto=tcp,mountproto=tcp,hard,nosuid,nodev,noexec \
 findmnt -n -o FSTYPE,SOURCE,OPTIONS --mountpoint "$client" | grep -E 'nfs .*vers=3'
 CGO_ENABLED=0 go test -c -o "$root/archive-fixture.test" ./internal/storageprocess
 # The candidate is built from the exact checked-out commit. The baseline is
-# installed from v0.2.5 on branches and for the v0.2.6 tag.
+# installed from v0.2.6 on branches and for the v0.2.7 tag.
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-if [[ ${GITHUB_EVENT_NAME:-} != workflow_dispatch || $GITHUB_REF != refs/tags/v0.2.6 ]]; then
-  docker build --quiet --build-arg "VERSION=0.2.6" \
+if [[ ${GITHUB_EVENT_NAME:-} != workflow_dispatch || $GITHUB_REF != refs/tags/v0.2.7 ]]; then
+  docker build --quiet --build-arg "VERSION=0.2.7" \
     --build-arg "COMMIT=${GITHUB_SHA}" --build-arg "BUILD_TIME=$(git show -s --format=%cI HEAD)" \
     --build-arg RELEASE_CHANNEL=stable \
     --tag "ir-nfs-adoption:${GITHUB_SHA}" . >/dev/null
 fi
+env -u IR_INSTALL_GITHUB_API_TOKEN npm --prefix web run build
 IR_DOCKER_ARCHIVE_FIXTURE_BINARY="$root/archive-fixture.test" \
   IR_NFS_ADOPTION_ROOT="$root" IR_NFS_ADOPTION_EXPORT="$exported" \
   IR_NFS_ADOPTION_CLIENT="$client" python3 scripts/test_nfs_adoption.py -v | tee "$root/adoption.log"
 grep -Fxq 'Official NFSv3 adoption, restart, reverse adoption and VOD PASS' "$root/adoption.log"
-if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && $GITHUB_REF == refs/tags/v0.2.6 ]]; then
-  grep -Fq "Official v0.2.5 to published v0.2.6 installer PASS $GITHUB_SHA sha256:" "$root/adoption.log"
+grep -Fq 'Live NFSv3 PASS provider=local mode=web ' "$root/adoption.log"
+grep -Fq 'Live NFSv3 PASS provider=local mode=automatic ' "$root/adoption.log"
+grep -Fq 'Live NFSv3 PASS provider=nfs mode=automatic ' "$root/adoption.log"
+grep -Fxq "NFSv3 live updates, cold restart and authenticated readback PASS $GITHUB_SHA" "$root/adoption.log"
+if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && $GITHUB_REF == refs/tags/v0.2.7 ]]; then
+  grep -Fq "Official v0.2.6 to published v0.2.7 installer PASS $GITHUB_SHA sha256:" "$root/adoption.log"
 fi

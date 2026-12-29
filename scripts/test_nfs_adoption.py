@@ -205,10 +205,11 @@ class Adoption(unittest.TestCase):
                 os.environ.get("RUNNER_OS") == "Linux" and
                 os.environ.get("GITHUB_REPOSITORY") == "integrated-recorder/core" and
                 os.environ.get("GITHUB_REF") in ("refs/heads/feat/v0.2-nfs-adoption", "refs/heads/feat/v0.2-m0-foundation",
-                                                "refs/heads/main", "refs/tags/v0.2.6"),
+                                                "refs/heads/feat/seamless-recording-updates",
+                                                "refs/heads/main", "refs/tags/v0.2.7"),
                 "requires disposable Linux acceptance workflow")
         # Both the candidate and published installer must upgrade the preceding stable Host.
-        prior, prior_sha = "v0.2.5", "e52fe6185ece0ea7dad6de62e7020f20454296d7"
+        prior, prior_sha = "v0.2.6", "97b3e92c081fc5d140f5c867a1733abc79418925"
         sha = os.environ["GITHUB_SHA"]
         require(re.fullmatch(r"[0-9a-f]{40}", sha), "invalid candidate SHA")
         root = Path(os.environ["IR_NFS_ADOPTION_ROOT"])
@@ -282,19 +283,24 @@ class Adoption(unittest.TestCase):
                 print(f"Official Core {prior} archive on Docker NFSv3 volume, hashed files", len(original_hashes), flush=True)
                 image = "ir-nfs-adoption:" + sha
                 published = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
-                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.6")
+                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.7")
                 if published:
                     # After publication require real release resolution and the
                     # installer-produced image. Never fall back to a local tag.
                     fixtures.docker(["network", "disconnect", network, baseline])
                     install.install(install.cli_parser().parse_args([
-                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.6",
+                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.7",
                     ]))
                     current = install.load_metadata(app / "deployment.json")
-                    require(current["release"]["tag"] == "v0.2.6" and current["release"]["commit"] == sha
+                    require(current["release"]["tag"] == "v0.2.7" and current["release"]["commit"] == sha
                             and current["release"]["manifest_identity_checked"] is True
                             and current["recordings_volume"] == nfs_volume and current["state_volume"] == state_volume
-                            and not (app / "deployment.pending.json").exists(), "published upgrade identity")
+                            and not (app / "deployment.pending.json").exists()
+                            and not current.get("install_commit_id")
+                            and not current.get("bundle_upgrade_from")
+                            and not current.get("upgrade_bundled_local"), "published upgrade identity")
+                    require("IR_INSTALL_COMMIT_ID" not in (app / "compose.yaml").read_text(),
+                            "installer receipt was not removed from committed Compose")
                     live = fixtures.compose_container(app)
                     details = json.loads(fixtures.docker(["inspect", live]).stdout)[0]
                     image = details["Image"]
@@ -306,7 +312,7 @@ class Adoption(unittest.TestCase):
                     require(hashes(archive) == original_hashes, "published upgrade changed archive bytes")
                     verify_capture(port, viewer, captures[0])
                     fixtures.check_upgrade_vod(self, port, viewer)
-                    print(f"Official {prior} to published v0.2.6 installer PASS", sha, image, flush=True)
+                    print(f"Official {prior} to published v0.2.7 installer PASS", sha, image, flush=True)
                 # Use loopback in this disposable VM so the direct provider
                 # can reach the same kernel server without exposing it.
                 install.run(install.compose_command(app / "compose.yaml", "stop", "archiver"))
@@ -324,10 +330,12 @@ class Adoption(unittest.TestCase):
                         "IR_UPGRADE_BUNDLED_LOCAL=1",
                     ])
 
-                def start():
+                def start(feed=None):
                     command = ["run", "-d", "--name", container, "--network", "host",
                                "--mount", f"type=volume,src={state_volume},dst=/data",
                                "--mount", f"type=volume,src={nfs_volume},dst=/data/recordings,volume-nocopy"]
+                    if feed:
+                        command.extend(["--mount", f"type=bind,src={feed},dst=/test-feed,readonly"])
                     for item in env:
                         command.extend(["-e", item])
                     command.append(image)
@@ -335,7 +343,7 @@ class Adoption(unittest.TestCase):
                     wait_ready(port)
                     env[:] = [v for v in env if not v.startswith(("IR_IMAGE_BUNDLE_UPGRADE_", "IR_UPGRADE_BUNDLED_"))]
                     host = api(port, owner, "/api/runtime/update")["host"]
-                    require(host["version"] == "0.2.6" and host["commit"] == sha, "candidate identity")
+                    require(host["version"] == "0.2.7" and host["commit"] == sha, "candidate identity")
                     fixtures.docker(["exec", container, "sh", "-ec",
                         "grep ' /data/recordings ' /proc/self/mountinfo | grep ' - nfs ' | grep 'vers=3'"])
 
@@ -378,13 +386,13 @@ class Adoption(unittest.TestCase):
                 # the Host to reconcile its new bundled source before recording.
                 for _ in range(90):
                     adapters = api(port, owner, "/api/adapters")
-                    if any(d.get("id") == "hls" and d.get("version") == "0.2.6" and
+                    if any(d.get("id") == "hls" and d.get("version") == "0.2.7" and
                            {"hls", "stream", "packet_stream", "mpegts"}.issubset(d.get("media_types", []))
                            for d in (entry.get("descriptor") or {} for entry in adapters)):
                         break
                     time.sleep(1)
                 else:
-                    raise AssertionError("bundled direct source did not advance to 0.2.6")
+                    raise AssertionError("bundled direct source did not advance to 0.2.7")
                 plugins = api(port, owner, "/api/runtime/plugins/refresh", "POST", {})
                 nfs = next((p for p in plugins["plugins"] if p["id"] == "nfs"), None)
                 require(nfs and nfs["type"] == "storage" and nfs["available_version"] == "0.1.0",
@@ -459,6 +467,53 @@ class Adoption(unittest.TestCase):
                     browser(port, viewer, exported, "play", rid)
                 print("Archive files verified before and after new writes:", len(after_write), flush=True)
                 print("Official NFSv3 adoption, restart, reverse adoption and VOD PASS", flush=True)
+
+                # Wiring the disposable trust root requires a cold start. Neither
+                # of the following live transitions restarts the container.
+                import ci_live_nfs as live
+                stop()
+                live.prepare(root)
+                feed = root / "live-feed"
+                # Rehearse the signed Chrome gate on the actual preceding Host.
+                # Keep this extra installation separate from both the legacy
+                # archive and the primary candidate's durable state.
+                from ci_signed_nfs import exercise_web_upgrade
+                web_volume = project + "-web-nfs3"
+                fixtures.docker(["volume", "create", "--driver", "local", "--opt", "type=nfs",
+                    "--opt", "o=addr=127.0.0.1,vers=3,proto=tcp,mountproto=tcp,hard,nosuid,nodev,noexec",
+                    "--opt", f"device=:{exported}/web", web_volume])
+                try:
+                    bundle = feed / "0.2.7"
+                    exercise_web_upgrade(web_volume, inspect["Image"], bundle,
+                                         (bundle / "release-trust.json").read_text().strip(),
+                                         "0.2.6", prior_sha, "0.2.7", sha, root, network)
+                finally:
+                    fixtures.docker(["volume", "rm", web_volume])
+
+                env.extend([
+                    "IR_RELEASE_BUNDLE_DIR=/test-feed/current",
+                    "IR_RELEASE_TRUSTED_KEYS_JSON=" + (feed / "0.2.8/release-trust.json").read_text().strip(),
+                    "IR_APPLICATION_AUTO_UPDATE=1", "IR_APPLICATION_AUTO_UPDATE_INTERVAL_SECONDS=2",
+                ])
+                start(feed)
+                host_identity = live.identity(container)
+                local_media = live.exercise(root, container, port, owner, network, "local", "0.2.8")
+                api(port, owner, path + "/adopt", "POST", {
+                    "expected_set_id": target["desired_set_id"], "confirm_same_archive": True,
+                })
+                nfs_media = live.exercise(root, container, port, owner, network, "nfs", "0.2.9")
+                require(live.identity(container) == host_identity, "Docker restarted between updates")
+                updated = live.pins(container)
+                committed = hashes(archive)
+                require(all(committed.get(key) == digest for key, digest in original_hashes.items()),
+                        "live update modified pre-existing archive objects")
+                stop()
+                start(feed)
+                require(live.pins(container) == updated, "restart changed final application or plugin pins")
+                for media in (local_media, nfs_media):
+                    live.verify(port, owner, *media)
+                require(hashes(archive) == committed, "restart changed recorded bytes")
+                print("NFSv3 live updates, cold restart and authenticated readback PASS", sha, flush=True)
             finally:
                 fixtures.docker(["rm", "-f", container], check=False)
                 compose = app / "compose.yaml"

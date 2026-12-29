@@ -230,7 +230,7 @@ empty set in an older generation record is a legacy marker adopted by Runtime
 Host before that generation is used. Provider artifacts and their
 configuration snapshots are immutable and generation-pinned. A storage
 provider update can therefore activate a new generation while existing
-Recordings remain on their original Engine and provider executable. Old sets
+Recordings wait on their original Engine for a verified transfer. Old sets
 remain protected while active/draining generations, rollback state, or
 Recording references need them.
 
@@ -240,11 +240,11 @@ unless both the current archive and target backend are proven empty. There is
 no implicit migration between physical backend kinds. The one-time legacy
 local adoption preserves the existing `/data/recordings` root and does not move
 objects. A new provider set using the same provider ID and configuration can
-represent a provider executable update. After configuring
-and probing that set, an administrator explicitly activates it as a new
-generation; existing generations remain pinned. Active Recording handover is
-eligible only when both the adapter-set identity and storage-provider-set
-identity match exactly.
+represent a provider executable update. The Host can promote a verified
+update of bundled local storage or the official NFS provider after probing
+the unchanged instance. A transfer requires matching trust, configuration
+and protocol and a verified canonical root at the recording boundary. See
+[active recording handover](ACTIVE_RECORDING_ENGINE_HANDOVER.md).
 
 Uninstall is rejected while a provider is the active primary. After it has
 been deactivated, uninstall removes the provider from the installed/desired
@@ -262,7 +262,7 @@ and a conformance runner. It does not include a production S3, Backblaze B2,
 WebDAV, or SFTP provider. It also does not provide
 publisher PKI or plugin signatures, sandboxing, archive migration, multi-pool
 placement, tiering, replication/mirroring, provider dependency resolution, or
-cross-storage-set Recording handover.
+automatic movement to a different archive.
 
 Registry-managed storage artifacts follow the Registry's explicit `stable`
 selection automatically on the Runtime Host's approximately 15-minute
@@ -271,6 +271,7 @@ physical primary backend. Existing provider-level configuration is carried to
 the new immutable set only when the new schema accepts it; otherwise the
 previous desired/active set remains selected and the new artifact is shown as
 requiring configuration. Storage status separately reports artifact,
-configuration, and active-generation state. Operators still configure, probe,
-and explicitly activate storage through the Storage surface. Active recordings
-remain pinned to their original immutable provider set.
+configuration, and active-generation state. Operators select, configure
+and activate storage through the Storage surface. A pending configuration
+edit prevents automatic promotion. Each recording retains its prior provider
+until its individual handover commits.

@@ -79,6 +79,10 @@ jobs:
         run: node scripts/test-segment-flow.mjs
       - name: Install FFmpeg for original-byte and playback checks
         run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Chrome signed automatic update during recording
+        env:
+          IR_UPDATE_E2E_BROWSER: chrome
+        run: go test -v -count=1 -timeout=8m -run '^TestProductionAutomaticApplicationUpdateE2E$' ./internal/runtimehost/bootstrap
       - name: Direct input, original download and MPEG-TS playback
         working-directory: web
         env:
@@ -134,6 +138,12 @@ jobs:
       - name: Install WebKit for the receiving Recorder
         working-directory: web
         run: npx playwright install --with-deps webkit
+      - name: Install FFmpeg for recording detail
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: WebKit signed automatic update during recording
+        env:
+          IR_UPDATE_E2E_BROWSER: webkit
+        run: go test -v -count=1 -timeout=8m -run '^TestProductionAutomaticApplicationUpdateE2E$' ./internal/runtimehost/bootstrap
       - name: WebKit segment progress and motion preferences
         working-directory: web
         env:
@@ -163,6 +173,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts -p 'test_install.py'
           python3 scripts/test_pack_dev_update.py
+          /usr/bin/python3 scripts/test_nfs_upgrade.py SignedUpgradePair
       - name: Upgrade acceptance assertion tests
         run: python3 scripts/test_storage_provider_linux_acceptance.py UpgradeSettingsTests UpgradeCredentialTests DiagnosticStartupClassificationTests
       - name: Local writer dependency boundaries
@@ -207,6 +218,8 @@ jobs:
       IR_RUN_PRODUCTION_HISTORICAL_E2E: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch the pinned v0.2.6 source for the Host transition
+        run: git fetch --no-tags --depth=1 origin 97b3e92c081fc5d140f5c867a1733abc79418925
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -214,10 +227,14 @@ jobs:
       # Keep process-spawning acceptance coverage in a dedicated non-race tier.
       # The product binaries are separately built as normal executables, so an
       # outer race-instrumented test run does not race-instrument those children.
+      - name: Signed v0.2.6 Host transition and automatic application update
+        env:
+          IR_REQUIRE_UPDATE_BASELINE: "1"
+        run: go test -v -count=1 -timeout=10m -run '^TestProductionAutomaticImageAdoptionE2E$' ./internal/runtimehost/bootstrap
       - name: Runtime Host process acceptance
         run: >-
           go test -timeout=30m
-          -run '^(TestBootstrapSupervisorRealProcessSmoke|TestRuntimeGenerationProcessBoundaryContinuity|TestProductionBundledHLSReferenceRecordingE2E|TestProductionAdapterLifecycleAcceptanceE2E|TestProductionSignedUpdateAcceptanceE2E|TestProductionTargetAdapterRefreshPreflightE2E|TestProductionHandoverHostCrashRecoveryE2E|TestProductionStorageProviderRegistryAcceptanceE2E|TestProductionHistoricalRepairAcceptanceE2E)$'
+          -run '^(TestBootstrapSupervisorRealProcessSmoke|TestRuntimeGenerationProcessBoundaryContinuity|TestProductionBundledHLSReferenceRecordingE2E|TestProductionAdapterLifecycleAcceptanceE2E|TestProductionSignedUpdateAcceptanceE2E|TestProductionAutomaticApplicationUpdateE2E|TestProductionAutomaticNativeStreamUpdateE2E|TestProductionAutomaticPluginHandoverE2E|TestChangedOfficialAdapterRecordingHandoverIntegration|TestProductionTargetAdapterRefreshPreflightE2E|TestProductionHandoverHostCrashRecoveryE2E|TestProductionStorageProviderRegistryAcceptanceE2E|TestProductionHistoricalRepairAcceptanceE2E)$'
           ./internal/runtimehost/bootstrap
       - name: Storage provider process acceptance
         run: >-

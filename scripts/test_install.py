@@ -1,4 +1,5 @@
 import base64
+import ast
 import contextlib
 import io
 import json
@@ -84,6 +85,125 @@ def deployment_config(recordings_dir="/mnt/archive with spaces/recordings", vers
         "port": 18080,
         "image": "localhost/integrated-recorder-core:" + COMMIT,
     }
+
+
+class StableApplicationUpdateDefaultsTests(unittest.TestCase):
+    def test_pinned_root_matches_release_verification(self):
+        tree = ast.parse(Path(__file__).with_name("verify_stable_assets.py").read_text())
+        constants = {
+            node.targets[0].id: ast.literal_eval(node.value)
+            for node in tree.body
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("KEY_ID", "KEY")
+        }
+        self.assertEqual(install.OFFICIAL_RELEASE_KEY_ID, constants["KEY_ID"])
+        self.assertEqual(install.OFFICIAL_RELEASE_PUBLIC_KEY, constants["KEY"])
+
+    def test_official_stable_enables_signed_updates_with_operator_opt_out(self):
+        cfg = deployment_config(version="0.2.6")
+        rendered = install.render_compose(cfg)
+        self.assertIn(install.OFFICIAL_RELEASE_PUBLIC_KEY, rendered)
+        self.assertIn('IR_APPLICATION_AUTO_UPDATE: "${IR_APPLICATION_AUTO_UPDATE:-1}"', rendered)
+        self.assertNotIn("IR_RELEASE_BUNDLE_DIR", rendered)
+        self.assertNotIn("IR_DEVELOPMENT_UPDATES", rendered)
+
+    def test_preserves_custom_keys_and_refuses_conflicting_root_identity(self):
+        cfg = deployment_config(version="0.2.6")
+        custom = {"key_id": "operator", "public_key_base64": base64.b64encode(bytes(32)).decode()}
+        cfg["release_trusted_keys"] = [custom]
+        rendered = install.render_compose(cfg)
+        self.assertIn(custom["public_key_base64"], rendered)
+        self.assertIn(install.OFFICIAL_RELEASE_PUBLIC_KEY, rendered)
+        self.assertEqual(cfg["release_trusted_keys"], [custom])
+        self.assertEqual(install.remove_development_trust(
+            [{"key_id": "dev-test", "public_key_base64": custom["public_key_base64"]}, custom]), [custom])
+        cfg["release_trusted_keys"] = [{**custom, "key_id": install.OFFICIAL_RELEASE_KEY_ID}]
+        rendered = install.render_compose(cfg)
+        self.assertIn(custom["public_key_base64"], rendered)
+        self.assertNotIn(install.OFFICIAL_RELEASE_PUBLIC_KEY, rendered)
+        self.assertIn('IR_APPLICATION_AUTO_UPDATE: "0"', rendered)
+
+    def test_full_trust_profile_preserves_keys_and_disables_automatic_updates(self):
+        cfg = deployment_config(version="0.2.6")
+        keys = [{"key_id": f"operator-{index}", "public_key_base64": base64.b64encode(bytes(32)).decode()}
+                for index in range(16)]
+        cfg["release_trusted_keys"] = keys
+        selected, enabled = install.stable_update_trust(cfg, keys)
+        self.assertEqual(selected, keys)
+        self.assertFalse(enabled)
+        rendered = install.render_compose(cfg)
+        self.assertIn('IR_APPLICATION_AUTO_UPDATE: "0"', rendered)
+        self.assertNotIn(install.OFFICIAL_RELEASE_PUBLIC_KEY, rendered)
+
+    def test_installer_persists_explicit_opt_out_across_recreation_and_upgrade(self):
+        with mock.patch.dict(os.environ, {"IR_APPLICATION_AUTO_UPDATE": "0"}, clear=True):
+            preference = install.application_update_preference(None)
+        self.assertFalse(preference)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(install.application_update_preference({"application_auto_update": preference}))
+            self.assertTrue(install.application_update_preference(None))
+        cfg = deployment_config(version="0.2.6")
+        cfg["application_auto_update"] = preference
+        self.assertIn('IR_APPLICATION_AUTO_UPDATE: "0"', install.render_compose(cfg))
+        cfg["release"]["version"], cfg["release"]["tag"] = "0.2.7", "v0.2.7"
+        self.assertIn('IR_APPLICATION_AUTO_UPDATE: "0"', install.render_compose(cfg))
+        with mock.patch.dict(os.environ, {"IR_APPLICATION_AUTO_UPDATE": "1"}, clear=True):
+            self.assertTrue(install.application_update_preference(cfg))
+        with mock.patch.dict(os.environ, {"IR_APPLICATION_AUTO_UPDATE": "invalid"}, clear=True):
+            with self.assertRaises(install.InstallError):
+                install.application_update_preference(cfg)
+
+    def test_pending_image_migration_does_not_enable_automatic_updates(self):
+        cfg = deployment_config(version="0.2.7")
+        cfg["upgrade_bundled_local"] = True
+        rendered = install.render_compose(cfg)
+        self.assertIn('IR_APPLICATION_AUTO_UPDATE: "0"', rendered)
+        self.assertNotIn(install.OFFICIAL_RELEASE_PUBLIC_KEY, rendered)
+
+    def test_automatic_updates_wait_for_the_exact_installer_commit(self):
+        cfg = deployment_config(version="0.2.7")
+        cfg["upgrade_bundled_local"] = True
+        cfg["bundle_upgrade_from"] = {"version": "0.2.6", "commit": COMMIT}
+        cfg["install_commit_id"] = "1a" * 16
+        rendered = install.render_compose(cfg)
+        self.assertIn('IR_INSTALL_COMMIT_ID: "' + cfg["install_commit_id"] + '"', rendered)
+        self.assertIn('IR_APPLICATION_AUTO_UPDATE: "${IR_APPLICATION_AUTO_UPDATE:-1}"', rendered)
+        self.assertIn(install.OFFICIAL_RELEASE_PUBLIC_KEY, rendered)
+        with mock.patch.object(install, "run") as command:
+            install.confirm_install_commit("running-image", cfg["install_commit_id"])
+            args = command.call_args.args[0]
+            self.assertEqual(args[:3], ["docker", "exec", "running-image"])
+            self.assertEqual(args[-1], cfg["install_commit_id"])
+            self.assertIn('test "$IR_INSTALL_COMMIT_ID" = "$1"', args[-3])
+            self.assertIn('mv -f "$tmp" install-commit', args[-3])
+            cfg["install_commit_id"] = "invalid"
+            with self.assertRaises(install.InstallError):
+                install.render_compose(cfg)
+            with self.assertRaises(install.InstallError):
+                install.confirm_install_commit("running-image", cfg["install_commit_id"])
+            command.assert_called_once()
+        with mock.patch.object(install, "run", side_effect=install.InstallError("exec failed")) as failed:
+            with self.assertRaisesRegex(install.InstallError, "Upgrade committed"):
+                install.confirm_install_commit("running-image", "ab" * 16)
+            failed.assert_called_once()
+
+    def test_development_prerelease_and_local_inboxes_keep_existing_behavior(self):
+        cfg = deployment_config(version="0.2.6-rc.1", channel="prerelease")
+        self.assertNotIn("IR_APPLICATION_AUTO_UPDATE", install.render_compose(cfg))
+        cfg = deployment_config(version="0.2.6")
+        key = {"key_id": "dev-test", "public_key_base64": base64.b64encode(bytes(32)).decode()}
+        cfg["dev_updates"] = {"keys": [key], "directory": "/tmp/dev-inbox"}
+        rendered = install.render_compose(cfg)
+        self.assertIn("IR_RELEASE_BUNDLE_DIR", rendered)
+        self.assertNotIn("IR_APPLICATION_AUTO_UPDATE", rendered)
+        self.assertNotIn(install.OFFICIAL_RELEASE_PUBLIC_KEY, rendered)
+        cfg.pop("dev_updates")
+        cfg["release"]["development_branch"] = install.DEV_BRANCH
+        cfg["stable_web"] = {"keys": [key], "directory": "/tmp/stable-inbox"}
+        rendered = install.render_compose(cfg)
+        self.assertIn("/run/ir-stable-0.2.0", rendered)
+        self.assertNotIn("IR_APPLICATION_AUTO_UPDATE", rendered)
+        self.assertNotIn(install.OFFICIAL_RELEASE_PUBLIC_KEY, rendered)
 
 
 class InstallOnboardingTests(unittest.TestCase):
@@ -777,11 +897,24 @@ class DevelopmentInstallerTests(unittest.TestCase):
 
 
 class ComposeAndInstallSafetyTests(unittest.TestCase):
+    def test_upgrade_never_discards_or_adopts_unknown_live_release_trust(self):
+        custom = {"key_id": "operator", "public_key_base64": base64.b64encode(bytes(32)).decode()}
+        raw = json.dumps("IR_RELEASE_TRUSTED_KEYS_JSON=" + json.dumps([custom]))
+        with mock.patch.object(install, "run", return_value=mock.Mock(stdout=raw)) as inspect:
+            with self.assertRaisesRegex(install.InstallError, "Live release trust") as caught:
+                install.check_live_release_trust("running", {})
+            self.assertNotIn(custom["public_key_base64"], str(caught.exception))
+            self.assertIn("IR_RELEASE_TRUSTED_KEYS_JSON", inspect.call_args.args[0][3])
+            install.check_live_release_trust("running", {"release_trusted_keys": [custom]})
+        with mock.patch.object(install, "run", return_value=mock.Mock(stdout=raw + "\n" + raw)):
+            with self.assertRaisesRegex(install.InstallError, "Cannot verify"):
+                install.check_live_release_trust("running", {})
+
     def test_live_image_identity_is_captured_and_drift_is_rejected(self):
         current = {"image": "localhost/integrated-recorder-core:" + COMMIT}
         def results(image_id=IMAGE_ID, tagged=IMAGE_ID, configured=None):
             return [subprocess.CompletedProcess([], 0, value, "") for value in (
-                "container", json.dumps(image_id), json.dumps(configured or current["image"]), tagged)]
+                "container", json.dumps(image_id), json.dumps(configured or current["image"]), "", tagged)]
         with mock.patch.object(install, "run", side_effect=results()):
             self.assertEqual(install.live_rollback_image(Path("/unused"), current), IMAGE_ID)
         with mock.patch.object(install, "run", side_effect=results(tagged="sha256:" + "b" * 64)):

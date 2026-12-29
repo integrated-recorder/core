@@ -106,6 +106,23 @@ func TestTransferFencesOldOwnerAndAcceptsTarget(t *testing.T) {
 	}
 }
 
+func TestExpiredTransferCannotFenceResumedSource(t *testing.T) {
+	store := mustOpen(t, t.TempDir())
+	old, err := store.Claim(testRecording, testEngineA, testWorkerA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.TransferBefore(old, testEngineB, testWorkerB, time.Now().Add(-time.Second)); !errors.Is(err, ErrStaleOwner) {
+		t.Fatalf("late transfer: %v", err)
+	}
+	if err := store.WithCommit(old, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.TransferBefore(old, testEngineB, testWorkerB, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReleaseRequiresExactOwner(t *testing.T) {
 	store := mustOpen(t, t.TempDir())
 	owner, err := store.Claim(testRecording, testEngineA, testWorkerA)

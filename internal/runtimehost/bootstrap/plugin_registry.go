@@ -47,6 +47,14 @@ func (c *updateController) reconcileCatalog(ctx context.Context, fallbackSetID s
 		}
 	}
 	if classified, ok := c.adapterCatalog.(classifiedAdapterCatalog); ok {
+		if c.registry != nil {
+			state := c.registry.Snapshot()
+			path, err := pinnedBundledHLS(c.adapterCatalog, state.Generations[state.ActiveGenerationID], sources[0].Path)
+			if err != nil {
+				return adaptercatalog.Snapshot{}, err
+			}
+			sources[0].Path = path
+		}
 		return classified.ReconcileClassified(ctx, fallbackSetID, sources)
 	}
 	// Small test doubles and legacy embedders may implement only Reconcile. Do
@@ -175,7 +183,7 @@ func (c *updateController) UninstallPlugin(ctx context.Context, id string) (http
 	if err := plan.Commit(); err != nil {
 		return httpapi.PluginStatus{}, mapPluginRegistryError(err)
 	}
-	result, err := c.reconcileAdaptersLocked(operationCtx)
+	result, err := c.reconcileAdaptersLocked(operationCtx, id)
 	if err != nil || result.State != "activated" && result.State != "unchanged" && result.State != "rejected" {
 		rollbackErr := plan.Rollback()
 		slog.Warn("source plugin change failed", "stage", result.State, "failure_code", result.FailureCode, "rollback_failed", rollbackErr != nil)
@@ -379,7 +387,7 @@ func (c *updateController) changePluginLocked(operationCtx context.Context, id s
 	if err := plan.Commit(); err != nil {
 		return httpapi.PluginStatus{}, mapPluginRegistryError(err)
 	}
-	result, err := c.reconcileAdaptersLocked(operationCtx)
+	result, err := c.reconcileAdaptersLocked(operationCtx, id)
 	if err != nil || result.State != "activated" && result.State != "unchanged" && result.State != "rejected" {
 		rollbackErr := plan.Rollback()
 		slog.Warn("source plugin change failed", "stage", result.State, "failure_code", result.FailureCode, "rollback_failed", rollbackErr != nil)
@@ -420,7 +428,7 @@ func (c *updateController) retryDesiredSourceActivation(operationCtx context.Con
 	}
 	restoreView := c.holdPluginView()
 	defer restoreView()
-	result, err := c.reconcileAdaptersLocked(operationCtx)
+	result, err := c.reconcileAdaptersLocked(operationCtx, id)
 	if err != nil || result.State != "activated" && result.State != "unchanged" && result.State != "rejected" {
 		slog.Warn("source plugin activation retry failed", "plugin_id", id, "stage", result.State, "failure_code", result.FailureCode)
 		return httpapi.PluginStatus{}, true, httpapi.NewControllerError("plugin_install_failed")
@@ -740,7 +748,8 @@ func (c *updateController) reconcileRegistryPluginsAutomatically(ctx context.Con
 	status := c.pluginStatus()
 	candidates := make([]httpapi.PluginStatusItem, 0, len(status.Plugins))
 	for _, item := range status.Plugins {
-		if item.Installed && item.UpdateAvailable && (item.Type == pluginregistry.TypeSource || item.Type == pluginregistry.TypeStorage) {
+		if item.Installed && item.UpdateAvailable && newerStableVersion(item.AvailableVersion, item.InstalledVersion) &&
+			(item.Type == pluginregistry.TypeSource || item.Type == pluginregistry.TypeStorage) {
 			candidates = append(candidates, item)
 		}
 	}
@@ -772,6 +781,10 @@ func (c *updateController) reconcileRegistryPluginsAutomatically(ctx context.Con
 			c.setPluginAutoUpdateState("deferred", "", &checkedAt, nil)
 			slog.Info("plugin_auto_update_deferred", "plugin_id", candidate.ID, "plugin_type", candidate.Type, "reason_code", "operation_busy")
 			return true
+		}
+		if c.registry.Snapshot().StagedGenerationID != "" || !pluginCandidateCurrent(c.pluginStatus(), candidate) || c.automaticPluginHeld(candidate) {
+			c.releaseOperation()
+			continue
 		}
 		c.setPluginAutoUpdateState("updating", "", &checkedAt, nil)
 		slog.Info("plugin_auto_update_started", "plugin_id", candidate.ID, "plugin_type", candidate.Type, "from_version", candidate.InstalledVersion, "to_version", candidate.AvailableVersion)
@@ -805,6 +818,25 @@ func (c *updateController) reconcileRegistryPluginsAutomatically(ctx context.Con
 			slog.Info("plugin_auto_update_succeeded", "plugin_id", candidate.ID, "plugin_type", candidate.Type, "from_version", candidate.InstalledVersion, "to_version", candidate.AvailableVersion)
 		}
 	}
+	// An interrupted prior pass may already have installed the artifact.
+	// Reconcile its activation even when the Registry lists no new version.
+	if c.storageCatalog != nil && ctx.Err() == nil {
+		if err := c.lockOperation(ctx, false); err != nil {
+			c.setPluginAutoUpdateState("deferred", "", &checkedAt, nil)
+			return true
+		}
+		operationCtx, cancel := context.WithTimeout(ctx, c.startupOperationTimeout())
+		activated, activationErr := c.reconcileLiveStorageUpdateLocked(operationCtx)
+		cancel()
+		if activated {
+			c.handoverAfterOperation = true
+		}
+		c.releaseOperation()
+		if activationErr != nil {
+			failureCode = pluginAutoUpdateFailureCode(activationErr)
+			slog.Warn("plugin_auto_storage_activation_failed", "failure_code", failureCode)
+		}
+	}
 	if failureCode != "" {
 		c.setPluginAutoUpdateState("failed", failureCode, &checkedAt, nil)
 		return retrySoon
@@ -814,10 +846,23 @@ func (c *updateController) reconcileRegistryPluginsAutomatically(ctx context.Con
 	return retrySoon
 }
 
+// A Registry refresh or manual action can change the selected version while
+// an automatic pass waits for the operation gate. Recheck the exact pair
+// before consulting rollback holds or applying a plugin transaction.
+func pluginCandidateCurrent(status httpapi.PluginStatus, expected httpapi.PluginStatusItem) bool {
+	for _, item := range status.Plugins {
+		if item.ID == expected.ID && item.Type == expected.Type {
+			return item.Installed && item.UpdateAvailable && item.InstalledVersion == expected.InstalledVersion &&
+				item.AvailableVersion == expected.AvailableVersion && newerStableVersion(item.AvailableVersion, item.InstalledVersion)
+		}
+	}
+	return false
+}
+
 func pluginStatusNeedsUpdate(status httpapi.PluginStatus, id string) bool {
 	for _, item := range status.Plugins {
 		if item.ID == id {
-			return item.Installed && item.UpdateAvailable
+			return item.Installed && item.UpdateAvailable && newerStableVersion(item.AvailableVersion, item.InstalledVersion)
 		}
 	}
 	return false

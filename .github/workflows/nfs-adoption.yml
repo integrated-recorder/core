@@ -2,7 +2,7 @@ name: NFS adoption acceptance
 
 on:
   push:
-    branches: [feat/v0.2-nfs-adoption, feat/v0.2-m0-foundation]
+    branches: [feat/v0.2-nfs-adoption, feat/v0.2-m0-foundation, feat/seamless-recording-updates]
   workflow_call:
   workflow_dispatch:
 
@@ -11,7 +11,11 @@ permissions:
 
 jobs:
   adoption:
-    if: github.ref == 'refs/heads/feat/v0.2-nfs-adoption' || github.ref == 'refs/heads/feat/v0.2-m0-foundation' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.ref == 'refs/heads/feat/v0.2-nfs-adoption' ||
+      github.ref == 'refs/heads/feat/v0.2-m0-foundation' ||
+      github.ref == 'refs/heads/feat/seamless-recording-updates' ||
+      github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -26,7 +30,7 @@ jobs:
         with:
           node-version: 22
       - run: npm --prefix web ci
-      - name: Exercise the official NFS provider on a disposable kernel export
+      - name: Verify adoption and live signed updates on a disposable Docker NFSv3 export
         env:
           IR_RUNNER_KIND: ${{ runner.environment }}
           IR_INSTALL_GITHUB_API_TOKEN: ${{ github.token }}

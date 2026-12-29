@@ -124,7 +124,21 @@ Do not routinely delete or recreate the application-state volume to troubleshoot
 
 ## Release trust and Plugin Registry
 
-The installer builds the Docker image from the selected official Git tag; it does not pull an application image and does not copy private signing material. `IR_RELEASE_TRUSTED_KEYS_JSON` is empty in the generated Compose file, so the bundled application is usable but future signed remote application-generation updates remain disabled until an authentic Ed25519 public trust root is configured. Obtain that public key through the project's trusted release/deployment process. Never copy a GitHub Actions private signing key to the host or invent a trust root.
+The installer builds the image from the selected official tag. For an official numeric stable release it configures the pinned Ed25519 public key in `IR_RELEASE_TRUSTED_KEYS_JSON`. No private signing material is needed. A full or conflicting operator trust set disables default automatic activation. Never obtain a new trust root from an unverified update.
+
+The first deployment of an automatic-update capable Runtime Host is a one-time **image upgrade**. Use the normal installer above when no recording is active. Updating the application in an older Host cannot replace PID 1. On a pending image transition, background changes wait for the installer's matching local commit receipt. If the installer reports a missing receipt after commit, follow its recovery instructions and keep the verified image and data.
+
+After setup, the Host checks for a newer signed stable application about every 15 minutes. It rechecks the signature, sizes, hashes and compatibility before switching generations. A manually staged generation takes priority. Set `IR_APPLICATION_AUTO_UPDATE=0` when invoking the installer to persist an opt-out, or `1` to resume. Custom Compose deployments can set `IR_APPLICATION_AUTO_UPDATE_INTERVAL_SECONDS` (60–86400 for the network feed). A local signed inbox needs explicit opt-in. Development feeds do not update automatically. The image pin in `deployment.json` and the running application version can differ. Inspect **System → Updates** (`/system/updates`) for the last check and successful activation. A rollback holds the reverted release until a newer candidate is available or an operator explicitly acts.
+
+Once a new generation becomes the default, the Host checks each recording for a [verified media boundary](ACTIVE_RECORDING_ENGINE_HANDOVER.md). Unsupported changes keep the prior owner. Application update preferences do not change the separate Registry schedule.
+
+| Component | Behavior during recording |
+| --- | --- |
+| HLS | Finish acquired segments. A changed source binary also requires source continuity, matching bytes at the overlap and the adjacent next segment. |
+| Continuous input, including SOOP Grid | Transfer the reader after every track reaches a committed unit. The original producer keeps the upstream connection until it ends. New connections use the new plugin. |
+| Bundled local storage and official NFS | Require unchanged trust, protocol, instance, configuration and a verified archive root. A location edit requires explicit action. |
+| Web | Open tabs retain the running UI and unsaved edits and reconnect the progress feed. New page loads use the new UI. |
+| Runtime Host and container | Replace through the installer during a quiet window. |
 
 The official Plugin Registry catalog is configured separately and remains enabled for normal plugin discovery/update behavior. Plugin artifacts and desired state are stored under `/data`; plugin lifecycle updates are distinct from rebuilding or replacing the Docker image.
 

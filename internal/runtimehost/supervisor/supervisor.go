@@ -36,6 +36,9 @@ type managedGeneration struct {
 	controlActive  bool
 	inflight       int
 	inflightChange chan struct{}
+	writes         int
+	downloads      int
+	feeds          map[*http.Request]context.CancelFunc
 }
 
 // Supervisor owns one stable HTTP listener and immutable Control/Engine
@@ -54,10 +57,14 @@ type Supervisor struct {
 	gens   map[string]*managedGeneration
 
 	activeControl string
+	switching     chan struct{}
+	holdReads     bool
+	waiting       int
 	server        *http.Server
 	listener      net.Listener
 	serving       bool
 	closed        bool
+	uiAssets      uiAssetCache
 }
 
 func New(options Options) (*Supervisor, error) {
@@ -293,6 +300,14 @@ func (s *Supervisor) ActivateControlWith(ctx context.Context, generationID strin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if old != nil && !oldControlExited {
+		// Stop forwarding new mutations before the old application fences
+		// them. A request already forwarded is never retried on another Control.
+		if err := s.beginRouteSwitch(ctx, old); err != nil {
+			return ErrControlDrainPending
+		}
+		defer s.endRouteSwitch()
+	}
 	// A dead active Control cannot fence itself over IPC. The Host may recover
 	// its route through a ready candidate, but only when the exact old child is
 	// confirmed exited. A live, starting, stopping, or otherwise uncertain
@@ -310,6 +325,7 @@ func (s *Supervisor) ActivateControlWith(ctx context.Context, generationID strin
 	// scheduler or changing the active epoch/route so an old mutation cannot
 	// commit after ownership has moved.
 	if old != nil && old.control != nil {
+		s.rotateFeeds(old)
 		if err := s.waitControlIdle(ctx, old); err != nil {
 			rollbackCtx, cancel := context.WithTimeout(context.Background(), s.cleanup)
 			_ = s.handoff.Rollback(rollbackCtx, oldID, generationID)
@@ -369,9 +385,7 @@ func (s *Supervisor) ActivateControlWith(ctx context.Context, generationID strin
 		old.controlActive = false
 	}
 	s.mu.Unlock()
-	// Routing changes before the candidate starts background work. A passive
-	// candidate may serve safe reads during this small interval, while mutation
-	// requests remain fenced by its Control lifecycle gate.
+	// Do not publish waiting browser requests to the passive candidate.
 	if activateErr := s.handoff.Activate(ctx, generationID); activateErr != nil {
 		if err := s.abortDurableActivation(afterAbort, activateErr); err != nil {
 			return err
@@ -382,6 +396,10 @@ func (s *Supervisor) ActivateControlWith(ctx context.Context, generationID strin
 		cancel()
 		return errors.New("candidate control activation failed")
 	}
+	s.endRouteSwitch()
+	// Prewarm public immutable UI assets asynchronously while this Control is
+	// active. Cache failures never affect activation or the ownership handoff.
+	s.uiAssets.warm(generationID, candidate.control.target)
 	if old != nil && old.control != nil {
 		drainCtx, cancel := context.WithTimeout(context.Background(), s.shutdown)
 		defer cancel()
@@ -671,6 +689,7 @@ func (s *Supervisor) Close(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 
+	s.uiAssets.close()
 	var errs []error
 	if server != nil {
 		if err := server.Shutdown(ctx); err != nil {
@@ -694,7 +713,30 @@ func (s *Supervisor) Close(ctx context.Context) error {
 }
 
 func (s *Supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	write := r.Method != http.MethodGet && r.Method != http.MethodHead
+	download := !write && (strings.HasSuffix(r.URL.Path, "/original") || strings.HasSuffix(r.URL.Path, "/download"))
 	s.mu.Lock()
+	for s.switching != nil && (s.holdReads || write || download) && !s.closed {
+		if s.waiting >= 256 {
+			s.mu.Unlock()
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "control request queue full", http.StatusServiceUnavailable)
+			return
+		}
+		done := s.switching
+		s.waiting++
+		s.mu.Unlock()
+		select {
+		case <-done:
+		case <-r.Context().Done():
+		}
+		s.mu.Lock()
+		s.waiting--
+		if r.Context().Err() != nil {
+			s.mu.Unlock()
+			return
+		}
+	}
 	if s.closed || s.activeControl == "" {
 		s.mu.Unlock()
 		http.Error(w, "control plane unavailable", http.StatusServiceUnavailable)
@@ -707,16 +749,104 @@ func (s *Supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.inflight++
+	if write {
+		g.writes++
+	}
+	if download {
+		g.downloads++
+	}
 	proxy := g.control.proxy
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		g.inflight--
+		if write {
+			g.writes--
+		}
+		if download {
+			g.downloads--
+		}
+		delete(g.feeds, r)
 		close(g.inflightChange)
 		g.inflightChange = make(chan struct{})
 		s.mu.Unlock()
 	}()
+	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/acquisition-flow") && r.URL.Query().Get("stream") == "1" {
+		feedCtx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		proxy.serveHTTP(w, r.WithContext(feedCtx), nil, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.holdReads || !g.controlActive {
+				cancel()
+				return
+			}
+			if g.feeds == nil {
+				g.feeds = make(map[*http.Request]context.CancelFunc)
+			}
+			g.feeds[r] = cancel
+		})
+		return
+	}
+	if name := uiAssetRequestName(r); name != "" {
+		proxy.serveHTTP(w, r, func() bool { return s.uiAssets.serve(w, r, name) }, nil)
+		return
+	}
 	proxy.ServeHTTP(w, r)
+}
+
+// Avoid holding new browser work behind an ongoing export. Normal navigation,
+// playback and live progress may continue while background writers drain.
+func (s *Supervisor) beginRouteSwitch(ctx context.Context, old *managedGeneration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for old.downloads > 0 || old.writes > 0 {
+		if old.downloads == 0 && s.switching == nil {
+			s.switching = make(chan struct{})
+		}
+		changed := old.inflightChange
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+		}
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			if s.switching != nil {
+				close(s.switching)
+				s.switching = nil
+			}
+			return ctx.Err()
+		}
+	}
+	if s.switching == nil {
+		s.switching = make(chan struct{})
+	}
+	return nil
+}
+
+// The acquisition endpoint rotates normally every 20s. End only confirmed
+// event streams early; EventSource reconnects through the gate and gets a new
+// authorized full snapshot. All other requests must finish normally.
+func (s *Supervisor) rotateFeeds(old *managedGeneration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.switching != nil {
+		s.holdReads = true
+	}
+	for _, cancel := range old.feeds {
+		cancel()
+	}
+}
+
+func (s *Supervisor) endRouteSwitch() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.switching != nil {
+		close(s.switching)
+		s.switching = nil
+		s.holdReads = false
+	}
 }
 
 func (s *Supervisor) Snapshot() Snapshot {

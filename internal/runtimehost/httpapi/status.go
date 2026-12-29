@@ -83,21 +83,32 @@ type ReleaseSummary struct {
 // Status is the only update state returned to browser clients. Keep this DTO
 // bounded and composed only of allowlisted values and constrained identities.
 type Status struct {
-	DevelopmentUpdates      bool                `json:"development_updates,omitempty"`
-	Host                    BuildIdentity       `json:"host"`
-	Application             BuildIdentity       `json:"application"`
-	ActiveControl           *GenerationSummary  `json:"active_control,omitempty"`
-	DefaultEngine           *GenerationSummary  `json:"default_engine,omitempty"`
-	ActiveGenerations       []GenerationSummary `json:"active_generations"`
-	DrainingGenerations     []GenerationSummary `json:"draining_generations"`
-	StagedRelease           *ReleaseSummary     `json:"staged_release,omitempty"`
-	PreviousRelease         *ReleaseSummary     `json:"previous_release,omitempty"`
-	AvailableRelease        *ReleaseSummary     `json:"available_release,omitempty"`
-	VerificationState       string              `json:"verification_state"`
-	LastFailureCode         string              `json:"last_failure_code,omitempty"`
-	HandoverDiagnostic      *HandoverDiagnostic `json:"handover_diagnostic,omitempty"`
-	UpdatesAvailable        bool                `json:"updates_available"`
-	UpdateUnavailableReason string              `json:"update_unavailable_reason,omitempty"`
+	AutomaticUpdate         *ApplicationAutomaticUpdateStatus `json:"automatic_update,omitempty"`
+	DevelopmentUpdates      bool                              `json:"development_updates,omitempty"`
+	Host                    BuildIdentity                     `json:"host"`
+	Application             BuildIdentity                     `json:"application"`
+	ActiveControl           *GenerationSummary                `json:"active_control,omitempty"`
+	DefaultEngine           *GenerationSummary                `json:"default_engine,omitempty"`
+	ActiveGenerations       []GenerationSummary               `json:"active_generations"`
+	DrainingGenerations     []GenerationSummary               `json:"draining_generations"`
+	StagedRelease           *ReleaseSummary                   `json:"staged_release,omitempty"`
+	PreviousRelease         *ReleaseSummary                   `json:"previous_release,omitempty"`
+	AvailableRelease        *ReleaseSummary                   `json:"available_release,omitempty"`
+	VerificationState       string                            `json:"verification_state"`
+	LastFailureCode         string                            `json:"last_failure_code,omitempty"`
+	HandoverDiagnostic      *HandoverDiagnostic               `json:"handover_diagnostic,omitempty"`
+	UpdatesAvailable        bool                              `json:"updates_available"`
+	UpdateUnavailableReason string                            `json:"update_unavailable_reason,omitempty"`
+}
+
+// ApplicationAutomaticUpdateStatus excludes release locations, untrusted
+// text and any state used to authenticate a package.
+type ApplicationAutomaticUpdateStatus struct {
+	Enabled         bool       `json:"enabled"`
+	State           string     `json:"state"`
+	LastCheckedAt   *time.Time `json:"last_checked_at,omitempty"`
+	LastSuccessAt   *time.Time `json:"last_success_at,omitempty"`
+	LastFailureCode string     `json:"last_failure_code,omitempty"`
 }
 
 // HandoverDiagnostic is the Runtime Host's single global latest-only,
@@ -164,6 +175,16 @@ var (
 // All user-controlled or release-controlled strings are bounded and constrained
 // so paths, URLs, query tokens, and raw diagnostics cannot be projected.
 func (s Status) Validate() error {
+	if auto := s.AutomaticUpdate; auto != nil {
+		switch auto.State {
+		case "idle", "checking", "updating", "deferred", "failed", "held":
+		default:
+			return fmt.Errorf("automatic application update state is invalid")
+		}
+		if auto.LastFailureCode != "" && !enumContains(failureCodes, auto.LastFailureCode) {
+			return fmt.Errorf("automatic application update failure code is invalid")
+		}
+	}
 	if !validIdentity(s.Host) || !validIdentity(s.Application) {
 		return fmt.Errorf("runtime update status identity is invalid")
 	}

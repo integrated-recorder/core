@@ -290,7 +290,13 @@ func setFixtureReleaseToActiveIdentity(t *testing.T, fixture *controllerFixture)
 
 func TestApplicationUpdateStageInheritsActiveAdapterSet(t *testing.T) {
 	fixture := newControllerFixture(t, false)
-	setID := strings.Repeat("a", 64)
+	// Staging now validates the actual pinned catalog before it can admit
+	// the signed HLS runtime. A fabricated digest has no such catalog.
+	set, err := fixture.controller.adapterCatalog.Empty()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setID := set.ID
 	bindActiveAdapterSet(t, fixture, setID)
 	checked, err := fixture.controller.Check(context.Background())
 	if err != nil {
@@ -306,6 +312,21 @@ func TestApplicationUpdateStageInheritsActiveAdapterSet(t *testing.T) {
 	candidate := state.Generations[state.StagedGenerationID]
 	if candidate.AdapterSetID != setID {
 		t.Fatalf("application update candidate adapter set = %q, want inherited %q", candidate.AdapterSetID, setID)
+	}
+}
+
+func TestApplicationUpdateRejectsMissingActiveAdapterSet(t *testing.T) {
+	fixture := newControllerFixture(t, false)
+	bindActiveAdapterSet(t, fixture, strings.Repeat("a", 64))
+	if _, err := fixture.controller.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.controller.Stage(context.Background()); err == nil {
+		t.Fatal("missing active catalog was silently replaced")
+	}
+	state := fixture.registry.Snapshot()
+	if state.ActiveGenerationID != fixture.initialID || state.StagedGenerationID != "" {
+		t.Fatal("missing catalog changed the generation tuple")
 	}
 }
 

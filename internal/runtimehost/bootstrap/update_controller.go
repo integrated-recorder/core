@@ -173,20 +173,23 @@ type updateController struct {
 	priorPluginView      *httpapi.PluginStatus // full verified projection, guarded by mu
 	pluginViewEpoch      uint64
 
-	engines                map[string]engineAttachment
-	manifests              map[string]release.Manifest
-	releaseNotes           map[string]string
-	buildIdentities        map[string]buildinfo.Info
-	bundleBuild            buildinfo.Info
-	inventorySource        leases.InventorySource
-	available              *release.Manifest
-	availableSource        install.Source
-	availableNotes         string
-	verification           string
-	lastFailureCode        string
-	handoverDiagnostic     *httpapi.HandoverDiagnostic
-	handoverRetries        map[string]handoverRetryState
-	pluginAutoUpdateStatus httpapi.PluginAutomaticUpdateStatus
+	engines                     map[string]engineAttachment
+	manifests                   map[string]release.Manifest
+	releaseNotes                map[string]string
+	buildIdentities             map[string]buildinfo.Info
+	bundleBuild                 buildinfo.Info
+	inventorySource             leases.InventorySource
+	available                   *release.Manifest
+	availableSource             install.Source
+	availableNotes              string
+	verification                string
+	lastFailureCode             string
+	handoverDiagnostic          *httpapi.HandoverDiagnostic
+	handoverRetries             map[string]handoverRetryState
+	pluginAutoUpdateStatus      httpapi.PluginAutomaticUpdateStatus
+	applicationAutoUpdateStatus httpapi.ApplicationAutomaticUpdateStatus
+	// Protected by gate. Publish notifications only after releasing the gate.
+	handoverAfterOperation bool
 }
 
 type handoverRetryState struct {
@@ -294,6 +297,11 @@ func newUpdateController(options updateControllerOptions) (*updateController, er
 	if c.unavailableReason == "" && (c.resourceSocket == "" || c.resourceTokenPath == "") {
 		return nil, errors.New("runtime update requires the Host resource coordinator IPC")
 	}
+	c.applicationAutoUpdateStatus = httpapi.ApplicationAutomaticUpdateStatus{
+		Enabled: c.unavailableReason == "" && c.config.ApplicationAutoUpdate && !c.config.DevelopmentUpdates &&
+			c.applicationBuild.ReleaseChannel == "stable" && numericRelease.MatchString(c.applicationBuild.Version),
+		State: "idle",
+	}
 	return c, nil
 }
 
@@ -340,6 +348,12 @@ func (c *updateController) Stage(ctx context.Context) (httpapi.Status, error) {
 		return httpapi.Status{}, err
 	}
 	defer c.releaseOperation()
+	return c.stageLocked(ctx, nil, nil)
+}
+
+// A non-nil candidate comes directly from the automatic worker's verified
+// check while holding the same gate. Never substitute a cached manual choice.
+func (c *updateController) stageLocked(ctx context.Context, manifest *release.Manifest, src install.Source) (httpapi.Status, error) {
 	if err := c.availableForUpdates(); err != nil {
 		return httpapi.Status{}, err
 	}
@@ -347,7 +361,10 @@ func (c *updateController) Stage(ctx context.Context) (httpapi.Status, error) {
 	if snapshot.StagedGenerationID != "" {
 		return httpapi.Status{}, httpapi.NewControllerError("operation_conflict")
 	}
-	manifest, src := c.cachedAvailable()
+	automatic := manifest != nil
+	if !automatic {
+		manifest, src = c.cachedAvailable()
+	}
 	if c.config.DevelopmentUpdates || httpapi.DevelopmentCommit(ctx) != "" {
 		if manifest == nil || src == nil || !c.matchesSelection(ctx, manifest.Commit, manifest.ReleaseVersion, manifest.Channel) {
 			return httpapi.Status{}, httpapi.NewControllerError("operation_conflict")
@@ -408,6 +425,19 @@ func (c *updateController) Stage(ctx context.Context) (httpapi.Status, error) {
 		ArchiveReadCompatibility: generation.CompatibilityRange{Minimum: installed.Manifest.ArchiveReadMinimum, Maximum: installed.Manifest.ArchiveReadMaximum},
 		ArchiveWriteFormat:       installed.Manifest.ArchiveWriteFormat,
 	}
+	newGeneration.AdapterSetID, err = c.stageBundledHLS(ctx, newGeneration, installed.Manifest)
+	if err != nil {
+		return httpapi.Status{}, c.fail("verification_failed")
+	}
+	newGeneration.StorageProviderSetID, err = c.stageBundledStorage(ctx, activeGeneration, installed)
+	if err != nil {
+		return httpapi.Status{}, c.fail("verification_failed")
+	}
+	if automatic {
+		if err := c.rememberAutomaticCandidate(genID); err != nil {
+			return httpapi.Status{}, c.fail("stage_failed")
+		}
+	}
 	if err := c.registry.Stage(newGeneration); err != nil {
 		return httpapi.Status{}, c.mapRegistryError(err, "stage_failed")
 	}
@@ -433,12 +463,11 @@ func (c *updateController) Activate(ctx context.Context) (httpapi.Status, error)
 	if err := c.acquireOperation(ctx); err != nil {
 		return httpapi.Status{}, err
 	}
-	operationHeld := true
-	defer func() {
-		if operationHeld {
-			c.releaseOperation()
-		}
-	}()
+	defer c.releaseOperation()
+	return c.activateLocked(ctx)
+}
+
+func (c *updateController) activateLocked(ctx context.Context) (httpapi.Status, error) {
 	if err := c.availableForUpdates(); err != nil {
 		return httpapi.Status{}, err
 	}
@@ -454,6 +483,9 @@ func (c *updateController) Activate(ctx context.Context) (httpapi.Status, error)
 	}
 	if !c.matchesSelection(ctx, candidate.Commit, candidate.Version, installed.Manifest.Channel) {
 		return httpapi.Status{}, httpapi.NewControllerError("operation_conflict")
+	}
+	if !c.applicationPinsMatch(snapshot.Generations[snapshot.ActiveGenerationID], candidate, installed.Manifest) {
+		return httpapi.Status{}, c.fail("verification_failed")
 	}
 	if !c.archiveCompatibleWithRuntime(installed.Manifest) {
 		return httpapi.Status{}, c.fail("release_incompatible")
@@ -484,30 +516,21 @@ func (c *updateController) Activate(ctx context.Context) (httpapi.Status, error)
 	)
 	current := c.registry.Snapshot()
 	if current.ActiveGenerationID == candidate.ID && c.supervisor.Snapshot().ActiveControlGeneration == candidate.ID {
-		if err := c.registry.FinalizeActivation(candidate.ID); err != nil {
-			c.mu.Lock()
-			c.lastFailureCode = "internal_error"
-			c.mu.Unlock()
+		finalizeErr := c.registry.FinalizeActivation(candidate.ID)
+		if finalizeErr == nil {
+			finalizeErr = c.publishBundledStorage(snapshot.Generations[previousID], candidate)
 		}
 		c.mu.Lock()
 		c.applicationBuild = buildInfoFromManifest(installed.Manifest)
 		c.manifests[candidate.ID] = installed.Manifest
 		c.buildIdentities[candidate.ID] = c.applicationBuild
 		c.verification, c.lastFailureCode = "verified", ""
-		c.mu.Unlock()
-		status := c.status()
-		// Release the update operation gate before publishing the wake. Otherwise
-		// the lease worker could consume the event while ReconcileLeases is still
-		// excluded, lose it, and wait for the periodic fallback tick.
-		c.releaseOperation()
-		operationHeld = false
-		// Activation is the primary trigger for live Recording handover. The
-		// lease ticker remains a recovery/retry fallback.
-		select {
-		case c.handoverWake <- struct{}{}:
-		default:
+		if finalizeErr != nil {
+			c.lastFailureCode = "internal_error"
 		}
-		return status, nil
+		c.mu.Unlock()
+		c.handoverAfterOperation = true
+		return c.status(), nil
 	}
 	if activateErr != nil {
 		c.failCandidate(ctx, candidate.ID)
@@ -584,6 +607,10 @@ func (c *updateController) Rollback(ctx context.Context) (httpapi.Status, error)
 		_ = c.supervisor.StopControl(context.Background(), previousID)
 		return httpapi.Status{}, c.mapLaunchError(err, "rollback_failed")
 	}
+	if err := c.holdRolledBackRelease(snapshot.Generations[snapshot.ActiveGenerationID], previous); err != nil {
+		_ = c.supervisor.StopControl(context.Background(), previousID)
+		return httpapi.Status{}, c.fail("rollback_failed")
+	}
 	rollbackErr := c.supervisor.ActivateControlWith(ctx, previousID,
 		func() error { return c.registry.Rollback() },
 		func() error { return c.registry.Rollback() },
@@ -605,10 +632,15 @@ func (c *updateController) Rollback(ctx context.Context) (httpapi.Status, error)
 			}
 			c.mu.Unlock()
 		}
+		catalogErr := c.publishBundledStorage(snapshot.Generations[snapshot.ActiveGenerationID], previous)
 		c.mu.Lock()
 		c.verification, c.lastFailureCode = "verified", ""
+		if catalogErr != nil {
+			c.lastFailureCode = "internal_error"
+		}
 		c.mu.Unlock()
 		_ = rollbackErr
+		c.handoverAfterOperation = true
 		return c.status(), nil
 	}
 	_ = rollbackErr
@@ -638,17 +670,17 @@ func (c *updateController) reconcileAdaptersIfIdle(ctx context.Context) (bool, e
 }
 
 func (c *updateController) reconcileAdapters(ctx context.Context, wait bool) (httpapi.AdapterReconcileResult, bool, error) {
-	return c.reconcileAdaptersWithGate(ctx, wait, false)
+	return c.reconcileAdaptersWithGate(ctx, wait, "")
 }
 
 // reconcileAdaptersLocked runs adapter-set reconciliation while the caller
 // already owns the common app-update/plugin-operation gate.
-func (c *updateController) reconcileAdaptersLocked(ctx context.Context) (httpapi.AdapterReconcileResult, error) {
-	result, _, err := c.reconcileAdaptersWithGate(ctx, true, true)
+func (c *updateController) reconcileAdaptersLocked(ctx context.Context, pluginID string) (httpapi.AdapterReconcileResult, error) {
+	result, _, err := c.reconcileAdaptersWithGate(ctx, true, pluginID)
 	return result, err
 }
 
-func (c *updateController) reconcileAdaptersWithGate(ctx context.Context, wait, gateHeld bool) (httpapi.AdapterReconcileResult, bool, error) {
+func (c *updateController) reconcileAdaptersWithGate(ctx context.Context, wait bool, pluginID string) (httpapi.AdapterReconcileResult, bool, error) {
 	if ctx == nil {
 		return httpapi.AdapterReconcileResult{}, false, httpapi.NewControllerError("internal_error")
 	}
@@ -658,7 +690,7 @@ func (c *updateController) reconcileAdaptersWithGate(ctx context.Context, wait, 
 	if c.adapterCatalog == nil {
 		return httpapi.AdapterReconcileResult{State: "failed", FailureCode: "reconcile_failed"}, false, nil
 	}
-	if !gateHeld {
+	if pluginID == "" {
 		if err := c.lockOperation(ctx, wait); err != nil {
 			if !wait {
 				return httpapi.AdapterReconcileResult{}, false, nil
@@ -703,6 +735,16 @@ func (c *updateController) reconcileAdaptersWithGate(ctx context.Context, wait, 
 	if active.AdapterSetID != "" {
 		if current, loadErr := c.adapterCatalog.Load(active.AdapterSetID); loadErr == nil {
 			activeCount = len(current.Entries)
+		}
+	}
+	if selected.ID != active.AdapterSetID {
+		intent, intentErr := readAutomaticIntent(c.config.DataDir)
+		if intentErr != nil || (pluginID == "" && selected.ID == intent.HeldAdapterSet && len(intent.HeldSources) == 0) {
+			return httpapi.AdapterReconcileResult{State: "unchanged", ActiveAdapterCount: activeCount}, true, nil
+		}
+		selected, err = intent.applySourceHolds(ctx, c.adapterCatalog, active.AdapterSetID, selected, pluginID)
+		if err != nil {
+			return httpapi.AdapterReconcileResult{State: "failed", FailureCode: "reconcile_failed"}, true, nil
 		}
 	}
 	if selected.ID == active.AdapterSetID {
@@ -771,6 +813,7 @@ func (c *updateController) reconcileAdaptersWithGate(ctx context.Context, wait, 
 		c.buildIdentities[genID] = buildInfoFromManifest(manifest)
 	}
 	c.mu.Unlock()
+	c.handoverAfterOperation = true
 	return httpapi.AdapterReconcileResult{State: "activated", ActiveAdapterCount: len(selected.Entries), RejectedCount: selected.RejectedCount, GenerationID: genID}, true, nil
 }
 
@@ -959,16 +1002,16 @@ func (c *updateController) reconcileLeases(ctx context.Context, waitForOperation
 }
 
 type recordingHandoverCandidate struct {
-	source engineAttachment
-	target engineAttachment
-	lease  generation.Lease
-	owner  recordingowner.Owner
+	source        engineAttachment
+	target        engineAttachment
+	lease         generation.Lease
+	owner         recordingowner.Owner
+	adapters      map[string]bool
+	verifyStorage bool
 }
 
-// collectDrainingHandoverCandidates snapshots active Recording leases whose
-// source and target generations carry the exact same immutable adapter and
-// storage sets. The registry is durable and current under the Host operation
-// gate; Engine inventory is confirmed later before ownership transfer.
+// The registry is current under the Host operation gate. Authorize the
+// source and target pins before asking any live worker to drain.
 func (c *updateController) collectDrainingHandoverCandidates(ready map[string]engineAttachment) []recordingHandoverCandidate {
 	if c.ownerAuthority == nil {
 		return nil
@@ -986,7 +1029,7 @@ func (c *updateController) collectDrainingHandoverCandidates(ready map[string]en
 
 	sourceIDs := make([]string, 0, len(registryState.Generations))
 	for id, sourceGeneration := range registryState.Generations {
-		if id == targetID || sourceGeneration.State != generation.StateDraining || sourceGeneration.AdapterSetID == "" || sourceGeneration.AdapterSetID != targetGeneration.AdapterSetID || sourceGeneration.StorageProviderSetID != targetGeneration.StorageProviderSetID || sourceGeneration.StorageInstanceID != targetGeneration.StorageInstanceID {
+		if id == targetID || sourceGeneration.State != generation.StateDraining || !c.liveStorageCompatible(sourceGeneration, targetGeneration) {
 			continue
 		}
 		if _, live := ready[id]; live {
@@ -996,6 +1039,11 @@ func (c *updateController) collectDrainingHandoverCandidates(ready map[string]en
 	sort.Strings(sourceIDs)
 	candidates := make([]recordingHandoverCandidate, 0)
 	for _, sourceID := range sourceIDs {
+		from := registryState.Generations[sourceID]
+		plan, ok := c.liveAdapterPlan(from.AdapterSetID, targetGeneration.AdapterSetID)
+		if !ok {
+			continue
+		}
 		leases := make([]generation.Lease, 0)
 		for _, lease := range registryState.Leases {
 			if !c.handoverRetryAllowed(lease.RecordingID, time.Now()) {
@@ -1011,7 +1059,8 @@ func (c *updateController) collectDrainingHandoverCandidates(ready map[string]en
 			if err != nil || owner.EngineGeneration != sourceID || owner.WorkerInstance != lease.WorkerInstance {
 				continue
 			}
-			candidates = append(candidates, recordingHandoverCandidate{source: ready[sourceID], target: target, lease: lease, owner: owner})
+			candidates = append(candidates, recordingHandoverCandidate{source: ready[sourceID], target: target, lease: lease, owner: owner,
+				adapters: plan, verifyStorage: from.StorageProviderSetID != targetGeneration.StorageProviderSetID})
 		}
 	}
 	return candidates
@@ -1085,6 +1134,15 @@ func (c *updateController) runHandoverPipeline(ctx context.Context, candidates [
 			}
 			callCtx, cancel := context.WithTimeout(ctx, min(c.operationTimeout, 5*time.Second))
 			defer cancel()
+			if candidate.adapters != nil {
+				snapshot, err := manager.HandoverSnapshot(callCtx, candidate.lease.RecordingID, candidate.owner)
+				if err != nil {
+					return err
+				}
+				if _, eligible := candidate.adapters[snapshot.AdapterID]; !eligible {
+					return acquire.ErrHandoverUnavailable
+				}
+			}
 			return manager.RequestHandoverCutoff(callCtx, candidate.lease.RecordingID, candidate.owner)
 		},
 		func(ctx context.Context, candidate recordingHandoverCandidate) error {
@@ -1096,7 +1154,7 @@ func (c *updateController) runHandoverPipeline(ctx context.Context, candidates [
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			err := c.handoverRecording(ctx, candidate.source, candidate.target, candidate.lease, candidate.owner)
+			err := c.handoverRecording(ctx, candidate)
 			if err != nil {
 				if ctx.Err() == nil {
 					c.noteHandoverRetryFailure(candidate.lease.RecordingID, time.Now())
@@ -1264,7 +1322,8 @@ func (c *updateController) handoverDrainingRecordings(ctx context.Context, ready
 	return c.runHandoverPipeline(ctx, candidates, nil)
 }
 
-func (c *updateController) handoverRecording(ctx context.Context, source, target engineAttachment, lease generation.Lease, owner recordingowner.Owner) (returnErr error) {
+func (c *updateController) handoverRecording(ctx context.Context, candidate recordingHandoverCandidate) (returnErr error) {
+	source, target, lease, owner := candidate.source, candidate.target, candidate.lease, candidate.owner
 	started := time.Now()
 	stage := "inventory"
 	defer func() {
@@ -1352,7 +1411,24 @@ func (c *updateController) handoverRecording(ctx context.Context, source, target
 		return errors.New("target preparation failpoint failed")
 	}
 	stage = "prepare_drained_target"
-	if err := targetManager.PrepareHandoverTargetAfterSourceDrain(ctx, finalSnapshot, targetIdentity); err != nil {
+	// The source's original snapshot is retained verbatim for rollback.
+	targetSnapshot := finalSnapshot
+	targetSnapshot.AdapterChanged = false
+	if candidate.adapters != nil {
+		changed, allowed := candidate.adapters[finalSnapshot.AdapterID]
+		if !allowed {
+			return acquire.ErrHandoverUnavailable
+		}
+		targetSnapshot.AdapterChanged = changed
+	}
+	if candidate.verifyStorage {
+		proof, err := sourceManager.HandoverSnapshot(ctx, lease.RecordingID, owner)
+		if err != nil || proof.SourceRoot == "" || proof.AdapterID != finalSnapshot.AdapterID {
+			return acquire.ErrHandoverUnavailable
+		}
+		targetSnapshot.SourceRoot = proof.SourceRoot
+	}
+	if err := targetManager.PrepareHandoverTargetAfterSourceDrain(ctx, targetSnapshot, targetIdentity); err != nil {
 		return err
 	}
 	stage = "commit_owner"
@@ -1364,7 +1440,17 @@ func (c *updateController) handoverRecording(ctx context.Context, source, target
 		return errors.New("owner transfer failpoint failed")
 	}
 
-	targetOwner, transferErr := c.ownerAuthority.Transfer(owner, target.resourceOwnerID)
+	var commitBy time.Time
+	if len(finalSnapshot.Streams) != 0 {
+		commitBy = time.UnixMilli(finalSnapshot.StreamCommitBy)
+		if finalSnapshot.StreamCommitBy <= 0 || time.Until(commitBy) < time.Second {
+			return acquire.ErrHandoverUnavailable
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	targetOwner, transferErr := c.ownerAuthority.TransferBefore(owner, target.resourceOwnerID, commitBy)
 	if transferErr != nil {
 		// Transfer can report a projection failure after the durable owner file
 		// changed. The in-memory Host authority is consulted before any source
@@ -1388,7 +1474,18 @@ func (c *updateController) handoverRecording(ctx context.Context, source, target
 	stage = "activate_target"
 	activateErr := targetManager.ActivatePreparedHandover(postCommitCtx, targetOwner, targetIdentity)
 	if activateErr != nil {
-		// An IPC timeout is ambiguous. First fence the target back to the paused
+		// A lost activation reply may hide an already active writer. Confirm
+		// the exact durable tuple against a fresh, authenticated inventory.
+		checkCtx, cancelCheck := context.WithTimeout(context.Background(), 3*time.Second)
+		inventory, err := targetManager.Inventory(checkCtx)
+		cancelCheck()
+		if err == nil && inventory.Ready && inventory.GenerationID == target.generationID && inventory.InstanceID == target.instanceID &&
+			inventoryHasOwner(inventory, lease.RecordingID, targetOwner) && c.ownerAuthority.MatchesDurableOwner(targetOwner) {
+			activateErr = nil
+		}
+	}
+	if activateErr != nil {
+		// Still ambiguous. First fence the target back to the paused
 		// source with a newer epoch. The shared canonical commit lock makes this
 		// wait for any target write already in progress and reject all future ones.
 		stage = "rollback_owner"
@@ -1396,8 +1493,15 @@ func (c *updateController) handoverRecording(ctx context.Context, source, target
 		if rollbackErr != nil {
 			return errors.New("target activation was ambiguous and source recovery could not be proven")
 		}
-		_ = targetManager.CompleteHandover(postCommitCtx, lease.RecordingID, targetOwner)
-		if err := sourceManager.ResumeHandover(postCommitCtx, lease.RecordingID, restoredOwner, finalSnapshot); err != nil {
+		// Activation may have consumed its entire deadline. Never reuse the
+		// expired request for recovery or hold up the source behind the target.
+		discardCtx, cancelDiscard := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = targetManager.CompleteHandover(discardCtx, lease.RecordingID, targetOwner)
+		cancelDiscard()
+		resumeCtx, cancelResume := context.WithTimeout(context.Background(), c.operationTimeout)
+		defer cancelResume()
+		if err := sourceManager.ResumeHandover(resumeCtx, lease.RecordingID, restoredOwner, finalSnapshot); err != nil {
+			committed = false // retry with a fresh context in the deferred cleanup
 			return errors.New("target was fenced but paused source could not resume")
 		}
 		committed = false
@@ -1410,7 +1514,9 @@ func (c *updateController) handoverRecording(ctx context.Context, source, target
 	if err := runtimehook.Pause(runtimehook.BeforeSourceRetirement, lease.RecordingID); err != nil {
 		return errors.New("source retirement failpoint failed after target activation")
 	}
-	if err := sourceManager.CompleteHandover(postCommitCtx, lease.RecordingID, owner); err != nil {
+	detachCtx, cancelDetach := context.WithTimeout(context.Background(), c.operationTimeout)
+	defer cancelDetach()
+	if err := sourceManager.CompleteHandover(detachCtx, lease.RecordingID, owner); err != nil {
 		// The target has the durable owner and source's old token remains fenced.
 		// The next inventory pass must confirm the target before retirement.
 		return errors.New("target owns the Recording but source detachment is incomplete")
@@ -2055,7 +2161,17 @@ func (c *updateController) lockOperation(ctx context.Context, wait bool) error {
 	}
 }
 
-func (c *updateController) releaseOperation() { <-c.gate }
+func (c *updateController) releaseOperation() {
+	wake := c.handoverAfterOperation
+	c.handoverAfterOperation = false
+	<-c.gate
+	if wake {
+		select {
+		case c.handoverWake <- struct{}{}:
+		default:
+		}
+	}
+}
 
 func (c *updateController) cachedAvailable() (*release.Manifest, install.Source) {
 	c.mu.RLock()
@@ -2368,6 +2484,9 @@ func (c *updateController) status() httpapi.Status {
 	c.mu.RLock()
 	hostBuild := c.hostBuild
 	appBuild := c.applicationBuild
+	automatic := c.applicationAutoUpdateStatus
+	automatic.LastCheckedAt = cloneTime(automatic.LastCheckedAt)
+	automatic.LastSuccessAt = cloneTime(automatic.LastSuccessAt)
 	verification := c.verification
 	lastFailure := c.lastFailureCode
 	var handoverDiagnostic *httpapi.HandoverDiagnostic
@@ -2407,6 +2526,7 @@ func (c *updateController) status() httpapi.Status {
 		}
 	}
 	status := httpapi.Status{
+		AutomaticUpdate:    &automatic,
 		DevelopmentUpdates: c.config.DevelopmentUpdates, Host: toAPIIdentity(hostBuild), Application: toAPIIdentity(appBuild),
 		ActiveGenerations: []httpapi.GenerationSummary{}, DrainingGenerations: []httpapi.GenerationSummary{},
 		VerificationState: verification, LastFailureCode: lastFailure,

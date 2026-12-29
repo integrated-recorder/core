@@ -79,13 +79,11 @@ storage-provider artifact/set lifecycle as Registry providers, but it does not
 require the Registry and cannot be uninstalled. The application generation is
 the tuple `(application release, adapter set, storage provider set)`, so
 changing either plugin set activates a new generation without restarting the
-Host or container. Application release updates carry the active storage set;
-the bundled provider executable changes only with the Runtime Host/container
-image maintenance class. On Host startup, a changed bundled provider artifact
-is imported and selected through the same immutable lifecycle, while existing
-Recording generations retain their pinned set. Existing Recordings remain
-pinned to their Engine, adapter artifacts, and storage-provider artifact until
-their leases drain. Existing
+Host or container. The signed `adapter-runtime` role is built from
+`cmd/bundled-plugins`. It serves HLS on stdio and storage.local in a
+separate provider process. The v1 four-role release format stays unchanged.
+A new Host can promote both bundled plugins from the verified release.
+Legacy HLS-only packages keep the current storage pin. Existing
 `/data/recordings` archives are adopted in place as the local provider root;
 the Host-owned `/data/runtime` tree is not exposed to the provider. Application
 release activation carries or deliberately updates the provider-set identity;
@@ -97,8 +95,9 @@ affiliation while preserving v1/v2 parsing. The registry pins
 artifact size and SHA-256; publisher PKI/signatures, a community registry
 service, and plugin dependency resolution remain follow-on work. Registry
 installed source and storage plugins automatically reconcile to the configured
-exact `stable` selection; this does not update Runtime Host itself or perform
-cross-plugin-set Recording handover. See
+`stable` selection for forward updates. The Host moves compatible recordings at
+[a verified media boundary](ACTIVE_RECORDING_ENGINE_HANDOVER.md). Replacing
+the Runtime Host itself still requires image maintenance. See
 [`PLUGIN_REGISTRY_V1.md`](PLUGIN_REGISTRY_V1.md) and
 [`PLUGIN_TRUST_MODEL.md`](PLUGIN_TRUST_MODEL.md) for the Registry schemas,
 trust provenance, and runtime contract.

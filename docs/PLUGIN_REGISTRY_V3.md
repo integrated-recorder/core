@@ -40,7 +40,7 @@ A Registry release pins plugin ID/type, version, source commit, protocol name/ve
 
 v3 does not permit remote `source.hls` or `storage.local` entries. Those IDs are reserved for Core-bundled reference plugins. A publisher change or changed executable bytes require a Registry PR that passes required CI and immutable artifact verification, plus a new plugin version under the append-only Registry policy; the same version must not silently point to different bytes.
 
-Trust evidence is separate from artifact bytes. An operator-imported binary and a Registry-approved copy with the same digest remain distinct immutable set identities. Existing recordings remain pinned to their original application generation and plugin sets.
+Trust evidence is separate from artifact bytes. An operator-imported binary and a Registry-approved copy with the same digest remain distinct immutable set identities. A distribution trust change cannot move a recording. For same-authority version updates the Host enforces [continuation checks](ACTIVE_RECORDING_ENGINE_HANDOVER.md) per recording.
 
 ## Owncast release status
 

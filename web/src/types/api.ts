@@ -218,6 +218,13 @@ export type RuntimeGenerationSummary = { id: string; version: string; commit: st
 export type RuntimeReleaseSummary = { version: string; commit: string; build_time: string; release_channel: string; notes_summary?: string }
 export type RuntimeUpdateStatus = {
   development_updates?: boolean
+  automatic_update?: {
+    enabled: boolean
+    state: 'idle' | 'checking' | 'updating' | 'deferred' | 'failed' | 'held'
+    last_checked_at?: string
+    last_success_at?: string
+    last_failure_code?: string
+  }
   host: RuntimeBuildIdentity
   application: RuntimeBuildIdentity
   active_control?: RuntimeGenerationSummary

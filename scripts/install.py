@@ -55,6 +55,11 @@ SEMVER = re.compile(
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 KEY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+STABLE_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+# Keep in sync with scripts/verify_stable_assets.py. This root is shipped in
+# the installer and never obtained from a release download.
+OFFICIAL_RELEASE_KEY_ID = "ir-core-ed25519-2026-10-08"
+OFFICIAL_RELEASE_PUBLIC_KEY = "WeO167ieO4UVXxB3otl0V6mK0v3budNB7cwQhz2kq+I="
 
 
 class InstallError(RuntimeError):
@@ -593,6 +598,54 @@ def dev_update_settings(args, prior, development):
     return previous
 
 
+def official_stable_update_defaults(config: dict[str, Any]) -> bool:
+    release = config["release"]
+    return bool(
+        release.get("source") == REPOSITORY_SOURCE
+        and release.get("channel") == "stable"
+        and isinstance(release.get("version"), str)
+        and STABLE_VERSION.fullmatch(release["version"])
+        and release.get("tag") == "v" + release["version"]
+        and not release.get("development_branch")
+        and not config.get("dev_updates")
+        and (not config.get("upgrade_bundled_local") or config.get("install_commit_id"))
+    )
+
+
+def stable_update_trust(config: dict[str, Any], keys: Any) -> tuple[Any, bool]:
+    """Add the shipped root without replacing an operator's existing keys."""
+    if not official_stable_update_defaults(config):
+        return keys, False
+    official = {"key_id": OFFICIAL_RELEASE_KEY_ID, "public_key_base64": OFFICIAL_RELEASE_PUBLIC_KEY}
+    if keys is None or keys == []:
+        return [official], True
+    if not isinstance(keys, list) or any(not isinstance(key, dict) for key in keys):
+        # Preserve unrecognized custom configuration without enabling automatic updates.
+        return keys, False
+    matching = [key for key in keys if key.get("key_id") == OFFICIAL_RELEASE_KEY_ID]
+    if matching:
+        return keys, all(key.get("public_key_base64") == OFFICIAL_RELEASE_PUBLIC_KEY for key in matching)
+    if len(keys) >= 16:
+        return keys, False
+    return [*keys, official], True
+
+
+def application_update_preference(prior: dict[str, Any] | None) -> bool:
+    previous = (prior or {}).get("application_auto_update", True)
+    if not isinstance(previous, bool):
+        raise InstallError("Stored automatic application update preference is invalid.")
+    value = os.environ.get("IR_APPLICATION_AUTO_UPDATE")
+    if value is None:
+        return previous
+    if value not in ("0", "1"):
+        raise InstallError("IR_APPLICATION_AUTO_UPDATE must be 0 or 1.")
+    return value == "1"
+
+
+def remove_development_trust(keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [key for key in keys if not str(key.get("key_id", "")).startswith("dev-")]
+
+
 def render_compose(config: dict[str, Any]) -> str:
     release = config["release"]
     source_dir = quote_yaml(str(config["source_dir"]))
@@ -600,9 +653,21 @@ def render_compose(config: dict[str, Any]) -> str:
     dev = config.get("dev_updates")
     stable_web = config.get("stable_web")
     trusted_keys = stable_web["keys"] if stable_web else dev["keys"] if dev else config.get("release_trusted_keys")
+    trusted_keys, automatic_updates = stable_update_trust(config, trusted_keys)
     trust = quote_yaml(json.dumps(trusted_keys) if trusted_keys else "")
     dev_env = ""
     dev_mount = ""
+    if config.get("upgrade_bundled_local") and not config.get("install_commit_id"):
+        # The candidate image has not yet passed the installer commit checks.
+        # Do not let its Host start an automatic web update during migration.
+        dev_env = '\n      IR_APPLICATION_AUTO_UPDATE: "0"'
+    elif official_stable_update_defaults(config) and (not automatic_updates or config.get("application_auto_update") is False):
+        # A conflicting or full trust profile must not inherit the Host's
+        # automatic-update default. Persist an installer opt-out as well.
+        dev_env = '\n      IR_APPLICATION_AUTO_UPDATE: "0"'
+    elif automatic_updates:
+        # Compose also accepts an explicit operator opt-out through the shell or .env.
+        dev_env = '\n      IR_APPLICATION_AUTO_UPDATE: "${IR_APPLICATION_AUTO_UPDATE:-1}"'
     if dev and not stable_web:
         dev_env = """
       IR_DEVELOPMENT_UPDATES: "1"
@@ -649,6 +714,10 @@ def render_compose(config: dict[str, Any]) -> str:
             )
             if config.get("upgrade_bundled_local"):
                 transition_env += '      IR_UPGRADE_BUNDLED_LOCAL: "1"\n'
+                if install_id := config.get("install_commit_id"):
+                    if not isinstance(install_id, str) or not re.fullmatch(r"[0-9a-f]{32}", install_id):
+                        raise InstallError("Invalid installer commit identity.")
+                    transition_env += f'      IR_INSTALL_COMMIT_ID: "{install_id}"\n'
     identity_env = ""
     network = config.get("identity_network")
     if network:
@@ -777,6 +846,27 @@ def classify_active_generation(snapshot: Any, release: dict[str, Any]) -> str:
     return "uncommitted"
 
 
+def confirm_install_commit(container: str, install_id: str) -> None:
+    """Release the verified container's update workers without recreating it."""
+    if not re.fullmatch(r"[0-9a-f]{32}", install_id):
+        raise InstallError("Invalid installer commit identity.")
+    try:
+        run(["docker", "exec", container, "/bin/sh", "-eu", "-c",
+             'test "$IR_INSTALL_COMMIT_ID" = "$1"\n'
+             'cd /data/runtime/state\n'
+             'umask 077\n'
+             'tmp=$(mktemp .install-commit.XXXXXXXX)\n'
+             'printf "%s" "$1" > "$tmp"\n'
+             'mv -f "$tmp" install-commit', "ir-install", install_id])
+    except InstallError as exc:
+        # Application state is committed. Never roll it back or restart a
+        # container that may already have accepted a recording.
+        raise InstallError(
+            "Upgrade committed, automatic updates deferred. Recreate the container from the "
+            "saved compose.yaml when no recordings are running to resume automatic updates."
+        ) from exc
+
+
 def candidate_generation_state(compose_file: Path, release: dict[str, Any]) -> str:
     """Read the candidate's durable generation registry without changing it."""
     try:
@@ -844,6 +934,38 @@ def prepared_stable_web(root: Path, current: dict[str, Any] | None) -> dict[str,
     return {"directory": str(bundle), "keys": keys + [key]}
 
 
+def check_live_release_trust(container: str, deployment: dict[str, Any]) -> None:
+    """Do not discard an override or elevate it to a trust root on upgrade."""
+    # Filter inside Docker. Other environment variables may contain secrets.
+    template = ('{{range .Config.Env}}{{if eq (index (split . "=") 0) "IR_RELEASE_TRUSTED_KEYS_JSON"}}'
+                '{{println (json .)}}{{end}}{{end}}')
+    raw = run(["docker", "inspect", "--format", template, container]).stdout.strip()
+    if not raw:
+        return
+    try:
+        entry = json.loads(raw)
+        if not isinstance(entry, str) or not entry.startswith("IR_RELEASE_TRUSTED_KEYS_JSON="):
+            raise ValueError
+        value = entry.partition("=")[2].strip()
+        if not value:
+            return
+        keys = json.loads(value)
+        if not isinstance(keys, list) or not 1 <= len(keys) <= 16:
+            raise ValueError
+    except ValueError:
+        raise InstallError("Cannot verify the running Host's release trust settings. No image was changed.") from None
+    known = [{"key_id": OFFICIAL_RELEASE_KEY_ID, "public_key_base64": OFFICIAL_RELEASE_PUBLIC_KEY}]
+    for group in (deployment.get("release_trusted_keys"), (deployment.get("dev_updates") or {}).get("keys"),
+                  (deployment.get("stable_web") or {}).get("keys")):
+        if isinstance(group, list):
+            known.extend(group)
+    if any(key not in known for key in keys):
+        raise InstallError(
+            "Live release trust differs from installation metadata. Verify the overridden public keys "
+            "and record them in deployment.json release_trusted_keys before retrying. No image was changed."
+        )
+
+
 def live_rollback_image(root: Path, current: dict[str, Any] | None, pending: dict[str, Any] | None = None,
                         expected_id: str | None = None) -> str | None:
     """Capture the exact running image before a build can move its tag."""
@@ -864,6 +986,7 @@ def live_rollback_image(root: Path, current: dict[str, Any] | None, pending: dic
     if (isinstance(saved, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", saved)
             and (image_id == saved and configured in (current.get("image"), saved)
                  or image_id == candidate_id and configured in (pending.get("image"), candidate_id))):
+        check_live_release_trust(ids[0], pending if image_id == candidate_id else current)
         if run(["docker", "image", "inspect", "--format", "{{.Id}}", saved]).stdout.strip() != saved:
             raise InstallError("The saved rollback image is missing; preserve the pending deployment.")
         if expected_id and expected_id != saved:
@@ -871,6 +994,7 @@ def live_rollback_image(root: Path, current: dict[str, Any] | None, pending: dic
         return saved
     if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) or configured != current.get("image"):
         raise InstallError("Live container image differs from deployment metadata; no image was changed.")
+    check_live_release_trust(ids[0], current)
     tagged_id = run(["docker", "image", "inspect", "--format", "{{.Id}}", configured]).stdout.strip()
     if expected_id:
         if image_id != expected_id:
@@ -1685,6 +1809,7 @@ def install(args: argparse.Namespace) -> None:
         archive = requested_recordings
 
     prior_deployment = pending or current
+    auto_update_preference = application_update_preference(prior_deployment)
     selected_bind, selected_https_port = network_settings(args, prior_deployment, install_dir)
     selected_peer_ice = peer_ice_settings(args, prior_deployment)
     selected_network = identity_network_settings(args, prior_deployment)
@@ -1836,6 +1961,7 @@ def install(args: argparse.Namespace) -> None:
             bundle_upgrade_from = previous_image_bundle_identity(current)
     candidate = {
         "schema_version": 1,
+        "application_auto_update": auto_update_preference,
         "repository": REPOSITORY,
         "release": release_data,
         "recordings_dir": str(archive),
@@ -1864,6 +1990,11 @@ def install(args: argparse.Namespace) -> None:
         if (not development and channel == "stable" and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
                 and tuple(map(int, version.split("."))) >= (0, 2, 1)):
             candidate["upgrade_bundled_local"] = True
+            if (source_dir / "internal/runtimehost/bootstrap/install_commit.go").is_file():
+                # The one-use transition environment remains in the running
+                # container after compose.pending.yaml is promoted. A fresh
+                # receipt per attempt prevents an earlier success unlocking it.
+                candidate["install_commit_id"] = os.urandom(16).hex()
     if volume:
         candidate["recordings_volume"] = volume
     if dev_updates:
@@ -1948,13 +2079,18 @@ def install(args: argparse.Namespace) -> None:
     # identity. The one-shot legacy transition hint is no longer needed for
     # subsequent restarts or Compose recreations.
     candidate.pop("bundle_upgrade_from", None)
+    install_id = candidate.pop("install_commit_id", None)
     if candidate.pop("upgrade_bundled_local", None):
         # The old trust stays in the rollback Compose until commit. Never
         # promote a development inbox key to a stable update authority.
-        candidate.pop("release_trusted_keys", None)
+        if "release_trusted_keys" in candidate:
+            retained = remove_development_trust(candidate["release_trusted_keys"])
+            if retained:
+                candidate["release_trusted_keys"] = retained
+            else:
+                candidate.pop("release_trusted_keys")
         if stable_web:
-            candidate["stable_web"]["keys"] = [key for key in stable_web["keys"]
-                                               if not key["key_id"].startswith("dev-")]
+            candidate["stable_web"]["keys"] = remove_development_trust(stable_web["keys"])
     write_compose(candidate_compose, candidate)
     os.replace(candidate_compose, old_compose)
     candidate.pop("compose_started", None)
@@ -1969,6 +2105,8 @@ def install(args: argparse.Namespace) -> None:
     except FileNotFoundError:
         pass
 
+    if install_id:
+        confirm_install_commit(ids[0], install_id)
     print_install_result(install_dir, candidate)
 
 
@@ -2018,7 +2156,16 @@ def print_install_result(install_dir: Path, metadata: dict[str, Any]) -> None:
     print(f"  {compose} stop")
     print(f"  {compose} start")
     print(f"  {compose} restart")
-    print("Future signed application updates are disabled until an authentic public release trust root is configured.")
+    stable_web = metadata.get("stable_web")
+    dev = metadata.get("dev_updates")
+    keys = stable_web["keys"] if stable_web else dev["keys"] if dev else metadata.get("release_trusted_keys")
+    _, automatic_updates = stable_update_trust(metadata, keys)
+    if automatic_updates and metadata.get("application_auto_update", True):
+        print("Signed stable application updates default to automatic. Set IR_APPLICATION_AUTO_UPDATE=0 to opt out.")
+    elif automatic_updates:
+        print("Automatic stable application updates are disabled by the installer preference.")
+    else:
+        print("Automatic stable application updates are unavailable for this deployment.")
 
 
 def discover_host_address() -> str:

@@ -124,7 +124,21 @@ Witness 운영자는 [Witness 상태를 별도로 백업하고 검증해야 합�
 
 ## Release trust와 Plugin Registry
 
-Installer는 선택한 공식 Git tag에서 Docker image를 build합니다. Application image를 pull하지 않고 private signing material을 복사하지 않습니다. 생성된 Compose 파일의 `IR_RELEASE_TRUSTED_KEYS_JSON`은 비어 있으므로 bundled application은 사용할 수 있지만, 진짜 Ed25519 public trust root를 추가하기 전에는 signed remote application-generation update가 비활성화됩니다. 공개 키는 프로젝트의 신뢰할 수 있는 release/deployment 절차를 통해 받으세요. GitHub Actions private key를 host에 복사하거나 trust root를 임의로 만들지 마세요.
+공식 설치기는 선택한 태그에서 이미지를 빌드합니다. 공식 숫자 버전의 stable 설치에는 `IR_RELEASE_TRUSTED_KEYS_JSON`에 고정된 Ed25519 공개 키를 설정합니다. 개인 서명 키는 필요 없습니다. 사용자 키 목록이 가득 찼거나 공식 키 ID와 값이 충돌하면 자동 활성화를 기본으로 끕니다. 검증되지 않은 업데이트에서 신뢰 키를 가져오지 마세요.
+
+자동 업데이트를 지원하는 Runtime Host를 처음 도입할 때는 **녹화가 없는 시간에 위 설치기로 이미지를 한 번 교체**하세요. 이전 Host의 웹 업데이트로 PID 1을 바꿀 수 없습니다. 이미지 전환 중에는 설치기가 해당 설치의 완료 확인 파일을 기록할 때까지 백그라운드 변경을 보류합니다. 확정 후 확인 파일 기록이 실패한 경우 검증된 이미지와 데이터를 유지하고 설치기의 복구 안내를 따르세요.
+
+설정 완료 후 약 15분마다 더 높은 stable 버전을 찾고 서명·크기·해시·호환성을 확인한 뒤 세대를 교체합니다. 사용자가 직접 준비한 업데이트가 우선합니다. 설치기 실행 시 `IR_APPLICATION_AUTO_UPDATE=0`으로 자동 업데이트를 끄거나 `1`로 다시 켜면 선택이 유지됩니다. 직접 관리하는 Compose에서는 `IR_APPLICATION_AUTO_UPDATE_INTERVAL_SECONDS`로 원격 조회 간격을 60~86400초로 설정할 수 있습니다. 로컬 서명 파일은 명시적으로 켜야 하며 개발 채널은 자동 적용하지 않습니다. `deployment.json`에 고정된 이미지 버전과 실행 중인 애플리케이션 버전은 다를 수 있습니다. **시스템 → 업데이트**(`/system/updates`)에서 마지막 확인과 적용 시각을 확인하세요. 롤백한 버전은 더 높은 버전이 나오거나 관리자가 명시적으로 적용하기 전까지 다시 자동 적용하지 않습니다.
+
+새 버전이 기본이 된 뒤에도 진행 중인 녹화는 각각 [연속성을 검증](ACTIVE_RECORDING_ENGINE_HANDOVER.md)합니다. 조건이 맞지 않으면 기존 세대에서 계속 녹화합니다. 애플리케이션 자동 업데이트 설정은 플러그인의 별도 Registry 확인 주기에 영향을 주지 않습니다.
+
+| 대상 | 녹화 중 동작 |
+| --- | --- |
+| HLS | 이미 받은 세그먼트를 기록합니다. 소스 실행 파일까지 바뀌면 같은 방송인지, 마지막 저장 바이트가 일치하는지, 다음 세그먼트가 이어지는지 확인합니다. |
+| SOOP Grid 등 연속 입력 | 각 트랙의 저장 단위가 끝나면 새 엔진이 읽기를 이어갑니다. 입력 연결을 연 기존 프로세스는 해당 연결이 끝날 때까지 유지하고 새 연결에는 새 플러그인을 씁니다. |
+| 기본 로컬 저장소와 공식 NFS | 신뢰 정보·프로토콜·인스턴스·설정이 같고 같은 원본을 읽을 수 있을 때만 새 실행 파일로 옮깁니다. 저장 경로 변경은 자동 적용하지 않습니다. |
+| 웹 | 열려 있는 탭은 현재 화면과 입력을 유지하고 진행 상황을 다시 구독합니다. 새 UI는 새 탭이나 다음 페이지 로드에 적용됩니다. |
+| Runtime Host와 컨테이너 | 녹화가 없는 점검 시간에 설치기로 교체합니다. |
 
 공식 Plugin Registry catalog는 application update trust와 별도로 설정되어 기본 plugin discovery/update behavior를 유지합니다. Plugin artifact와 desired state는 `/data` 아래에 저장됩니다. Plugin lifecycle update와 Docker image rebuild/replacement는 별개의 동작입니다.
 

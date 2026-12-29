@@ -109,7 +109,7 @@ describe('adapter discovery controls', () => {
     await renderPlugins()
     expect(await screen.findByRole('region', { name: 'Source Plugin' })).toHaveTextContent('Sample Source')
     expect(screen.getByRole('region', { name: 'Storage Provider' })).toHaveTextContent('Sample Storage')
-    expect(screen.getByText(/기본 저장소는 바뀌지 않습니다/)).toBeInTheDocument()
+    expect(screen.getByText(/기본 저장소 설정은 유지됩니다/)).toBeInTheDocument()
     const storageSection = screen.getByRole('region', { name: 'Storage Provider' })
     fireEvent.click(within(storageSection).getByRole('button', { name: '설치' }))
     await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => url === '/api/runtime/plugins/storage-sample/install' && init?.method === 'POST')).toBe(true))
@@ -138,8 +138,8 @@ describe('adapter discovery controls', () => {
 
     expect(await screen.findByText('설치된 플러그인은 Registry의 stable 버전에 맞춰 자동 확인·업데이트됩니다.')).toBeInTheDocument()
     expect(screen.getByText(/마지막 자동 확인:/)).toBeInTheDocument()
-    expect(screen.getByText('새 실행 파일만 설치됨 · 저장소 설정이 필요합니다. 기존 저장소는 유지됩니다.')).toBeInTheDocument()
-    expect(screen.getByText('설정됨 · 새 저장소 버전은 명시적으로 활성화하기 전까지 사용되지 않습니다.')).toBeInTheDocument()
+    expect(screen.getByText('실행 파일이 설치되었습니다. 새 저장소 인스턴스를 만들려면 설정을 확인하세요.')).toBeInTheDocument()
+    expect(screen.getByText('저장소 설정이 저장되어 있습니다. 기본 저장소 변경은 저장소 페이지에서 관리합니다.')).toBeInTheDocument()
     expect(screen.getByText('현재 활성 저장소 버전입니다.')).toBeInTheDocument()
   })
 

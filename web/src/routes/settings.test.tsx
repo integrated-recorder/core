@@ -223,6 +223,42 @@ describe('runtime update settings UI', () => {
     expect(screen.queryByText(/super-secret|private-path/)).not.toBeInTheDocument()
   })
 
+  it.each([
+    ['idle', '대기 중'],
+    ['checking', '릴리스 확인 중'],
+    ['updating', '업데이트 적용 중'],
+    ['deferred', '다른 Runtime 작업이 끝나면 다시 확인합니다.'],
+    ['failed', '자동 업데이트를 완료하지 못했습니다. 현재 버전은 계속 사용할 수 있습니다.'],
+    ['held', '수동 롤백 후에는 더 새로운 stable 릴리스가 나올 때까지 자동 적용을 보류합니다.'],
+  ] as const)('shows automatic update status %s without starting an action', async (state, label) => {
+    vi.mocked(runtimeUpdateAPI.status).mockResolvedValue({
+      ...structuredClone(updateStatus),
+      automatic_update: { enabled: true, state, last_checked_at: '2026-09-29T12:00:00Z', last_success_at: '2026-09-28T12:00:00Z', last_failure_code: 'private-backend-code' },
+    })
+    renderSettings('updates')
+    expect(await screen.findByRole('heading', { name: '자동 업데이트' })).toBeInTheDocument()
+    expect(screen.getByText(/연속성을 확인할 수 없으면 기존 버전으로 계속 녹화/)).toBeInTheDocument()
+    expect(screen.getByText(label)).toBeInTheDocument()
+    expect(screen.getByText(/마지막 확인:/)).toBeInTheDocument()
+    expect(screen.getByText(/마지막 적용:/)).toBeInTheDocument()
+    expect(screen.queryByText(/private-backend-code/)).not.toBeInTheDocument()
+    expect(runtimeUpdateAPI.check).not.toHaveBeenCalled()
+    expect(runtimeUpdateAPI.stage).not.toHaveBeenCalled()
+    expect(runtimeUpdateAPI.activate).not.toHaveBeenCalled()
+  })
+
+  it('shows disabled automatic updates and tolerates older hosts without the field', async () => {
+    const view = renderSettings('updates')
+    expect(await screen.findByRole('heading', { name: '애플리케이션 업데이트' })).toBeInTheDocument()
+    await waitFor(() => expect(runtimeUpdateAPI.status).toHaveBeenCalled())
+    expect(screen.queryByRole('heading', { name: '자동 업데이트' })).not.toBeInTheDocument()
+    view.unmount()
+    vi.mocked(runtimeUpdateAPI.status).mockResolvedValue({ ...structuredClone(updateStatus), automatic_update: { enabled: false, state: 'idle' } })
+    renderSettings('updates')
+    expect(await screen.findByText('자동 업데이트가 비활성화되어 있습니다.')).toBeInTheDocument()
+    expect(screen.queryByText('대기 중')).not.toBeInTheDocument()
+  })
+
   it('loads release state, runs update actions and refreshes the displayed status', async () => {
     const { container } = renderSettings('updates')
     expect(await screen.findByRole('heading', { name: '애플리케이션 업데이트' })).toBeInTheDocument()

@@ -35,9 +35,11 @@ executables are validated and imported into content-addressed immutable
 artifacts and immutable adapter-set snapshots. Control and Recorder Engine
 receive only the private `bin` directory assigned to their application
 generation. Changing an operator source directory does not mutate a running
-generation: Host reconciliation activates a new generation, while existing
-Recordings remain pinned to their original Engine and adapter set. The
-monolithic development command may use its supplied adapter directory directly.
+generation. Host reconciliation activates a new generation. A Recording
+using an operator binary that changed keeps its original Engine. Other
+Recordings are evaluated independently under the
+[active recording handover policy](ACTIVE_RECORDING_ENGINE_HANDOVER.md).
+The monolithic development command may use its supplied adapter directory directly.
 
 A discovered filename starts with `integrated-recorder-adapter-`. The
 candidate must be a regular file with at least one executable permission bit.

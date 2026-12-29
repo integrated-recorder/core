@@ -93,6 +93,7 @@ type Config struct {
 	// or reinterpreting the immutable generation record.
 	BundleUpgradeFrom            buildinfo.Info
 	UpgradeBundledLocal          bool
+	InstallCommitID              string
 	StorageLocalBinary           string
 	BundledHLSBinary             string
 	ListenAddr                   string
@@ -121,7 +122,9 @@ type Config struct {
 	// PluginAutoUpdateInterval is an internal scheduling seam. Normal
 	// installations use the bounded production default; runtime process tests
 	// may inject a short interval without changing production policy.
-	PluginAutoUpdateInterval time.Duration
+	PluginAutoUpdateInterval      time.Duration
+	ApplicationAutoUpdate         bool
+	ApplicationAutoUpdateInterval time.Duration
 	// ReleaseBundleDir optionally selects a local signed package as the update
 	// source. This supports offline administration and deterministic host tests;
 	// it is still verified against TrustedReleaseKeys before installation.
@@ -138,6 +141,7 @@ func DefaultConfig() Config {
 		ListenAddr: defaultListenAddr, HTTPPublicPort: defaultHTTPPublicPort, HTTPSListenAddr: defaultHTTPSListenAddr, HTTPSPublicPort: defaultHTTPSPublicPort, AdapterDirs: defaultAdapterDirs, PluginRegistryURL: defaultPluginRegistryURL,
 		EngineReadyWait: defaultEngineWait, ControlReadyWait: defaultControlWait, ShutdownTimeout: defaultCloseWait,
 		PluginAutoUpdateInterval: defaultPluginAutoUpdateInterval,
+		ApplicationAutoUpdate:    true, ApplicationAutoUpdateInterval: defaultPluginAutoUpdateInterval,
 	}
 }
 
@@ -197,6 +201,25 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	c.ForceSecureCookies = getenv("COOKIE_SECURE") == "1"
 	c.DevelopmentUpdates = getenv("IR_DEVELOPMENT_UPDATES") == "1"
 	c.ReleaseBundleDir = strings.TrimSpace(getenv("IR_RELEASE_BUNDLE_DIR"))
+	// Never auto-consume a development inbox or an operator's local staging
+	// directory by default. Offline signed feeds require explicit opt-in.
+	switch strings.TrimSpace(getenv("IR_APPLICATION_AUTO_UPDATE")) {
+	case "":
+		c.ApplicationAutoUpdate = c.ReleaseBundleDir == "" && !c.DevelopmentUpdates
+	case "0":
+		c.ApplicationAutoUpdate = false
+	case "1":
+		c.ApplicationAutoUpdate = !c.DevelopmentUpdates
+	default:
+		return Config{}, errors.New("IR_APPLICATION_AUTO_UPDATE must be 0 or 1")
+	}
+	if value := strings.TrimSpace(getenv("IR_APPLICATION_AUTO_UPDATE_INTERVAL_SECONDS")); value != "" {
+		seconds, err := strconv.Atoi(value)
+		if err != nil || seconds < 1 || seconds > 86400 || (c.ReleaseBundleDir == "" && seconds < 60) {
+			return Config{}, errors.New("invalid automatic application update interval")
+		}
+		c.ApplicationAutoUpdateInterval = time.Duration(seconds) * time.Second
+	}
 	fromVersion := strings.TrimSpace(getenv("IR_IMAGE_BUNDLE_UPGRADE_FROM_VERSION"))
 	fromCommit := strings.ToLower(strings.TrimSpace(getenv("IR_IMAGE_BUNDLE_UPGRADE_FROM_COMMIT")))
 	if fromVersion != "" || fromCommit != "" {
@@ -242,6 +265,7 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	c.TrustedReleaseKeys = trustedKeys
+	c.InstallCommitID = getenv("IR_INSTALL_COMMIT_ID")
 	if err := c.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -249,6 +273,9 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 }
 
 func (c Config) Validate() error {
+	if c.InstallCommitID != "" && (!c.UpgradeBundledLocal || !installCommitIDPattern.MatchString(c.InstallCommitID)) {
+		return errors.New("invalid installer transition identity")
+	}
 	if strings.TrimSpace(c.DataDir) == "" || !filepath.IsAbs(c.DataDir) || filepath.Clean(c.DataDir) != c.DataDir || strings.ContainsRune(c.DataDir, 0) {
 		return errors.New("DATA_DIR must be an absolute clean path")
 	}
@@ -461,6 +488,9 @@ func Run(ctx context.Context, config Config) error {
 		}
 		registrySnapshot = registry.Snapshot()
 	}
+	// A Docker restart preserves the initial container environment. Never
+	// replay a completed image migration over a later signed application.
+	config.consumeInstallReceipt()
 	selected, err := selectRuntimeRelease(registrySnapshot, build, config.BundleDir, filepath.Join(config.DataDir, "runtime"), config.TrustedReleaseKeys, config.BundleUpgradeFrom)
 	if err != nil {
 		return err
@@ -479,13 +509,7 @@ func Run(ctx context.Context, config Config) error {
 	// Development keys may authenticate the predecessor during migration,
 	// but never participate in subsequent stable update checks.
 	if config.UpgradeBundledLocal {
-		stableKeys := make(map[string]ed25519.PublicKey)
-		for id, key := range config.TrustedReleaseKeys {
-			if !strings.HasPrefix(id, "dev-") {
-				stableKeys[id] = key
-			}
-		}
-		config.TrustedReleaseKeys = stableKeys
+		config.dropDevelopmentTrust()
 	}
 	// A development inbox changes application binaries only. On cold restart
 	// reuse the verified generation's inherited pins, just as for an image
@@ -510,7 +534,14 @@ func Run(ctx context.Context, config Config) error {
 		}
 		return fmt.Errorf("Runtime Host storage provider catalog is unavailable: %w", err)
 	}
-	localStorageSet, err := ensureBundledLocalStorage(ctx, storageCatalog, config.StorageLocalBinary, filepath.Join(config.DataDir, "recordings"))
+	localBinary := config.StorageLocalBinary
+	if !config.UpgradeBundledLocal {
+		localBinary, err = pinnedBundledLocal(storageCatalog, registrySnapshot.Generations[registrySnapshot.ActiveGenerationID], localBinary, build.Version)
+		if err != nil {
+			return errors.New("pinned bundled storage provider unavailable")
+		}
+	}
+	localStorageSet, err := ensureBundledLocalStorage(ctx, storageCatalog, localBinary, filepath.Join(config.DataDir, "recordings"))
 	if err != nil {
 		return fmt.Errorf("initialize bundled storage.local provider: %w", err)
 	}
@@ -537,6 +568,11 @@ func Run(ctx context.Context, config Config) error {
 	if err != nil {
 		return errors.New("Runtime Host adapter source configuration is invalid")
 	}
+	pinned := registrySnapshot.Generations[registrySnapshot.ActiveGenerationID]
+	adapterSources[0].Path, err = pinnedBundledHLS(adapterCatalog, pinned, adapterSources[0].Path)
+	if err != nil {
+		return errors.New("pinned bundled adapter unavailable")
+	}
 	adapterSet, activeGeneration, activeExists, err := reconcileStartupAdapterSetClassified(ctx, adapterCatalog, registrySnapshot, adapterSources)
 	if err != nil {
 		return err
@@ -544,7 +580,17 @@ func Run(ctx context.Context, config Config) error {
 	// A Host crash during an application activation leaves a durable journal.
 	// First complete recovery using the journal's active tuple; a changed source
 	// set is picked up by the normal periodic reconciliation after readiness.
-	if registrySnapshot.ActivationPending() && activeExists && adapterSet.ID != activeGeneration.AdapterSetID {
+	intent, intentErr := readAutomaticIntent(config.DataDir)
+	if intentErr == nil && activeExists && !registrySnapshot.ActivationPending() {
+		adjusted, holdErr := intent.applySourceHolds(ctx, adapterCatalog, activeGeneration.AdapterSetID, adapterSet, "")
+		if holdErr != nil {
+			intentErr = holdErr
+		} else {
+			adapterSet = adjusted
+		}
+	}
+	if (registrySnapshot.ActivationPending() || intentErr != nil || (adapterSet.ID == intent.HeldAdapterSet && len(intent.HeldSources) == 0)) &&
+		activeExists && activeGeneration.AdapterSetID != "" && adapterSet.ID != activeGeneration.AdapterSetID {
 		adapterSet, err = adapterCatalog.Load(activeGeneration.AdapterSetID)
 		if err != nil {
 			return errors.New("active Runtime Host adapter set is unavailable")
@@ -568,7 +614,7 @@ func Run(ctx context.Context, config Config) error {
 	if err != nil {
 		return err
 	}
-	if (selected.preserveActivePins || registrySnapshot.ActivationPending()) && activeExists {
+	if (selected.preserveActivePins || registrySnapshot.ActivationPending() || intentErr != nil || storageSetID == intent.HeldStorageSet) && activeExists {
 		if activeGeneration.StorageProviderSetID != "" {
 			storageSetID = activeGeneration.StorageProviderSetID
 		}
@@ -882,13 +928,11 @@ func Run(ctx context.Context, config Config) error {
 			cancel()
 		}
 	}()
-	adapterReconcileDone := startPeriodicAdapterReconciliation(leaseCtx, installState, updates, 3*time.Second)
-	pluginUpdateDone := startPeriodicPluginAutoUpdateReconciliation(leaseCtx, installState, updates, config.PluginAutoUpdateInterval, jitterPluginAutoUpdateInterval)
+	updateWorkersDone := updates.startUpdateWorkers(leaseCtx)
 	serveErr := sup.ServeWithHostHandlerAndMiddleware(ctx, listener, "/api", httpsHandler, httpsManager.WrapHTTP)
 	stopLeaseReconciliation()
 	<-leaseDone
-	<-adapterReconcileDone
-	<-pluginUpdateDone
+	<-updateWorkersDone
 	supervisorClosed = true
 	return serveErr
 }
@@ -1344,6 +1388,7 @@ func runtimeGeneration(id string, build buildinfo.Info) generation.Generation {
 type startupStorageCatalog interface {
 	LoadSet(string) (storagecatalog.Set, error)
 	LoadStorageInstance(string) (storagecatalog.StorageInstance, error)
+	UpdateStorageInstanceSet(string, string) error
 }
 
 // resolveStartupStoragePin selects the current immutable set for an active
@@ -1384,6 +1429,25 @@ func resolveStartupStoragePin(catalog startupStorageCatalog, state generation.Sn
 		if (activeSet.Artifact.ID == "nfs" || activeSet.Artifact.ID == "local") && activeSet.ID != desiredSet.ID &&
 			!sameStorageConfiguration(activeSet, desiredSet) {
 			return activeSet.ID, instance.ID, nil
+		}
+		// A crash after FinalizeActivation but before publishBundledStorage
+		// can leave a named instance pointing at the previous executable.
+		// Repair only when startup re-imported the exact active local bytes
+		// and neither authority nor the physical configuration changed.
+		if !state.ActivationPending() && activeSet.Artifact.ID == "local" &&
+			newerStableVersion(activeSet.Artifact.Version, desiredSet.Artifact.Version) &&
+			liveStorageSetsCompatible(desiredSet, activeSet) {
+			local, err := catalog.LoadSet(localSetID)
+			if err != nil {
+				return "", "", err
+			}
+			if local.Artifact.Digest == activeSet.Artifact.Digest && local.Artifact.ID == "local" &&
+				local.EffectiveAttestation() == activeSet.EffectiveAttestation() {
+				if err := catalog.UpdateStorageInstanceSet(instance.ID, activeSet.ID); err != nil {
+					return "", "", err
+				}
+				return activeSet.ID, instance.ID, nil
+			}
 		}
 		return desiredSet.ID, instance.ID, nil
 	}

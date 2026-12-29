@@ -31,6 +31,10 @@ const failureKeys: Record<string, TranslationKey> = {
   verification_failed: 'runtime.failure.verification_failed', candidate_not_ready: 'runtime.failure.candidate_not_ready', release_incompatible: 'runtime.failure.release_incompatible', stage_failed: 'runtime.failure.stage_failed',
   activation_failed: 'runtime.failure.activation_failed', rollback_unavailable: 'runtime.failure.rollback_unavailable', rollback_failed: 'runtime.failure.rollback_failed', internal_error: 'runtime.failure.internal_error',
 }
+const automaticStateKeys: Record<NonNullable<RuntimeUpdateStatus['automatic_update']>['state'], TranslationKey> = {
+  idle: 'runtime.auto.idle', checking: 'runtime.auto.checking', updating: 'runtime.auto.updating',
+  deferred: 'runtime.auto.deferred', failed: 'runtime.auto.failed', held: 'runtime.auto.held',
+}
 
 export function RuntimeUpdates() {
   const { t } = useI18n()
@@ -70,6 +74,7 @@ export function RuntimeUpdates() {
       <CardHeader><CardTitle className="flex items-center gap-2"><Sparkles className="h-4 w-4 text-primary" />{t('runtime.title')}</CardTitle></CardHeader>
       <CardContent>
         {status.isLoading ? <LoadingState /> : status.error || !value ? <ErrorState message={status.error ? errorMessage(status.error) : t('runtime.statusUnavailable')} retry={() => void status.refetch()} /> : <div className="space-y-5">
+          {value.automatic_update && <AutomaticUpdateStatus status={value.automatic_update} />}
           <div className="grid gap-4 lg:grid-cols-3">
             <ReleaseCard title={t('runtime.availableVersion')} release={value.available_release} showCommit={developmentMode} empty={value.verification_state === 'verified' ? t('runtime.noAvailableRelease') : t('runtime.noReleaseChecked')} />
             <ReleaseCard title={t('runtime.stagedVersion')} release={value.staged_release} showCommit={developmentMode} empty={t('runtime.noCandidate')} />
@@ -96,10 +101,10 @@ export function RuntimeUpdates() {
           </div>
           {pending && <p role="status" className="text-xs text-muted-foreground">{t('runtime.pending')}</p>}
           <p className="text-xs leading-5 text-muted-foreground">{t('runtime.continuity')}</p>
-          <p className="text-xs leading-5 text-muted-foreground">{t('runtime.hostUpdateHelp')}</p>
           <details className="border-t border-border pt-3">
             <summary className="cursor-pointer text-xs font-medium">{t('runtime.technicalDetails')}</summary>
             <div className="mt-3 space-y-4">
+              <p className="text-xs leading-5 text-muted-foreground">{t('runtime.hostUpdateHelp')}</p>
               <div className="grid gap-3 sm:grid-cols-2"><IdentityCard title={t('runtime.currentApplication')} identity={value.application} /><IdentityCard title={t('runtime.host')} identity={value.host} /></div>
               <section><h3 className="text-xs font-semibold">{t('runtime.runningGenerations')}</h3><p className="mt-1 text-xs text-muted-foreground">{t('runtime.runningGenerationsHelp')}</p><div className="mt-2"><GenerationList active={value.active_generations ?? []} draining={value.draining_generations ?? []} activeControl={value.active_control} defaultEngine={value.default_engine} /></div></section>
               {value.handover_diagnostic && <HandoverDiagnostic diagnostic={value.handover_diagnostic} />}
@@ -109,6 +114,21 @@ export function RuntimeUpdates() {
       </CardContent>
     </Card>
   </div>
+}
+
+function AutomaticUpdateStatus({ status }: { status: NonNullable<RuntimeUpdateStatus['automatic_update']> }) {
+  const { t } = useI18n()
+  const stateKey = automaticStateKeys[status.state]
+  return <section className="rounded-md border border-border bg-muted/20 p-3 text-xs leading-5">
+    <h3 className="font-semibold">{t('runtime.auto.title')}</h3>
+    <p className="text-muted-foreground">{t(status.enabled ? 'runtime.auto.enabled' : 'runtime.auto.disabled')}</p>
+    {status.enabled && stateKey && <p className={status.state === 'failed' ? 'text-destructive' : 'text-muted-foreground'}>{t(stateKey)}</p>}
+    {status.enabled && <p className="text-muted-foreground">{t('runtime.auto.continuity')}</p>}
+    <div className="flex flex-wrap gap-x-4 text-muted-foreground">
+      {status.last_checked_at && <span>{t('runtime.auto.lastChecked', { date: formatDateTime(status.last_checked_at) })}</span>}
+      {status.last_success_at && <span>{t('runtime.auto.lastSuccess', { date: formatDateTime(status.last_success_at) })}</span>}
+    </div>
+  </section>
 }
 
 const knownDiagnosticPhases = new Set(['prepare_target', 'handover'])

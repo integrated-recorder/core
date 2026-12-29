@@ -124,11 +124,17 @@ func (b *ObjectStoreArchiveBackend) CreateRecording(recording *domain.Recording)
 	if recording.Tracks == nil {
 		recording.Tracks = map[string]*domain.Track{}
 	}
-	if err := b.putJSON(context.Background(), key, recording, maxRecordingJSONBytes); err != nil {
+	data, err := marshalRecordingRoot(recording)
+	if err != nil || len(data)+1 > maxRecordingJSONBytes {
+		b.telemetry.recordError()
+		return errors.New("invalid or oversized recording metadata")
+	}
+	data = append(data, '\n')
+	if err := b.putBytes(context.Background(), key, data, maxRecordingJSONBytes); err != nil {
 		b.telemetry.recordError()
 		return err
 	}
-	b.telemetry.recordWrite(uint64(marshalSize(recording)), time.Since(started))
+	b.telemetry.recordWrite(uint64(len(data)), time.Since(started))
 	return nil
 }
 
@@ -384,7 +390,7 @@ func (b *ObjectStoreArchiveBackend) SaveRecording(recording *domain.Recording) e
 		b.telemetry.recordError()
 		return err
 	}
-	data, err := json.MarshalIndent(recording, "", "  ")
+	data, err := marshalRecordingRoot(recording)
 	if err != nil || len(data)+1 > maxRecordingJSONBytes {
 		b.telemetry.recordError()
 		return errors.New("recording metadata exceeds size limit")
@@ -414,11 +420,6 @@ func validateArchiveRecording(recording *domain.Recording) error {
 		return errors.New("invalid recording metadata timeline")
 	}
 	return nil
-}
-
-func marshalSize(value any) int {
-	data, _ := json.Marshal(value)
-	return len(data)
 }
 
 func (b *ObjectStoreArchiveBackend) LoadAll() ([]*domain.Recording, error) {
@@ -623,7 +624,7 @@ func (b *ObjectStoreArchiveBackend) loadRecordingWithTimelineValidation(ctx cont
 		return nil, err
 	}
 	var recording domain.Recording
-	if err := json.Unmarshal(data, &recording); err != nil || recording.ID != id {
+	if err := unmarshalRecordingRoot(data, &recording); err != nil || recording.ID != id {
 		return nil, errors.New("recording metadata is invalid")
 	}
 	if err := validateRecordingFormat(recording.FormatVersion); err != nil {
@@ -1207,15 +1208,6 @@ func (b *ObjectStoreArchiveBackend) readObject(ctx context.Context, key string, 
 		}
 	}
 	return data, opened, nil
-}
-
-func (b *ObjectStoreArchiveBackend) putJSON(ctx context.Context, key string, value any, limit int64) error {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil || int64(len(data))+1 > limit {
-		return errors.New("archive document exceeds size limit")
-	}
-	data = append(data, '\n')
-	return b.putBytes(ctx, key, data, limit)
 }
 
 func (b *ObjectStoreArchiveBackend) deletionMarkerKey(id string) string {

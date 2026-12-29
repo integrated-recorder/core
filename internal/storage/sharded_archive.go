@@ -575,7 +575,7 @@ func (b *ObjectStoreArchiveBackend) SaveRecordingContext(ctx context.Context, re
 	if err := validateArchiveRecording(recording); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(recording, "", "  ")
+	data, err := marshalRecordingRoot(recording)
 	if err != nil || len(data)+1 > maxRecordingJSONBytes {
 		return errors.New("recording metadata exceeds size limit")
 	}

@@ -110,6 +110,11 @@ order.
   intact. The historical `Segment` API name and `segment_count` fields
   remain for compatibility. Counts for a continuous recording describe
   archive units.
+- On disk, a segment recording retains its `sharded_archive` summary.
+  A stream recording uses the separate mandatory `stream_archive` summary
+  in the same sharded v2 layout. Readers that require `sharded_archive`
+  reject the stream root before recovery can rewrite it as HLS. Leave these
+  roots in place on rollback. A compatible reader is required to use them.
 - Each stream starts at byte offset zero and sequence one per track.
   Subsequent offsets are the sum of committed original payload sizes.
   A unit binds its identity, track, byte position, length and digest. The

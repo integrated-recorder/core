@@ -32,7 +32,7 @@ vers3=y
 vers4=n
 udp=n
 CONFIG
-sudo apt-get install -y --no-install-recommends nfs-kernel-server nfs-common
+sudo apt-get install -y --no-install-recommends nfs-kernel-server nfs-common ffmpeg python3-cryptography
 root=$(mktemp -d /tmp/ir-nfs-adoption.XXXXXXXX)
 exported="$root/export"
 client="$root/client"
@@ -64,10 +64,14 @@ if [[ ${GITHUB_EVENT_NAME:-} != workflow_dispatch || $GITHUB_REF != refs/tags/v0
     --build-arg RELEASE_CHANNEL=stable \
     --tag "ir-nfs-adoption:${GITHUB_SHA}" . >/dev/null
 fi
+env -u IR_INSTALL_GITHUB_API_TOKEN npm --prefix web run build
 IR_DOCKER_ARCHIVE_FIXTURE_BINARY="$root/archive-fixture.test" \
   IR_NFS_ADOPTION_ROOT="$root" IR_NFS_ADOPTION_EXPORT="$exported" \
   IR_NFS_ADOPTION_CLIENT="$client" python3 scripts/test_nfs_adoption.py -v | tee "$root/adoption.log"
 grep -Fxq 'Official NFSv3 adoption, restart, reverse adoption and VOD PASS' "$root/adoption.log"
+grep -Fq 'Live NFSv3 PASS provider=local ' "$root/adoption.log"
+grep -Fq 'Live NFSv3 PASS provider=nfs ' "$root/adoption.log"
+grep -Fxq "NFSv3 live updates, cold restart and authenticated readback PASS $GITHUB_SHA" "$root/adoption.log"
 if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && $GITHUB_REF == refs/tags/v0.2.7 ]]; then
   grep -Fq "Official v0.2.6 to published v0.2.7 installer PASS $GITHUB_SHA sha256:" "$root/adoption.log"
 fi

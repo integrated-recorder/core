@@ -330,10 +330,12 @@ class Adoption(unittest.TestCase):
                         "IR_UPGRADE_BUNDLED_LOCAL=1",
                     ])
 
-                def start():
+                def start(feed=None):
                     command = ["run", "-d", "--name", container, "--network", "host",
                                "--mount", f"type=volume,src={state_volume},dst=/data",
                                "--mount", f"type=volume,src={nfs_volume},dst=/data/recordings,volume-nocopy"]
+                    if feed:
+                        command.extend(["--mount", f"type=bind,src={feed},dst=/test-feed,readonly"])
                     for item in env:
                         command.extend(["-e", item])
                     command.append(image)
@@ -465,6 +467,37 @@ class Adoption(unittest.TestCase):
                     browser(port, viewer, exported, "play", rid)
                 print("Archive files verified before and after new writes:", len(after_write), flush=True)
                 print("Official NFSv3 adoption, restart, reverse adoption and VOD PASS", flush=True)
+
+                # Wiring the disposable trust root requires a cold start. Neither
+                # of the following live transitions restarts the container.
+                import ci_live_nfs as live
+                stop()
+                live.prepare(root)
+                feed = root / "live-feed"
+                env.extend([
+                    "IR_RELEASE_BUNDLE_DIR=/test-feed/current",
+                    "IR_RELEASE_TRUSTED_KEYS_JSON=" + (feed / "0.2.8/release-trust.json").read_text().strip(),
+                    "IR_APPLICATION_AUTO_UPDATE=1", "IR_APPLICATION_AUTO_UPDATE_INTERVAL_SECONDS=2",
+                ])
+                start(feed)
+                host_identity = live.identity(container)
+                local_media = live.exercise(root, container, port, owner, network, "local", "0.2.8")
+                api(port, owner, path + "/adopt", "POST", {
+                    "expected_set_id": target["desired_set_id"], "confirm_same_archive": True,
+                })
+                nfs_media = live.exercise(root, container, port, owner, network, "nfs", "0.2.9")
+                require(live.identity(container) == host_identity, "Docker restarted between updates")
+                updated = live.pins(container)
+                committed = hashes(archive)
+                require(all(committed.get(key) == digest for key, digest in original_hashes.items()),
+                        "live update modified pre-existing archive objects")
+                stop()
+                start(feed)
+                require(live.pins(container) == updated, "restart changed final application or plugin pins")
+                for media in (local_media, nfs_media):
+                    live.verify(port, owner, *media)
+                require(hashes(archive) == committed, "restart changed recorded bytes")
+                print("NFSv3 live updates, cold restart and authenticated readback PASS", sha, flush=True)
             finally:
                 fixtures.docker(["rm", "-f", container], check=False)
                 compose = app / "compose.yaml"

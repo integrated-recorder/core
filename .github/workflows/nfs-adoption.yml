@@ -30,7 +30,7 @@ jobs:
         with:
           node-version: 22
       - run: npm --prefix web ci
-      - name: Exercise the official NFS provider on a disposable kernel export
+      - name: Verify adoption and live signed updates on a disposable Docker NFSv3 export
         env:
           IR_RUNNER_KIND: ${{ runner.environment }}
           IR_INSTALL_GITHUB_API_TOKEN: ${{ github.token }}

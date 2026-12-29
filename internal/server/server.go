@@ -329,6 +329,7 @@ func NewWithOptions(manager recordingManager, adapters *adapterhost.Host, config
 	s.registerAuthRoutes()
 	s.mux.HandleFunc("POST /api/setup/storage-test", s.setupStorageTest)
 	static, _ := fs.Sub(staticFiles, "static")
+	s.mux.HandleFunc("GET /static/ui/asset-index.json", uiAssetIndex)
 	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(static))))
 	s.mux.HandleFunc("POST /api/recordings", s.create)
 	s.mux.HandleFunc("GET /api/resolve-workflows/{id}", s.workflowGet)

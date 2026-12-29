@@ -16,12 +16,24 @@ from unittest import mock
 import install
 import test_storage_provider_linux_acceptance as fixtures
 from ci_signed_nfs import SHA023, SHA024, SHA025, SHA026, upgrade_pair
+from ci_live_nfs import no_gaps
 
 
 BASELINE = "fe54ae6d25c1c1b117930a0cc86965cb75a8d3ee"
 
 
 class SignedUpgradePair(unittest.TestCase):
+    def test_missing_gap_history_is_not_a_clean_handover(self):
+        clean = {"format_version": 2, "gap_history_status": "available",
+                 "statistics": {"gap_count": 0, "gap_segment_count": 0}}
+        self.assertTrue(no_gaps(clean))
+        for patch in ({"gap_history_status": "unavailable"}, {"gap_history_status": None},
+                      {"gap_history_truncated": True}, {"gaps": [{}]}, {"gap_history": [{}]},
+                      {"sharded_archive": {"gap_count": 1}},
+                      {"statistics": {"gap_count": 1, "gap_segment_count": 1}}):
+            with self.subTest(patch=patch):
+                self.assertFalse(no_gaps({**clean, **patch}))
+
     def test_release_and_rehearsal_pairs(self):
         candidate = "a" * 40
         self.assertEqual(upgrade_pair("refs/tags/v0.2.7", candidate),

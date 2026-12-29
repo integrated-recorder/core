@@ -32,7 +32,7 @@ udp=n
 grace-time=10
 lease-time=10
 CONFIG
-sudo apt-get install -y --no-install-recommends nfs-kernel-server nfs-common python3-cryptography
+sudo apt-get install -y --no-install-recommends nfs-kernel-server nfs-common python3-cryptography ffmpeg
 
 root=$(mktemp -d /tmp/ir-archive-nfs.XXXXXXXX)
 exported="$root/export"

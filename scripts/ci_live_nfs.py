@@ -1,8 +1,8 @@
 """Live update acceptance inside the isolated Docker/NFSv3 adoption test.
 
-The actual candidate image runs as PID 1. Two higher version numbers are
-local signed fixtures built from the same checkout, never tags or releases.
-Only the Host is allowed to discover, verify, stage and activate these bundles.
+Exercise the previous Host's Chrome update and the candidate Host's automated
+updates. The adoption job uses a per-run key for the candidate and two future
+version fixtures. Only the separate signed-upgrade job uses official assets.
 """
 import base64
 import hashlib
@@ -17,6 +17,9 @@ import time
 import urllib.request
 
 import test_storage_provider_linux_acceptance as fixtures
+
+
+MEDIA_SECONDS = 180
 
 
 def require(condition, message):
@@ -47,8 +50,8 @@ def prepare(root):
     public = key.public_key().public_bytes(enc.Encoding.Raw, enc.PublicFormat.Raw)
     subprocess.run(["go", "build", "-buildvcs=false", "-trimpath", "-o", str(build / "pack"),
                     "./cmd/release-pack"], check=True, env=env)
-    for version in ("0.2.8", "0.2.9"):
-        print("Building test-only signed successor", version, sha, flush=True)
+    for version in ("0.2.7", "0.2.8", "0.2.9"):
+        print("Building test-only signed fixture", version, sha, flush=True)
         package = inbox / version
         flags = "-s -w" + "".join(f" -X github.com/integrated-recorder/core/internal/buildinfo.{name}={value}"
                                 for name, value in (("version", version), ("commit", sha),
@@ -67,8 +70,12 @@ def prepare(root):
         package.chmod(0o755)
         for path in package.iterdir():
             path.chmod(0o644)
+    make_segments(build, env)
+
+
+def make_segments(build, env):
     subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
-                    "testsrc2=size=160x90:rate=10", "-t", "120", "-c:v", "libx264", "-preset", "ultrafast",
+                    "testsrc2=size=160x90:rate=10", "-t", str(MEDIA_SECONDS), "-c:v", "libx264", "-preset", "ultrafast",
                     "-g", "10", "-sc_threshold", "0", "-bf", "0", "-f", "hls", "-hls_time", "1",
                     "-start_number", "1", "-hls_list_size", "0", "part.m3u8"], cwd=build, env=env, check=True)
 
@@ -151,7 +158,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def verify(port, session, ids, segments, raw):
     base = f"http://127.0.0.1:{port}/api/recordings/"
-    hls, native = ids
+    hls = ids[0]
     opener = urllib.request.build_opener(NoRedirect())
 
     def read(url, limit):
@@ -167,10 +174,23 @@ def verify(port, session, ids, segments, raw):
     for path, payload in zip(paths, segments):
         require(path.startswith(prefix) and ".." not in path, "unexpected VOD resource")
         require(read(f"http://127.0.0.1:{port}" + path, len(payload)) == payload, "segment bytes or order changed")
-    require(read(base + native + "/original", len(raw)) == raw, "continuous input bytes changed")
+    if len(ids) == 2:
+        require(read(base + ids[1] + "/original", len(raw)) == raw, "continuous input bytes changed")
 
 
-def exercise(root, container, port, session, network, provider, version):
+def no_gaps(detail):
+    # A failed sharded history lookup can omit both arrays. Never treat an
+    # absent history as proof when the server cannot read it.
+    stats = detail["statistics"]
+    if detail["format_version"] == 2 and detail.get("gap_history_status") != "available":
+        return False
+    return (not detail.get("gaps") and not detail.get("gap_history")
+            and not detail.get("gap_history_truncated")
+            and stats["gap_count"] == stats["gap_segment_count"] == 0
+            and (detail.get("sharded_archive") or {}).get("gap_count", 0) == 0)
+
+
+def exercise(root, container, port, session, network, provider, version, *, web_activate=None):
     """Return the exact reference media for verification again after cold restart."""
     api = fixtures.installed_api
     link = json.loads(fixtures.docker(["network", "inspect", network]).stdout)[0]
@@ -179,18 +199,24 @@ def exercise(root, container, port, session, network, provider, version):
     host = identity(container)
     before = pins(container)
     previous = api(port, session, "/api/runtime/update")
-    require(previous["automatic_update"]["enabled"] and previous["default_engine"]["id"] == before[0],
-            "automatic update worker unavailable")
+    require(previous["default_engine"]["id"] == before[0], "unexpected default engine")
+    automatic = web_activate is None
+    if automatic:
+        require(previous["automatic_update"]["enabled"], "automatic update worker unavailable")
+    else:
+        require(previous["host"]["version"] == "0.2.6" and version == "0.2.7", "unexpected web upgrade")
     require(api(port, session, "/api/runtime/storage/provider")["primary"]["provider_id"] == provider,
             "unexpected archive provider")
     feed = root / "live-feed"
-    digest = hashlib.sha256((feed / version / "adapter-runtime-linux-amd64").read_bytes()).hexdigest()
-    print("Starting simultaneous HLS + bytes on", provider, "Host", previous["host"]["version"],
-          "app", previous["application"]["version"], "target fixture", version, flush=True)
+    if automatic:
+        digest = hashlib.sha256((feed / version / "adapter-runtime-linux-amd64").read_bytes()).hexdigest()
+    mode = "automatic" if automatic else "web"
+    print("Starting live", mode, "update on", provider, "Host", previous["host"]["version"],
+          "app", previous["application"]["version"], "target", version, flush=True)
     with http.server.ThreadingHTTPServer((gateway, 0), Broadcast) as stream:
         stream.media = {f"/part{i}.ts": (root / "live-build" / f"part{i}.ts").read_bytes()
-                        for i in range(1, 121)}
-        require(len(set(stream.media.values())) == 120, "non-distinct input segments")
+                        for i in range(1, MEDIA_SECONDS + 1)}
+        require(len(set(stream.media.values())) == MEDIA_SECONDS, "non-distinct input segments")
         stream.opens = stream.end = 0
         stream.finish, stream.sent = threading.Event(), threading.Event()
         stream.raw = bytearray()
@@ -208,75 +234,84 @@ def exercise(root, container, port, session, network, provider, version):
 
         def live(rid):
             data = api(port, session, "/api/recordings/" + rid)
-            require(data["id"] == rid and data["state"] == "recording" and not data.get("gaps")
-                    and not data.get("gap_history"), "recording stopped or reported a gap")
+            require(data["id"] == rid and data["state"] == "recording" and no_gaps(data),
+                    "recording stopped, gap detected or history unavailable")
             return data["segment_count"]
 
         try:
-            ids = start("live.m3u8", "hls"), start("raw", "stream")
-            while live(ids[0]) < 4 or live(ids[1]) < 1:
+            ids = [start("live.m3u8", "hls")]
+            if automatic:
+                ids.append(start("raw", "stream"))
+            while live(ids[0]) < 4 or (automatic and live(ids[1]) < 1):
                 require(time.monotonic() - stream.started < 30, "media not committed before update")
                 time.sleep(.25)
             initial = [writer(container, rid) for rid in ids]
             require(all(w[0] == before[0] for w in initial), "unexpected initial owner")
-            # The test cannot call check, stage or activate. Only make the offline
-            # signed bundle visible, keeping its parent bind-mounted read-only.
-            if (feed / "current").exists():
-                (feed / "current").rename(feed / "previous")
             started = time.monotonic()
-            (feed / version).rename(feed / "current")
+            if automatic:
+                # No update API calls. Only expose the next signed bundle.
+                if (feed / "current").exists():
+                    (feed / "current").rename(feed / "previous")
+                (feed / version).rename(feed / "current")
+            else:
+                web_activate()
+            deadline = started + (60 if automatic else 120)
             while True:
                 counts = [live(rid) for rid in ids]
                 state = api(port, session, "/api/runtime/update")
-                auto = state["automatic_update"]
-                if (state["application"]["version"] == version and auto.get("last_success_at")
+                auto = state.get("automatic_update", {})
+                if (state["application"]["version"] == version and (not automatic or auto.get("last_success_at"))
                         and state["default_engine"]["id"] != before[0]):
                     target = state["default_engine"]["id"]
                     if all(writer(container, rid) == (target, old[1] + 1) for rid, old in zip(ids, initial)):
                         break
-                require(time.monotonic() - started < 60,
+                require(time.monotonic() < deadline,
                         "handover timeout: " + str((state["application"]["version"], auto.get("state"),
                                                    auto.get("last_failure_code"),
                                                    (state.get("handover_diagnostic") or {}).get("reason_code"))))
                 time.sleep(.25)
             latency = time.monotonic() - started
             after = pins(container)
-            require(after[0] == target == state["active_control"]["id"] and after[1] == digest != before[1],
-                    "signed HLS adapter or application generation was not activated")
-            if provider == "local":
+            require(after[0] == target == state["active_control"]["id"], "application generation not activated")
+            if automatic:
+                require(after[1] == digest != before[1], "signed HLS adapter not activated")
+            else:
+                require(after[1:] == before[1:], "previous Host replaced a pinned plugin")
+            if automatic and provider == "local":
                 require(after[2] == digest != before[2], "local provider did not switch to signed bytes")
             else:
-                require(after[2] == before[2], "official NFS provider unexpectedly replaced")
+                require(after[2] == before[2], "unchanged storage provider unexpectedly replaced")
             require(state["host"] == previous["host"] and
                     all(state[r]["version"] == version and state[r]["commit"] == os.environ["GITHUB_SHA"]
                         for r in ("active_control", "default_engine", "application")), "unexpected runtime builds")
             # Require multiple new commits on the receiving engine before EOF.
-            while live(ids[0]) < counts[0] + 2 or live(ids[1]) < counts[1] + 2:
-                require(time.monotonic() - started < 85, "no forward progress on receiving engine")
+            while any(live(rid) < count + 2 for rid, count in zip(ids, counts)):
+                require(time.monotonic() < deadline + 20, "no forward progress on receiving engine")
                 time.sleep(.25)
             stream.end = 6 + int(time.monotonic() - stream.started)
             require(stream.end <= len(stream.media), "fixture exhausted")
             stream.finish.set()
-            require(stream.sent.wait(5) and stream.opens == 1, "upstream byte connection was not preserved")
+            if automatic:
+                require(stream.sent.wait(5) and stream.opens == 1, "upstream byte connection was not preserved")
             for rid in ids:
                 for _ in range(160):
                     detail = api(port, session, "/api/recordings/" + rid)
                     if detail["state"] == "completed":
-                        require(not detail.get("gaps") and not detail.get("gap_history"), "gap at EOF")
+                        require(no_gaps(detail), "gap at EOF or history unavailable")
                         break
                     require(detail["state"] == "recording", "unexpected terminal state")
                     time.sleep(.25)
                 else:
                     raise AssertionError("recording did not complete at EOF")
             segments = list(stream.media.values())[:stream.end]
-            require(stream.opens == 1 and identity(container) == host, "input or Host restarted")
+            require(stream.opens == int(automatic) and identity(container) == host, "input or Host restarted")
             require(api(port, session, "/api/runtime/storage/provider")["primary"]["provider_id"] == provider,
                     "primary storage provider changed")
             fixtures.assert_authenticated_session(port, session)
             verify(port, session, ids, segments, stream.raw)
-            print(f"Live NFSv3 PASS provider={provider} same_pid={host[0]} owners=2 epoch_delta=1 "
+            print(f"Live NFSv3 PASS provider={provider} mode={mode} same_pid={host[0]} owners={len(ids)} epoch_delta=1 "
                   f"segments={stream.end} raw_bytes={len(stream.raw)} connections={stream.opens} "
-                  f"discovery_to_ownership_seconds={latency:.3f} gaps=0 byte_exact=yes", flush=True)
+                  f"update_to_ownership_seconds={latency:.3f} gaps=0 byte_exact=yes", flush=True)
             return ids, segments, stream.raw
         finally:
             stream.finish.set()

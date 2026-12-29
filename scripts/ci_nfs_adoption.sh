@@ -46,7 +46,7 @@ cleanup() {
 trap cleanup EXIT
 sudo chmod 0755 "$root"
 sudo install -d -m 0755 "$exported" "$client"
-sudo install -d -m 0755 -o 10001 -g 10001 "$exported/archive" "$exported/unrelated"
+sudo install -d -m 0755 -o 10001 -g 10001 "$exported/archive" "$exported/unrelated" "$exported/web"
 sudo systemctl start nfs-server
 # The unprivileged provider uses a TCP source port above 1024. This export
 # remains restricted to the loopback-only server and client.
@@ -69,8 +69,9 @@ IR_DOCKER_ARCHIVE_FIXTURE_BINARY="$root/archive-fixture.test" \
   IR_NFS_ADOPTION_ROOT="$root" IR_NFS_ADOPTION_EXPORT="$exported" \
   IR_NFS_ADOPTION_CLIENT="$client" python3 scripts/test_nfs_adoption.py -v | tee "$root/adoption.log"
 grep -Fxq 'Official NFSv3 adoption, restart, reverse adoption and VOD PASS' "$root/adoption.log"
-grep -Fq 'Live NFSv3 PASS provider=local ' "$root/adoption.log"
-grep -Fq 'Live NFSv3 PASS provider=nfs ' "$root/adoption.log"
+grep -Fq 'Live NFSv3 PASS provider=local mode=web ' "$root/adoption.log"
+grep -Fq 'Live NFSv3 PASS provider=local mode=automatic ' "$root/adoption.log"
+grep -Fq 'Live NFSv3 PASS provider=nfs mode=automatic ' "$root/adoption.log"
 grep -Fxq "NFSv3 live updates, cold restart and authenticated readback PASS $GITHUB_SHA" "$root/adoption.log"
 if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && $GITHUB_REF == refs/tags/v0.2.7 ]]; then
   grep -Fq "Official v0.2.6 to published v0.2.7 installer PASS $GITHUB_SHA sha256:" "$root/adoption.log"

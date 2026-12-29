@@ -474,6 +474,22 @@ class Adoption(unittest.TestCase):
                 stop()
                 live.prepare(root)
                 feed = root / "live-feed"
+                # Rehearse the signed Chrome gate on the actual preceding Host.
+                # Keep this extra installation separate from both the legacy
+                # archive and the primary candidate's durable state.
+                from ci_signed_nfs import exercise_web_upgrade
+                web_volume = project + "-web-nfs3"
+                fixtures.docker(["volume", "create", "--driver", "local", "--opt", "type=nfs",
+                    "--opt", "o=addr=127.0.0.1,vers=3,proto=tcp,mountproto=tcp,hard,nosuid,nodev,noexec",
+                    "--opt", f"device=:{exported}/web", web_volume])
+                try:
+                    bundle = feed / "0.2.7"
+                    exercise_web_upgrade(web_volume, inspect["Image"], bundle,
+                                         (bundle / "release-trust.json").read_text().strip(),
+                                         "0.2.6", prior_sha, "0.2.7", sha, root, network)
+                finally:
+                    fixtures.docker(["volume", "rm", web_volume])
+
                 env.extend([
                     "IR_RELEASE_BUNDLE_DIR=/test-feed/current",
                     "IR_RELEASE_TRUSTED_KEYS_JSON=" + (feed / "0.2.8/release-trust.json").read_text().strip(),

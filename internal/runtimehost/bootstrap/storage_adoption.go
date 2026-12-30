@@ -17,7 +17,12 @@ func adoptionPair(from, to storagecatalog.Set) bool {
 	local := func(s storagecatalog.Set) bool {
 		return s.Artifact.ID == "local" && s.EffectiveAttestation() == plugintrust.NewBundled()
 	}
-	return local(from) && to.OfficialNFS() || from.OfficialNFS() && local(to)
+	// Different protocol versions may expose the same archive at different
+	// paths. This only admits the pair to the two live archive proofs below.
+	if from.OfficialNFS() {
+		return local(to) || (from.ID != to.ID && to.OfficialNFS())
+	}
+	return local(from) && to.OfficialNFS()
 }
 
 // AdoptStorageInstance switches only between two views of the same archive.
@@ -45,7 +50,7 @@ func (c *updateController) AdoptStorageInstance(ctx context.Context, id string, 
 	if err != nil {
 		return empty, err
 	}
-	if target.ID != request.ExpectedSetID {
+	if storageSetReference(instance.ID, target) != request.ExpectedSetID {
 		return empty, httpapi.NewControllerError("storage_operation_conflict")
 	}
 	if active.StorageProviderSetID == target.ID && active.StorageInstanceID == instance.ID {

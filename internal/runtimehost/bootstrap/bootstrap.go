@@ -1427,7 +1427,8 @@ func resolveStartupStoragePin(catalog startupStorageCatalog, state generation.Sn
 		// configuration, including after a reverse handoff. A restart must
 		// never stand in for the explicit archive switch checks.
 		if (activeSet.Artifact.ID == "nfs" || activeSet.Artifact.ID == "local") && activeSet.ID != desiredSet.ID &&
-			!sameStorageConfiguration(activeSet, desiredSet) {
+			(!sameStorageConfiguration(activeSet, desiredSet) ||
+				(activeSet.Artifact.ID == "nfs" && !liveStorageSetsCompatible(activeSet, desiredSet))) {
 			return activeSet.ID, instance.ID, nil
 		}
 		// A crash after FinalizeActivation but before publishBundledStorage

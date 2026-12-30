@@ -270,17 +270,10 @@ func StartSet(ctx context.Context, catalogRoot, setID string) (*Runtime, error) 
 		}
 		provider.objects.capacityRoot = bytes.Clone(set.Config.Values["root"])
 	} else if err == nil && set.OfficialNFS() {
-		// Keep the optional FSSTAT query outside the active writer. Send only
-		// the connection coordinates, through stdin, to this pinned binary.
-		values := make(map[string]json.RawMessage, 3)
-		for _, key := range []string{"server", "export", "directory"} {
-			if v, ok := set.Config.Values[key]; ok {
-				values[key] = v
-			}
-		}
-		if raw, e := json.Marshal(storageproto.Config{Values: values}); e == nil {
-			provider.objects.capacityBinary = binary
-			provider.objects.capacityRoot = raw
+		// Revalidate the immutable executable before each independent probe.
+		// Never borrow a new installation's binary or another set's secrets.
+		provider.objects.nfsCapacityBinary = func() (string, error) {
+			return catalog.ArtifactPath(artifact.Digest)
 		}
 	}
 	return provider, err
@@ -357,16 +350,34 @@ func (r *Runtime) Close() error {
 	return nil
 }
 
-// Capacity runs independently of the writer request gate. Never pass secrets,
-// path arguments or the Host environment to a telemetry subprocess.
+// Capacity runs independently of the writer request gate. Only the pinned
+// official NFS executable can receive its own credentials over private stdin.
 func (s *objectStore) Capacity(ctx context.Context) (storageproto.Capacity, error) {
 	var stats storageproto.Capacity
-	if s.capacityBinary == "" || len(s.capacityRoot) == 0 {
+	binary, input := s.capacityBinary, s.capacityRoot
+	if s.nfsCapacityBinary != nil {
+		var err error
+		binary, err = s.nfsCapacityBinary()
+		if err != nil || binary != s.runtime.binary {
+			return stats, storageproto.ErrProtocol
+		}
+		input, err = s.runtime.nfsCapacityInput()
+		if err != nil {
+			return stats, storageproto.ErrProtocol
+		}
+		defer clear(input)
+		probe, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(s.runtime.lifetime, cancel)
+		defer stop()
+		ctx = probe
+	}
+	if binary == "" || len(input) == 0 {
 		return stats, storageproto.ErrUnsupported
 	}
-	cmd := exec.CommandContext(ctx, s.capacityBinary, "--capacity")
+	cmd := exec.CommandContext(ctx, binary, "--capacity")
 	cmd.Env = []string{}
-	cmd.Stdin = bytes.NewReader(s.capacityRoot)
+	cmd.Stdin = bytes.NewReader(input)
 	out, err := cmd.Output()
 	if err != nil || len(out) > storageproto.MaxControlFrameBytes || json.Unmarshal(out, &stats) != nil {
 		return stats, storageproto.ErrProtocol
@@ -374,10 +385,31 @@ func (s *objectStore) Capacity(ctx context.Context) (storageproto.Capacity, erro
 	return stats, nil
 }
 
+// Keep one long-lived copy in Runtime.config, which is cleared by Close.
+// The lock covers serialization only. No network or file I/O under the lock.
+func (r *Runtime) nfsCapacityInput() ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, storageproto.ErrProtocol
+	}
+	config := storageproto.Config{Values: make(map[string]json.RawMessage, 7)}
+	for _, key := range []string{"server", "export", "directory", "version", "security", "username", "kdc"} {
+		if v, ok := r.config.Values[key]; ok {
+			config.Values[key] = v
+		}
+	}
+	if password := r.config.Secrets["password"]; password != "" {
+		config.Secrets = map[string]string{"password": password}
+	}
+	return json.Marshal(config)
+}
+
 type objectStore struct {
-	capacityBinary string
-	capacityRoot   json.RawMessage
-	runtime        *Runtime
+	nfsCapacityBinary func() (string, error)
+	capacityBinary    string
+	capacityRoot      json.RawMessage
+	runtime           *Runtime
 
 	listLimitMu sync.RWMutex
 	listLimit   int

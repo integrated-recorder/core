@@ -209,7 +209,7 @@ export type StorageProviderSummary = {
 }
 export type StorageProviderStatus = { primary: StoragePrimaryProvider; providers: StorageProviderSummary[] }
 export type StorageProviderConfig = { values: Record<string, unknown>; configured_secrets: string[] }
-export type StorageProviderConfigBody = { values: Record<string, unknown>; secrets: Record<string, string> }
+export type StorageProviderConfigBody = { values: Record<string, unknown>; secrets: Record<string, string>; clear_secrets?: string[] }
 export type StorageInstanceSummary = { id: string; display_name: string; provider_id: string; provider_name: string; desired_set_id: string; active: boolean; adoption_available?: boolean; health: 'ready' | 'unknown' | 'unavailable' }
 export type StorageInstanceCreateBody = { display_name: string; provider_id: string; values: Record<string, unknown>; secrets: Record<string, string> }
 export type SystemInfo = { version: string; commit: string; go_version: string; goos: string; goarch: string; started_at: string; uptime_seconds: number; export_available: boolean }

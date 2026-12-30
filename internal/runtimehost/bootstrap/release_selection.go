@@ -199,6 +199,9 @@ func supportsImagePatch(prior, target buildinfo.Info) bool {
 		return false
 	}
 	switch target.Version {
+	case "0.2.8":
+		return prior.ReleaseChannel == "stable" && prior.Version == "0.2.7" &&
+			prior.Commit == "f52dd25ad6506f47c45e22ec6f1a0eba94e3a266"
 	case "0.2.7":
 		// The first Host with application auto-update has a separate,
 		// rehearsed image transition from the signed v0.2.6 application.

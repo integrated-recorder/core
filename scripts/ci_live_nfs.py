@@ -50,7 +50,7 @@ def prepare(root):
     public = key.public_key().public_bytes(enc.Encoding.Raw, enc.PublicFormat.Raw)
     subprocess.run(["go", "build", "-buildvcs=false", "-trimpath", "-o", str(build / "pack"),
                     "./cmd/release-pack"], check=True, env=env)
-    for version in ("0.2.7", "0.2.8", "0.2.9"):
+    for version in ("0.2.8", "0.2.9", "0.2.10"):
         print("Building test-only signed fixture", version, sha, flush=True)
         package = inbox / version
         flags = "-s -w" + "".join(f" -X github.com/integrated-recorder/core/internal/buildinfo.{name}={value}"
@@ -148,7 +148,43 @@ def pins(container):
     adapters = stored(container, "adapters/sets/" + active["adapter_set_id"] + "/adapter-set.json")
     hls = next(x for x in adapters["entries"] if x["adapter_id"] == "hls")
     storage = stored(container, "storage-providers/sets/" + active["storage_provider_set_id"] + "/manifest.json")
-    return snapshot["active_generation_id"], hls["artifact_sha256"], storage["artifact"]["digest"]
+    return (snapshot["active_generation_id"], hls["artifact_sha256"], storage["artifact"]["digest"],
+            active["storage_provider_set_id"], active.get("storage_instance_id", ""))
+
+
+def installed_adapter_digest(container, version, commit):
+    # Match install.ReleaseDirectoryID and inspect the Host-verified release.
+    require(re.fullmatch(r"[0-9a-f]{40}", commit), "invalid release commit")
+    release_id = hashlib.sha256((version + "\0" + commit.lower()).encode()).hexdigest()
+    directory = "/data/runtime/releases/release-" + release_id
+    manifest = stored(container, "releases/release-" + release_id + "/release.json")
+    require(manifest["release_version"] == version and manifest["commit"].lower() == commit.lower()
+            and manifest["channel"] == "stable", "unexpected installed release")
+    artifacts = [a for a in manifest["artifacts"] if a["role"] == "adapter-runtime"]
+    require(len(artifacts) == 1, "ambiguous signed adapter role")
+    artifact = artifacts[0]
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+", artifact["filename"]) and ".." not in artifact["filename"]
+            and re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"]) and artifact["size"] > 0,
+            "invalid signed adapter identity")
+    path = directory + "/" + artifact["filename"]
+    actual = fixtures.docker(["exec", container, "sha256sum", path]).stdout.split()[0]
+    size = int(fixtures.docker(["exec", container, "stat", "-c", "%s", path]).stdout.strip())
+    require(actual == artifact["sha256"] and size == artifact["size"], "installed adapter bytes differ")
+    return actual
+
+
+def verify_plugin_pins(before, after, provider, signed_digest):
+    # v0.2.6 keeps the original pins. From v0.2.7 both bundled roles
+    # advance to the same signed bytes. An external provider stays pinned.
+    if signed_digest is None:
+        require(after[1:] == before[1:], "legacy Host replaced a pinned plugin")
+        return
+    require(after[1] == signed_digest != before[1], "signed HLS adapter not activated")
+    if provider == "local":
+        require(after[2] == signed_digest != before[2] and after[3] != before[3] and after[4] == before[4],
+                "local provider did not switch to signed bytes on the same instance")
+    else:
+        require(after[2:] == before[2:], "external storage provider unexpectedly replaced")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -190,7 +226,7 @@ def no_gaps(detail):
             and (detail.get("sharded_archive") or {}).get("gap_count", 0) == 0)
 
 
-def exercise(root, container, port, session, network, provider, version, *, web_activate=None):
+def exercise(root, container, port, session, network, provider, version, *, web_activate=None, signed_bundle=None):
     """Return the exact reference media for verification again after cold restart."""
     api = fixtures.installed_api
     link = json.loads(fixtures.docker(["network", "inspect", network]).stdout)[0]
@@ -204,12 +240,15 @@ def exercise(root, container, port, session, network, provider, version, *, web_
     if automatic:
         require(previous["automatic_update"]["enabled"], "automatic update worker unavailable")
     else:
-        require(previous["host"]["version"] == "0.2.6" and version == "0.2.7", "unexpected web upgrade")
+        require((previous["host"]["version"], version) in (("0.2.6", "0.2.7"), ("0.2.7", "0.2.8")), "unexpected web upgrade")
     require(api(port, session, "/api/runtime/storage/provider")["primary"]["provider_id"] == provider,
             "unexpected archive provider")
     feed = root / "live-feed"
-    if automatic:
-        digest = hashlib.sha256((feed / version / "adapter-runtime-linux-amd64").read_bytes()).hexdigest()
+    bundle = feed / version if automatic else signed_bundle
+    digest = None
+    if automatic or previous["host"]["version"] == "0.2.7":
+        require(bundle is not None, "missing verified application bundle")
+        digest = hashlib.sha256((bundle / "adapter-runtime-linux-amd64").read_bytes()).hexdigest()
     mode = "automatic" if automatic else "web"
     print("Starting live", mode, "update on", provider, "Host", previous["host"]["version"],
           "app", previous["application"]["version"], "target", version, flush=True)
@@ -273,14 +312,10 @@ def exercise(root, container, port, session, network, provider, version, *, web_
             latency = time.monotonic() - started
             after = pins(container)
             require(after[0] == target == state["active_control"]["id"], "application generation not activated")
-            if automatic:
-                require(after[1] == digest != before[1], "signed HLS adapter not activated")
-            else:
-                require(after[1:] == before[1:], "previous Host replaced a pinned plugin")
-            if automatic and provider == "local":
-                require(after[2] == digest != before[2], "local provider did not switch to signed bytes")
-            else:
-                require(after[2] == before[2], "unchanged storage provider unexpectedly replaced")
+            if digest is not None:
+                require(installed_adapter_digest(container, version, os.environ["GITHUB_SHA"]) == digest,
+                        "installed adapter differs from the verified bundle")
+            verify_plugin_pins(before, after, provider, digest)
             require(state["host"] == previous["host"] and
                     all(state[r]["version"] == version and state[r]["commit"] == os.environ["GITHUB_SHA"]
                         for r in ("active_control", "default_engine", "application")), "unexpected runtime builds")

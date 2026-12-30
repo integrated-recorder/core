@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/integrated-recorder/core/internal/acquire"
 	"github.com/integrated-recorder/core/internal/adapterproto"
@@ -233,17 +234,48 @@ func (r *ManagerRouter) Get(id string) (*domain.Recording, error) {
 	return r.GetContext(context.Background(), id)
 }
 
+// readOwners is only for reads with the attachment set held stable. After
+// writer transfer the target may be active while the source still reports
+// its parked entry. A fresh, complete inventory must resolve that overlap.
+// Never choose by generation order or epoch, or retry a failed IPC call.
+// Mutations and lease reconciliation continue to reject ambiguity at once.
+func (r *ManagerRouter) readOwners(ctx context.Context, clients []attachedClient) (map[string]string, error) {
+	sample := func(ctx context.Context) (map[string]string, error) {
+		inventories, err := r.inventoriesFor(ctx, clients)
+		if err != nil {
+			return nil, err
+		}
+		return ownerMap(inventories)
+	}
+	owners, err := sample(ctx)
+	if !errors.Is(err, ErrMultipleRecordingOwners) {
+		return owners, err
+	}
+	recheck, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	for delay := 5 * time.Millisecond; ; delay = min(2*delay, 160*time.Millisecond) {
+		select {
+		case <-recheck.Done():
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		case <-time.After(delay):
+		}
+		owners, err = sample(recheck)
+		if !errors.Is(err, ErrMultipleRecordingOwners) {
+			return owners, err
+		}
+	}
+}
+
 // liveReadOwner resolves a live recording during a handoff. Older Engines
 // do not always include an owner hint in a lifecycle snapshot.
 func (r *ManagerRouter) liveReadOwner(ctx context.Context, clients []attachedClient, id string) (string, error) {
 	if len(clients) < 2 {
 		return "", nil
 	}
-	inventories, err := r.inventoriesFor(ctx, clients)
-	if err != nil {
-		return "", err
-	}
-	owners, err := ownerMap(inventories)
+	owners, err := r.readOwners(ctx, clients)
 	if err != nil {
 		return "", err
 	}
@@ -302,18 +334,7 @@ func (r *ManagerRouter) GetContext(ctx context.Context, id string) (*domain.Reco
 	r.mutation.RLock()
 	defer r.mutation.RUnlock()
 	clients, activeID := r.clientsAndActive()
-	inventories := make([]GenerationInventory, 0, len(clients))
-	for _, attached := range clients {
-		inventory, err := attached.client.Inventory(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("engine inventory is required to identify the recording owner: %w", err)
-		}
-		if inventory.GenerationID != attached.generationID {
-			return nil, errors.New("engine inventory generation identity mismatch")
-		}
-		inventories = append(inventories, inventory)
-	}
-	owners, err := ownerMap(inventories)
+	owners, err := r.readOwners(ctx, clients)
 	if err != nil {
 		return nil, err
 	}
@@ -430,18 +451,7 @@ func (r *ManagerRouter) LivePlaybackSnapshot(ctx context.Context, id string) (ac
 	r.mutation.RLock()
 	defer r.mutation.RUnlock()
 	clients, activeID := r.clientsAndActive()
-	inventories := make([]GenerationInventory, 0, len(clients))
-	for _, attached := range clients {
-		inventory, err := attached.client.Inventory(ctx)
-		if err != nil {
-			return acquire.LivePlaybackView{}, fmt.Errorf("engine inventory is required to identify the live recording owner: %w", err)
-		}
-		if inventory.GenerationID != attached.generationID {
-			return acquire.LivePlaybackView{}, errors.New("engine inventory generation identity mismatch")
-		}
-		inventories = append(inventories, inventory)
-	}
-	owners, err := ownerMap(inventories)
+	owners, err := r.readOwners(ctx, clients)
 	if err != nil {
 		return acquire.LivePlaybackView{}, err
 	}
@@ -481,20 +491,7 @@ func (r *ManagerRouter) LivePlaybackSnapshot(ctx context.Context, id string) (ac
 func (r *ManagerRouter) WaitAcquisitionFlow(ctx context.Context, id string, after uint64) (uint64, error) {
 	r.mutation.RLock()
 	clients, _ := r.clientsAndActive()
-	inventories := make([]GenerationInventory, 0, len(clients))
-	for _, attached := range clients {
-		inventory, err := attached.client.Inventory(ctx)
-		if err != nil {
-			r.mutation.RUnlock()
-			return 0, fmt.Errorf("engine inventory is required to identify the recording owner: %w", err)
-		}
-		if inventory.GenerationID != attached.generationID {
-			r.mutation.RUnlock()
-			return 0, errors.New("engine inventory generation identity mismatch")
-		}
-		inventories = append(inventories, inventory)
-	}
-	owners, err := ownerMap(inventories)
+	owners, err := r.readOwners(ctx, clients)
 	if err != nil {
 		r.mutation.RUnlock()
 		return 0, err
@@ -536,18 +533,7 @@ func (r *ManagerRouter) AcquisitionFlowSnapshot(ctx context.Context, id string, 
 	r.mutation.RLock()
 	defer r.mutation.RUnlock()
 	clients, activeID := r.clientsAndActive()
-	inventories := make([]GenerationInventory, 0, len(clients))
-	for _, attached := range clients {
-		inventory, err := attached.client.Inventory(ctx)
-		if err != nil {
-			return acquire.AcquisitionFlowSnapshot{}, fmt.Errorf("engine inventory is required to identify the recording owner: %w", err)
-		}
-		if inventory.GenerationID != attached.generationID {
-			return acquire.AcquisitionFlowSnapshot{}, errors.New("engine inventory generation identity mismatch")
-		}
-		inventories = append(inventories, inventory)
-	}
-	owners, err := ownerMap(inventories)
+	owners, err := r.readOwners(ctx, clients)
 	if err != nil {
 		return acquire.AcquisitionFlowSnapshot{}, err
 	}
@@ -610,18 +596,7 @@ func (r *ManagerRouter) ListForManagement(ctx context.Context, limit int) ([]*do
 		return nil, acquire.ErrListLimit
 	}
 	clients, activeID := r.clientsAndActive()
-	inventories := make([]GenerationInventory, 0, len(clients))
-	for _, attached := range clients {
-		inventory, err := attached.client.Inventory(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("engine inventory is required for a consistent recording list: %w", err)
-		}
-		if inventory.GenerationID != attached.generationID {
-			return nil, errors.New("engine inventory generation identity mismatch")
-		}
-		inventories = append(inventories, inventory)
-	}
-	owners, err := ownerMap(inventories)
+	owners, err := r.readOwners(ctx, clients)
 	if err != nil {
 		return nil, err
 	}
@@ -681,18 +656,7 @@ func (r *ManagerRouter) ListForManagementPage(ctx context.Context, afterID strin
 		return nil, "", acquire.ErrListLimit
 	}
 	clients, activeID := r.clientsAndActive()
-	inventories := make([]GenerationInventory, 0, len(clients))
-	for _, attached := range clients {
-		inventory, err := attached.client.Inventory(ctx)
-		if err != nil {
-			return nil, "", fmt.Errorf("engine inventory is required for a consistent recording page: %w", err)
-		}
-		if inventory.GenerationID != attached.generationID {
-			return nil, "", errors.New("engine inventory generation identity mismatch")
-		}
-		inventories = append(inventories, inventory)
-	}
-	owners, err := ownerMap(inventories)
+	owners, err := r.readOwners(ctx, clients)
 	if err != nil {
 		return nil, "", err
 	}

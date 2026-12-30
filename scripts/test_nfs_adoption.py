@@ -146,8 +146,8 @@ def verify_capture(port, viewer, rid):
     print("Viewer VOD matched the original H.264 init and 3 ordered segments", flush=True)
 
 
-def api(port, cookie, path, method="GET", body=None, expected=200):
-    origin = f"http://127.0.0.1:{port}"
+def api(port, cookie, path, method="GET", body=None, expected=200, *, tls_context=None):
+    origin = f"{'https' if tls_context else 'http'}://127.0.0.1:{port}"
     headers = {"Cookie": cookie, "Origin": origin}
     if body is not None:
         import http.cookies
@@ -156,7 +156,10 @@ def api(port, cookie, path, method="GET", body=None, expected=200):
     request = urllib.request.Request(origin + path, method=method, headers=headers,
                                      data=None if body is None else json.dumps(body).encode())
     try:
-        response = urllib.request.build_opener(NoRedirect()).open(request, timeout=180)
+        handlers = [NoRedirect()]
+        if tls_context:
+            handlers.append(urllib.request.HTTPSHandler(context=tls_context))
+        response = urllib.request.build_opener(*handlers).open(request, timeout=180)
     except urllib.error.HTTPError as error:
         response = error
     with response:
@@ -206,10 +209,10 @@ class Adoption(unittest.TestCase):
                 os.environ.get("GITHUB_REPOSITORY") == "integrated-recorder/core" and
                 os.environ.get("GITHUB_REF") in ("refs/heads/feat/v0.2-nfs-adoption", "refs/heads/feat/v0.2-m0-foundation",
                                                 "refs/heads/feat/seamless-recording-updates",
-                                                "refs/heads/main", "refs/tags/v0.2.7"),
+                                                "refs/heads/main", "refs/heads/feat/kerberos-storage", "refs/tags/v0.2.8"),
                 "requires disposable Linux acceptance workflow")
         # Both the candidate and published installer must upgrade the preceding stable Host.
-        prior, prior_sha = "v0.2.6", "97b3e92c081fc5d140f5c867a1733abc79418925"
+        prior, prior_sha = "v0.2.7", "f52dd25ad6506f47c45e22ec6f1a0eba94e3a266"
         sha = os.environ["GITHUB_SHA"]
         require(re.fullmatch(r"[0-9a-f]{40}", sha), "invalid candidate SHA")
         root = Path(os.environ["IR_NFS_ADOPTION_ROOT"])
@@ -233,7 +236,12 @@ class Adoption(unittest.TestCase):
                     "--version", prior, "--install-dir", str(app),
                     "--recordings-dir", str(initial_dir), "--disable-identity-network", "--disable-peer-ice",
                 ])
-                install.install(args)
+                # Once 0.2.8 is published, the 0.2.7 Host otherwise discovers
+                # it as soon as setup completes. Pin the baseline until we
+                # exercise the installer. The live tests below explicitly
+                # enable automatic updates against their signed local feed.
+                with mock.patch.dict(os.environ, {"IR_APPLICATION_AUTO_UPDATE": "0"}):
+                    install.install(args)
                 meta = install.load_metadata(app / "deployment.json")
                 require(meta["release"]["tag"] == prior and meta["state_volume"] == state_volume and
                         meta["release"]["commit"] == prior_sha,
@@ -267,6 +275,11 @@ class Adoption(unittest.TestCase):
                         "baseline setup storage check failed")
                 require(api(port, owner, "/api/setup/complete", "POST", {}).get("state") == "ready",
                         "baseline setup failed")
+                original = api(port, owner, "/api/runtime/update")
+                require(not original["automatic_update"]["enabled"] and
+                        all(original[role]["version"] == prior[1:] and original[role]["commit"] == prior_sha
+                            for role in ("host", "application", "active_control", "default_engine")),
+                        "baseline Host and application must remain on the pinned predecessor")
                 viewer_data = {"login": "nfs-viewer", "password": uuid.uuid4().hex}
                 api(port, owner, "/api/users", "POST", {**viewer_data, "roles": ["viewer"]}, expected=201)
                 viewer = fixtures.login_upgrade_viewer(port, viewer_data)
@@ -283,16 +296,16 @@ class Adoption(unittest.TestCase):
                 print(f"Official Core {prior} archive on Docker NFSv3 volume, hashed files", len(original_hashes), flush=True)
                 image = "ir-nfs-adoption:" + sha
                 published = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
-                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.7")
+                             os.environ["GITHUB_REF"] == "refs/tags/v0.2.8")
                 if published:
                     # After publication require real release resolution and the
                     # installer-produced image. Never fall back to a local tag.
                     fixtures.docker(["network", "disconnect", network, baseline])
                     install.install(install.cli_parser().parse_args([
-                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.7",
+                        "--install-dir", str(app), "--upgrade", "--version", "v0.2.8",
                     ]))
                     current = install.load_metadata(app / "deployment.json")
-                    require(current["release"]["tag"] == "v0.2.7" and current["release"]["commit"] == sha
+                    require(current["release"]["tag"] == "v0.2.8" and current["release"]["commit"] == sha
                             and current["release"]["manifest_identity_checked"] is True
                             and current["recordings_volume"] == nfs_volume and current["state_volume"] == state_volume
                             and not (app / "deployment.pending.json").exists()
@@ -312,7 +325,7 @@ class Adoption(unittest.TestCase):
                     require(hashes(archive) == original_hashes, "published upgrade changed archive bytes")
                     verify_capture(port, viewer, captures[0])
                     fixtures.check_upgrade_vod(self, port, viewer)
-                    print(f"Official {prior} to published v0.2.7 installer PASS", sha, image, flush=True)
+                    print(f"Official {prior} to published v0.2.8 installer PASS", sha, image, flush=True)
                 # Use loopback in this disposable VM so the direct provider
                 # can reach the same kernel server without exposing it.
                 install.run(install.compose_command(app / "compose.yaml", "stop", "archiver"))
@@ -343,7 +356,7 @@ class Adoption(unittest.TestCase):
                     wait_ready(port)
                     env[:] = [v for v in env if not v.startswith(("IR_IMAGE_BUNDLE_UPGRADE_", "IR_UPGRADE_BUNDLED_"))]
                     host = api(port, owner, "/api/runtime/update")["host"]
-                    require(host["version"] == "0.2.7" and host["commit"] == sha, "candidate identity")
+                    require(host["version"] == "0.2.8" and host["commit"] == sha, "candidate identity")
                     fixtures.docker(["exec", container, "sh", "-ec",
                         "grep ' /data/recordings ' /proc/self/mountinfo | grep ' - nfs ' | grep 'vers=3'"])
 
@@ -386,20 +399,20 @@ class Adoption(unittest.TestCase):
                 # the Host to reconcile its new bundled source before recording.
                 for _ in range(90):
                     adapters = api(port, owner, "/api/adapters")
-                    if any(d.get("id") == "hls" and d.get("version") == "0.2.7" and
+                    if any(d.get("id") == "hls" and d.get("version") == "0.2.8" and
                            {"hls", "stream", "packet_stream", "mpegts"}.issubset(d.get("media_types", []))
                            for d in (entry.get("descriptor") or {} for entry in adapters)):
                         break
                     time.sleep(1)
                 else:
-                    raise AssertionError("bundled direct source did not advance to 0.2.7")
+                    raise AssertionError("bundled direct source did not advance to 0.2.8")
                 plugins = api(port, owner, "/api/runtime/plugins/refresh", "POST", {})
                 nfs = next((p for p in plugins["plugins"] if p["id"] == "nfs"), None)
-                require(nfs and nfs["type"] == "storage" and nfs["available_version"] == "0.1.0",
-                        "official NFS 0.1.0 is not available")
+                require(nfs and nfs["type"] == "storage" and nfs["available_version"] == "0.2.1",
+                        "official NFS 0.2.1 is not available")
                 plugins = api(port, owner, "/api/runtime/plugins/nfs/install", "POST", {})
                 nfs = next(p for p in plugins["plugins"] if p["id"] == "nfs")
-                require(nfs["installed_version"] == "0.1.0" and nfs["trust"]["provenance"] == "registry" and
+                require(nfs["installed_version"] == "0.2.1" and nfs["trust"]["provenance"] == "registry" and
                         nfs["trust"]["authority"] == "official" and nfs["trust"]["publisher"] == "first_party" and
                         nfs["trust"]["reviewed"] is True,
                         "NFS provider did not install from the official registry")
@@ -483,25 +496,25 @@ class Adoption(unittest.TestCase):
                     "--opt", "o=addr=127.0.0.1,vers=3,proto=tcp,mountproto=tcp,hard,nosuid,nodev,noexec",
                     "--opt", f"device=:{exported}/web", web_volume])
                 try:
-                    bundle = feed / "0.2.7"
+                    bundle = feed / "0.2.8"
                     exercise_web_upgrade(web_volume, inspect["Image"], bundle,
                                          (bundle / "release-trust.json").read_text().strip(),
-                                         "0.2.6", prior_sha, "0.2.7", sha, root, network)
+                                         "0.2.7", prior_sha, "0.2.8", sha, root, network)
                 finally:
                     fixtures.docker(["volume", "rm", web_volume])
 
                 env.extend([
                     "IR_RELEASE_BUNDLE_DIR=/test-feed/current",
-                    "IR_RELEASE_TRUSTED_KEYS_JSON=" + (feed / "0.2.8/release-trust.json").read_text().strip(),
+                    "IR_RELEASE_TRUSTED_KEYS_JSON=" + (feed / "0.2.9/release-trust.json").read_text().strip(),
                     "IR_APPLICATION_AUTO_UPDATE=1", "IR_APPLICATION_AUTO_UPDATE_INTERVAL_SECONDS=2",
                 ])
                 start(feed)
                 host_identity = live.identity(container)
-                local_media = live.exercise(root, container, port, owner, network, "local", "0.2.8")
+                local_media = live.exercise(root, container, port, owner, network, "local", "0.2.9")
                 api(port, owner, path + "/adopt", "POST", {
                     "expected_set_id": target["desired_set_id"], "confirm_same_archive": True,
                 })
-                nfs_media = live.exercise(root, container, port, owner, network, "nfs", "0.2.9")
+                nfs_media = live.exercise(root, container, port, owner, network, "nfs", "0.2.10")
                 require(live.identity(container) == host_identity, "Docker restarted between updates")
                 updated = live.pins(container)
                 committed = hashes(archive)

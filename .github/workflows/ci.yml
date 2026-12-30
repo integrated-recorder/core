@@ -218,8 +218,8 @@ jobs:
       IR_RUN_PRODUCTION_HISTORICAL_E2E: "1"
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch the pinned v0.2.6 source for the Host transition
-        run: git fetch --no-tags --depth=1 origin 97b3e92c081fc5d140f5c867a1733abc79418925
+      - name: Fetch the pinned v0.2.6 and v0.2.7 Host baselines
+        run: git fetch --no-tags --depth=1 origin 97b3e92c081fc5d140f5c867a1733abc79418925 f52dd25ad6506f47c45e22ec6f1a0eba94e3a266
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -227,10 +227,10 @@ jobs:
       # Keep process-spawning acceptance coverage in a dedicated non-race tier.
       # The product binaries are separately built as normal executables, so an
       # outer race-instrumented test run does not race-instrument those children.
-      - name: Signed v0.2.6 Host transition and automatic application update
+      - name: Signed Host transitions and automatic application updates
         env:
           IR_REQUIRE_UPDATE_BASELINE: "1"
-        run: go test -v -count=1 -timeout=10m -run '^TestProductionAutomaticImageAdoptionE2E$' ./internal/runtimehost/bootstrap
+        run: go test -v -count=1 -timeout=20m -run '^TestProductionAutomaticImageAdoptionE2E$' ./internal/runtimehost/bootstrap
       - name: Runtime Host process acceptance
         run: >-
           go test -timeout=30m

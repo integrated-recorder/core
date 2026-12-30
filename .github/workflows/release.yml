@@ -146,8 +146,11 @@ jobs:
   nfs-adoption:
     uses: ./.github/workflows/nfs-adoption.yml
 
+  nfs-kerberos:
+    uses: ./.github/workflows/nfs-kerberos.yml
+
   publish:
-    needs: [build, signed-upgrade, nfs-adoption]
+    needs: [build, signed-upgrade, nfs-adoption, nfs-kerberos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

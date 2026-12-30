@@ -5,8 +5,8 @@
 Integrated Recorder Core는 라이브 스트림의 원본 미디어 세그먼트와 방송 메타데이터를 보존하고 브라우저 재생을 제공하는 실행 본체입니다.
 
 > [!NOTE]
-> [v0.2.7 변경 사항](docs/RELEASE_NOTES_v0.2.7.md) · [최신 정식 릴리스](https://github.com/integrated-recorder/core/releases/latest)
-> [공식 NFSv3 플러그인 설치와 전환 방법](docs/RELEASE_NOTES_v0.2.3.md)을 확인하세요. 기존 녹화 인계에는 Runtime Host v0.2.3 이상이 필요합니다.
+> [v0.2.8 변경 사항](docs/RELEASE_NOTES_v0.2.8.md) · [최신 정식 릴리스](https://github.com/integrated-recorder/core/releases/latest)
+> [NFSv3·NFSv4와 Kerberos 연결 및 인계](docs/RELEASE_NOTES_v0.2.8.md)에는 공식 NFS 0.2.1과 Runtime Host 0.2.8을 사용하세요. 기존 NFSv3 설정은 유지됩니다.
 > 치지직은 **플러그인 → Registry 새로고침 → CHZZK**에서 별도로 설치하거나 업데이트합니다.
 
 [v0.2 개발 후보와 Discovery·Witness·TURN 시험 설치](docs/v0.2.0/INSTALL.ko.md)는 별도 SHA를 명시해야 합니다.

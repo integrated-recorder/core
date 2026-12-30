@@ -204,6 +204,50 @@ func TestStorageMutationsRequireAuthenticationAndCSRF(t *testing.T) {
 	}
 }
 
+func TestStoragePasswordRequiresHostTLS(t *testing.T) {
+	const config = `"values":{},"secrets":{"password":"lab-only"}`
+	for _, tc := range []struct{ method, path, body, call string }{
+		{http.MethodPost, StorageInstancesEndpoint, `{"display_name":"Lab","provider_id":"nfs",` + config + `}`, "instance_create"},
+		{http.MethodPut, StorageInstancesPrefix + storageTestInstanceID + "/config", `{` + config + `}`, "instance_config_write"},
+		{http.MethodPut, StorageProvidersPrefix + "nfs/config", `{` + config + `}`, "config_write"},
+	} {
+		controller := &storageSecurityController{}
+		api, fixture := newStorageSecurityAPI(t, controller)
+		for _, scheme := range []string{"http", "https"} {
+			request := httptest.NewRequest(tc.method, scheme+"://host.test"+tc.path, strings.NewReader(tc.body))
+			request.AddCookie(&http.Cookie{Name: authn.SessionCookieName, Value: fixture.session.Token})
+			request.Header.Set("X-CSRF-Token", fixture.session.CSRFToken)
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("X-IR-HTTPS", "1")
+			request.Header.Set("X-Forwarded-Proto", "https")
+			response := httptest.NewRecorder()
+			api.ServeHTTP(response, request)
+			want, calls := http.StatusForbidden, 0
+			if scheme == "https" {
+				want, calls = http.StatusOK, 1
+			}
+			if response.Code != want || controller.storageCalls[tc.call] != calls || strings.Contains(response.Body.String(), "lab-only") {
+				t.Errorf("%s %s status=%d calls=%d", scheme, tc.path, response.Code, controller.storageCalls[tc.call])
+			}
+		}
+	}
+}
+
+func TestStorageSecretDeletionIsExplicit(t *testing.T) {
+	for _, invalid := range []StorageConfigRequest{
+		{ClearSecrets: []string{"password", "password"}},
+		{ClearSecrets: []string{"password"}, Secrets: map[string]string{"password": "new"}},
+		{ClearSecrets: []string{""}},
+	} {
+		if invalid.Validate() == nil {
+			t.Error("ambiguous or invalid deletion accepted")
+		}
+	}
+	if (StorageConfigRequest{ClearSecrets: []string{"password"}}).Validate() != nil {
+		t.Fatal("valid explicit removal rejected")
+	}
+}
+
 func TestStorageConfigResponseAndErrorsDoNotExposeSecretsOrEndpointDetails(t *testing.T) {
 	const (
 		secretValue = "secret-value-must-never-appear"

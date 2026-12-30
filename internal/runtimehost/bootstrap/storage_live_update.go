@@ -98,6 +98,12 @@ func (c *updateController) reconcileLiveStorageUpdateLocked(ctx context.Context)
 	if installed.Digest == from.Artifact.Digest || !newerStableVersion(installed.Version, from.Artifact.Version) {
 		return false, nil
 	}
+	if from.Artifact.ID == "nfs" {
+		authority, ok, err := c.storageCatalog.InstalledAttestation("nfs")
+		if err != nil || !ok || !canCarryNFSConfig(from, installed, authority) {
+			return false, err
+		}
+	}
 	next, err := c.storageCatalog.CreateInstalledSet(from.Artifact.ID, from.Config)
 	if err != nil {
 		return false, err

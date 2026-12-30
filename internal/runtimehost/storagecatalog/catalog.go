@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -102,11 +103,45 @@ func (s Set) EffectiveAttestation() plugintrust.Attestation {
 }
 
 // OfficialNFS requires the attestation pinned with the exact executable.
-// A matching descriptor ID from a custom catalog does not qualify.
+// A matching descriptor ID from a custom catalog does not qualify. The
+// only credential supported by this layout is the NFSv4 Kerberos password.
+// The provider checks endpoint syntax, negotiates the exact flavor and
+// authenticates the account during the mandatory probe.
 func (s Set) OfficialNFS() bool {
-	return s.Artifact.ID == "nfs" && s.Artifact.ProtocolVersion == storageproto.Version &&
-		s.EffectiveAttestation() == plugintrust.NewOfficialRegistry(plugintrust.FirstParty) &&
-		len(s.Config.Secrets) == 0
+	if s.Artifact.ID != "nfs" || s.Artifact.ProtocolVersion != storageproto.Version ||
+		s.EffectiveAttestation() != plugintrust.NewOfficialRegistry(plugintrust.FirstParty) {
+		return false
+	}
+	if _, plaintext := s.Config.Values["password"]; plaintext {
+		return false
+	}
+	field := func(key, fallback string) string {
+		raw, ok := s.Config.Values[key]
+		if !ok {
+			return fallback
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil || value != strings.TrimSpace(value) {
+			return ""
+		}
+		return value
+	}
+	version := field("version", "3")
+	v4 := version == "4.0" || version == "4.1" || version == "4.2"
+	user, kdc := field("username", ""), field("kdc", "")
+	switch field("security", "sys") {
+	case "sys":
+		return (version == "3" || v4) && len(s.Config.Secrets) == 0 && user == "" && kdc == ""
+	case "krb5", "krb5i", "krb5p":
+		server := field("server", "")
+		_, ipErr := netip.ParseAddr(server)
+		name, realm, ok := strings.Cut(user, "@")
+		return v4 && ipErr != nil && strings.Contains(server, ".") && kdc != "" &&
+			ok && name != "" && realm != "" && !strings.Contains(realm, "@") &&
+			len(s.Config.Secrets) == 1 && s.Config.Secrets["password"] != ""
+	default:
+		return false
+	}
 }
 
 type setManifest struct {
@@ -473,6 +508,12 @@ func (c *Catalog) createSetLocked(artifactDigest string, config SetConfig, attes
 	}
 	canonicalConfig, configBytes, err := canonicalConfig(config)
 	if err != nil || storageproto.ValidateConfigForSchema(descriptor.ConfigurationSchema, toProtocolConfig(canonicalConfig)) != nil {
+		return Set{}, ErrInvalidConfig
+	}
+	// The protocol's individual form fields cannot express conditional
+	// credentials. Never persist a partial or downgraded official NFS set.
+	if artifact.ID == "nfs" && attestation == plugintrust.NewOfficialRegistry(plugintrust.FirstParty) &&
+		!(Set{Artifact: artifact, Attestation: &attestation, Config: canonicalConfig}).OfficialNFS() {
 		return Set{}, ErrInvalidConfig
 	}
 	if int64(len(configBytes)) > storageproto.MaxConfigBytes {

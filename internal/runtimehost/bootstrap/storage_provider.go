@@ -2,12 +2,17 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/integrated-recorder/core/internal/plugintrust"
@@ -22,6 +27,23 @@ import (
 
 var _ httpapi.StorageController = (*updateController)(nil)
 var _ httpapi.StorageInstanceController = (*updateController)(nil)
+
+// Set IDs pin the complete configuration, including secrets. Keep those IDs
+// private. A Host restart deliberately invalidates pending confirmations.
+var storageReferenceKey = sync.OnceValue(func() []byte {
+	key := make([]byte, 32)
+	rand.Read(key)
+	return key
+})
+
+func storageSetReference(instanceID string, set storagecatalog.Set) string {
+	if len(set.Config.Secrets) == 0 {
+		return set.ID
+	}
+	mac := hmac.New(sha256.New, storageReferenceKey())
+	mac.Write([]byte(instanceID + "\x00" + set.ID))
+	return hex.EncodeToString(mac.Sum(nil))
+}
 
 func ensureBundledLocalStorage(ctx context.Context, catalog *storagecatalog.Catalog, binary, archiveRoot string) (storagecatalog.Set, error) {
 	if ctx == nil {
@@ -248,7 +270,7 @@ func (c *updateController) ListStorageInstances(ctx context.Context) ([]httpapi.
 		}
 		result = append(result, httpapi.StorageInstanceSummary{
 			ID: instance.ID, DisplayName: instance.DisplayName, ProviderID: instance.ProviderID,
-			ProviderName: descriptor.Name, DesiredSetID: instance.DesiredSetID,
+			ProviderName: descriptor.Name, DesiredSetID: storageSetReference(instance.ID, set),
 			Active: isActive, Health: health,
 			AdoptionAvailable: !isActive && health != "unavailable" && adoptionPair(source, set),
 		})
@@ -341,7 +363,16 @@ func (c *updateController) ConfigureStorageInstance(ctx context.Context, id stri
 	if oldErr != nil {
 		return httpapi.StorageConfigView{}, httpapi.NewControllerError("storage_provider_unavailable")
 	}
-	if old.Artifact.Digest == artifact.Digest {
+	reuse := old.Artifact.Digest == artifact.Digest
+	if instance.ProviderID == "nfs" {
+		authority, ok, err := c.storageCatalog.InstalledAttestation("nfs")
+		if err != nil || !ok {
+			return httpapi.StorageConfigView{}, httpapi.NewControllerError("storage_provider_unavailable")
+		}
+		reuse = reuse && authority == old.EffectiveAttestation() ||
+			canCarryNFSConfig(old, artifact, authority)
+	}
+	if reuse {
 		config.Values = cloneRawValues(old.Config.Values)
 		config.Secrets = cloneSecretValues(old.Config.Secrets)
 		for key, value := range request.Values {
@@ -352,6 +383,10 @@ func (c *updateController) ConfigureStorageInstance(ctx context.Context, id stri
 				config.Secrets[field.Key] = request.Secrets[field.Key]
 			}
 		}
+	}
+	if !applyStorageSecretEdits(instance.ProviderID, descriptor.ConfigurationSchema, &config, request) ||
+		(reuse && !retainedStoragePasswordAllowed(old, config, request.Secrets)) {
+		return httpapi.StorageConfigView{}, httpapi.NewControllerError("storage_provider_not_configured")
 	}
 	if err := operationCtx.Err(); err != nil {
 		return httpapi.StorageConfigView{}, httpapi.NewControllerError("storage_operation_conflict")
@@ -464,7 +499,7 @@ func (c *updateController) storageInstanceSummary(instance storagecatalog.Storag
 	}
 	return httpapi.StorageInstanceSummary{
 		ID: instance.ID, DisplayName: instance.DisplayName, ProviderID: instance.ProviderID,
-		ProviderName: descriptor.Name, DesiredSetID: instance.DesiredSetID, Active: active, Health: health,
+		ProviderName: descriptor.Name, DesiredSetID: storageSetReference(instance.ID, set), Active: active, Health: health,
 	}, nil
 }
 
@@ -525,7 +560,14 @@ func (c *updateController) ConfigureStorage(ctx context.Context, id string, requ
 	}
 	config := storagecatalog.SetConfig{Values: cloneRawValues(request.Values), Secrets: cloneSecretValues(request.Secrets)}
 	if old, oldErr := c.storageCatalog.DesiredSet(id); oldErr == nil {
-		if old.Artifact.Digest == artifact.Digest {
+		reuse := old.Artifact.Digest == artifact.Digest
+		if reuse && id == "nfs" {
+			authority, ok, err := c.storageCatalog.InstalledAttestation(id)
+			if err != nil || !ok || authority != old.EffectiveAttestation() {
+				return httpapi.StorageConfigView{}, httpapi.NewControllerError("storage_provider_unavailable")
+			}
+		}
+		if reuse {
 			// The UI never reads a secret back. Leaving an existing secret field
 			// blank preserves it only when it belongs to this exact immutable
 			// artifact. A stale generation's secret must not cross a provider update.
@@ -535,8 +577,14 @@ func (c *updateController) ConfigureStorage(ctx context.Context, id string, requ
 				}
 			}
 		}
+		if !applyStorageSecretEdits(id, descriptor.ConfigurationSchema, &config, request) ||
+			(reuse && !retainedStoragePasswordAllowed(old, config, request.Secrets)) {
+			return httpapi.StorageConfigView{}, httpapi.NewControllerError("storage_provider_not_configured")
+		}
 	} else if !errors.Is(oldErr, storagecatalog.ErrSetMissing) {
 		return httpapi.StorageConfigView{}, httpapi.NewControllerError("storage_provider_unavailable")
+	} else if len(request.ClearSecrets) != 0 {
+		return httpapi.StorageConfigView{}, httpapi.NewControllerError("storage_provider_not_configured")
 	}
 	if err := operationCtx.Err(); err != nil {
 		return httpapi.StorageConfigView{}, httpapi.NewControllerError("storage_operation_conflict")
@@ -723,6 +771,55 @@ func cloneSecretValues(source map[string]string) map[string]string {
 		clone[key] = value
 	}
 	return clone
+}
+
+// Reuse across binaries is limited to compatible, newer first-party NFS
+// versions. CreateInstalledSet checks the current schema again before save.
+func canCarryNFSConfig(old storagecatalog.Set, next storagecatalog.Artifact, authority plugintrust.Attestation) bool {
+	return old.OfficialNFS() && authority == old.EffectiveAttestation() &&
+		next.ID == old.Artifact.ID && next.ProtocolVersion == old.Artifact.ProtocolVersion &&
+		newerStableVersion(next.Version, old.Artifact.Version)
+}
+
+// Only explicit deletion can drop a retained secret. Switching to AUTH_SYS
+// also drops omitted Kerberos identity fields in an instance's partial edit.
+func applyStorageSecretEdits(id string, schema storageproto.Schema, config *storagecatalog.SetConfig, request httpapi.StorageConfigRequest) bool {
+	for _, key := range request.ClearSecrets {
+		found := false
+		for _, field := range schema.Fields {
+			if field.Key == key && field.Control == "secret" {
+				found = true
+				break
+			}
+		}
+		if !found || request.Secrets[key] != "" {
+			return false
+		}
+		delete(config.Secrets, key)
+		if id == "nfs" && key == "password" && string(request.Values["security"]) == `"sys"` {
+			for _, name := range []string{"username", "kdc"} {
+				if _, supplied := request.Values[name]; !supplied {
+					delete(config.Values, name)
+				}
+			}
+		}
+	}
+	return true
+}
+
+// A blank password may retain the existing secret for this identity only.
+// In particular, editing the KDC must not cause an automatic credential use
+// against a new endpoint. Changes to paths do not change the identity.
+func retainedStoragePasswordAllowed(old storagecatalog.Set, next storagecatalog.SetConfig, supplied map[string]string) bool {
+	if old.Artifact.ID != "nfs" || old.Config.Secrets["password"] == "" || supplied["password"] != "" || next.Secrets["password"] == "" {
+		return true
+	}
+	for _, key := range []string{"server", "kdc", "username", "security"} {
+		if !reflect.DeepEqual(old.Config.Values[key], next.Values[key]) {
+			return false
+		}
+	}
+	return true
 }
 
 func samePhysicalStorageIdentity(catalog *storagecatalog.Catalog, activeSetID string, candidate storagecatalog.Set) bool {

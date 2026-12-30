@@ -59,13 +59,58 @@ export function StorageLocationsPage() {
 
 function localInstanceSchema(t: ReturnType<typeof useI18n>['t']): Schema { return { fields: [{ key: 'root', control: 'text', label: t('storage.localRoot'), required: true, constraints: { max_length: 4096 } }] } }
 
+function supportsNfsKerberos(schema?: Schema): boolean {
+  return Boolean(schema?.fields.some(field => field.key === 'version' && field.control === 'select') &&
+    schema.fields.some(field => field.key === 'security' && field.control === 'select') &&
+    schema.fields.some(field => field.key === 'password' && field.control === 'secret'))
+}
+
 function instanceSchema(providerID: string | undefined, schema: Schema | undefined, t: ReturnType<typeof useI18n>['t']): Schema | undefined {
   if (providerID === 'local') return localInstanceSchema(t)
   if (providerID !== 'nfs' || !schema) return schema
   const labels: Record<string, string> = { server: t('storage.nfsServer'), export: t('storage.nfsExport'), directory: t('storage.nfsDirectory') }
-  return { fields: schema.fields.map(field => labels[field.key] ? {
-    ...field, label: labels[field.key], ...(field.key === 'directory' ? { description: t('storage.nfsDirectoryHelp') } : {}),
-  } : field) }
+  const descriptions: Record<string, string> = { directory: t('storage.nfsDirectoryHelp') }
+  const kerberos = supportsNfsKerberos(schema)
+  if (kerberos) {
+    Object.assign(labels, {
+      version: t('storage.nfsVersion'), security: t('storage.nfsSecurity'),
+      username: t('storage.nfsUsername'), kdc: t('storage.nfsKdc'), password: t('storage.nfsPassword'),
+    })
+    Object.assign(descriptions, {
+      version: t('storage.nfsVersionHelp'), security: t('storage.nfsSecurityHelp'),
+      username: t('storage.nfsUsernameHelp'), kdc: t('storage.nfsKdcHelp'), password: t('storage.nfsPasswordHelp'),
+    })
+  }
+  const securityLabels: Record<string, string> = {
+    sys: t('storage.nfsAuthSys'), krb5: t('storage.nfsAuthKrb5'),
+    krb5i: t('storage.nfsAuthKrb5i'), krb5p: t('storage.nfsAuthKrb5p'),
+  }
+  return { fields: schema.fields.map(field => ({
+    ...field,
+    ...(labels[field.key] ? { label: labels[field.key] } : {}),
+    ...(descriptions[field.key] ? { description: descriptions[field.key] } : {}),
+    ...(kerberos && field.key === 'security' && field.control === 'select' ? {
+      options: field.options?.map(option => typeof option.value === 'string' && securityLabels[option.value]
+        ? { ...option, label: securityLabels[option.value] } : option),
+    } : {}),
+  })) }
+}
+
+// The provider defaults to NFSv3/AUTH_SYS when these fields are omitted.
+function createStorageValues(providerID: string, schema: Schema | undefined, values: Record<string, unknown>) {
+  if (providerID !== 'nfs' || !supportsNfsKerberos(schema) || values.version !== '3' || values.security !== 'sys') return values
+  const legacyValues = { ...values }
+  delete legacyValues.version
+  delete legacyValues.security
+  return legacyValues
+}
+
+function nfsGuidance(schema: Schema | undefined): 'storage.nfsV4Help' | 'storage.nfsHelp' {
+  return supportsNfsKerberos(schema) ? 'storage.nfsV4Help' : 'storage.nfsHelp'
+}
+
+function insecureNfsPassword(providerID: string, secrets: Record<string, string>) {
+  return providerID === 'nfs' && Boolean(secrets.password) && globalThis.location.protocol !== 'https:'
 }
 
 function StorageInstanceManagement({ providers, canManage, selectedProvider }: { providers: StorageProviderSummary[]; canManage: boolean; selectedProvider?: string }) {
@@ -76,6 +121,7 @@ function StorageInstanceManagement({ providers, canManage, selectedProvider }: {
   const instances = useQuery({ queryKey, queryFn: storageProvidersAPI.instances, staleTime: 5_000 })
   const [creating, setCreating] = useState(Boolean(selectedProvider))
   const [displayName, setDisplayName] = useState('')
+  const [transportError, setTransportError] = useState(false)
   const [providerID, setProviderID] = useState(selectedProvider ?? providers[0]?.id ?? '')
   const provider = providers.find(item => item.id === providerID)
   const schema = useMemo(() => instanceSchema(provider?.id, provider?.configuration_schema, t), [provider?.id, provider?.configuration_schema, t])
@@ -90,11 +136,16 @@ function StorageInstanceManagement({ providers, canManage, selectedProvider }: {
   })
   return <section aria-labelledby="storage-instances-title" className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 id="storage-instances-title" className="text-base font-semibold">{t('storage.instances')}</h2><p className="mt-1 text-xs text-muted-foreground">{t('storage.instancesHelp')}</p></div>{canManage && <Button variant="outline" onClick={() => setCreating(value => !value)}>{creating ? t('storage.instanceClose') : t('storage.instanceAdd')}</Button>}</div>
-    <p className="text-sm text-muted-foreground">{providers.some(item => item.id === 'nfs') ? t('storage.nfsHelp') : <>{t('storage.nfsRegistryHelp')} <Link to="/plugins" className="font-medium text-primary hover:underline">{t('nav.plugins')}</Link></>}</p>
+    <p className="text-sm text-muted-foreground">{providers.some(item => item.id === 'nfs') ? t(nfsGuidance(providers.find(item => item.id === 'nfs')?.configuration_schema)) : <>{t('storage.nfsRegistryHelp')} <Link to="/plugins" className="font-medium text-primary hover:underline">{t('nav.plugins')}</Link></>}</p>
     {canManage && creating && <Card><CardHeader><CardTitle className="text-base">{t('storage.instanceCreate')}</CardTitle><p className="text-xs text-muted-foreground">{t('storage.instanceCreateHelp')}</p></CardHeader><CardContent className="space-y-4">
       <label className="block space-y-2"><span className="text-sm font-medium">{t('storage.displayName')}</span><Input value={displayName} onChange={event => setDisplayName(event.target.value)} maxLength={128} placeholder={t('storage.instancePlaceholder')} /></label>
       <label className="block space-y-2"><span className="text-sm font-medium">{t('storage.provider')}</span><select className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" value={providerID} onChange={event => setProviderID(event.target.value)} aria-label={t('storage.provider')}>{providers.map(item => <option key={item.id} value={item.id}>{item.name} · {item.id}</option>)}</select></label>
-      {schema?.fields.length ? <SchemaForm key={`instance-create-${providerID}`} schema={schema} mode="input" submitLabel={t('storage.instanceCreate')} busy={create.isPending} onSubmit={({ values, secrets }) => create.mutate({ display_name: displayName, provider_id: providerID, values, secrets })} /> : <p className="text-sm text-muted-foreground">{t('storage.instanceNoFields')}</p>}
+      {schema?.fields.length ? <SchemaForm key={`instance-create-${providerID}`} schema={schema} mode="input" submitLabel={t('storage.instanceCreate')} busy={create.isPending} onSubmit={({ values, secrets }) => {
+        const blocked = insecureNfsPassword(providerID, secrets)
+        setTransportError(blocked)
+        if (!blocked) create.mutate({ display_name: displayName, provider_id: providerID, values: createStorageValues(providerID, provider?.configuration_schema, values), secrets })
+      }} /> : <p className="text-sm text-muted-foreground">{t('storage.instanceNoFields')}</p>}
+      {transportError && <p role="alert" className="text-sm text-destructive">{t('storage.nfsHttpsRequired')}</p>}
       {create.error && <p role="alert" className="text-sm text-destructive">{storageActionError(create.error, t)}</p>}
     </CardContent></Card>}
     {instances.isLoading ? <LoadingState label={t('storage.instanceLoading')} /> : instances.error ? <div role="alert" className="space-y-2"><p className="text-sm text-muted-foreground">{t('storage.instanceLoadFailed')}</p><Button variant="outline" onClick={() => void instances.refetch()}>{t('storage.retry')}</Button></div> : instances.data?.length ? <div className="grid min-w-0 gap-4 xl:grid-cols-2">{instances.data.map(instance => <StorageInstanceCard key={instance.id} instance={instance} provider={providers.find(item => item.id === instance.provider_id)} active={instance.active} onChanged={invalidate} canManage={canManage} />)}</div> : <EmptyState title={t('storage.noInstances')} description={t('storage.noInstancesHelp')} />}
@@ -124,8 +175,21 @@ function StorageInstanceCard({ instance, provider, active, onChanged, canManage 
   const configuredSecrets = Object.fromEntries((config.data?.configured_secrets ?? []).map(name => [name, true]))
   return <Card className="min-w-0">
     <CardHeader className="flex-row flex-wrap items-start justify-between gap-3 border-b border-border/70"><div className="min-w-0"><CardTitle className="truncate text-base">{instance.display_name}</CardTitle><p className="mt-1 font-mono text-[11px] text-muted-foreground">{instance.provider_name} · {instance.provider_id}</p></div><div className="flex flex-wrap gap-1.5"><Badge tone={active ? 'blue' : 'neutral'}>{active ? t('storage.defaultBadge') : t('storage.savedBadge')}</Badge><Badge tone={instance.health === 'ready' ? 'green' : instance.health === 'unavailable' ? 'red' : 'amber'}>{instance.health === 'ready' ? t('storage.providerReady') : instance.health === 'unavailable' ? t('storage.providerUpdateRequired') : t('storage.needsCheck')}</Badge></div></CardHeader>
-    <CardContent className="space-y-4 pt-4">{instance.provider_id === 'nfs' && <p className="text-sm text-muted-foreground">{t('storage.nfsHelp')}</p>}
-      {!canManage ? <p className="text-sm text-muted-foreground">{t('storage.instancesHelp')}</p> : !provider ? <p role="status" className="text-sm text-muted-foreground">{t('storage.providerArtifactMissing')}</p> : !schema?.fields.length ? <p className="text-sm text-muted-foreground">{t('storage.noConfigFields')}</p> : config.isLoading ? <LoadingState label={t('storage.instanceConfigLoading')} /> : config.error ? <p role="alert" className="text-sm text-muted-foreground">{t('storage.configLoadFailed')}</p> : <SchemaForm key={`${instance.id}-${formRevision}-${JSON.stringify(config.data?.values ?? {})}-${(config.data?.configured_secrets ?? []).join(',')}`} schema={schema} initialValues={config.data?.values} initialSecrets={configuredSecrets} onDirtyChange={setDirty} mode="config" submitLabel={t('storage.saveNewConfig')} busy={busy} onSubmit={({ values, secrets }) => { setMessage(''); save.mutate({ values, secrets }) }} />}
+    <CardContent className="space-y-4 pt-4">{instance.provider_id === 'nfs' && <p className="text-sm text-muted-foreground">{t(nfsGuidance(provider?.configuration_schema))}</p>}
+      {!canManage ? <p className="text-sm text-muted-foreground">{t('storage.instancesHelp')}</p> : !provider ? <p role="status" className="text-sm text-muted-foreground">{t('storage.providerArtifactMissing')}</p> : !schema?.fields.length ? <p className="text-sm text-muted-foreground">{t('storage.noConfigFields')}</p> : config.isLoading ? <LoadingState label={t('storage.instanceConfigLoading')} /> : config.error ? <p role="alert" className="text-sm text-muted-foreground">{t('storage.configLoadFailed')}</p> : <SchemaForm key={`${instance.id}-${formRevision}-${JSON.stringify(config.data?.values ?? {})}-${(config.data?.configured_secrets ?? []).join(',')}`} schema={schema} initialValues={config.data?.values} initialSecrets={configuredSecrets} onDirtyChange={setDirty} mode="config" submitLabel={t('storage.saveNewConfig')} busy={busy} onSubmit={({ values, secrets, clearSecrets }) => {
+        if (insecureNfsPassword(instance.provider_id, secrets)) { setMessage(t('storage.nfsHttpsRequired')); return }
+        if (instance.provider_id === 'nfs' && values.security === 'sys') {
+          if (configuredSecrets.password && !clearSecrets.includes('password')) { setMessage(t('storage.nfsRemovePassword')); return }
+          delete values.username
+          delete values.kdc
+        } else if (instance.provider_id === 'nfs' && configuredSecrets.password && !secrets.password &&
+          ['server', 'kdc', 'username', 'security'].some(key => key in values && values[key] !== config.data?.values[key])) {
+          setMessage(t('storage.nfsReenterPassword'))
+          return
+        }
+        setMessage('')
+        save.mutate({ values, secrets, ...(clearSecrets.length ? { clear_secrets: clearSecrets } : {}) })
+      }} />}
       {canManage && <div className="space-y-2 border-t border-border/70 pt-4">
         {dirty && <p role="status" className="text-sm text-muted-foreground">{t('storage.unsavedConfig')}</p>}
         <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={actionsDisabled} onClick={() => { setMessage(''); probe.mutate() }}>{probe.isPending ? t('storage.checking') : t('storage.checkConnection')}</Button><Button disabled={actionsDisabled || active} onClick={() => { setMessage(''); setConfirmOpen(true) }}>{active ? <><Check className="h-4 w-4" />{t('storage.default')}</> : t('storage.activateAsDefault')}</Button>

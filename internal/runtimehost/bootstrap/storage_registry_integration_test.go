@@ -567,7 +567,15 @@ func TestStorageInstanceConfigureAfterProviderUpdateUsesSubmittedConfig(t *testi
 	if err := json.Unmarshal([]byte(body), &created); err != nil {
 		t.Fatal(err)
 	}
-	oldSet, err := catalog.LoadSet(created.DesiredSetID)
+	pin, err := catalog.LoadStorageInstance(created.ID)
+	if err != nil || pin.DesiredSetID == created.DesiredSetID || strings.Contains(body, pin.DesiredSetID) {
+		t.Fatal("instance creation did not keep the secret-bearing configuration ID private")
+	}
+	code, body = callStorageAPI(t, api, http.MethodGet, httpapi.StorageInstancesEndpoint, "")
+	if code != http.StatusOK || !strings.Contains(body, created.DesiredSetID) || strings.Contains(body, pin.DesiredSetID) {
+		t.Fatal("public reference was not stable across creation and instance list")
+	}
+	oldSet, err := catalog.LoadSet(pin.DesiredSetID)
 	if err != nil || oldSet.Artifact.Digest != v1Digest || oldSet.Config.Secrets["legacy_secret"] != "old-artifact-secret" {
 		t.Fatalf("created v1 immutable set has wrong artifact or secret presence: artifact_digest=%s err=%v", oldSet.Artifact.Digest, err)
 	}

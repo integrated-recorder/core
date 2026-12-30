@@ -61,8 +61,9 @@ type StorageProviderSummary struct {
 }
 
 type StorageConfigRequest struct {
-	Values  map[string]json.RawMessage `json:"values"`
-	Secrets map[string]string          `json:"secrets"`
+	Values       map[string]json.RawMessage `json:"values"`
+	Secrets      map[string]string          `json:"secrets"`
+	ClearSecrets []string                   `json:"clear_secrets,omitempty"`
 }
 
 // StorageAdoptionRequest binds explicit confirmation to the immutable
@@ -168,8 +169,16 @@ func (s StorageProviderStatus) Validate() error {
 }
 
 func (c StorageConfigRequest) Validate() error {
-	if len(c.Values) > maxStorageConfigFields || len(c.Secrets) > maxStorageConfigFields || len(c.Values)+len(c.Secrets) > maxStorageConfigFields {
+	if len(c.Values)+len(c.Secrets)+len(c.ClearSecrets) > maxStorageConfigFields {
 		return errors.New("storage configuration exceeds field limit")
+	}
+	seen := make(map[string]bool, len(c.ClearSecrets))
+	for _, key := range c.ClearSecrets {
+		_, supplied := c.Secrets[key]
+		if !storageConfigKeyPattern.MatchString(key) || supplied || seen[key] {
+			return errors.New("storage secret removal is invalid")
+		}
+		seen[key] = true
 	}
 	for key, value := range c.Values {
 		if !storageConfigKeyPattern.MatchString(key) || len(value) == 0 || len(value) > 16<<10 || !json.Valid(value) {
@@ -326,6 +335,9 @@ func (h *handler) serveStorageInstanceOperation(w http.ResponseWriter, r *http.R
 			writeAPIError(w, http.StatusBadRequest, "invalid_request", safeControllerErrors["invalid_request"].message)
 			return
 		}
+		if !allowStoragePassword(w, r, request.Secrets) {
+			return
+		}
 		value, err = controller.CreateStorageInstance(r.Context(), request)
 	case storageInstanceConfigRead:
 		value, err = controller.StorageInstanceConfig(r.Context(), id)
@@ -333,6 +345,9 @@ func (h *handler) serveStorageInstanceOperation(w http.ResponseWriter, r *http.R
 		var request StorageConfigRequest
 		if err = decodeStorageConfig(w, r, &request); err != nil || request.Validate() != nil {
 			writeAPIError(w, http.StatusBadRequest, "invalid_request", safeControllerErrors["invalid_request"].message)
+			return
+		}
+		if !allowStoragePassword(w, r, request.Secrets) {
 			return
 		}
 		value, err = controller.ConfigureStorageInstance(r.Context(), id, request)
@@ -437,6 +452,9 @@ func (h *handler) serveStorageOperation(w http.ResponseWriter, r *http.Request, 
 			writeAPIError(w, http.StatusBadRequest, "invalid_request", safeControllerErrors["invalid_request"].message)
 			return
 		}
+		if !allowStoragePassword(w, r, config.Secrets) {
+			return
+		}
 		value, err = controller.ConfigureStorage(r.Context(), id, config)
 	case storageProbe:
 		if err := validateEmptyBody(r); err != nil {
@@ -515,6 +533,16 @@ func storageProviderAudit(operation storageOperation, id string) (string, string
 	return "", ""
 }
 
+func allowStoragePassword(w http.ResponseWriter, r *http.Request, secrets map[string]string) bool {
+	// This endpoint runs on the public Host, before the fixed proxy.
+	// Client-supplied forwarding headers cannot establish transport security.
+	if secrets["password"] == "" || r.TLS != nil {
+		return true
+	}
+	writeAPIError(w, http.StatusForbidden, "storage_password_requires_https", "Use HTTPS to configure a storage password.")
+	return false
+}
+
 func decodeStorageConfig(w http.ResponseWriter, r *http.Request, output any) error {
 	if output == nil || r.Body == nil || r.ContentLength > maxStorageConfigBody {
 		return errors.New("storage configuration request is invalid")
@@ -524,6 +552,7 @@ func decodeStorageConfig(w http.ResponseWriter, r *http.Request, output any) err
 		return errors.New("storage configuration request is invalid")
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxStorageConfigBody))
+	defer clear(body)
 	if err != nil {
 		return errors.New("storage configuration request is invalid")
 	}

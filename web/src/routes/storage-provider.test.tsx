@@ -303,7 +303,7 @@ describe('NFSv3 storage configuration and adoption', () => {
     await renderStorage(fixture.fetchMock)
     expect(await screen.findByText('NFS archive')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /인계/ })).not.toBeInTheDocument()
-    expect(screen.getAllByText(/Runtime Host v0.2.3/).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/인계 기능이 표시되면/).length).toBeGreaterThan(0)
   })
 
   it('does not expose management actions to storage readers', async () => {
@@ -312,5 +312,117 @@ describe('NFSv3 storage configuration and adoption', () => {
     expect(await screen.findByText('NFS archive')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /인계|인스턴스 추가|연결 검사|기본 저장소로 활성화|새 설정 저장/ })).not.toBeInTheDocument()
     expect(fixture.calls.some(call => call.url.endsWith('/config'))).toBe(false)
+  })
+})
+
+describe('NFS Kerberos configuration', () => {
+  it('keeps credentials write-only and offers guarded adoption for a changed active instance', async () => {
+    vi.stubGlobal('location', new URL('https://recorder.example/'))
+    const modern = { ...nfsProvider, name: 'NFS', version: '0.2.0', configuration_schema: { fields: [
+      { key: 'version', control: 'select', label: 'NFS version', default: '3', options: [{ value: '3', label: 'NFSv3' }, { value: '4.0', label: 'NFSv4.0' }] },
+      ...nfsProvider.configuration_schema.fields,
+      { key: 'security', control: 'select', label: 'Authentication', default: 'sys', options: [{ value: 'sys', label: 'AUTH_SYS' }, { value: 'krb5p', label: 'Kerberos' }] },
+      { key: 'username', control: 'text', label: 'User' },
+      { key: 'kdc', control: 'text', label: 'KDC' },
+      { key: 'password', control: 'secret', label: 'Password' },
+    ] } }
+    const id = 'si_' + '1'.repeat(32)
+    const oldSet = '1'.repeat(64)
+    const newSet = '2'.repeat(64)
+    let desired = oldSet
+    let configured = true
+    let values: Record<string, unknown> = { version: '4.0', security: 'krb5p', server: 'nas.example', export: '/archive', username: 'recorder@EXAMPLE.ORG', kdc: 'kdc.example' }
+    const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined
+      calls.push({ url, method, body })
+      const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
+      if (url === '/api/runtime/storage/provider') return json({ ...status(), providers: [localProvider, modern] })
+      if (url === '/api/runtime/storage/instances') return json([{
+        id, display_name: 'Kerberos archive', provider_id: 'nfs', provider_name: 'NFS',
+        desired_set_id: desired, active: desired === oldSet, adoption_available: desired !== oldSet, health: 'ready',
+      }])
+      if (url.endsWith('/config')) {
+        if (method === 'PUT') {
+          values = { ...values, ...body?.values as Record<string, unknown> }
+          if ((body?.clear_secrets as string[] | undefined)?.includes('password')) {
+            configured = false
+            delete values.username
+            delete values.kdc
+          }
+          desired = newSet
+        }
+        return json({ values, configured_secrets: configured ? ['password'] : [] })
+      }
+      if (url.endsWith('/adopt') || url.endsWith('/activate')) return json(status())
+      return json({})
+    })
+    await renderStorage(fetchMock)
+    await screen.findByText('Kerberos archive')
+    const card = () => screen.getByText('Kerberos archive').closest('section')!
+    const password = await within(card()).findByLabelText('Kerberos 암호')
+    expect(password).toHaveAttribute('type', 'password')
+    expect(password).toHaveValue('')
+    expect(within(card()).getByText(/비워 두면 저장된 암호를 유지/)).toBeInTheDocument()
+    expect(within(card()).getByRole('button', { name: '기본 저장소' })).toBeDisabled()
+    fireEvent.change(within(card()).getByLabelText(/내보낸 경로/), { target: { value: '/same-archive' } })
+    fireEvent.click(within(card()).getByRole('button', { name: '새 설정 저장' }))
+    await waitFor(() => expect(within(card()).getByRole('button', { name: '기존 NFS 보관 데이터 인계' })).toBeEnabled())
+    const update = calls.find(call => call.method === 'PUT')
+    expect(update?.body).toEqual({ values: { export: '/same-archive' }, secrets: {} })
+    expect(within(card()).getByLabelText('Kerberos 암호')).toHaveValue('')
+    fireEvent.click(within(card()).getByRole('button', { name: '기존 NFS 보관 데이터 인계' }))
+    fireEvent.click(screen.getByRole('button', { name: '같은 보관 데이터 확인 후 인계' }))
+    await waitFor(() => expect(calls).toContainEqual({ url: `/api/runtime/storage/instances/${id}/adopt`, method: 'POST', body: { expected_set_id: newSet, confirm_same_archive: true } }))
+
+    fireEvent.change(within(card()).getByLabelText('인증 방식'), { target: { value: '"sys"' } })
+    fireEvent.click(within(card()).getByRole('button', { name: '새 설정 저장' }))
+    expect(within(card()).getByRole('alert')).toHaveTextContent('명시적으로 삭제')
+    const putsBeforeRemoval = calls.filter(call => call.method === 'PUT').length
+    fireEvent.click(within(card()).getByRole('button', { name: '명시적으로 삭제' }))
+    fireEvent.click(within(card()).getByRole('button', { name: '새 설정 저장' }))
+    await waitFor(() => expect(calls.filter(call => call.method === 'PUT')).toHaveLength(putsBeforeRemoval + 1))
+    expect(calls.filter(call => call.method === 'PUT').at(-1)?.body).toEqual({
+      values: { security: 'sys' }, secrets: {}, clear_secrets: ['password'],
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '인스턴스 추가' }))
+    fireEvent.change(screen.getByLabelText('표시 이름'), { target: { value: 'New Kerberos' } })
+    fireEvent.change(screen.getByLabelText('Storage Provider'), { target: { value: 'nfs' } })
+    const form = screen.getByRole('button', { name: '저장소 인스턴스 만들기' }).closest('form')!
+    expect(within(form).getByLabelText('NFS 버전')).toHaveValue('"3"')
+    expect(within(form).getByLabelText('인증 방식')).toHaveValue('"sys"')
+    fireEvent.change(within(form).getByLabelText('NFS 버전'), { target: { value: '"4.0"' } })
+    fireEvent.change(within(form).getByLabelText('인증 방식'), { target: { value: '"krb5p"' } })
+    fireEvent.change(within(form).getByLabelText(/NFS 서버/), { target: { value: 'nas.example' } })
+    fireEvent.change(within(form).getByLabelText(/내보낸 경로/), { target: { value: '/archive' } })
+    fireEvent.change(within(form).getByLabelText('Kerberos 사용자 ID'), { target: { value: 'recorder@EXAMPLE.ORG' } })
+    fireEvent.change(within(form).getByLabelText('Kerberos KDC'), { target: { value: 'kdc.example' } })
+    fireEvent.change(within(form).getByLabelText('Kerberos 암호'), { target: { value: 'synthetic-test-password' } })
+    vi.stubGlobal('location', new URL('http://recorder.example/'))
+    const postsBeforeInsecure = calls.filter(call => call.method === 'POST' && call.url === '/api/runtime/storage/instances').length
+    fireEvent.click(within(form).getByRole('button', { name: '저장소 인스턴스 만들기' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('HTTPS')
+    expect(calls.filter(call => call.method === 'POST' && call.url === '/api/runtime/storage/instances')).toHaveLength(postsBeforeInsecure)
+    vi.stubGlobal('location', new URL('https://recorder.example/'))
+    fireEvent.click(within(form).getByRole('button', { name: '저장소 인스턴스 만들기' }))
+    await waitFor(() => expect(calls.find(call => call.method === 'POST' && call.url === '/api/runtime/storage/instances')?.body).toEqual({
+      display_name: 'New Kerberos', provider_id: 'nfs',
+      values: { version: '4.0', security: 'krb5p', server: 'nas.example', export: '/archive', username: 'recorder@EXAMPLE.ORG', kdc: 'kdc.example' },
+      secrets: { password: 'synthetic-test-password' },
+    }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '저장소 인스턴스 만들기' })).not.toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: '인스턴스 추가' }))
+    fireEvent.change(screen.getByLabelText('표시 이름'), { target: { value: 'Legacy NFS' } })
+    fireEvent.change(screen.getByLabelText('Storage Provider'), { target: { value: 'nfs' } })
+    const legacyForm = screen.getByRole('button', { name: '저장소 인스턴스 만들기' }).closest('form')!
+    fireEvent.change(within(legacyForm).getByLabelText(/NFS 서버/), { target: { value: 'nas.example' } })
+    fireEvent.change(within(legacyForm).getByLabelText(/내보낸 경로/), { target: { value: '/archive' } })
+    fireEvent.click(within(legacyForm).getByRole('button', { name: '저장소 인스턴스 만들기' }))
+    await waitFor(() => expect(calls.filter(call => call.method === 'POST' && call.url === '/api/runtime/storage/instances').at(-1)?.body).toEqual({
+      display_name: 'Legacy NFS', provider_id: 'nfs', values: { server: 'nas.example', export: '/archive' }, secrets: {},
+    }))
   })
 })

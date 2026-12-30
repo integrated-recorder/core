@@ -229,12 +229,11 @@ func (c *updateController) installStoragePluginLocked(operationCtx context.Conte
 	} else if installedErr == nil {
 		return httpapi.PluginStatus{}, httpapi.NewControllerError("plugin_operation_conflict")
 	}
-	var previousConfig *storagecatalog.SetConfig
+	var previousSet *storagecatalog.Set
 	if update {
 		previous, previousErr := c.storageCatalog.DesiredSet(id)
 		if previousErr == nil {
-			config := previous.Config
-			previousConfig = &config
+			previousSet = &previous
 		} else if !errors.Is(previousErr, storagecatalog.ErrSetMissing) {
 			return httpapi.PluginStatus{}, httpapi.NewControllerError("storage_provider_unavailable")
 		}
@@ -256,23 +255,24 @@ func (c *updateController) installStoragePluginLocked(operationCtx context.Conte
 		return httpapi.PluginStatus{}, httpapi.NewControllerError("plugin_install_failed")
 	}
 	var migratedSet *storagecatalog.Set
-	if update {
-		if previousConfig != nil {
-			// Carry forward the provider configuration to the new immutable
-			// artifact when its schema still accepts it. Existing generations keep
-			// their old set; this only changes the configured candidate. An
-			// incompatible schema leaves the old desired set selected so the
-			// current artifact is reported as needing configuration.
-			if _, _, describeErr := c.storageCatalog.DescribeArtifact(artifact.Digest); describeErr != nil {
-				return httpapi.PluginStatus{}, httpapi.NewControllerError("plugin_install_failed")
-			}
+	if previousSet != nil && id == "nfs" && !canCarryNFSConfig(*previousSet, artifact, *selection.Attestation) {
+		previousSet = nil
+	}
+	if previousSet != nil {
+		// Carry forward the provider configuration to the new immutable
+		// artifact when its schema still accepts it. Existing generations keep
+		// their old set; this only changes the configured candidate. An
+		// incompatible schema leaves the old desired set selected so the
+		// current artifact is reported as needing configuration.
+		if _, _, describeErr := c.storageCatalog.DescribeArtifact(artifact.Digest); describeErr != nil {
+			return httpapi.PluginStatus{}, httpapi.NewControllerError("plugin_install_failed")
 		}
 	}
 	if err := c.storageCatalog.InstallWithAttestation(artifact, *selection.Attestation); err != nil {
 		return httpapi.PluginStatus{}, httpapi.NewControllerError("plugin_install_failed")
 	}
-	if update && previousConfig != nil {
-		next, setErr := c.storageCatalog.CreateInstalledSet(id, *previousConfig)
+	if previousSet != nil {
+		next, setErr := c.storageCatalog.CreateInstalledSet(id, previousSet.Config)
 		if setErr == nil {
 			migratedSet = &next
 		} else if !errors.Is(setErr, storagecatalog.ErrInvalidConfig) {

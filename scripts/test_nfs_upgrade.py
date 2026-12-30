@@ -16,13 +16,49 @@ from unittest import mock
 import install
 import test_storage_provider_linux_acceptance as fixtures
 from ci_signed_nfs import SHA023, SHA024, SHA025, SHA026, SHA027, upgrade_pair
-from ci_live_nfs import no_gaps
+from ci_live_nfs import installed_adapter_digest, no_gaps, verify_plugin_pins
 
 
 BASELINE = "fe54ae6d25c1c1b117930a0cc86965cb75a8d3ee"
 
 
 class SignedUpgradePair(unittest.TestCase):
+    def test_installed_adapter_digest_checks_manifest_and_bytes(self):
+        digest, commit = "a" * 64, "b" * 40
+        manifest = {"release_version": "0.2.8", "commit": commit, "channel": "stable",
+                    "artifacts": [{"role": "adapter-runtime", "filename": "adapter-runtime-linux-amd64",
+                                   "sha256": digest, "size": 123}]}
+        with mock.patch("ci_live_nfs.stored", return_value=manifest), \
+             mock.patch("ci_live_nfs.fixtures.docker") as docker:
+            docker.side_effect = [mock.Mock(stdout=digest + "  file\n"), mock.Mock(stdout="123\n")]
+            self.assertEqual(installed_adapter_digest("container", "0.2.8", commit), digest)
+            docker.side_effect = [mock.Mock(stdout="c" * 64 + "  file\n"), mock.Mock(stdout="123\n")]
+            with self.assertRaises(AssertionError):
+                installed_adapter_digest("container", "0.2.8", commit)
+            with self.assertRaises(AssertionError):
+                installed_adapter_digest("container", "0.2.7", commit)
+
+    def test_web_update_plugin_pins(self):
+        before = ("generation-a", "old-hls", "local-digest", "local-set", "local-instance")
+        unchanged = ("generation-b", *before[1:])
+        promoted = ("generation-b", "signed", "signed", "new-set", before[4])
+        external = ("generation-b", "signed", *before[2:])
+        verify_plugin_pins(before, unchanged, "local", None)
+        verify_plugin_pins(before, promoted, "local", "signed")
+        verify_plugin_pins(before, external, "nfs", "signed")
+        for after, provider, digest in (
+            (promoted, "local", None),
+            (unchanged, "local", "signed"),
+            (promoted, "local", "different"),
+            (external, "local", "signed"),
+            (promoted, "nfs", "signed"),
+            ((*promoted[:3], before[3], promoted[4]), "local", "signed"),
+            ((*promoted[:4], "different-instance"), "local", "signed"),
+        ):
+            with self.subTest(after=after, provider=provider):
+                with self.assertRaises(AssertionError):
+                    verify_plugin_pins(before, after, provider, digest)
+
     def test_missing_gap_history_is_not_a_clean_handover(self):
         clean = {"format_version": 2, "gap_history_status": "available",
                  "statistics": {"gap_count": 0, "gap_segment_count": 0}}

@@ -236,7 +236,12 @@ class Adoption(unittest.TestCase):
                     "--version", prior, "--install-dir", str(app),
                     "--recordings-dir", str(initial_dir), "--disable-identity-network", "--disable-peer-ice",
                 ])
-                install.install(args)
+                # Once 0.2.8 is published, the 0.2.7 Host otherwise discovers
+                # it as soon as setup completes. Pin the baseline until we
+                # exercise the installer. The live tests below explicitly
+                # enable automatic updates against their signed local feed.
+                with mock.patch.dict(os.environ, {"IR_APPLICATION_AUTO_UPDATE": "0"}):
+                    install.install(args)
                 meta = install.load_metadata(app / "deployment.json")
                 require(meta["release"]["tag"] == prior and meta["state_volume"] == state_volume and
                         meta["release"]["commit"] == prior_sha,
@@ -270,6 +275,11 @@ class Adoption(unittest.TestCase):
                         "baseline setup storage check failed")
                 require(api(port, owner, "/api/setup/complete", "POST", {}).get("state") == "ready",
                         "baseline setup failed")
+                original = api(port, owner, "/api/runtime/update")
+                require(not original["automatic_update"]["enabled"] and
+                        all(original[role]["version"] == prior[1:] and original[role]["commit"] == prior_sha
+                            for role in ("host", "application", "active_control", "default_engine")),
+                        "baseline Host and application must remain on the pinned predecessor")
                 viewer_data = {"login": "nfs-viewer", "password": uuid.uuid4().hex}
                 api(port, owner, "/api/users", "POST", {**viewer_data, "roles": ["viewer"]}, expected=201)
                 viewer = fixtures.login_upgrade_viewer(port, viewer_data)

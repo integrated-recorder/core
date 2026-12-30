@@ -76,7 +76,8 @@ def exercise_web_upgrade(volume, image, bundle, trust, prior, source, version, t
 
         media = None
         if version in ("0.2.7", "0.2.8"):
-            media = live.exercise(root, name, port, owner, network, "local", version, web_activate=activate)
+            media = live.exercise(root, name, port, owner, network, "local", version,
+                                  web_activate=activate, signed_bundle=bundle)
         else:
             activate()
         for attempt in range(2):

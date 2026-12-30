@@ -19,9 +19,12 @@ SHA023 = "6eb8a412bf5ed82f2af6745d8d757c1438351870"
 SHA024 = "f2cb82654360214e08b3b9279df22c5d41cfe4dc"
 SHA025 = "e52fe6185ece0ea7dad6de62e7020f20454296d7"
 SHA026 = "97b3e92c081fc5d140f5c867a1733abc79418925"
+SHA027 = "f52dd25ad6506f47c45e22ec6f1a0eba94e3a266"
 
 
 def upgrade_pair(ref, sha):
+    if ref == "refs/tags/v0.2.8":
+        return "0.2.7", SHA027, "0.2.8", sha
     if ref == "refs/tags/v0.2.7":
         return "0.2.6", SHA026, "0.2.7", sha
     if ref == "refs/tags/v0.2.6":
@@ -38,7 +41,7 @@ def exercise_web_upgrade(volume, image, bundle, trust, prior, source, version, t
     """Drive the real Chrome path. The release job verifies its assets before entering."""
     import ci_live_nfs as live
     name = "ir-web-" + uuid.uuid4().hex
-    private_link = version == "0.2.7" and network is None
+    private_link = version in ("0.2.7", "0.2.8") and network is None
     if private_link:
         network = name + "-hls"
         (root / "live-build").mkdir()
@@ -69,10 +72,10 @@ def exercise_web_upgrade(volume, image, bundle, trust, prior, source, version, t
             env = dict(os.environ, IR_TEST_ORIGIN=f"http://127.0.0.1:{port}", IR_TEST_OWNER_COOKIE=owner,
                        IR_TEST_STABLE_COMMIT=target)
             env.pop("IR_INSTALL_GITHUB_API_TOKEN", None)
-            subprocess.run(["node", "scripts/test-stable-web-update.mjs"], check=True, env=env, timeout=100 if version == "0.2.7" else 360)
+            subprocess.run(["node", "scripts/test-stable-web-update.mjs"], check=True, env=env, timeout=100 if version in ("0.2.7", "0.2.8") else 360)
 
         media = None
-        if version == "0.2.7":
+        if version in ("0.2.7", "0.2.8"):
             media = live.exercise(root, name, port, owner, network, "local", version, web_activate=activate)
         else:
             activate()
@@ -85,7 +88,7 @@ def exercise_web_upgrade(volume, image, bundle, trust, prior, source, version, t
             require(state["host"]["version"] == prior and state["host"]["commit"] == source, "Host changed")
             for role in ("application", "active_control", "default_engine"):
                 require(state[role]["version"] == version and state[role]["commit"] == target, role)
-            if version in ("0.2.4", "0.2.5", "0.2.6", "0.2.7"):
+            if version in ("0.2.4", "0.2.5", "0.2.6", "0.2.7", "0.2.8"):
                 require(installed_api(port, owner, "/api/restored-archives").get("restored_archives") == [],
                         "restored archive list after the signed update")
                 require(installed_api(port, owner, "/api/retention/candidates").get("enabled") is False,

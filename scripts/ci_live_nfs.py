@@ -50,7 +50,7 @@ def prepare(root):
     public = key.public_key().public_bytes(enc.Encoding.Raw, enc.PublicFormat.Raw)
     subprocess.run(["go", "build", "-buildvcs=false", "-trimpath", "-o", str(build / "pack"),
                     "./cmd/release-pack"], check=True, env=env)
-    for version in ("0.2.7", "0.2.8", "0.2.9"):
+    for version in ("0.2.8", "0.2.9", "0.2.10"):
         print("Building test-only signed fixture", version, sha, flush=True)
         package = inbox / version
         flags = "-s -w" + "".join(f" -X github.com/integrated-recorder/core/internal/buildinfo.{name}={value}"
@@ -204,7 +204,7 @@ def exercise(root, container, port, session, network, provider, version, *, web_
     if automatic:
         require(previous["automatic_update"]["enabled"], "automatic update worker unavailable")
     else:
-        require(previous["host"]["version"] == "0.2.6" and version == "0.2.7", "unexpected web upgrade")
+        require((previous["host"]["version"], version) in (("0.2.6", "0.2.7"), ("0.2.7", "0.2.8")), "unexpected web upgrade")
     require(api(port, session, "/api/runtime/storage/provider")["primary"]["provider_id"] == provider,
             "unexpected archive provider")
     feed = root / "live-feed"

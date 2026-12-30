@@ -1,0 +1,51 @@
+name: NFSv4 Kerberos acceptance
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/nfs-kerberos.yml'
+      - 'internal/runtimehost/**'
+      - 'internal/storage*/**'
+      - 'scripts/*nfs*'
+      - 'web/src/routes/storage*'
+  push:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kerberos:
+    if: >-
+      github.repository == 'integrated-recorder/core' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: integrated-recorder/storage.nfs
+          ref: 2ec879c4d08aa9cf0bb1a72f4f6a26a8070a13da
+          path: _nfs
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            _nfs/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Exercise the published provider against Linux NFS and MIT Kerberos
+        env:
+          IR_RUNNER_KIND: ${{ runner.environment }}
+          IR_NFS_CORE_VERSION: '0.2.8'
+        run: bash scripts/ci_nfs_kerberos.sh

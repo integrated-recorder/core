@@ -208,3 +208,21 @@ the bundled v0.2.6 source and checks original byte downloads, HLS playback,
 restart and reverse adoption. After publication, run
 `gh workflow run nfs-adoption.yml --ref v0.2.6` to require the published
 installer and release identity. Review both runs before reporting success.
+
+## NFS and signed upgrades for v0.2.8
+
+Require the CI, NFS adoption and NFSv4 Kerberos workflows on the candidate.
+Dispatch `gh workflow run nfs-adoption.yml --ref main` on the verified
+merge before tagging. Verify that every result belongs to that merge SHA.
+The Linux Kerberos job installs the published 0.2.0 provider and checks
+Host HTTPS, registration, capacity, recording, handoff in both directions
+and restart against kernel NFS and an isolated MIT KDC. The live provider
+test uses a recording lease fixture and a local version bump of the same
+provider. No test credential or version-bumped artifact is published.
+
+The tag workflow repeats adoption and Kerberos checks and activates the
+newly signed application over the v0.2.7 Host in Chrome with a Docker NFSv3
+volume. It must finish before publishing. Re-download the release assets,
+verify both architectures against the pinned signing key and dispatch
+`gh workflow run nfs-adoption.yml --ref v0.2.8` after publication. Only
+this last run exercises the published v0.2.8 installer and tag identity.

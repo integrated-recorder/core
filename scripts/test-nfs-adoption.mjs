@@ -10,8 +10,9 @@ const step = process.env.IR_TEST_NFS_STEP
 let stage = 'validate environment'
 
 async function main() {
-  assert.match(origin ?? '', /^http:\/\/127\.0\.0\.1:\d+$/)
-  assert.match(exported ?? '', /^\/tmp\/ir-nfs-adoption\.[A-Za-z0-9]{8}\/export$/)
+  const kerberos = step === 'adopt' && /^\/tmp\/ir-nfsv4\.[A-Za-z0-9]{8}\/pseudo\/export$/.test(exported ?? '')
+  assert.match(origin ?? '', kerberos ? /^https:\/\/127\.0\.0\.1:\d+$/ : /^http:\/\/127\.0\.0\.1:\d+$/)
+  if (!kerberos) assert.match(exported ?? '', /^\/tmp\/ir-nfs-adoption\.[A-Za-z0-9]{8}\/export$/)
   assert.ok(step === 'create' || step === 'adopt' || step === 'play')
   if (step === 'adopt') assert.match(process.env.IR_TEST_NFS_ID ?? '', /^si_[0-9a-f]{32}$/)
   const cookies = (process.env.IR_TEST_COOKIE ?? '').split(';').map(part => {
@@ -23,9 +24,11 @@ async function main() {
   assert.deepEqual(cookies.map(cookie => cookie.name).sort(), ['ir_csrf', 'ir_session'])
 
   stage = 'launch Chrome'
-  const browser = await chromium.launch({ channel: 'chrome', headless: true })
+  const browser = await chromium.launch({ ...(kerberos ? {} : { channel: 'chrome' }), headless: true,
+    env: { HOME: process.env.HOME, PATH: process.env.PATH, LANG: 'C.UTF-8', TMPDIR: '/tmp' },
+  })
   try {
-    const context = await browser.newContext({ locale: 'en-US' })
+    const context = await browser.newContext({ locale: 'en-US', ignoreHTTPSErrors: kerberos })
     await context.addCookies(cookies)
     const page = await context.newPage()
     page.setDefaultTimeout(120_000)

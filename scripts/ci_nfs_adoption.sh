@@ -6,7 +6,8 @@ if [[ ${GITHUB_ACTIONS:-} != true || ${IR_RUNNER_KIND:-} != github-hosted ||
       ( ${GITHUB_REF:-} != refs/heads/feat/v0.2-nfs-adoption && ${GITHUB_REF:-} != refs/heads/feat/v0.2-m0-foundation &&
         ${GITHUB_REF:-} != refs/heads/feat/seamless-recording-updates &&
         ${GITHUB_REF:-} != refs/heads/main &&
-        ${GITHUB_REF:-} != refs/tags/v0.2.7 ) || $(uname -s) != Linux ]]; then
+        ${GITHUB_REF:-} != refs/tags/v0.2.8 &&
+        ${GITHUB_REF:-} != refs/heads/feat/kerberos-storage ) || $(uname -s) != Linux ]]; then
   echo 'Requires the disposable NFS adoption workflow' >&2
   exit 1
 fi
@@ -56,10 +57,10 @@ sudo mount -t nfs -o vers=3,proto=tcp,mountproto=tcp,hard,nosuid,nodev,noexec \
 findmnt -n -o FSTYPE,SOURCE,OPTIONS --mountpoint "$client" | grep -E 'nfs .*vers=3'
 CGO_ENABLED=0 go test -c -o "$root/archive-fixture.test" ./internal/storageprocess
 # The candidate is built from the exact checked-out commit. The baseline is
-# installed from v0.2.6 on branches and for the v0.2.7 tag.
+# installed from v0.2.7 on branches and for the v0.2.8 tag.
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-if [[ ${GITHUB_EVENT_NAME:-} != workflow_dispatch || $GITHUB_REF != refs/tags/v0.2.7 ]]; then
-  docker build --quiet --build-arg "VERSION=0.2.7" \
+if [[ ${GITHUB_EVENT_NAME:-} != workflow_dispatch || $GITHUB_REF != refs/tags/v0.2.8 ]]; then
+  docker build --quiet --build-arg "VERSION=0.2.8" \
     --build-arg "COMMIT=${GITHUB_SHA}" --build-arg "BUILD_TIME=$(git show -s --format=%cI HEAD)" \
     --build-arg RELEASE_CHANNEL=stable \
     --tag "ir-nfs-adoption:${GITHUB_SHA}" . >/dev/null
@@ -73,6 +74,6 @@ grep -Fq 'Live NFSv3 PASS provider=local mode=web ' "$root/adoption.log"
 grep -Fq 'Live NFSv3 PASS provider=local mode=automatic ' "$root/adoption.log"
 grep -Fq 'Live NFSv3 PASS provider=nfs mode=automatic ' "$root/adoption.log"
 grep -Fxq "NFSv3 live updates, cold restart and authenticated readback PASS $GITHUB_SHA" "$root/adoption.log"
-if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && $GITHUB_REF == refs/tags/v0.2.7 ]]; then
-  grep -Fq "Official v0.2.6 to published v0.2.7 installer PASS $GITHUB_SHA sha256:" "$root/adoption.log"
+if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && $GITHUB_REF == refs/tags/v0.2.8 ]]; then
+  grep -Fq "Official v0.2.7 to published v0.2.8 installer PASS $GITHUB_SHA sha256:" "$root/adoption.log"
 fi

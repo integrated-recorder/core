@@ -5,8 +5,8 @@
 Integrated Recorder Core is the runtime that preserves original live-stream media segments and broadcast metadata, then serves browser playback.
 
 > [!NOTE]
-> [v0.2.7 release notes](docs/RELEASE_NOTES_v0.2.7.md) · [Latest stable release](https://github.com/integrated-recorder/core/releases/latest)
-> For the official NFSv3 plugin and existing archive handoff, see the [v0.2.3 Host upgrade guide](docs/RELEASE_NOTES_v0.2.3.md).
+> [v0.2.8 release notes](docs/RELEASE_NOTES_v0.2.8.md) · [Latest stable release](https://github.com/integrated-recorder/core/releases/latest)
+> Use [NFS 0.2.0](https://github.com/integrated-recorder/storage.nfs/tree/v0.2.0) with the 0.2.8 Host image for NFSv4 Kerberos capacity and archive handoff. Enter credentials over the Recorder's HTTPS listener. Existing NFSv3 settings remain valid. Web updates retain the previous Host.
 > Install or update CHZZK separately under **Plugins → Refresh Registry → CHZZK**.
 
 [v0.2 development builds and Discovery, Witness and TURN setup (Korean)](docs/v0.2.0/INSTALL.ko.md) require an explicit development SHA.

@@ -2,7 +2,7 @@ name: NFS adoption acceptance
 
 on:
   push:
-    branches: [feat/v0.2-nfs-adoption, feat/v0.2-m0-foundation, feat/seamless-recording-updates]
+    branches: [feat/v0.2-nfs-adoption, feat/v0.2-m0-foundation, feat/seamless-recording-updates, feat/kerberos-storage]
   workflow_call:
   workflow_dispatch:
 
@@ -15,6 +15,7 @@ jobs:
       github.ref == 'refs/heads/feat/v0.2-nfs-adoption' ||
       github.ref == 'refs/heads/feat/v0.2-m0-foundation' ||
       github.ref == 'refs/heads/feat/seamless-recording-updates' ||
+      github.ref == 'refs/heads/feat/kerberos-storage' ||
       github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 120

@@ -356,5 +356,8 @@ if __name__ == "__main__":
         # Never render exception text, HTTP responses or process environments.
         import traceback
         frames = [(Path(line.filename).name, line.lineno) for line in traceback.extract_tb(err.__traceback__)]
-        print("NFS lab failure", type(err).__name__, getattr(err, "code", None), frames[-5:], file=sys.stderr)
+        # Only include numeric status codes from the fixture's fixed diagnostic.
+        status = re.search(r": HTTP ([0-9]{3}), expected ([0-9]{3})$", str(err)) if isinstance(err, AssertionError) else None
+        print("NFS lab failure", type(err).__name__, status.groups() if status else getattr(err, "code", None),
+              frames[-5:], file=sys.stderr)
         sys.exit(1)

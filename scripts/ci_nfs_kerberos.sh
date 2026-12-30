@@ -44,10 +44,24 @@ chmod 555 "$stage/bin/live.test" "$stage/bin/next"
 sudo -n setpriv --reuid=10001 --regid=10001 --clear-groups env -i PATH=/usr/bin:/bin HOME="$stage/state" \
   /usr/bin/python3 -B "$stage/scripts/test_nfs_kerberos.py" install "$stage"
 
-# Add the same bounded HLS source address as the Docker acceptance test to
-# the private namespace's loopback. Keep every lab guard and the production
-# URL checks. There is no external route in this namespace.
-test "$(grep -c '^ip link set lo up$' _nfs/scripts/ci-nfsv4.sh)" = 1
-sed '/^ip link set lo up$/a ip address add 192.31.196.249/32 dev lo' \
-  _nfs/scripts/ci-nfsv4.sh > "$work/isolated.sh"
+# The Registry validates the official hostname before calling the controlled
+# catalog transport. Preserve a real public DNS result in the lab's private
+# /etc overlay. The namespace has no external route or DNS server.
+python3 - _nfs/scripts/ci-nfsv4.sh "$work/isolated.sh" <<'PY'
+import ipaddress, socket, sys
+from pathlib import Path
+
+hostname = "integrated-recorder.github.io"
+addresses = socket.getaddrinfo(hostname, 443, socket.AF_INET, socket.SOCK_STREAM)
+ip = next((a for a in (ipaddress.IPv4Address(r[4][0]) for r in addresses) if a.is_global), None)
+script = Path(sys.argv[1]).read_text()
+hosts = "127.0.0.1 localhost nfs.lab.invalid kdc.lab.invalid\n"
+loopback = "ip link set lo up\n"
+if ip is None or script.count(hosts) != 1 or script.count(loopback) != 1:
+    raise SystemExit("Missing public Registry address or changed lab layout")
+script = script.replace(hosts, hosts + f"{ip} {hostname}\n")
+# Use the Docker test's bounded HLS source address on this namespace's loopback.
+script = script.replace(loopback, loopback + "ip address add 192.31.196.249/32 dev lo\n")
+Path(sys.argv[2]).write_text(script)
+PY
 bash "$work/isolated.sh" "$stage/scripts/test_nfs_kerberos.py" exercise "$stage"

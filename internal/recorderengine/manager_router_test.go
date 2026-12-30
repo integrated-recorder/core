@@ -27,6 +27,7 @@ type operationCounter struct {
 	counts                     map[string]int
 	shadow                     bool
 	beforeInventory            func(context.Context) error
+	reportInventory            func(*recorderengine.InventoryResult)
 	afterStart                 func(context.Context)
 	failLifecycle              bool
 	unsupportedManagementCache bool
@@ -63,6 +64,7 @@ func (c *operationCounter) Handle(ctx context.Context, operation string, payload
 	c.mu.Lock()
 	c.counts[operation]++
 	beforeInventory := c.beforeInventory
+	reportInventory := c.reportInventory
 	afterStart := c.afterStart
 	failLifecycle := c.failLifecycle
 	unsupportedManagementCache := c.unsupportedManagementCache
@@ -79,6 +81,11 @@ func (c *operationCounter) Handle(ctx context.Context, operation string, payload
 		}
 	}
 	result, err := c.engine.Handle(ctx, operation, payload)
+	if err == nil && operation == recorderengine.OperationInventory && reportInventory != nil {
+		view := result.(recorderengine.InventoryResult)
+		reportInventory(&view)
+		return view, nil
+	}
 	if err == nil && operation == recorderengine.OperationStartResolved && afterStart != nil {
 		afterStart(ctx)
 	}
@@ -190,6 +197,77 @@ func TestWatchStartInterruptedAfterEngineCommit(t *testing.T) {
 	}
 	if _, err := running.client.StartResolvedWithID(ctx, id, "fixture", media, nil, "", nil); err == nil || errors.Is(err, acquire.ErrStartUnconfirmed) {
 		t.Fatalf("cancellation before dispatch was treated as a possible commit: %v", err)
+	}
+}
+
+func TestReadDuringSourceRetirement(t *testing.T) {
+	root := shortTempRoot(t)
+	store, err := storage.New(filepath.Join(root, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "3523456789abcdef0123456789abcdef"
+	if err := store.CreateShardedRecording(&domain.Recording{
+		ID: id, FormatVersion: storage.ShardedArchiveFormatVersion, State: domain.StateRecording,
+		Tracks: map[string]*domain.Track{"main": {ID: "main"}}, ShardedArchive: &domain.ShardedArchiveSummary{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	source := startTestEngine(t, filepath.Join(root, "ipc"), "old", store, false)
+	target := startTestEngine(t, filepath.Join(root, "ipc"), "new", store, false)
+	router, err := recorderengine.NewManagerRouter("new", map[string]*recorderengine.ManagerClient{
+		"old": source.client, "new": target.client,
+	}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := func(view *recorderengine.InventoryResult) {
+		view.Active = []recorderengine.ActiveRecording{{RecordingID: id, State: domain.StateRecording}}
+	}
+	target.count.mu.Lock()
+	target.count.reportInventory = report
+	target.count.mu.Unlock()
+	// The old Engine reports its parked entry during the first sample.
+	// Only after source retirement can the router name a single owner.
+	source.count.mu.Lock()
+	source.count.reportInventory = func(view *recorderengine.InventoryResult) {
+		report(view)
+		source.count.mu.Lock()
+		source.count.reportInventory = nil
+		source.count.mu.Unlock()
+	}
+	source.count.mu.Unlock()
+	snapshot, err := router.LifecycleSnapshot(context.Background(), id)
+	if err != nil || snapshot.RecordingID != id || snapshot.CaptureState != domain.StateRecording {
+		t.Fatalf("read across retirement: %+v %v", snapshot, err)
+	}
+	if source.count.count(recorderengine.OperationLifecycleSnapshot) != 0 ||
+		target.count.count(recorderengine.OperationLifecycleSnapshot) != 1 {
+		t.Fatal("read before confirming one owner")
+	}
+	source.count.mu.Lock()
+	source.count.reportInventory = report
+	source.count.mu.Unlock()
+	checks := source.count.count(recorderengine.OperationInventory)
+	if _, err := router.StopContext(context.Background(), id); !errors.Is(err, recorderengine.ErrMultipleRecordingOwners) ||
+		source.count.count(recorderengine.OperationInventory) != checks+1 {
+		t.Fatalf("ambiguous mutation must fail immediately: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := router.LifecycleSnapshot(ctx, id); !errors.Is(err, recorderengine.ErrMultipleRecordingOwners) || ctx.Err() != nil {
+		t.Fatalf("persistent owner conflict must fail within a bounded read: %v", err)
+	}
+	if target.count.count(recorderengine.OperationLifecycleSnapshot) != 1 || source.count.count(recorderengine.OperationLifecycleSnapshot) != 0 {
+		t.Fatal("persistent conflict was routed")
+	}
+	// A transport error is not evidence that the source has retired.
+	source.count.mu.Lock()
+	source.count.beforeInventory = func(context.Context) error { return errors.New("inventory unavailable") }
+	source.count.mu.Unlock()
+	checks = source.count.count(recorderengine.OperationInventory)
+	if _, err := router.GetContext(ctx, id); err == nil || source.count.count(recorderengine.OperationInventory) != checks+1 {
+		t.Fatalf("an incomplete inventory was accepted or retried: %v", err)
 	}
 }
 

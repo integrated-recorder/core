@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: integrated-recorder/storage.nfs
-          ref: 2ec879c4d08aa9cf0bb1a72f4f6a26a8070a13da
+          ref: f829f0c63d6238de8533a04a5a3e8849a2bfff82
           path: _nfs
           persist-credentials: false
       - uses: actions/setup-go@v5

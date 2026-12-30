@@ -7,11 +7,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,6 +26,57 @@ import (
 	"github.com/integrated-recorder/core/internal/storageprocess"
 	"github.com/integrated-recorder/core/internal/storageproto"
 )
+
+// TestKerberosHandoffHost is started by test_nfs_kerberos.py in a separate
+// lab data directory. Only catalog publication and the polling interval are
+// controlled by the test. The Host must manage the real recording itself.
+func TestKerberosHandoffHost(t *testing.T) {
+	if os.Getenv("IR_NFS_HANDOFF_LAB") != "1" {
+		t.Skip("requires the isolated NFS Kerberos lab")
+	}
+	cfg, err := ConfigFromEnv(os.Getenv)
+	bin := filepath.Dir(cfg.StorageLocalBinary)
+	stage := filepath.Dir(bin)
+	if err != nil || runtime.GOOS != "linux" || filepath.Dir(stage) != "/tmp" ||
+		!strings.HasPrefix(filepath.Base(stage), "ir-core-ui.") || bin != filepath.Join(stage, "bin") ||
+		cfg.DataDir != filepath.Join(stage, "state", "handoff") || !strings.HasPrefix(cfg.ListenAddr, "127.0.0.1:") {
+		t.Fatal("invalid lab configuration")
+	}
+	catalog := &handoverCatalogTransport{providerVersion: "0.2.0", providers: map[string][]byte{}}
+	for version, name := range map[string]string{"0.2.0": "provider", "0.2.1": "next"} {
+		data, err := os.ReadFile(filepath.Join(bin, name))
+		if err != nil || len(data) == 0 {
+			t.Fatal("missing pinned provider")
+		}
+		catalog.providers[version] = data
+	}
+	cfg.BundleDir = filepath.Join(bin, "initial")
+	cfg.BundledHLSBinary = filepath.Join(bin, "integrated-recorder-adapter-hls")
+	cfg.PluginRegistryHTTPClient = &http.Client{Transport: catalog}
+	cfg.PluginAutoUpdateInterval = time.Second
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	go func() {
+		tick := time.NewTicker(200 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if _, err := os.Stat(filepath.Join(cfg.DataDir, ".offer")); err == nil {
+					catalog.mu.Lock()
+					catalog.providerVersion = "0.2.1"
+					catalog.mu.Unlock()
+					return
+				}
+			}
+		}
+	}()
+	if err := Run(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal("lab host failure")
+	}
+}
 
 // TestKerberosStorageLiveUpgrade runs only inside the disposable NFS/KDC lab.
 // The registry and supervisor are fixtures, while the pinned providers,

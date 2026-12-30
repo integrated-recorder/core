@@ -60,7 +60,10 @@ func (f *handoverCatalogTransport) RoundTrip(r *http.Request) (*http.Response, e
 	var body []byte
 	switch {
 	case r.URL.String() == pluginregistry.OfficialCatalogV3URL:
-		plugins := []any{handoverCatalogEntry("runtime-update-fixture", "source", "adapter", f.version, f.binaries[f.version])}
+		plugins := []any{}
+		if f.version != "" {
+			plugins = append(plugins, handoverCatalogEntry("runtime-update-fixture", "source", "adapter", f.version, f.binaries[f.version]))
+		}
 		if f.providers != nil {
 			plugins = append(plugins, handoverCatalogEntry("nfs", "storage", "storage", f.providerVersion, f.providers[f.providerVersion]))
 		}

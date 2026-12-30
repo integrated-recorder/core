@@ -34,8 +34,13 @@ def free_port():
 
 
 @contextlib.contextmanager
-def host(stage):
+def host(stage, *, handoff=False):
     state = stage / "state"
+    command = [stage / "bin/runtime-host"]
+    if handoff:
+        state /= "handoff"
+        state.mkdir(mode=0o700)
+        command = [stage / "bin/live.test", "-test.run=^TestKerberosHandoffHost$", "-test.timeout=5m"]
     port, tls = free_port(), free_port()
     while tls == port:
         tls = free_port()
@@ -47,8 +52,10 @@ def host(stage):
         "IR_STORAGE_LOCAL_PLUGIN": str(stage / "bin/storage-local"),
         "IR_APPLICATION_AUTO_UPDATE": "0",
     }
+    if handoff:
+        env["IR_NFS_HANDOFF_LAB"] = "1"
     with (state / "lab.log").open("ab") as log:
-        proc = subprocess.Popen([stage / "bin/runtime-host"], cwd=state, env=env, stdout=log, stderr=log)
+        proc = subprocess.Popen(command, cwd=state, env=env, stdout=log, stderr=log)
     try:
         for _ in range(100):
             check(proc.poll() is None, "host startup")
@@ -61,15 +68,38 @@ def host(stage):
         else:
             raise AssertionError("host readiness")
         yield port, tls
+        check(proc.poll() is None, "host exited during test")
     finally:
         if proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(timeout=45)
+                code = proc.wait(timeout=45)
+                check(not handoff or code == 0, "handoff Host shutdown")
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
                 raise
+
+
+def setup_host(fixture, port, expected_version):
+    origin = f"http://127.0.0.1:{port}"
+    req = urllib.request.Request(origin + "/api/auth/bootstrap", method="POST",
+                                 headers={"Content-Type": "application/json", "Origin": origin},
+                                 data=json.dumps({"login": "lab-owner", "password": uuid.uuid4().hex}).encode())
+    jar = http.cookies.SimpleCookie()
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        check(json.load(resp)["authenticated"], "owner setup")
+        for header in resp.headers.get_all("Set-Cookie", []):
+            jar.load(header)
+    owner = f"ir_session={jar['ir_session'].value}; ir_csrf={jar['ir_csrf'].value}"
+    for endpoint in ("begin", "storage-test", "complete"):
+        fixture.api(port, owner, "/api/setup/" + endpoint, "POST", {})
+    fixture.api(port, owner, "/api/runtime/plugins/refresh", "POST", {})
+    status = fixture.api(port, owner, "/api/runtime/plugins/nfs/install", "POST", {})
+    item = next(p for p in status["plugins"] if p["id"] == "nfs")
+    check(item["installed_version"] == expected_version and item["trust"]["authority"] == "official" and
+          item["trust"]["publisher"] == "first_party" and item["trust"]["reviewed"], "official provider")
+    return owner
 
 
 def install(stage, fixture, cookie_path):
@@ -77,29 +107,17 @@ def install(stage, fixture, cookie_path):
     # before mounting the NFS shares or creating any Kerberos credentials.
     check("IR_NFS_PASSWORD_FILE" not in os.environ and not cookie_path.exists(), "online setup guard")
     with host(stage) as (port, _):
-        origin = f"http://127.0.0.1:{port}"
-        req = urllib.request.Request(origin + "/api/auth/bootstrap", method="POST",
-                                     headers={"Content-Type": "application/json", "Origin": origin},
-                                     data=json.dumps({"login": "lab-owner", "password": uuid.uuid4().hex}).encode())
-        jar = http.cookies.SimpleCookie()
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            check(json.load(resp)["authenticated"], "owner setup")
-            for header in resp.headers.get_all("Set-Cookie", []):
-                jar.load(header)
-        owner = f"ir_session={jar['ir_session'].value}; ir_csrf={jar['ir_csrf'].value}"
-        for endpoint in ("begin", "storage-test", "complete"):
-            fixture.api(port, owner, "/api/setup/" + endpoint, "POST", {})
-        fixture.api(port, owner, "/api/runtime/plugins/refresh", "POST", {})
-        status = fixture.api(port, owner, "/api/runtime/plugins/nfs/install", "POST", {})
-        item = next(p for p in status["plugins"] if p["id"] == "nfs")
-        check(item["installed_version"] == "0.2.0" and item["trust"]["authority"] == "official" and
-              item["trust"]["publisher"] == "first_party" and item["trust"]["reviewed"], "official provider")
+        owner = setup_host(fixture, port, "0.2.1")
         cookie_path.write_text(owner)
-    print("Installed the published first-party NFS 0.2.0 through the official Registry", flush=True)
+    print("Installed the published first-party NFS 0.2.1 through the official Registry", flush=True)
 
 
-def capture(fixture, port, owner):
-    with http.server.ThreadingHTTPServer((SOURCE, 0), fixture.TestStream) as server:
+def capture(fixture, port, owner, *, handoff=None):
+    class Stream(fixture.TestStream):
+        pass
+    if handoff:
+        Stream.playlist = Stream.playlist.split(b"#EXTINF:1,\nsegment01", 1)[0]
+    with http.server.ThreadingHTTPServer((SOURCE, 0), Stream) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -109,6 +127,9 @@ def capture(fixture, port, owner):
             }, expected=201)
             rid = result["id"]
             check(re.fullmatch("[0-9a-f]{32}", rid), "recording identifier")
+            if handoff:
+                handoff(rid, Stream)
+                Stream.playlist = fixture.TestStream.playlist
             for _ in range(120):
                 state = fixture.api(port, owner, "/api/recordings/" + rid)["state"]
                 if state == "completed":
@@ -144,6 +165,74 @@ def assert_capacity(api, root):
             return
         time.sleep(2.1)
     raise AssertionError("NFS capacity unavailable")
+
+
+def live_upgrade(stage, fixture, password):
+    """Offer a real update after the first committed segment, with no update API calls."""
+    from ci_live_nfs import no_gaps
+
+    state = stage / "state/handoff"
+    runtime = state / "runtime"
+
+    def api(*args):
+        result = fixture.api(tls, owner, *args, tls_context=trust)
+        check(password not in json.dumps(result), "handoff credential in response")
+        return result
+
+    def transfer(rid, stream):
+        path = runtime / "recording-owners" / (rid + ".json")
+
+        def wait_for(label, condition):
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                detail = api("/api/recordings/" + rid)
+                check(detail["state"] == "recording" and no_gaps(detail), "continuous recording")
+                if condition(detail["segment_count"]):
+                    return
+                time.sleep(.35)
+            raise AssertionError(label)
+
+        def writer():
+            entry = json.loads(path.read_text())
+            check(entry["recording_id"] == rid, "owner identity")
+            return entry["engine_generation"], entry["epoch"]
+
+        def active():
+            return json.loads((runtime / "state/generations.json").read_text())["active_generation_id"]
+
+        wait_for("first segment", lambda count: count == 1)
+        previous, epoch = writer()
+        check(previous == active() and api("/api/runtime/storage/provider")["primary"]["version"] == "0.2.0",
+              "initial provider pin")
+        (state / ".offer").touch(exist_ok=False)
+        wait_for("automatic update", lambda _: active() != previous)
+        target = active()
+        stream.playlist = fixture.TestStream.playlist.split(b"#EXTINF:1,\nsegment02", 1)[0]
+        wait_for("writer handoff", lambda count: count == 2 and writer() == (target, epoch + 1))
+        primary = api("/api/runtime/storage/provider")["primary"]
+        check(primary["version"] == "0.2.1" and primary["instance_id"] == instance["id"],
+              "automatic promotion on same storage")
+
+    with host(stage, handoff=True) as (port, tls):
+        owner = setup_host(fixture, port, "0.2.0")
+        enabled = fixture.api(port, owner, "/api/runtime/https", "PUT",
+                              {"hosts": ["127.0.0.1"], "redirect_http": False})
+        check(enabled["listening"] and enabled["certificate_ready"], "handoff Host HTTPS")
+        cert = json.loads((state / "security/https.json").read_text())["certificate_pem"]
+        trust = ssl.create_default_context(cadata=cert)
+        instance = api(PREFIX, "POST", {"display_name": "Handoff", "provider_id": "nfs", "values": {
+            "version": "4.1", "security": "krb5p", "server": os.environ["IR_NFS_SERVER"],
+            "export": os.environ["IR_NFS_STRICT_EXPORT"], "kdc": os.environ["IR_NFS_KDC"],
+            "username": os.environ["IR_NFS_PRINCIPAL"],
+        }, "secrets": {"password": password}})
+        path = PREFIX + "/" + instance["id"]
+        api(path + "/probe", "POST", {})
+        api(path + "/activate", "POST", {})
+        rid = capture(fixture, port, owner, handoff=transfer)
+        final = api("/api/recordings/" + rid)
+        check(final["segment_count"] == 3 and no_gaps(final), "terminal gap check")
+    check(password.encode() not in (state / "lab.log").read_bytes(), "handoff credential in log")
+    print("NFSv4.1 krb5p HLS automatic provider 0.2.0 to 0.2.1, epoch +1, no gaps and byte-exact VOD passed", flush=True)
 
 
 def exercise(stage, fixture, cookie_path):
@@ -241,6 +330,7 @@ def exercise(stage, fixture, cookie_path):
             fixture.verify_capture(port, owner, rid)
     check(password.encode() not in (stage / "state/lab.log").read_bytes(), "credential in log")
     print("Restart, private configuration, reverse adoption and byte-exact playback passed", flush=True)
+    live_upgrade(stage, fixture, password)
     env = dict(os.environ, IR_NFS_PROVIDER=str(stage / "bin/provider"),
                IR_NFS_NEXT_PROVIDER=str(stage / "bin/next"))
     subprocess.run([stage / "bin/live.test", "-test.v", "-test.timeout=5m",

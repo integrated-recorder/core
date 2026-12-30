@@ -408,11 +408,11 @@ class Adoption(unittest.TestCase):
                     raise AssertionError("bundled direct source did not advance to 0.2.8")
                 plugins = api(port, owner, "/api/runtime/plugins/refresh", "POST", {})
                 nfs = next((p for p in plugins["plugins"] if p["id"] == "nfs"), None)
-                require(nfs and nfs["type"] == "storage" and nfs["available_version"] == "0.2.0",
-                        "official NFS 0.2.0 is not available")
+                require(nfs and nfs["type"] == "storage" and nfs["available_version"] == "0.2.1",
+                        "official NFS 0.2.1 is not available")
                 plugins = api(port, owner, "/api/runtime/plugins/nfs/install", "POST", {})
                 nfs = next(p for p in plugins["plugins"] if p["id"] == "nfs")
-                require(nfs["installed_version"] == "0.2.0" and nfs["trust"]["provenance"] == "registry" and
+                require(nfs["installed_version"] == "0.2.1" and nfs["trust"]["provenance"] == "registry" and
                         nfs["trust"]["authority"] == "official" and nfs["trust"]["publisher"] == "first_party" and
                         nfs["trust"]["reviewed"] is True,
                         "NFS provider did not install from the official registry")

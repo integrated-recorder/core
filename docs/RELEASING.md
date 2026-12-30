@@ -214,11 +214,13 @@ installer and release identity. Review both runs before reporting success.
 Require the CI, NFS adoption and NFSv4 Kerberos workflows on the candidate.
 Dispatch `gh workflow run nfs-adoption.yml --ref main` on the verified
 merge before tagging. Verify that every result belongs to that merge SHA.
-The Linux Kerberos job installs the published 0.2.0 provider and checks
+The Linux Kerberos job installs the published 0.2.1 provider and checks
 Host HTTPS, registration, capacity, recording, handoff in both directions
-and restart against kernel NFS and an isolated MIT KDC. The live provider
-test uses a recording lease fixture and a local version bump of the same
-provider. No test credential or version-bumped artifact is published.
+and restart against kernel NFS and an isolated MIT KDC. During HLS recording
+on a krb5p-only export, a controlled catalog offers the released 0.2.1
+executable to a Host using the released 0.2.0 provider. Require exactly one
+writer epoch change, no gaps and byte-exact playback. A separate lease
+fixture checks pending secret edits. No test credentials are published.
 
 The tag workflow repeats adoption and Kerberos checks and activates the
 newly signed application over the v0.2.7 Host in Chrome with a Docker NFSv3

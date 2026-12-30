@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${IR_RUNNER_KIND:-} == github-hosted &&
    ${RUNNER_OS:-} == Linux && ${GITHUB_REPOSITORY:-} == integrated-recorder/core &&
-   $(git -C _nfs rev-parse HEAD) == 2ec879c4d08aa9cf0bb1a72f4f6a26a8070a13da ]]
+   $(git -C _nfs rev-parse HEAD) == f829f0c63d6238de8533a04a5a3e8849a2bfff82 ]]
 export CGO_ENABLED=0
 work=$(mktemp -d /tmp/ir-kerberos.XXXXXXXX)
 stage=
@@ -26,16 +26,20 @@ sed -i -e 's@check(/\^http:@check(/^https:@' \
   -e "s/newContext({ locale: 'en-US' })/newContext({ locale: 'en-US', ignoreHTTPSErrors: true })/" \
   "$stage/scripts/test-nfs-v4-ui.mjs"
 grep -Fq 'check(/^https:' "$stage/scripts/test-nfs-v4-ui.mjs"
-go test -c -o "$stage/bin/live.test" ./internal/runtimehost/bootstrap
+# Match the build identity of the real control plane and recording engine
+# prepared by ci-core-ui.sh. Only the catalog timing is controlled in the test.
+info=github.com/integrated-recorder/core/internal/buildinfo
+flags="-X $info.version=$IR_NFS_CORE_VERSION -X $info.commit=$(git rev-parse HEAD)"
+flags+=" -X $info.buildTime=2026-01-01T00:00:00Z -X $info.releaseChannel=stable"
+go test -c -ldflags "$flags" -o "$stage/bin/live.test" ./internal/runtimehost/bootstrap
 
-# A second local executable differs only in its version. Never upload it.
-source_file="$PWD/_nfs/internal/provider/provider.go"
-sed 's/Version = "0.2.0"/Version = "0.2.1"/' "$source_file" > "$work/provider.go"
-printf '{"Replace":{"%s":"%s"}}\n' "$source_file" "$work/provider.go" > "$work/overlay.json"
-go build -C _nfs -buildvcs=false -overlay "$work/overlay.json" -trimpath \
-  -o "$stage/bin/next" ./cmd/integrated-recorder-storage-nfs
+# Test the active lease against two real, independently pinned releases.
+curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+  https://github.com/integrated-recorder/storage.nfs/releases/download/v0.2.1/integrated-recorder-storage-nfs_linux_amd64 \
+  -o "$stage/bin/next"
+echo "ce668508b07efc37caeca9cdaf60c575fa547eac5ff7a6e90ca56138aa278466  $stage/bin/next" | sha256sum --check
 chmod 555 "$stage/bin/live.test" "$stage/bin/next"
-[[ $("$stage/bin/next" --version) == 0.2.1 ]]
+[[ $("$stage/bin/provider" --version) == 0.2.0 && $("$stage/bin/next" --version) == 0.2.1 ]]
 # Install through the real catalog while online. No KDC credentials exist yet.
 sudo -n setpriv --reuid=10001 --regid=10001 --clear-groups env -i PATH=/usr/bin:/bin HOME="$stage/state" \
   /usr/bin/python3 -B "$stage/scripts/test_nfs_kerberos.py" install "$stage"
